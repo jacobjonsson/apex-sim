@@ -1,24 +1,3 @@
-//! `track-editor trace` (APE-421): an asphalt edge traced along a stretch
-//! from the measurement, so an agent need not trace it by hand. On each
-//! cross-section every `--every` metres it looks, in a window round the
-//! built edge, for one of:
-//!
-//! - **line**: the painted edge line, a bright narrow band in the photo
-//!   (brighter than the ground either side of it by [`LINE_CONTRAST`],
-//!   [`LINE_WIDTH`] wide); its inner side, middle or outer side;
-//! - **face**: a barrier's face, the surface model's step up over the
-//!   ground model (at least [`FACE_STEP`] high), at half its height;
-//! - **edge**: the asphalt's end in the photo's asphalt-ness band, the
-//!   importer's own measure (`build::intensity_edge`'s levels).
-//!
-//! What it finds is smoothed (a median of five, outliers dropped, then a
-//! short Gaussian), gaps left where nothing is found, and printed as grid
-//! points; `--write ID` puts it in the edits file as `[[edge]]` ID.
-//!
-//! Also [`edge_shift`]: how far an edge edit moved a preview's edge,
-//! measured across the current build's station centres (a fixed set of
-//! grid points: the preview's own stations move when its centreline does).
-
 use crate::api::{Entry, Server};
 use crate::cli::Args;
 use crate::geometry::{self, Built};
@@ -27,7 +6,6 @@ use crate::workspace::Build;
 use apex_track_import::edits::{EdgeEdit, Edits, GridPoint, Side};
 use std::path::PathBuf;
 
-/// What to look for across the edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Line,
@@ -44,8 +22,6 @@ impl Kind {
         }
     }
 
-    /// The sample spacing across [m]: finer than the photo's pixel for a
-    /// line, the surface model's half pixel for a face.
     fn step(self) -> f64 {
         match self {
             Self::Line => 0.04,
@@ -55,13 +31,10 @@ impl Kind {
     }
 }
 
-/// Which side of a painted line the edge goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineSide {
-    /// Towards the centreline: the line left off the asphalt.
     Inner,
     Middle,
-    /// Away from the centreline: the line on the asphalt (track limits).
     Outer,
 }
 
@@ -84,26 +57,14 @@ impl LineSide {
     }
 }
 
-/// A painted line is at least this much brighter (luma, 0-255) than the
-/// ground on both sides of it: asphalt reads ~130-160 in PDOK's photo,
-/// grass ~110, the paint 200-255.
 pub const LINE_CONTRAST: f64 = 30.0;
-/// A painted line's width at half its contrast [m]: from a thin line to a
-/// narrow kerb (the striped kerb in Zandvoort's T10 reads 1.0-1.2 m, and
-/// is the edge as much as a line is); a 2 m white block is not one.
 pub const LINE_WIDTH: [f64; 2] = [0.05, 1.6];
-/// A barrier's face: the surface model rises at least this far over the
-/// ground model within [`FACE_REACH`] of it [m].
 pub const FACE_STEP: f64 = 0.5;
 const FACE_REACH: f64 = 1.5;
-/// The asphalt-ness band's levels (`photo::TUNING`): asphalt reads up to
-/// `ASPHALT_MAX`, the verge at least `BRIGHTER_BY` more over `EDGE_RUN`.
 const ASPHALT_MAX: f64 = 12.0;
 const BRIGHTER_BY: f64 = 6.0;
 const EDGE_RUN: f64 = 0.6;
 
-/// What was found on one cross-section: where (outward from the
-/// centreline on the traced side) [m], a confidence 0-1, what it was.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Found {
     pub u: f64,
@@ -111,8 +72,6 @@ pub struct Found {
     pub what: String,
 }
 
-/// A profile across the edge: samples every `step` metres outward from
-/// `from` (NaN where there is no data).
 #[derive(Debug, Clone, Copy)]
 pub struct Profile<'a> {
     pub from: f64,
@@ -125,7 +84,6 @@ impl Profile<'_> {
         self.from + k * self.step
     }
 
-    /// Samples `a .. b` metres from sample `k` (negative inward), clamped.
     fn span(&self, k: usize, a: f64, b: f64) -> Option<(usize, usize)> {
         let lo = k as f64 + (a / self.step).round();
         let hi = k as f64 + (b / self.step).round();
@@ -134,13 +92,10 @@ impl Profile<'_> {
         (lo < hi).then_some((lo, hi))
     }
 
-    /// The median of the samples with data in `range`.
     fn median(&self, (lo, hi): (usize, usize)) -> Option<f64> {
         median(self.v[lo..hi].iter().copied().filter(|x| x.is_finite()).collect())
     }
 
-    /// Where the profile crosses `level` walking from sample `k` by `dir`
-    /// (-1 inward, +1 outward) while above it: the crossing, interpolated.
     fn crossing(&self, k: usize, dir: i64, level: f64) -> Option<f64> {
         let mut j = k as i64;
         loop {
@@ -169,13 +124,10 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     Some(v[v.len() / 2])
 }
 
-/// How near the built edge counts: 1 at the edge, 0.5 at the window's end.
 fn nearness(u: f64, edge: f64, window: f64) -> f64 {
     1.0 - 0.5 * ((u - edge).abs() / window.max(1e-9)).min(1.0)
 }
 
-/// The painted line in a luma profile: of the bright narrow bands within
-/// `window` of `edge`, the clearest and nearest.
 pub fn find_line(p: Profile, edge: f64, window: f64, keep: LineSide) -> Option<Found> {
     let v = p.v;
     let n = v.len();
@@ -185,14 +137,9 @@ pub fn find_line(p: Profile, edge: f64, window: f64, keep: LineSide) -> Option<F
         if !(b.is_finite() && b >= a && b > c) {
             continue;
         }
-        // The band: where it stays over halfway up from the darker of the
-        // ground 0.3-0.9 m either side of the peak (a dip in a kerb's
-        // white does not split it).
         let (Some(near_in), Some(near_out)) = (p.span(k, -0.9, -0.3).and_then(|r| p.median(r)), p.span(k, 0.3, 0.9).and_then(|r| p.median(r))) else { continue };
         let level = 0.5 * (b + near_in.min(near_out));
         let (Some(i), Some(o)) = (p.crossing(k, -1, level), p.crossing(k, 1, level)) else { continue };
-        // The ground 0.1-0.6 m beyond each side; each side again at half
-        // its own step.
         let ki = ((i - p.from) / p.step).floor().max(0.0) as usize;
         let ko = ((o - p.from) / p.step).ceil() as usize;
         let (Some(base_in), Some(base_out)) = (p.span(ki, -0.6, -0.1).and_then(|r| p.median(r)), p.span(ko, 0.1, 0.6).and_then(|r| p.median(r))) else { continue };
@@ -222,13 +169,9 @@ pub fn find_line(p: Profile, edge: f64, window: f64, keep: LineSide) -> Option<F
     best.map(|b| b.1)
 }
 
-/// A barrier's face in a height-over-ground profile (surface model minus
-/// ground model): the first step up of [`FACE_STEP`] or more within
-/// `window` of `edge`, at half its height.
 pub fn find_face(p: Profile, edge: f64, window: f64) -> Option<Found> {
     let v = p.v;
     for k in 0..v.len() {
-        // Not yet up (or no data).
         if v[k].is_nan() || v[k] < 0.5 * FACE_STEP {
             continue;
         }
@@ -239,11 +182,9 @@ pub fn find_face(p: Profile, edge: f64, window: f64) -> Option<Found> {
             continue;
         }
         let half = base + 0.5 * (peak - base);
-        // From the peak's first sample over half, back to the crossing.
         let k1 = (k..hi).find(|&j| v[j] > half)?;
         let u = p.crossing(k1, -1, half).unwrap_or(p.at(k1 as f64));
         if u < edge - window {
-            // Short of the window (a car on the track?): look on.
             continue;
         }
         if u > edge + window {
@@ -254,15 +195,8 @@ pub fn find_face(p: Profile, edge: f64, window: f64) -> Option<Found> {
     None
 }
 
-/// Where the photo's barrier is looked for round the surface model's step:
-/// from this far beyond it to this far inside [m].
 pub const FACE_PHOTO: [f64; 2] = [0.3, 1.5];
 
-/// The barrier's face in the photo, round the surface model's step at
-/// `dsm`: the first place within [`FACE_PHOTO`] of it where the luma rises
-/// [`LINE_CONTRAST`] over the ground's 1.2 m inside it (a concrete wall's
-/// light top and face against the asphalt), halfway up. None for a dark
-/// barrier (a tyre wall) or one the photo does not show.
 pub fn face_in_photo(p: Profile, dsm: f64) -> Option<f64> {
     let v = p.v;
     let k0 = ((dsm - FACE_PHOTO[1] - p.from) / p.step).round().max(0.0) as usize;
@@ -274,9 +208,6 @@ pub fn face_in_photo(p: Profile, dsm: f64) -> Option<f64> {
     p.crossing(k, -1, 0.5 * (level + top)).or(Some(p.at(k as f64)))
 }
 
-/// The asphalt's end in an asphalt-ness band profile: asphalt at the
-/// window's inner end, then the band brighter by [`BRIGHTER_BY`] for
-/// [`EDGE_RUN`]; the edge where it crosses halfway.
 pub fn find_edge(p: Profile, edge: f64, window: f64) -> Option<Found> {
     let v = p.v;
     let level = p.span(0, 0.0, 1.5).and_then(|r| p.median(r))?;
@@ -293,11 +224,6 @@ pub fn find_edge(p: Profile, edge: f64, window: f64) -> Option<Found> {
     ((u - edge).abs() <= window).then(|| Found { u, conf: ((outer - level) / 20.0).clamp(0.0, 1.0), what: format!("asphalt-ness {level:.0} -> {outer:.0}") })
 }
 
-/// Smooth a run of found offsets: each replaced by the median of the found
-/// among it and two either side (three or more), those over `max_jump`
-/// from it dropped (outliers), then a Gaussian of one sample's sigma over
-/// the kept ones within two samples. Nothing is filled in: a gap stays a
-/// gap. Also which samples were dropped.
 pub fn smooth(raw: &[Option<f64>], max_jump: f64) -> (Vec<Option<f64>>, Vec<bool>) {
     let n = raw.len();
     let near = |k: usize| (k.saturating_sub(2)..(k + 3).min(n)).filter_map(|j| raw[j]).collect::<Vec<f64>>();
@@ -336,8 +262,6 @@ pub fn smooth(raw: &[Option<f64>], max_jump: f64) -> (Vec<Option<f64>>, Vec<bool
     (out, dropped)
 }
 
-/// The traced points split where more than `bridge` metres go without
-/// one: runs of two or more points (s, grid point).
 pub fn runs(points: &[(f64, Option<GridPoint>)], bridge: f64) -> Vec<Vec<(f64, GridPoint)>> {
     let mut out: Vec<Vec<(f64, GridPoint)>> = Vec::new();
     let mut cur: Vec<(f64, GridPoint)> = Vec::new();
@@ -353,9 +277,6 @@ pub fn runs(points: &[(f64, Option<GridPoint>)], bridge: f64) -> Vec<Vec<(f64, G
     out
 }
 
-/// Put the runs in `edits` as `[[edge]]`s `id`, `id-2`, ...: replacing the
-/// edges with those ids (or `id-<n>` from an earlier trace) where the
-/// first of them stood, every other edit left as it was.
 pub fn put_edges(edits: &mut Edits, id: &str, side: Side, note: &str, runs: &[Vec<(f64, GridPoint)>]) -> Vec<String> {
     let ours = |e: &EdgeEdit| e.id == id || e.id.strip_prefix(id).and_then(|r| r.strip_prefix('-')).is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()));
     let at = edits.edges.iter().position(ours).unwrap_or(edits.edges.len());
@@ -373,8 +294,6 @@ pub fn put_edges(edits: &mut Edits, id: &str, side: Side, note: &str, runs: &[Ve
     ids
 }
 
-/// The distance from a point to a polyline, and whether its nearest point
-/// is inside the line (not one of its ends).
 pub fn to_polyline(p: GridPoint, line: &[GridPoint]) -> Option<(f64, bool)> {
     let mut best: Option<(f64, bool)> = None;
     for (k, w) in line.windows(2).enumerate() {
@@ -392,28 +311,17 @@ pub fn to_polyline(p: GridPoint, line: &[GridPoint]) -> Option<(f64, bool)> {
     best
 }
 
-/// How far from the current edge an edge edit's line may cross a station's
-/// cross-section and still count as beside it [m].
 pub const SHIFT_REACH: f64 = 10.0;
 
-/// One edge edit's effect, measured on the current build's stations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shift {
-    /// The stations whose cross-section meets the edit, and their s.
     pub stations: usize,
     pub s: [f64; 2],
-    /// From the edit's line: mean and max, before (current) and after
-    /// (preview) [m].
     pub before: [f64; 2],
     pub after: [f64; 2],
-    /// How far the edge moved outward: mean, and the largest either way.
     pub moved: [f64; 2],
 }
 
-/// How an edge edit moved the edge from the current build to the preview,
-/// on the current build's station centres: for each one whose
-/// cross-section meets the edit's line, the current edge, the edit's
-/// line and the preview's edge where they cross that same line.
 pub fn edge_shift(current: &Built, preview: &Built, edit: &EdgeEdit) -> Option<Shift> {
     let sign = if edit.side == Side::Right { -1.0 } else { 1.0 };
     let k = if edit.side == Side::Right { 1 } else { 0 };
@@ -426,8 +334,6 @@ pub fn edge_shift(current: &Built, preview: &Built, edit: &EdgeEdit) -> Option<S
     for q in current.track.stations() {
         let (c, l) = ([q.centre.x, q.centre.y], [q.left.x, q.left.y]);
         let was = sign * q.half_width * q.bank.cos();
-        // The edit's line where this cross-section meets it beside the
-        // edge (within [`SHIFT_REACH`]: not another leg of the lap).
         let Some(target) = crossings(c, l, 40.0, &line).into_iter().find(|d| d * sign > 0.0 && (d - was).abs() <= SHIFT_REACH) else { continue };
         let Some(now) = crossings(c, l, 40.0, &after_line).into_iter().filter(|d| d * sign > 0.0).min_by(|a, b| (a - was).abs().total_cmp(&(b - was).abs())) else { continue };
         n += 1;
@@ -446,7 +352,6 @@ pub fn edge_shift(current: &Built, preview: &Built, edit: &EdgeEdit) -> Option<S
     Some(Shift { stations: n, s: [first?, last?], before: [before[0] / nf, before[1]], after: [after[0] / nf, after[1]], moved: [moved[0] / nf, moved[1]] })
 }
 
-/// The rasters a trace samples, on the grid.
 struct Rasters {
     photo: Option<std::sync::Arc<crate::rasters::RgbPyramid>>,
     band: fn([u8; 3]) -> f32,
@@ -469,8 +374,6 @@ impl Rasters {
         Ok(r)
     }
 
-    /// The profile's values at grid points: luma, asphalt-ness, or height
-    /// over the ground (NaN without data).
     fn profile(&self, kind: Kind, pts: &[GridPoint]) -> Vec<f64> {
         match kind {
             Kind::Line | Kind::Edge => {
@@ -488,8 +391,6 @@ impl Rasters {
                 let Some(dsm) = &self.dsm else { return vec![f64::NAN; pts.len()] };
                 let s: Vec<f64> = pts.iter().map(|p| dsm.levels[0].sample(p[0], p[1]).map_or(f64::NAN, f64::from)).collect();
                 let g: Vec<f64> = pts.iter().map(|p| self.dtm.as_ref().and_then(|d| d.levels[0].sample(p[0], p[1])).map_or(f64::NAN, f64::from)).collect();
-                // Without the ground model under most of it: over the
-                // surface at the inner end.
                 if g.iter().filter(|x| x.is_finite()).count() * 2 < g.len() {
                     let ground = median(s.iter().take(6).copied().filter(|x| x.is_finite()).collect()).unwrap_or(f64::NAN);
                     return s.iter().map(|x| x - ground).collect();
@@ -501,8 +402,6 @@ impl Rasters {
     }
 }
 
-/// Gaps (NaN) filled straight between the values either side (the ends
-/// held).
 fn fill(v: &[f64]) -> Vec<f64> {
     let known: Vec<usize> = (0..v.len()).filter(|&k| v[k].is_finite()).collect();
     if known.is_empty() {
@@ -521,15 +420,12 @@ fn fill(v: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// One traced cross-section.
 struct Row {
     s: f64,
-    /// The built edge there, outward [m].
     edge: f64,
     found: Option<Found>,
 }
 
-/// `trace TRACK --side left|right --from S --to S (--line | --face | --edge) ...`.
 pub fn cli(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     a.only(&["--side", "--from", "--to", "--line", "--face", "--edge", "--every", "--window", "--line-side", "--build", "--write", "--note", "--edits", "--bridge", "--against", "--dsm-only"])?;
     let side = match a.get("--side") {
@@ -567,7 +463,6 @@ pub fn cli(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     let sign = if side == Side::Right { -1.0 } else { 1.0 };
     let origin = b.origin();
     let step = kind.step();
-    // Each cross-section: the built edge, the profile across it.
     let mut rows = Vec::with_capacity(count);
     for k in 0..count {
         let s = (from + k as f64 * every).rem_euclid(len);
@@ -585,9 +480,6 @@ pub fn cli(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
             Kind::Face => find_face(p, edge, window),
             Kind::Edge => find_edge(p, edge, window),
         };
-        // A face: on the photo's first bright pixels of the barrier, where
-        // they start just inside the surface model's step (its 0.5 m
-        // pixels put the step 0.5-1 m beyond the face).
         if let Some(f) = found.as_mut().filter(|_| kind == Kind::Face && !dsm_only && rasters.photo.is_some()) {
             let from = (f.u - FACE_PHOTO[1] - 1.2).max(0.5);
             let m = ((f.u + FACE_PHOTO[0] + 0.5 - from) / Kind::Line.step()).ceil() as usize + 1;
@@ -708,7 +600,6 @@ pub fn cli(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// The stretches where nothing was kept, `a..b` in s.
 fn gaps(s: &[f64], kept: &[Option<f64>]) -> Vec<String> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
@@ -730,15 +621,11 @@ fn gaps(s: &[f64], kept: &[Option<f64>]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// A profile every `step` m from `from`, `f` of the outward offset.
     fn profile(from: f64, to: f64, step: f64, f: impl Fn(f64) -> f64) -> Vec<f64> {
         let n = ((to - from) / step).round() as usize + 1;
         (0..n).map(|k| f(from + k as f64 * step)).collect()
     }
 
-    /// Asphalt (140) to 6.0 m, a 0.15 m painted line (230), grass (110):
-    /// found to a pixel, each side of it as asked; a kerb's wide white
-    /// block is not a line.
     #[test]
     fn a_painted_line() {
         let v = profile(2.0, 10.0, 0.04, |u| if u < 6.0 { 140.0 } else if u < 6.15 { 230.0 } else { 110.0 });
@@ -748,23 +635,16 @@ mod tests {
         let inner = find_line(p, 5.0, 4.0, LineSide::Inner).unwrap();
         assert!((inner.u - 6.0).abs() < 0.05, "{inner:?}");
         assert!(outer.conf > 0.9, "{outer:?}");
-        // Out of the window: not found.
         assert!(find_line(p, 1.0, 2.0, LineSide::Outer).is_none());
-        // A 2 m white block is not a line (a 1-1.5 m kerb counts as one).
         let v = profile(2.0, 10.0, 0.04, |u| if u < 6.0 { 140.0 } else if u < 8.0 { 230.0 } else { 110.0 });
         assert!(find_line(Profile { from: 2.0, step: 0.04, v: &v }, 6.0, 4.0, LineSide::Outer).is_none());
-        // Too faint.
         let v = profile(2.0, 10.0, 0.04, |u| if u < 6.0 { 140.0 } else if u < 6.15 { 160.0 } else { 140.0 });
         assert!(find_line(Profile { from: 2.0, step: 0.04, v: &v }, 6.0, 4.0, LineSide::Outer).is_none());
-        // Two lines: the one nearer the built edge.
         let v = profile(2.0, 12.0, 0.04, |u| if (6.0..6.15).contains(&u) || (9.0..9.15).contains(&u) { 230.0 } else { 130.0 });
         let near = find_line(Profile { from: 2.0, step: 0.04, v: &v }, 8.6, 4.0, LineSide::Middle).unwrap();
         assert!((near.u - 9.07).abs() < 0.05, "{near:?}");
     }
 
-    /// The surface model's step at 5.6 m, the wall's light top in the
-    /// photo from 4.5 m: the face goes onto the photo's. A tyre wall (dark)
-    /// or a wall the photo shows past its step: none.
     #[test]
     fn a_face_in_the_photo() {
         let from = 5.6 - FACE_PHOTO[1] - 1.2;
@@ -777,34 +657,27 @@ mod tests {
         assert!(face_in_photo(Profile { from, step: 0.04, v: &v }, 5.6).is_none());
     }
 
-    /// Ground to 7.0 m, then a 1.1 m wall: its face at 7.0 m.
     #[test]
     fn a_barrier_face() {
         let v = profile(1.0, 12.0, 0.25, |u| if u < 7.0 { 0.02 } else { 1.1 });
         let f = find_face(Profile { from: 1.0, step: 0.25, v: &v }, 6.0, 4.0).unwrap();
         assert!((f.u - 7.0).abs() < 0.15, "{f:?}");
         assert!(f.conf > 0.9);
-        // A ramp over 3 m to 1.1 m: half way up.
         let v = profile(1.0, 12.0, 0.25, |u| ((u - 7.0) / 3.0).clamp(0.0, 1.0) * 1.1);
         let f = find_face(Profile { from: 1.0, step: 0.25, v: &v }, 6.0, 4.0).unwrap();
         assert!(f.u > 7.2 && f.u < 8.6, "{f:?}");
-        // A kerb's 5 cm, or nothing: no face.
         let v = profile(1.0, 12.0, 0.25, |u| if u < 7.0 { 0.0 } else { 0.05 });
         assert!(find_face(Profile { from: 1.0, step: 0.25, v: &v }, 6.0, 4.0).is_none());
-        // Beyond the window.
         let v = profile(1.0, 14.0, 0.25, |u| if u < 12.0 { 0.0 } else { 1.0 });
         assert!(find_face(Profile { from: 1.0, step: 0.25, v: &v }, 6.0, 4.0).is_none());
     }
 
-    /// Asphalt-ness 2 to 6.5 m, then the verge at 30, a painted line (40)
-    /// at 4 m on the way: the edge at 6.5 m, the line not taken for it.
     #[test]
     fn an_asphalt_band() {
         let v = profile(2.0, 10.0, 0.1, |u| if (4.0..4.15).contains(&u) { 40.0 } else if u < 6.5 { 2.0 } else { 30.0 });
         let f = find_edge(Profile { from: 2.0, step: 0.1, v: &v }, 6.0, 4.0).unwrap();
         assert!((f.u - 6.5).abs() < 0.1, "{f:?}");
         assert!(f.conf > 0.9);
-        // Not asphalt at the inner end: nothing.
         let v = profile(2.0, 10.0, 0.1, |_| 30.0);
         assert!(find_edge(Profile { from: 2.0, step: 0.1, v: &v }, 6.0, 4.0).is_none());
     }
@@ -820,7 +693,6 @@ mod tests {
                 assert!((6.0..=6.6).contains(v), "{k}: {v}");
             }
         }
-        // A straight run stays straight.
         let line: Vec<Option<f64>> = (0..9).map(|k| Some(5.0 + 0.1 * k as f64)).collect();
         let (s, _) = smooth(&line, 0.6);
         assert!((s[4].unwrap() - 5.4).abs() < 1e-9);
@@ -837,7 +709,6 @@ mod tests {
         assert_eq!(r[1].len(), 3);
     }
 
-    /// `--write` replaces its own edges, keeps the rest and their order.
     #[test]
     fn writing_keeps_other_edits() {
         let text = "[[edge]]\nid = \"e1\"\nside = \"left\"\npoints = [[0.0, 0.0], [1.0, 1.0]]\n\n[[edge]]\nid = \"t1\"\nside = \"left\"\npoints = [[0.0, 0.0], [1.0, 1.0]]\n\n\
@@ -852,7 +723,6 @@ mod tests {
         assert_eq!(back.edges[1].points, [[10.0, 20.0], [11.0, 21.0]]);
         assert_eq!(back.edges[1].note.as_deref(), Some("traced"));
         assert_eq!(back.runoff.len(), 1);
-        // A new id goes last; two runs make two edges.
         let mut e = back;
         let r = vec![(0.0, [1.0, 1.0]), (1.0, [2.0, 2.0])];
         assert_eq!(put_edges(&mut e, "t2", Side::Right, "x", &[r.clone(), r]), ["t2", "t2-2"]);

@@ -1,32 +1,18 @@
-//! Height and bank along the lap for agents (APE-424): `profile` (a build's
-//! height, bank and grade every few metres against another build's at the
-//! same grid points), the elevation edits in `edits`, and each one's
-//! before -> after in `preview`.
-//!
-//! Heights are in the terrain source's own vertical datum (the track
-//! frame's z plus its origin's height), as an elevation edit's `set`
-//! takes them, so two builds compare though their frames' z = 0 differ.
-
 use crate::api::{Entry, Server};
 use crate::cli::Args;
 use crate::geometry::{self, Built};
 use crate::workspace::Build;
 use apex_track_import::edits::{ElevationEdit, ElevationMode, ElevationWhat, Edits};
 
-/// A build's profile at one place.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
-    /// Lap distance on the build [m].
     pub s: f64,
-    /// Grid easting, northing [m].
     pub grid: [f64; 2],
-    /// Height in the terrain's datum [m], bank [deg], grade over 4 m [%].
     pub z: f64,
     pub bank: f64,
     pub grade: f64,
 }
 
-/// Height (frame) and bank [rad] at `s`, straight between stations.
 fn surface(b: &Built, s: f64) -> (f64, f64) {
     let st = b.track.stations();
     let len = b.track.length();
@@ -39,12 +25,10 @@ fn surface(b: &Built, s: f64) -> (f64, f64) {
     (a.centre.z + f * (c.centre.z - a.centre.z), a.bank + f * (c.bank - a.bank))
 }
 
-/// The frame origin's height in the terrain's datum [m] (0 without a frame).
 fn datum(b: &Built) -> f64 {
     b.frame.map_or(0.0, |f| f.origin[2])
 }
 
-/// The profile at lap distance `s` of a build.
 pub fn at_s(b: &Built, s: f64) -> Sample {
     let p = geometry::place_at(b.track.stations(), b.track.length(), s, 0.0);
     let (z, bank) = surface(b, p.s);
@@ -53,15 +37,12 @@ pub fn at_s(b: &Built, s: f64) -> Sample {
     Sample { s: p.s, grid: [o[0] + p.x, o[1] + p.y], z: z + datum(b), bank: bank.to_degrees(), grade }
 }
 
-/// The profile where a grid point is on a build's lap (its nearest station's
-/// cross-section).
 pub fn at_grid(b: &Built, g: [f64; 2]) -> Sample {
     let o = b.origin();
     let p = geometry::locate(b.track.stations(), b.track.length(), g[0] - o[0], g[1] - o[1]);
     at_s(b, p.s)
 }
 
-/// Mean, RMS and the largest (by size, with its index) of some differences.
 pub fn stats(d: &[f64]) -> (f64, f64, f64, usize) {
     if d.is_empty() {
         return (0.0, 0.0, 0.0, 0);
@@ -73,8 +54,6 @@ pub fn stats(d: &[f64]) -> (f64, f64, f64, usize) {
     (mean, rms, max, k)
 }
 
-/// `profile TRACK [--from S --to S] [--every M] [--build current|preview]
-/// [--against preview|current|TRACK]`.
 pub fn profile_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     a.only(&["--from", "--to", "--every", "--build", "--against"])?;
     let build = Build::parse(a.get("--build"))?;
@@ -90,8 +69,6 @@ pub fn profile_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         _ => return Err("profile: --from and --to together".into()),
     };
     let span = if (to - from).abs() < 1e-9 || (from == 0.0 && to == len) { len } else { (to - from).rem_euclid(len) };
-    // What to compare with: the other build of this track by default (the
-    // preview when there is one), or another track on the same grid.
     let mut other_name = String::new();
     let other = match a.get("--against") {
         Some("none") => None,
@@ -169,8 +146,6 @@ pub fn profile_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// One elevation edit's line for `edits`: kind, where on the build's lap,
-/// its values.
 pub fn edit_line(x: &ElevationEdit, main: Option<&Built>) -> String {
     let what = if x.what == ElevationWhat::Height { "height" } else { "bank" };
     let mode = if x.mode == ElevationMode::Set { "set" } else { "shift" };
@@ -199,10 +174,6 @@ pub fn edit_line(x: &ElevationEdit, main: Option<&Built>) -> String {
     )
 }
 
-/// Each enabled elevation edit before -> after: height and bank at its
-/// points on the current and the preview build, and the largest change of
-/// each over its stretch and blend (on the current build's lap, every
-/// metre, at the same grid points on the preview).
 pub fn preview_lines(edits: &Edits, current: &Built, preview: &Built) -> Vec<String> {
     let mut out = Vec::new();
     let len = current.track.length();
@@ -218,7 +189,6 @@ pub fn preview_lines(edits: &Edits, current: &Built, preview: &Built) -> Vec<Str
             };
             out.push(format!("    s {:>7.1}: z {:.3} -> {:.3} m ({:+.3}), bank {:+.2} -> {:+.2} deg; {want}", b.s, b.z, a.z, a.z - b.z, b.bank, a.bank));
         }
-        // Over the stretch and its blend, the current build's s.
         let ss: Vec<f64> = x.points.iter().map(|p| at_grid(current, [p[0], p[1]]).s).collect();
         let (first, last) = (ss[0], ss[ss.len() - 1]);
         let span = (last - first).rem_euclid(len) + 2.0 * x.blend + 20.0;

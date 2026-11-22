@@ -1,14 +1,3 @@
-//! Fixed-step simulation clock.
-//!
-//! Physics always advances in identical steps, independent of frame rate.
-//! Wall-clock time is fed in by the caller; the clock answers "how many
-//! physics steps should run now" and "how far between the last two physics
-//! states is the present" (for render interpolation).
-//!
-//! Time is accumulated in integer nanoseconds so step scheduling is exact and
-//! reproducible: the same sequence of `advance` calls always yields the same
-//! sequence of step counts.
-
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -19,22 +8,14 @@ pub struct FixedStep {
     tick: u64,
 }
 
-/// What the caller should do after an [`FixedStep::advance`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StepPlan {
-    /// Number of physics steps to run now.
     pub steps: u32,
-    /// Fraction (0..1) of a step that has elapsed beyond the last step:
-    /// interpolate rendered state between the previous and current physics state.
     pub alpha: f64,
-    /// Wall time thrown away because the simulation could not keep up
-    /// (more than `max_steps_per_advance` were due). Non-zero means a hitch.
     pub dropped: Duration,
 }
 
 impl FixedStep {
-    /// `rate_hz` physics steps per second. `max_steps_per_advance` bounds the
-    /// catch-up work after a stall so a slow frame cannot snowball.
     pub fn from_rate_hz(rate_hz: u32, max_steps_per_advance: u32) -> Self {
         assert!(rate_hz > 0, "physics rate must be positive");
         assert!(max_steps_per_advance > 0, "must allow at least one step");
@@ -46,7 +27,6 @@ impl FixedStep {
         }
     }
 
-    /// Step length in seconds. This is exactly the value physics integrates with.
     pub fn dt(&self) -> f64 {
         self.step_ns as f64 * 1e-9
     }
@@ -55,12 +35,10 @@ impl FixedStep {
         Duration::from_nanos(self.step_ns)
     }
 
-    /// Total number of steps scheduled so far.
     pub fn tick(&self) -> u64 {
         self.tick
     }
 
-    /// Simulation time in seconds at the current tick.
     pub fn sim_time(&self) -> f64 {
         (u128::from(self.tick) * u128::from(self.step_ns)) as f64 * 1e-9
     }

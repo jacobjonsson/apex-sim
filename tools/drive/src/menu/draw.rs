@@ -1,21 +1,9 @@
-//! The front end's look: each screen drawn into the overlay over the 3D
-//! backdrop, in the vector font.
-//!
-//! Laid out on a 1920 x 1080 grid scaled to the screen it is on (the
-//! centre one on triple screens; the side screens are only darkened).
-//! One style throughout: dark glass panels with soft corners, white text
-//! in two weights and a grey for what is secondary, and one accent (signal
-//! orange) for what is highlighted; a bar at the left of the highlighted
-//! row, `‹ ›` round a value that can be changed, and hints for the keys at
-//! the bottom.
-
 use super::calibrate::{self, AXIS_NAMES, Kind, Pedal, Step};
 use super::settings::Field;
 use super::{CAR_ROWS_SHOWN, CarInfo, MainItem, Menu, Screen, TRACK_ROWS_SHOWN, TrackInfo, TrackOption};
 use apex_render::Overlay;
 use apex_render::font::{self, TextStyle};
 
-/// Linear RGB, straight alpha.
 type Color = [f32; 4];
 
 pub const INK: Color = [0.86, 0.87, 0.88, 1.0];
@@ -27,8 +15,6 @@ pub const PANEL_EDGE: Color = [1.0, 1.0, 1.0, 0.07];
 const HILITE: Color = [1.0, 1.0, 1.0, 0.08];
 pub const RULE: Color = [1.0, 1.0, 1.0, 0.10];
 
-/// Where the front end is drawn: the window's width, and the screen the
-/// menus are on (the centre one of three).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Region {
     pub window_width: f32,
@@ -37,17 +23,12 @@ pub struct Region {
     pub height: f32,
 }
 
-/// What the frame shows besides the menu.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Extras {
-    /// A message at the bottom (settings saved, or why not), and its
-    /// opacity (fading out).
     pub toast: Option<(String, f32)>,
-    /// The backdrop is being built: say so.
     pub loading: Option<String>,
 }
 
-/// Reference-grid drawing: positions and sizes on 1920 x 1080, scaled.
 struct Ui<'a> {
     o: &'a mut Overlay,
     k: f32,
@@ -93,12 +74,10 @@ impl Ui<'_> {
         let style = self.style(11.5, 0.13).spaced(0.32);
         self.text(x, y, style, s, c);
     }
-    /// A highlighted row: a soft band and the accent bar at its left.
     fn highlight(&mut self, x: f32, y: f32, w: f32, h: f32) {
         self.round(x, y, w, h, 8.0, HILITE);
         self.round(x, y + 10.0, 4.0, h - 20.0, 2.0, ACCENT);
     }
-    /// `‹ value ›` right-aligned at `right`, the chevrons in the accent.
     fn chooser(&mut self, right: f32, y: f32, style: TextStyle, value: &str, active: bool) {
         if active {
             let w = self.text_right(right, y, style, "\u{203a}", ACCENT);
@@ -111,10 +90,8 @@ impl Ui<'_> {
     }
 }
 
-/// Draw `menu` into `o` over the backdrop.
 pub fn build(o: &mut Overlay, menu: &Menu, region: Region, extras: &Extras) {
     let k = (region.width / 1920.0).min(region.height / 1080.0);
-    // Centred if the screen is not 16:9.
     let ox = region.x0 + 0.5 * (region.width - 1920.0 * k);
     let oy = 0.5 * (region.height - 1080.0 * k);
     shade(o, menu.screen, region);
@@ -131,8 +108,6 @@ pub fn build(o: &mut Overlay, menu: &Menu, region: Region, extras: &Extras) {
     if let Some((text, alpha)) = &extras.toast {
         toast(&mut ui, text, *alpha);
     }
-    // Top right, clear of the panels and the hints: the old backdrop stays
-    // up meanwhile.
     if let Some(text) = &extras.loading {
         let style = ui.style(12.0, 0.13).spaced(0.25);
         let w = ui.width(style, text);
@@ -143,8 +118,6 @@ pub fn build(o: &mut Overlay, menu: &Menu, region: Region, extras: &Extras) {
     }
 }
 
-/// Darken the backdrop where the text goes: from the left on the menu's
-/// screen, the side screens evenly, and a band at the bottom for the hints.
 fn shade(o: &mut Overlay, screen: Screen, r: Region) {
     let (left, right) = match screen {
         Screen::Main => (0.88, 0.08),
@@ -159,7 +132,6 @@ fn shade(o: &mut Overlay, screen: Screen, r: Region) {
     if end < r.window_width {
         o.rect(end, 0.0, r.window_width - end, r.height, black(0.55));
     }
-    // Dark evenly behind the menu's column, then fading to the right.
     let (plateau, mid) = (r.x0 + 0.30 * r.width, r.x0 + 0.62 * r.width);
     o.rect(r.x0, 0.0, plateau - r.x0, r.height, black(left));
     o.gradient(plateau, 0.0, mid - plateau, r.height, [black(left), black(right), black(right), black(left)]);
@@ -174,7 +146,6 @@ fn header(ui: &mut Ui, kicker: &str, title: &str) {
     ui.text(120.0, 108.0, style, title, INK);
 }
 
-/// The session in a line: "Practice", or "Practice, 20 % fuel".
 fn session_text(m: &Menu) -> String {
     match m.fuel {
         0 => "Practice".into(),
@@ -183,7 +154,6 @@ fn session_text(m: &Menu) -> String {
 }
 
 fn main_menu(ui: &mut Ui, m: &Menu) {
-    // The name: APEX in bold, SIM light in the accent.
     let logo = ui.style(46.0, 0.16).spaced(0.10);
     let w = ui.text(120.0, 96.0, logo, "APEX", INK);
     ui.text(120.0 + w + 18.0, 96.0, ui.style(46.0, 0.07).spaced(0.10), "SIM", ACCENT);
@@ -217,7 +187,6 @@ fn main_menu(ui: &mut Ui, m: &Menu) {
         y += h + 8.0;
     }
 
-    // The next session, bottom right.
     let (x, y, w, h) = (1160.0, 676.0, 640.0, 280.0);
     ui.panel(x, y, w, h);
     ui.kicker(x + 30.0, y + 28.0, "NEXT SESSION", ACCENT);
@@ -236,10 +205,7 @@ fn main_menu(ui: &mut Ui, m: &Menu) {
     track_map(ui, track, [x + 400.0, y + 40.0, 200.0, 200.0], 0.55);
 }
 
-/// The track's layout fitted into `[x, y, w, h]`: a dark casing, the road,
-/// the start/finish line in the accent and an arrow for the direction.
 fn track_map(ui: &mut Ui, t: &TrackInfo, [x, y, w, h]: [f32; 4], weight: f32) {
-    // Room round the road for its casing and the start's arrow.
     let inset = 34.0 * weight + 10.0;
     let (x, y, w, h) = (x + inset, y + inset, (w - 2.0 * inset).max(1.0), (h - 2.0 * inset).max(1.0));
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
@@ -253,13 +219,10 @@ fn track_map(ui: &mut Ui, t: &TrackInfo, [x, y, w, h]: [f32; 4], weight: f32) {
     let scale = (f64::from(w) / span[0]).min(f64::from(h) / span[1]) as f32;
     let (cx, cy) = (x + 0.5 * w, y + 0.5 * h);
     let mid = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
-    // North up: y flips.
     let pts: Vec<[f32; 2]> = t.map.iter().map(|p| [ui.x(cx + (p[0] - mid[0]) as f32 * scale), ui.y(cy - (p[1] - mid[1]) as f32 * scale)]).collect();
     let k = ui.k;
     ui.o.polyline(&pts, true, (14.0 * weight + 4.0) * k, [0.0, 0.0, 0.0, 0.55]);
     ui.o.polyline(&pts, true, (7.0 * weight + 1.5) * k, [0.70, 0.71, 0.72, 1.0]);
-    // Start/finish: a bar across the road, and an arrow beside it along
-    // the direction of travel.
     if let [p0, p1, ..] = pts[..] {
         let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
         let len = dx.hypot(dy).max(1e-3);
@@ -279,8 +242,6 @@ fn track_map(ui: &mut Ui, t: &TrackInfo, [x, y, w, h]: [f32; 4], weight: f32) {
     }
 }
 
-/// Up to `max` lines of `text` wrapped to `width`, the last cut short with
-/// an ellipsis if there was more.
 fn wrapped(ui: &Ui, style: TextStyle, text: &str, width: f32, max: usize) -> Vec<String> {
     let mut lines = font::wrap(text, style, width * ui.k);
     if lines.len() > max {
@@ -340,7 +301,6 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
         y += 40.0;
     }
 
-    // The highlighted track: name, numbers, map, credits.
     let t = &m.tracks[m.track];
     let (x, y, w, h) = (736.0, 200.0, 1088.0, 768.0);
     ui.panel(x, y, w, h);
@@ -360,7 +320,6 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
         ui.text(sx, y + 154.0, big, value, INK);
     }
     track_map(ui, t, [x + 40.0, y + 200.0, w - 80.0, 392.0], 1.0);
-    // Where the data comes from, under the map: the credits run longer.
     let fine = ui.style(12.0, 0.11);
     let cols = [(x + 40.0, 0.58 * (w - 120.0)), (x + 80.0 + 0.58 * (w - 120.0), 0.42 * (w - 120.0))];
     for ((label, text), (cx, col)) in [("CREDITS", &t.credits), ("LICENCE", &t.licence)].into_iter().zip(cols) {
@@ -393,7 +352,6 @@ fn car_screen(ui: &mut Ui, m: &Menu) {
     ui.rect(lx + 28.0, top - 30.0, lw - 56.0, 1.0, RULE);
     engine_chart(ui, car, [lx + 40.0, top, lw - 80.0, ly + lh - 40.0 - top]);
 
-    // The spec sheet, bottom right, leaving the car in view above it.
     let (x, y, w, h) = (1064.0, 496.0, 760.0, 472.0);
     ui.panel(x, y, w, h);
     ui.kicker(x + 36.0, y + 30.0, "SPECIFICATION", ACCENT);
@@ -405,8 +363,6 @@ fn car_screen(ui: &mut Ui, m: &Menu) {
         let sx = x + 36.0 + col as f32 * 360.0;
         let sy = y + 118.0 + row as f32 * 66.0;
         ui.kicker(sx, sy, &label.to_uppercase(), SOFT);
-        // The value, then a muted note under it if it has one (the aero
-        // values at design ride height, APE-212).
         let (v, n) = v.split_once('\n').map_or((v.as_str(), None), |(v, n)| (v, Some(n)));
         for line in wrapped(ui, value, v, 340.0, 1) {
             ui.text(sx, sy + 22.0, value, &line, INK);
@@ -419,9 +375,6 @@ fn car_screen(ui: &mut Ui, m: &Menu) {
     }
 }
 
-/// Where a list that scrolls is, beside it at `[x, y, height]`: a thin
-/// track and a thumb over the rows in view (`first`, `shown` of `len`).
-/// Nothing when it all fits.
 fn scrollbar(ui: &mut Ui, [x, y, h]: [f32; 3], first: usize, shown: usize, len: usize) {
     if len <= shown {
         return;
@@ -431,8 +384,6 @@ fn scrollbar(ui: &mut Ui, [x, y, h]: [f32; 3], first: usize, shown: usize, len: 
     ui.round(x, y + top * h, 3.0, size * h, 1.5, SOFT);
 }
 
-/// Torque (white) and power (accent) against engine speed, up to the
-/// limiter.
 fn engine_chart(ui: &mut Ui, car: &CarInfo, [x, y, w, h]: [f32; 4]) {
     ui.kicker(x, y, "ENGINE", ACCENT);
     let small = ui.style(12.0, 0.11);
@@ -473,8 +424,6 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
     let (lx, ly, lw, lh) = (96.0, 200.0, 880.0, 768.0);
     ui.panel(lx, ly, lw, lh);
     let label = ui.style(18.0, 0.12);
-    // Each row's top and its section's heading above it (if it starts one),
-    // from the top of the list.
     let mut rows = Vec::with_capacity(Field::ALL.len());
     let mut y = 0.0;
     let mut section = "";
@@ -491,8 +440,6 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
         rows.push((f, y, heading));
         y += 50.0;
     }
-    // More rows than the panel holds: scrolled so the highlighted one (and
-    // the heading of the first in view) shows.
     let (top, view) = (ly + 26.0, lh - 26.0 - 80.0);
     let cursor_bottom = rows.get(m.settings_row).map_or(0.0, |r| r.1 + 46.0);
     let mut scroll = (cursor_bottom - view).max(0.0);
@@ -504,7 +451,6 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
         if !shows(y, 46.0) {
             continue;
         }
-        // A heading only over its first row.
         if let Some(h) = heading.filter(|&h| shows(h, 30.0)) {
             ui.kicker(lx + 40.0, top + h - scroll + 6.0, f.section(), ACCENT);
         }
@@ -516,13 +462,11 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
         ui.text(lx + 40.0, y + 14.0, label, f.label(), if cursor { INK } else { SOFT });
         ui.chooser(lx + lw - 36.0, y + 14.0, label, &m.settings.value_text(f), cursor);
         if m.settings.value_text(f) != m.saved.value_text(f) {
-            // Changed since it was saved: a dot by the label.
             let lwid = ui.width(label, f.label());
             let (px, py) = (ui.x(lx + 40.0 + lwid + 14.0), ui.y(y + 23.0));
             ui.o.disc(px, py, 3.5 * ui.k, ACCENT);
         }
     }
-    // Where the settings go.
     let note = if m.has_config {
         "Saved to config/controls.toml when you leave this screen"
     } else {
@@ -533,7 +477,6 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
         ui.text(lx + 40.0, ly + lh - 54.0 + j as f32 * 20.0, fine, line, SOFT);
     }
 
-    // What the highlighted setting does, and the controls the config names.
     let f = Field::ALL[m.settings_row];
     let (x, y, w, h) = (1016.0, 200.0, 808.0, 768.0);
     ui.panel(x, y, w, h);
@@ -568,7 +511,6 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
     }
 }
 
-/// A calibration's state as the config has it now, in a few words.
 fn control_status(m: &Menu, kind: Kind) -> String {
     let c = &m.controls;
     let device = |name: &Option<String>, none: &str| match name.as_deref() {
@@ -596,7 +538,6 @@ fn control_status(m: &Menu, kind: Kind) -> String {
     }
 }
 
-/// A labelled level, 0..1 filled from the left, its value at the right.
 fn level(ui: &mut Ui, [x, y, w]: [f32; 3], label: &str, v: f64, value: &str) {
     let small = ui.style(14.0, 0.11);
     ui.text(x, y, small, label, SOFT);
@@ -608,8 +549,6 @@ fn level(ui: &mut Ui, [x, y, w]: [f32; 3], label: &str, v: f64, value: &str) {
     }
 }
 
-/// The steering (`axis` -1..=1 of `rotation_deg` lock to lock): a bar
-/// from the centre, and the angle.
 fn steering(ui: &mut Ui, [x, y, w]: [f32; 3], name: &str, axis: f64, rotation_deg: f64) {
     let deg = axis * 0.5 * rotation_deg;
     let angle = if deg.abs() < 0.5 { "0\u{b0}".to_string() } else { format!("{:.0}\u{b0} {}", deg.abs(), if deg > 0.0 { "right" } else { "left" }) };
@@ -623,7 +562,6 @@ fn steering(ui: &mut Ui, [x, y, w]: [f32; 3], name: &str, axis: f64, rotation_de
     ui.rect(mid - 1.0, y + 20.0, 2.0, 20.0, ACCENT);
 }
 
-/// The wheel's steering and the pedals as the config reads them now.
 fn live_controls(ui: &mut Ui, m: &Menu, [x, y, w]: [f32; 3]) {
     let c = &m.controls;
     let mut ry = y;
@@ -667,7 +605,6 @@ fn controls_screen(ui: &mut Ui, m: &Menu) {
         ui.text_right(lx + lw - 36.0, y + 21.0, small, &line, if cursor { INK } else { SOFT });
         y += 60.0;
     }
-    // The devices it can read.
     y += 30.0;
     ui.rect(lx + 28.0, y, lw - 56.0, 1.0, RULE);
     ui.kicker(lx + 40.0, y + 24.0, "CONNECTED", ACCENT);
@@ -678,14 +615,12 @@ fn controls_screen(ui: &mut Ui, m: &Menu) {
     for (j, d) in m.devices.iter().take(6).enumerate() {
         ui.text(lx + 40.0, y + 60.0 + j as f32 * 30.0, small, &d.name, INK);
     }
-    // Above where the toast comes up.
     let fine = ui.style(12.5, 0.11);
     let note = "Read only: no force feedback runs while you calibrate. Saved to config/controls.toml.";
     for (j, line) in wrapped(ui, fine, note, lw - 80.0, 2).iter().enumerate() {
         ui.text(lx + 40.0, ly + lh - 124.0 + j as f32 * 20.0, fine, line, SOFT);
     }
 
-    // What the highlighted calibration does, and the controls live.
     let kind = Kind::ALL[m.controls_row];
     let (x, y, w, h) = (1016.0, 200.0, 808.0, 768.0);
     ui.panel(x, y, w, h);
@@ -707,7 +642,6 @@ fn calibrate_screen(ui: &mut Ui, m: &Menu) {
     header(ui, &format!("CALIBRATE \u{b7} STEP {i} OF {n}"), c.kind.label());
     let (lx, ly, lw, lh) = (96.0, 200.0, 880.0, 768.0);
     ui.panel(lx, ly, lw, lh);
-    // The steps as segments: done, this one, to come.
     let gap = 6.0;
     let seg = (lw - 80.0 - gap * (n - 1) as f32) / n as f32;
     for k in 0..n {
@@ -737,7 +671,6 @@ fn calibrate_screen(ui: &mut Ui, m: &Menu) {
         let line = wrapped(ui, small, note, lw - 110.0, 1).into_iter().next().unwrap_or_default();
         ui.text(lx + 64.0, y, small, &line, INK);
     }
-    // The move being watched for.
     let wy = ly + 470.0;
     ui.rect(lx + 28.0, wy, lw - 56.0, 1.0, RULE);
     ui.kicker(lx + 40.0, wy + 24.0, "WATCHING", ACCENT);
@@ -772,7 +705,6 @@ fn calibrate_screen(ui: &mut Ui, m: &Menu) {
         }
     }
 
-    // What was found, and the result live.
     let (x, y, w, h) = (1016.0, 200.0, 808.0, 768.0);
     ui.panel(x, y, w, h);
     ui.kicker(x + 40.0, y + 34.0, if c.step == Step::Review { "TO BE SAVED" } else { "FOUND SO FAR" }, ACCENT);
@@ -807,8 +739,6 @@ fn calibrate_screen(ui: &mut Ui, m: &Menu) {
     }
 }
 
-/// Key hints along the bottom: a key cap and what it does (the page keys
-/// where a list is longer than it shows).
 fn footer(ui: &mut Ui, m: &Menu) {
     let mut hints: Vec<(&str, &str)> = match m.screen {
         Screen::Main => vec![("\u{2191}\u{2193}", "Select"), ("Enter", "Choose"), ("Esc", "Quit")],
@@ -849,7 +779,6 @@ fn footer(ui: &mut Ui, m: &Menu) {
 
 fn toast(ui: &mut Ui, text: &str, alpha: f32) {
     let style = ui.style(15.0, 0.12);
-    // Under the menu's column, clear of the panels on the right.
     let w = ui.width(style, text) + 76.0;
     let (x, y) = (96.0, 920.0);
     ui.round(x, y, w, 52.0, 26.0, [0.01, 0.011, 0.013, 0.92 * alpha]);
@@ -873,12 +802,9 @@ mod tests {
         Menu::new(tracks, cars, Some("wheel_device = \"SIMAGIC\"\nffb_gain = 0.5\n"), Some("zandvoort")).unwrap()
     }
 
-    /// Every screen at 1600 x 900, 1920 x 1080 and the centre of three:
-    /// inside its screen, and well under the renderer's per-frame limit.
     #[test]
     fn every_screen_fits_its_screen_and_the_overlay_budget() {
         let mut m = menu();
-        // A rig to calibrate: a wheel, and pedals with long names.
         let wheel = calibrate::DeviceSample::new("SIMAGIC Alpha EVO direct drive wheelbase");
         let mut pedals = calibrate::DeviceSample::new("PurrPRO FORMULA PEDALS with a very long product name");
         pedals.axes[2] = -1.0;
@@ -889,11 +815,9 @@ mod tests {
             &[Input::Back, Input::Down, Input::Select],
             &[Input::Back, Input::Down, Input::Select],
             &[Input::Back, Input::Down, Input::Select],
-            // The pedals: feet off, the throttle (pressed below), review.
             &[Input::Down, Input::Select],
             &[Input::Select],
             &[Input::Select, Input::Select, Input::Select],
-            // The wheel's buttons, waiting for one.
             &[Input::Back, Input::Down, Input::Select],
         ];
         let screens = [Screen::Main, Screen::Track, Screen::Car, Screen::Settings, Screen::Controls, Screen::Calibrate, Screen::Calibrate, Screen::Calibrate, Screen::Calibrate];
@@ -901,7 +825,6 @@ mod tests {
         for (i, inputs) in walk.into_iter().enumerate() {
             for &input in inputs {
                 m.input(input);
-                // The throttle and brake pressed between the steps.
                 pedals.axes[2] = if m.calibration.as_ref().is_some_and(|c| c.step == Step::Pedal(Pedal::Throttle)) { 0.8 } else { -1.0 };
                 pedals.axes[5] = if m.calibration.as_ref().is_some_and(|c| c.step == Step::Pedal(Pedal::Brake)) { 0.8 } else { 0.0 };
                 m.poll(vec![wheel.clone(), pedals.clone()], 0.1 * i as f64);
@@ -918,7 +841,6 @@ mod tests {
                 let mut o = Overlay::new();
                 build(&mut o, &m, region, &extras);
                 assert!(o.primitives() < 12_000, "{:?}: {} primitives", m.screen, o.primitives());
-                // Everything but the shading stays on the menu's screen.
                 let (lo, hi) = (region.x0 - 1.5, region.x0 + region.width + 1.5);
                 for q in o.quads().iter().filter(|q| q.kind != apex_render::ShapeKind::Solid) {
                     for c in q.corners {
@@ -929,8 +851,6 @@ mod tests {
         }
     }
 
-    /// The text on the track screen fits its panels (the longest names and
-    /// the stat values), checked by width.
     #[test]
     fn names_and_values_fit_their_columns() {
         let m = menu();
@@ -945,15 +865,9 @@ mod tests {
         }
     }
 
-    /// With 20 tracks and 10 cars the lists scroll: only the rows in view
-    /// are drawn, inside their panel, the highlighted one among them, with
-    /// a scrollbar; the session options and the engine chart keep their
-    /// places.
     #[test]
     fn long_lists_draw_only_the_rows_in_view() {
         let region = Region { window_width: 1920.0, x0: 0.0, width: 1920.0, height: 1080.0 };
-        // The list panel: x 96..696, y 200..968; rows from 220.
-        // (Below the title, above the key hints along the bottom.)
         let in_list = |q: &apex_render::OverlayQuad| q.corners.iter().all(|c| c[0] > 97.0 && c[0] < 695.0 && c[1] > 180.0 && c[1] < 1000.0);
         let draw = |m: &Menu| {
             let mut o = Overlay::new();
@@ -967,7 +881,6 @@ mod tests {
         let mut short = short;
         short.input(Input::Down);
         short.input(Input::Select);
-        // The same rows drawn for 5 of 20 as for 5 of 5, but a scrollbar.
         let (long, few) = (draw(&m), draw(&short));
         let count = |o: &Overlay| o.quads().iter().filter(|q| in_list(q)).count();
         assert_eq!(count(&long), count(&few) + 2, "the scrollbar's track and thumb");
@@ -981,12 +894,9 @@ mod tests {
                 assert!(c[1] >= 199.0 && c[1] <= 969.0, "{c:?} outside the list's panel");
             }
         }
-        // The highlight's band sits on the highlighted track's row: the
-        // last but one shown.
         let band = o.quads().iter().find(|q| q.colors[0] == HILITE).expect("a highlight");
         let top = band.corners[0][1] + 1.0;
         assert!((top - (220.0 + 76.0 * (TRACK_ROWS_SHOWN - 2) as f32)).abs() < 1e-3, "{top}");
-        // The car screen: 10 cars, 4 in view, the chart where it was.
         let mut m = crate::menu::tests::long_menu();
         for i in [Input::Down, Input::Down, Input::Select, Input::Down, Input::Down, Input::Down, Input::Down, Input::Down] {
             m.input(i);

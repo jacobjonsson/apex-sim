@@ -1,69 +1,3 @@
-//! Offline force-feedback analysis. No devices are touched: safe to run at
-//! any time.
-//!
-//! **Replay** (default): replays the driver inputs recorded by `drive`
-//! (out/drive/session.csv) through the physics, open loop, and breaks the
-//! torque at the steering wheel into its physical sources:
-//!
-//!   aligning   tire Mz from pneumatic trail (the "feel" of grip)
-//!   lateral    Fy about the steering axis (mechanical trail)
-//!   long       Fx about the steering axis (scrub radius; on a driven front with
-//!              its half-shaft torque, about the wheel-centre offset, and
-//!              through CV joints their couple: torque steer)
-//!   vertical   Fz about the steering axis (KPI and caster jacking)
-//!   bore       contact-patch twist (parking-speed effort)
-//!   column     column friction and damping, from the recorded wheel speed
-//!
-//! Open loop means the car will not retrace the original path exactly (no
-//! driver correcting it), so compare statistics, not individual samples.
-//!
-//! **Hands-off** (`hands-off`): the car at speed with the wheel held turned,
-//! then let go. A simulated rim (its inertia only, no hands) is driven by
-//! the rack torque through physics' delay and by the column losses through
-//! either the FFB thread's delay or physics'. Prints how the wheel returns to
-//! centre: the numbers behind putting column friction and damping on the
-//! FFB thread.
-//!
-//! **Parking** (`parking`): the car at rest (free to roll, or held on the
-//! brake pedal with `--brake`), the wheel turned slowly to full lock both
-//! ways and back; prints the rack torque against the
-//! steering-wheel angle turning out and coming back (centring and
-//! hysteresis), its sources, how far the body rises over the front axle,
-//! and where the contact patch goes. With `--cycles N`, then saws the
-//! wheel lock to lock N times and prints how far the car moves each cycle
-//! and how long each brake slipped.
-//!
-//! **Track** (`track`): the session's recorded line and speed driven on the
-//! track by a path follower, with point-contact and enveloping tires;
-//! prints the rack-torque rumble on kerbs and elsewhere (see `track.rs`).
-//! The default replay runs on flat ground, where both tire models agree.
-//!
-//! Usage: ffb-replay [SESSION_CSV] [--car FILE] [--variant NAME]...
-//!        ffb-replay hands-off [--car FILE] [--speed KMH] [--release DEG]
-//!                             [--rim-inertia KG_M2] [--gain G]
-//!                             [--physics-delay MS] [--ffb-delay MS]
-//!                             [--physics-hz HZ]
-//!                             [--geometry old|new]
-//!        ffb-replay parking [--car FILE] [--rate DEG_PER_S] [--brake PEDAL]
-//!                           [--cycles N] [--geometry old|new]
-//!        ffb-replay track [SESSION_CSV] [--car FILE] [--track TRACK]
-//!                         [--max-offset M] [--suspension | --lines]
-//!                         [--wet W]
-//! TRACK: a track library id (`zandvoort`, see
-//! data/tracks/library.toml) or a track file relative to data/; default
-//! the library's first track (zandvoort).
-//! --damping and --friction override the car's column (all modes); --linear
-//! drops the car's linkage (or hardpoints), bump stops and droop limits
-//! (kinematics linearised about ride height). track --suspension compares that linear
-//! suspension with the car file's instead of point contact with enveloping.
-//! Variants: old (before APE-9: vertical steering axis through the trail,
-//! the drive tool's ffb_damping stand-in, steered by `ratio` and
-//! `ackermann` rather than through the rack), new (kingpin geometry and column
-//! model), no-bore, cold (new with the tires and brakes starting at
-//! --ambient C, default 20 degC; the others start warm, as `Car::new`), no-thermal (new
-//! with tire temperature not changing the grip). Default: old and new,
-//! compared; two variants named on the command line are compared too.
-
 mod track;
 
 use apex_core::rig_summary::RigSummary;
@@ -88,12 +22,8 @@ const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
 const DT: f64 = 1e-3;
 const SPEED_BANDS: [(f64, f64); 5] = [(0.0, 2.0), (2.0, 10.0), (10.0, 30.0), (30.0, 60.0), (60.0, 400.0)];
 
-/// The drive tool's old column stand-in: `ffb_damping` 0.015 device
-/// fraction per rad/s on a 12 N m base at gain 0.5, i.e. 0.36 N m s/rad at
-/// the car's wheel, on a 10 ms low-passed wheel speed in the physics loop.
 const OLD_DAMPING: f64 = 0.015 * 12.0 / 0.5;
 const OLD_VELOCITY_TAU: f64 = 0.010;
-/// Wheel-speed filter on the FFB thread (apex_platform::ffb).
 const FFB_VELOCITY_TAU: f64 = 0.003;
 
 #[derive(Debug, PartialEq)]
@@ -102,13 +32,9 @@ struct Inputs {
     steering_deg: Vec<f64>,
     throttle: Vec<f64>,
     brake: Vec<f64>,
-    /// The torques `drive` logged (APE-275), when the log has them.
     logged: Option<Logged>,
 }
 
-/// The steering torques of a session log at the rim [N m] (APE-275): the
-/// rack's (tires and contacts), the power steering's share and the
-/// driver's (what the force feedback played).
 #[derive(Debug, PartialEq, Default)]
 struct Logged {
     rack: Vec<f64>,
@@ -117,7 +43,6 @@ struct Logged {
 }
 
 impl Logged {
-    /// Mean |rack|, |assist|, |driver| and the peak |rack| [N m].
     fn summary(&self) -> (f64, f64, f64, f64) {
         let n = self.rack.len().max(1) as f64;
         let mean = |v: &[f64]| v.iter().map(|x| x.abs()).sum::<f64>() / n;
@@ -129,22 +54,17 @@ fn load_inputs(path: &Path) -> AnyResult<Inputs> {
     let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let mut lines = text.lines();
     let header: Vec<&str> = lines.next().ok_or("empty session file")?.split(',').collect();
-    // By name (the unit after it dropped), so channels added anywhere in
-    // the log (aero, brakes, driveline, ...) and older logs without them
-    // both load, and "brake" is not "brake_disc_fl".
     let col = |name: &str| {
         header.iter().position(|h| h.split(" [").next().is_some_and(|n| n.trim() == name)).ok_or(format!("no column {name}"))
     };
     let (t, s, th, b) = (col("time")?, col("steering_wheel")?, col("throttle")?, col("brake")?);
-    // The rack's and the assist's torque (APE-275): logs from before them
-    // still load, without.
     let torques = col("rack_torque").ok().zip(col("assist_torque").ok()).zip(col("steering_torque").ok());
     let need = t.max(s).max(th).max(b).max(torques.map_or(0, |((r, a), d)| r.max(a).max(d)));
     let mut inp = Inputs { time: vec![], steering_deg: vec![], throttle: vec![], brake: vec![], logged: torques.map(|_| Logged::default()) };
     for line in lines {
         let v: Vec<f64> = line.split(',').map(|x| x.trim().parse().unwrap_or(0.0)).collect();
         if v.len() <= need {
-            continue; // a row cut short (the log stopped mid-write)
+            continue;
         }
         inp.time.push(v[t]);
         inp.steering_deg.push(v[s]);
@@ -162,7 +82,6 @@ fn load_inputs(path: &Path) -> AnyResult<Inputs> {
     Ok(inp)
 }
 
-/// Linear interpolation of a recorded channel at time `t`.
 fn sample(time: &[f64], values: &[f64], t: f64, hint: &mut usize) -> f64 {
     while *hint + 1 < time.len() && time[*hint + 1] < t {
         *hint += 1;
@@ -176,14 +95,10 @@ fn sample(time: &[f64], values: &[f64], t: f64, hint: &mut usize) -> f64 {
     values[i] + a * (values[i + 1] - values[i])
 }
 
-/// Column friction and damping as rendered: a model, the wheel-speed filter
-/// in front of it, and where it runs.
 #[derive(Debug, Clone, Copy)]
 struct Losses {
     column: ColumnParams,
     velocity_tau: f64,
-    /// Tires and brakes at the start: None = warm (`Car::new`), Some(degC)
-    /// = at that ambient; `thermal_grip` false = temperatures do not change the grip.
     cold_tires: Option<f64>,
     thermal_grip: bool,
 }
@@ -199,7 +114,6 @@ impl Losses {
     }
 }
 
-/// Car and column losses for a variant.
 fn variant(def: &CarDefinition, name: &str, ambient_c: f64) -> AnyResult<(CarDefinition, Losses)> {
     let mut def = def.clone();
     let losses = match name {
@@ -207,11 +121,6 @@ fn variant(def: &CarDefinition, name: &str, ambient_c: f64) -> AnyResult<(CarDef
         "old" => {
             let s = &mut def.params.steering;
             (s.caster_deg, s.kpi_deg, s.scrub_radius) = (0.0, 0.0, 0.0);
-            // Steered by `ratio` and `ackermann`, as before the rack
-            // (APE-223): a `[front.linkage]` builds its hardpoints from the
-            // axis above, and with the axis vertical the tie rod no longer
-            // follows the rack to the lock (APE-257). The steering's
-            // stiffness acts along the rack, so it goes with it.
             (s.rack_travel_per_rev, s.stiffness) = (None, None);
             Losses::old()
         }
@@ -228,7 +137,6 @@ fn variant(def: &CarDefinition, name: &str, ambient_c: f64) -> AnyResult<(CarDef
     Ok((def, losses))
 }
 
-/// Torque at the steering wheel by source [N m].
 #[derive(Debug, Default, Clone, Copy)]
 struct Sources {
     aligning: f64,
@@ -243,8 +151,6 @@ fn sources(car: &Car, out: &CarOutput) -> Sources {
     for i in [FL, FR] {
         let (c, w) = (&out.corners[i], &out.corners[i].wheel);
         let Some(axis) = car.kingpin(i) else { continue };
-        // As the car takes them: the ground normal in the body frame, the
-        // wheel on its lowest point towards the surface (APE-227).
         let n = c.normal;
         let steered = axis.steer(axis.solve(c.steer_angle).0).on_ground(c.surface_normal);
         let ((ss, cs), (sc, cc)) = (c.steer_angle.sin_cos(), steered.camber.sin_cos());
@@ -254,9 +160,6 @@ fn sources(car: &Car, out: &CarOutput) -> Sources {
         s.aligning += m(0.0, 0.0, 0.0, w.forces.mz - w.bore_torque);
         s.bore += m(0.0, 0.0, 0.0, w.bore_torque);
         s.lateral += m(0.0, w.forces.fy, 0.0, 0.0);
-        // A driven front: plus its half-shaft's torque about the kingpin
-        // (with the drive force, about the wheel-centre offset; through CV
-        // joints with their couple, the torque steer, APE-218).
         let lever = c.half_shaft.map_or_else(|| axis.drive_lever(&steered), |h| h.lever);
         let shaft = out.drivetrain.wheel_torques[i] * lever * c.kingpin_gear;
         s.long += m(w.forces.fx, 0.0, 0.0, 0.0) + shaft;
@@ -274,7 +177,6 @@ struct Band {
     peak: f64,
 }
 
-/// Per-sample results of one replay, for comparing variants.
 struct Replay {
     felt: Vec<f64>,
     bands: [Band; SPEED_BANDS.len()],
@@ -286,8 +188,6 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
     if let Some(c) = losses.cold_tires {
         car.set_ambient(Ambient::from_celsius(c, c + 5.0));
         car.set_tire_temperatures(c + ZERO_CELSIUS);
-        // The brakes start cold with the tires, as `drive` starts them
-        // (APE-222).
         car.set_brake_temperatures(c + ZERO_CELSIUS);
     }
     let mut bands = [Band::default(); SPEED_BANDS.len()];
@@ -304,11 +204,7 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
         Channel::new("bore", "N m"),
         Channel::new("column", "N m"),
     ];
-    // The aero the replayed car ran with (APE-212): ride heights, balance,
-    // downforce per axle, as in the drive log.
     channels.extend(AeroOutput::telemetry_channels());
-    // The power steering's share and the driver's (APE-275); "rack" is
-    // the rack's whole torque, the driver's without power steering.
     channels.push(Channel::new("assist", "N m"));
     channels.push(Channel::new("driver", "N m"));
     let mut rec = Recorder::new(channels);
@@ -320,8 +216,6 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
     let mut prev_sw: Option<f64> = None;
     let mut omega = 0.0;
     let mut felt_series = Vec::new();
-    // Lowest ride height front / rear [m] and most downforce front / rear
-    // [N] over the replay.
     let (mut lowest, mut most) = ([f64::INFINITY; 2], [0.0f64; 2]);
     while t < end {
         let c = Controls {
@@ -447,30 +341,20 @@ fn compare(old: &Replay, new: &Replay, a: &str, b: &str) {
     }
 }
 
-// ------------------------------------------------------------------ hands-off
-
 #[derive(Debug, Clone, Copy)]
 struct HandsOff {
     speed: f64,
     release: f64,
     rim_inertia: f64,
     gain: f64,
-    /// Delays from the wheel's position to the torque it gets [ms]: physics
-    /// (read, step, hand over, write, device) and the FFB thread.
     physics_delay_ms: usize,
     ffb_delay_ms: usize,
-    /// The physics' rate [Hz]: it steps at this rate and its torque is
-    /// held between steps (the FFB thread runs at 1 kHz).
     physics_hz: f64,
 }
 
-/// Default delays [ms]: physics ~12 ms with device filtering (as estimated
-/// for the old soft lock, which chattered at ~10 Hz), the FFB thread about
-/// one tick.
 const PHYSICS_DELAY_MS: usize = 12;
 const FFB_DELAY_MS: usize = 2;
 
-/// Where the column losses are computed.
 #[derive(Debug, Clone, Copy)]
 enum Placement {
     None,
@@ -480,13 +364,9 @@ enum Placement {
 
 #[derive(Debug, Clone, Copy)]
 struct Release {
-    /// Times the wheel swings through centre (beyond 0.5 deg either side).
     crossings: usize,
-    /// Largest swing past centre [deg].
     overshoot: f64,
-    /// Time after release until the wheel stays within 1 deg of centre [s].
     settle: Option<f64>,
-    /// Peak-to-peak wheel angle over the last second [deg].
     residual: f64,
 }
 
@@ -504,8 +384,6 @@ fn hands_off(def: &CarDefinition, rig: HandsOff, placement: Placement) -> Releas
     let (mut angle, mut speed) = (rig.release, 0.0);
     let (mut prev, mut omega) = (angle, 0.0);
     let mut history = Vec::new();
-    // The physics steps when its clock falls behind the FFB thread's 1 kHz
-    // ticks; its torque is held in between.
     let (physics_dt, mut physics_t, mut held) = (1.0 / rig.physics_hz, 0.0, 0.0);
     for k in 0..steps {
         if physics_t <= k as f64 * DT + 1e-9 {
@@ -535,8 +413,6 @@ fn hands_off(def: &CarDefinition, rig: HandsOff, placement: Placement) -> Releas
             history.push(angle);
         }
     }
-    // Swings through centre: sign changes between excursions beyond 0.5 deg
-    // (ignores dithering about centre once settled).
     let mut crossings = 0;
     let mut overshoot: f64 = 0.0;
     let mut side = rig.release.signum();
@@ -556,11 +432,6 @@ fn hands_off(def: &CarDefinition, rig: HandsOff, placement: Placement) -> Releas
     Release { crossings, overshoot: overshoot.to_degrees(), settle, residual: (hi - lo).to_degrees() }
 }
 
-/// The rim alone (no car, no hands) flicked at 3 rad/s: only the column
-/// losses act on it. Returns how many times it reverses before it stops.
-/// The losses' slope at rest (friction / friction_speed + damping) is a
-/// delayed damper on the rim's inertia, stable only while slope x delay /
-/// inertia < pi/2, so more delay leaves less room for crisp friction.
 fn spin_down(rig: HandsOff, placement: Placement) -> usize {
     let (losses, delay) = match placement {
         Placement::None => return 0,
@@ -630,37 +501,23 @@ fn run_hands_off(def: &CarDefinition, rig: HandsOff) {
     }
 }
 
-// ------------------------------------------------------------------ parking
-
-/// One sample of the parking sweep.
 #[derive(Debug, Clone, Copy, Default)]
 struct ParkingSample {
-    /// Torque at the steering wheel [N m] (what the hands hold: the rack's
-    /// less any power assist) and the rack's sources.
     rack: f64,
     s: Sources,
-    /// The power steering's assist at the steering wheel [N m] (APE-265).
     assist: f64,
-    /// Rise of the body over the front axle's middle [mm] and its roll
-    /// [deg, positive = left side up].
     front_rise: f64,
     roll: f64,
 }
 
-/// A sweep's samples against steering-wheel angle [rad].
 type Sweep = Vec<(f64, ParkingSample)>;
 
-/// The parking sweep: the car at rest, the wheel turned at `rate` [rad/s]
-/// from centre to left lock, across to right lock and back to centre, a
-/// pause at each end. Returns (steering-wheel angle, sample) for the first
-/// ramp (out) and for the left half of the second (back), and the car.
 fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, Car) {
     let mut car = Car::new(def.clone());
     let s = &def.params.steering;
     let lock = s.lock();
     let ramp = lock / rate;
     let (settle, pause) = (1.0, 0.5);
-    // Sweep angle at time t.
     let angle = |t: f64| {
         let t = t - settle;
         if t < 0.0 {
@@ -679,7 +536,7 @@ fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, C
     };
     let g = &def.params.geometry;
     let front_axle = Vec3::new(g.wheelbase * (1.0 - def.params.mass.weight_front), 0.0, -def.params.mass.cg_height);
-    let mut start = None; // ride height as the sweep starts
+    let mut start = None;
     let (mut out_ramp, mut back) = (Vec::new(), Vec::new());
     let end = settle + 4.0 * ramp + 2.0 * pause + 1.0;
     let mut t = 0.0;
@@ -708,9 +565,6 @@ fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, C
     (out_ramp, back, car)
 }
 
-/// Prints the standstill steering effort: rack torque against
-/// steering-wheel angle turning out to lock and coming back, its sources,
-/// and how far the body rises; `brake` is the pedal held throughout.
 fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
     let rate = rate_deg_s.to_radians();
     let (out_ramp, back, car) = parking_sweep(def, rate, brake);
@@ -772,8 +626,6 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
         }
         deg += step;
     }
-    // The front-left wheel's contact point as the kingpin geometry puts it,
-    // relative to where it is unsteered (the car's last step: at rest).
     if let Some(k) = car.kingpin(FL) {
         println!("\n  front-left contact point vs road-wheel angle (kingpin geometry, at rest): mm, + = forward, left, up");
         println!("  {:>6} {:>8} {:>8} {:>8}", "deg", "x", "y", "z");
@@ -786,12 +638,6 @@ fn run_parking(def: &CarDefinition, rate_deg_s: f64, brake: f64) {
     }
 }
 
-/// Saws the wheel lock to lock and back `cycles` times at rest (at `rate`
-/// [rad/s], 2 s at centre after each) on the brake pedal `brake` and prints
-/// how far the car moves each cycle, where it ends, and per wheel how long
-/// it turned (under its brake, if any) and the most torque the tire asked
-/// of the brake against its capacity (APE-235: a brake that slips lets
-/// the car shuffle).
 fn run_lock_to_lock(def: &CarDefinition, rate_deg_s: f64, brake: f64, cycles: usize) {
     let mut car = Car::new(def.clone());
     let s = &def.params.steering;
@@ -840,8 +686,6 @@ lock to lock at rest, {cycles} cycles at {rate_deg_s:.0} deg/s, brake pedal {bra
     println!("  net {:.3} mm forward, {:.3} left, {:.3} up; brake capacity {:.0} / {:.0} N m front / rear", d.x, d.y, d.z, capacity[0], capacity[2]);
 }
 
-/// The numbers `hands-off` and `parking` write with `--summary FILE`
-/// (APE-372; `apex_core::rig_summary`), gathered as they print them.
 static SUMMARY: Mutex<RigSummary> = Mutex::new(RigSummary { metrics: Vec::new() });
 
 fn metric(name: impl Into<String>, unit: &str, value: f64) {
@@ -850,7 +694,6 @@ fn metric(name: impl Into<String>, unit: &str, value: f64) {
     }
 }
 
-/// Write `--summary`'s file for `mode`.
 fn write_summary(path: &Path, mode: &str, car: &str) -> AnyResult<()> {
     let s = SUMMARY.lock().map(|s| s.clone()).unwrap_or_default();
     s.write(path, &format!("ffb-replay {mode}"), Some(car), None, &[])?;
@@ -969,8 +812,6 @@ fn try_main() -> AnyResult<()> {
     let compare_two = variants.len() == 2;
     let inputs = load_inputs(Path::new(&session))?;
     println!("replaying {session}: {:.0} s of inputs", inputs.time.last().copied().unwrap_or(0.0));
-    // What `drive` played (APE-275): with contacts, which the replay has
-    // not, so its rack can differ.
     if let Some(l) = &inputs.logged {
         let (rack, assist, driver, peak) = l.summary();
         let share = if rack > 0.0 { 100.0 * assist / rack } else { 0.0 };
@@ -998,8 +839,6 @@ mod tests {
         CarDefinition::load(&data, DEFAULT_CAR).expect("car data")
     }
 
-    /// Session logs from before the aero channels (APE-212) and after both
-    /// load (columns are found by name), and a replay logs the aero.
     #[test]
     fn old_and_new_session_logs_replay_with_aero() {
         let dir = std::env::temp_dir().join(format!("apex-ffb-replay-aero-{}", std::process::id()));
@@ -1027,16 +866,11 @@ mod tests {
         let header: Vec<&str> = text.lines().next().unwrap().split(',').collect();
         let last: Vec<f64> = text.lines().last().unwrap().split(',').map(|v| v.parse().unwrap()).collect();
         let col = |name: &str| last[header.iter().position(|h| h.starts_with(&format!("{name} ["))).unwrap()];
-        // The FF1600 has no downforce; the ride heights are logged.
         assert!(col("ride_height_front").is_finite() && col("ride_height_rear").is_finite());
         assert_eq!((col("cla_front"), col("downforce_rear")), (0.0, 0.0));
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A log of today's layout (APE-257): channels added before and after
-    /// the inputs, one whose name starts with an input's ("brake_disc_fl"
-    /// ahead of "brake"), and a last row cut short as a log stopped
-    /// mid-write, loads the same as the oldest layout.
     #[test]
     fn session_layouts_load_by_column_name() {
         let dir = std::env::temp_dir().join(format!("apex-ffb-replay-layout-{}", std::process::id()));
@@ -1065,9 +899,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The rack's and the assist's torque (APE-275) load by name with the
-    /// driver's when the log has them; without them (older logs) the
-    /// inputs load as before.
     #[test]
     fn logged_rack_and_assist_torques_load() {
         let dir = std::env::temp_dir().join(format!("apex-ffb-replay-rack-{}", std::process::id()));
@@ -1089,9 +920,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Every variant replays the wheel held at the rack's end stop (APE-257:
-    /// "old" builds the hardpoints with a vertical axis, where the tie rod
-    /// cannot follow the rack to the lock, and panicked in the linkage).
     #[test]
     fn every_variant_replays_at_full_lock() {
         let dir = std::env::temp_dir().join(format!("apex-ffb-replay-lock-{}", std::process::id()));
@@ -1114,7 +942,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The sources add up to the rack torque the car reports.
     #[test]
     fn sources_add_up_to_the_rack() {
         let mut car = Car::new(def());
@@ -1128,9 +955,6 @@ mod tests {
         assert!((sum - out.steering_torque).abs() < 1e-9, "{sum} vs {}", out.steering_torque);
     }
 
-    /// Parking: the wheels' drop lifts the front as they turn (APE-72), and
-    /// the rack holds more torque turning out than coming back (the patch's
-    /// twist and drag), centring on the way.
     #[test]
     fn parking_lifts_the_front_and_centres() {
         let d = def();
@@ -1141,8 +965,6 @@ mod tests {
         assert!(o.rack < -8.0 && b.rack > 5.0 && o.rack + b.rack < 0.0, "out {} back {}", o.rack, b.rack);
     }
 
-    /// Crisp friction (narrow tanh band) on a free rim: a limit cycle when
-    /// computed in physics, a clean stop on the FFB thread.
     #[test]
     fn crisp_friction_needs_the_ffb_thread() {
         let d = def();
@@ -1156,17 +978,13 @@ mod tests {
             physics_hz: 1000.0,
         };
         let new = Losses::new(&d);
-        // Fixed friction so the demonstration does not depend on the tuned default.
         let l = Losses { column: ColumnParams { friction: 0.5, friction_speed: 0.05, ..new.column }, ..new };
         let physics = spin_down(rig, Placement::Physics(Losses { velocity_tau: OLD_VELOCITY_TAU, ..l }));
         let ffb = spin_down(rig, Placement::Ffb(l));
         assert!(ffb <= 1 && physics >= 10, "reversals: FFB {ffb}, physics {physics}");
-        // The shipped band is stable either way.
         assert!(spin_down(rig, Placement::Ffb(new)) <= 1);
     }
 
-    /// Let go of the wheel at 100 km/h: with the column on the FFB thread it
-    /// comes back to centre at least as cleanly as with the old stand-in.
     #[test]
     fn released_wheel_returns_to_centre() {
         let d = def();

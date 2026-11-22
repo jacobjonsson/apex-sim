@@ -1,35 +1,13 @@
-//! Handling validation: the standard proving-ground manoeuvres, measured the
-//! same way every time, and checked against targets with tolerances.
-//!
-//! Every target says where its band comes from ([`Basis`]): the class
-//! regulations, a published figure for a real car, or our own estimate.
-//! An estimate is a plausibility band, not a measurement; see
-//! `docs/VALIDATION.md` for the sources and for what could not be found.
-//!
-//! Used by `tools/chassis-rig` (prints the table) and by this module's tests
-//! (fail the build when the bundled FF1600 drifts out of a band).
-//!
-//! The FF1600 driven through its front wheels or all four
-//! ([`layout_variant`], built in code; APE-209) is checked against targets
-//! of its own ([`FWD_TARGETS`], [`AWD_TARGETS`], APE-218): 0-100 km/h, the
-//! change of understeer on power and the torque steer at the rim. No real
-//! car is behind them, so every band is our estimate. [`car_targets`]
-//! finds a car file's targets.
-
 use crate::car::{Car, CarOutput, Controls};
 use crate::drivetrain::{CentreDiffParams, DriveLayout};
 use crate::params::{CarDefinition, CvJointParams};
 use crate::GRAVITY;
 use apex_core::math::Vec3;
 
-/// Where a target's band comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Basis {
-    /// Fixed by the class regulations.
     Regulation,
-    /// Published for a real car (manufacturer or secondary listing).
     Published,
-    /// Our estimate for the class: plausibility only, not measured.
     Estimate,
 }
 
@@ -43,7 +21,6 @@ impl Basis {
     }
 }
 
-/// A measured quantity and the band it must fall in.
 #[derive(Debug, Clone, Copy)]
 pub struct Target {
     pub key: Metric,
@@ -52,11 +29,9 @@ pub struct Target {
     pub min: f64,
     pub max: f64,
     pub basis: Basis,
-    /// Short citation; full references in docs/VALIDATION.md.
     pub source: &'static str,
 }
 
-/// What a target measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Metric {
     Mass,
@@ -68,24 +43,13 @@ pub enum Metric {
     StepSteerOvershoot,
     BrakingDistance100,
     MeanBrakingDecel,
-    /// Understeer gradient driving 0.25 g less with the speed held [deg/g].
     OnPowerUndersteer,
-    /// Mean steering-wheel torque holding the wheel straight, full
-    /// throttle 0-100 km/h, magnitude [N m].
     TorqueSteer,
-    /// 0-100 km/h with the throttle held at the driven tires' peak slip
-    /// ([`launched_acceleration`]): what a driver, or traction control,
-    /// does in a magazine's launch [s].
     ZeroTo100Launched,
-    /// 100-0 km/h at the constant pedal that stops shortest
-    /// ([`threshold_braking`]): a stand-in for the ABS a road car's
-    /// published stops are made with [m].
     ThresholdBraking100,
-    /// Mean deceleration from 90 to 20 km/h in that stop [g].
     ThresholdDecel,
 }
 
-/// Validation targets for the Formula Ford 1600 (Kent).
 pub const FF1600_TARGETS: &[Target] = &[
     Target {
         key: Metric::Mass,
@@ -150,10 +114,6 @@ pub const FF1600_TARGETS: &[Target] = &[
         basis: Basis::Estimate,
         source: "well-damped yaw mode",
     },
-    // The stop at the best constant pedal, as a driver brakes (APE-375):
-    // with no ABS a full-pedal stab past the limit locks the wheels and
-    // measures the tires sliding, not the car's braking. The full-pedal
-    // stop is still measured (`braking_distance_100`, unbanded).
     Target {
         key: Metric::ThresholdBraking100,
         name: "100-0 km/h, best constant pedal",
@@ -174,8 +134,6 @@ pub const FF1600_TARGETS: &[Target] = &[
     },
 ];
 
-/// The targets of a car file (relative to data/), if it has any: the
-/// FF1600's.
 pub fn car_targets(file: &str) -> Option<&'static [Target]> {
     match file.replace('\\', "/").as_str() {
         "cars/ff1600_placeholder.toml" => Some(FF1600_TARGETS),
@@ -183,8 +141,6 @@ pub fn car_targets(file: &str) -> Option<&'static [Target]> {
     }
 }
 
-/// The FF1600 driven through its front wheels ([`layout_variant`]): no
-/// real car, so every band is an estimate.
 pub const FWD_TARGETS: &[Target] = &[
     Target {
         key: Metric::ZeroTo100,
@@ -215,8 +171,6 @@ pub const FWD_TARGETS: &[Target] = &[
     },
 ];
 
-/// The FF1600 driven through all four wheels ([`layout_variant`]): no real
-/// car, so every band is an estimate.
 pub const AWD_TARGETS: &[Target] = &[
     Target {
         key: Metric::ZeroTo100,
@@ -247,8 +201,6 @@ pub const AWD_TARGETS: &[Target] = &[
     },
 ];
 
-/// The targets for the FF1600 driving `layout`'s wheels (its own as built
-/// for rear drive).
 pub fn targets(layout: DriveLayout) -> &'static [Target] {
     match layout {
         DriveLayout::Rear => FF1600_TARGETS,
@@ -257,24 +209,11 @@ pub fn targets(layout: DriveLayout) -> &'static [Target] {
     }
 }
 
-/// The front half-shafts of a transverse engine whose differential sits
-/// to the left (APE-75's lengths): 0.40 m left, 0.70 m right [m].
 pub const TRANSVERSE_SHAFTS: [f64; 2] = [0.40, 0.70];
 
-/// The inner joints this far above the wheel centres [m] (the shafts climb
-/// to the differential: 5.7 deg short, 3.3 deg long at ride height), the
-/// outer ones this far inboard of them [m].
 const SHAFT_RISE: f64 = 0.04;
 const OUTER_INBOARD: f64 = 0.03;
 
-/// `def` driving `layout`'s wheels, built in code (APE-209, APE-218).
-/// Front drive: its `[lsd]` on the front axle. All-wheel drive: a
-/// clutch-pack centre differential, 40 % to the front (preload 50 N m,
-/// ramps 0.3 on power / 0.1 on the overrun), its `[lsd]` at the rear, an
-/// open front, the front final drive matched to the tire sizes. A driven
-/// front runs on a transverse engine's unequal half-shafts
-/// ([`TRANSVERSE_SHAFTS`], through CV joints, [`with_half_shafts`]).
-/// `def`'s own layout: `def` unchanged.
 pub fn layout_variant(def: &CarDefinition, layout: DriveLayout) -> CarDefinition {
     let mut def = def.clone();
     if layout == def.params.layout() {
@@ -299,9 +238,6 @@ pub fn layout_variant(def: &CarDefinition, layout: DriveLayout) -> CarDefinition
     }
 }
 
-/// `def`'s driven front on half-shafts of `lengths` [m] (left, right):
-/// CV joints placed for them ([`half_shafts`]), the shafts' stiffness
-/// split by length (equal lengths: equal halves).
 pub fn with_half_shafts(mut def: CarDefinition, lengths: [f64; 2]) -> CarDefinition {
     let cv = half_shafts(&def, lengths);
     let p = &mut def.params;
@@ -314,9 +250,6 @@ pub fn with_half_shafts(mut def: CarDefinition, lengths: [f64; 2]) -> CarDefinit
     def
 }
 
-/// CV joints for front half-shafts of `lengths` [m] (left, right): the
-/// inner joints 40 mm above the wheel centres (the front tire's loaded
-/// radius), the outer ones 30 mm inboard of them.
 pub fn half_shafts(def: &CarDefinition, lengths: [f64; 2]) -> CvJointParams {
     let radius = def.front_tire.loaded_radius(def.static_load(true));
     CvJointParams::for_lengths(lengths, def.params.geometry.track_front, radius, SHAFT_RISE, OUTER_INBOARD)
@@ -324,43 +257,28 @@ pub fn half_shafts(def: &CarDefinition, lengths: [f64; 2]) -> CvJointParams {
 
 const DT: f64 = 1e-3;
 
-/// Results of the standard manoeuvres.
 #[derive(Debug, Clone, Default)]
 pub struct Measurements {
     pub mass: f64,
-    /// [kW] and where [rpm].
     pub peak_power: f64,
     pub peak_power_rpm: f64,
-    /// 0-100 km/h [s], full throttle, automatic clutch, upshift at 6500 rpm.
     pub zero_to_100: f64,
-    /// Ramp steer at 20 m/s.
     pub ramp: RampSteer,
-    /// 3 deg road-wheel step at 25 m/s.
     pub step: StepSteer,
-    /// Full pedal from 100 km/h.
     pub braking: Braking,
-    /// Understeer gradient off and on power.
     pub on_power: OnPower,
-    /// Steering-wheel torque holding the wheel straight, full throttle.
     pub torque_steer: TorqueSteer,
-    /// 0-100 km/h, the throttle held at the driven tires' peak slip [s].
     pub zero_to_100_launched: f64,
-    /// 100-0 km/h at the best constant pedal, and that pedal.
     pub threshold_braking: Braking,
     pub threshold_pedal: f64,
 }
 
-/// Understeer gradient from a ramp steer at 20 m/s [deg/g] with the speed
-/// held, and driving 0.25 g against a pull at the CG ([`ramp_gradient`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OnPower {
     pub held: f64,
     pub pulled: f64,
 }
 
-/// Steering-wheel torque [N m] (positive = pulling left) with the wheel
-/// held straight, full throttle from rest to 100 km/h ([`torque_steer`]):
-/// its mean and its largest magnitude.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TorqueSteer {
     pub mean: f64,
@@ -390,62 +308,43 @@ impl Measurements {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RampSteer {
-    /// Peak lateral acceleration [g].
     pub max_ay: f64,
-    /// Road-wheel steer above the kinematic angle per g, from 0.1-0.4 g [deg/g].
     pub understeer_gradient: f64,
-    /// Steering-wheel torque at 0.5 g and 1.0 g [N m] (magnitude), and its peak
-    /// with the lateral acceleration there [g].
     pub torque_at_half_g: f64,
     pub torque_at_1g: f64,
     pub torque_peak: f64,
     pub torque_peak_ay: f64,
 }
 
-/// The steering's feel about the straight ahead at 100 km/h
-/// ([`on_centre`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OnCentre {
-    /// Steering-wheel torque at 0.1 g [N m] (magnitude).
     pub torque_at_tenth_g: f64,
-    /// Torque per g from 0 to 0.1 g [N m/g] (least squares through the
-    /// origin), and per degree of steering wheel [N m/deg].
     pub gradient: f64,
     pub per_degree: f64,
-    /// The rack's own torque at 0.1 g [N m]: without power steering it is
-    /// `torque_at_tenth_g`.
     pub rack_at_tenth_g: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StepSteer {
-    /// Steady yaw rate [deg/s] and the neutral-steer value [deg/s].
     pub yaw_rate: f64,
     pub neutral_yaw_rate: f64,
-    /// Time from the step to 90 % of the steady yaw rate [s].
     pub rise: f64,
-    /// Peak over steady, minus one.
     pub overshoot: f64,
-    /// Steady steering-wheel torque [N m] (magnitude).
     pub torque: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Braking {
-    /// Stopping distance [m] and time [s].
     pub distance: f64,
     pub time: f64,
-    /// Mean deceleration between 90 and 20 km/h [g].
     pub mean_decel: f64,
 }
 
-/// Speed-holding throttle/brake.
 fn hold_speed(car: &Car, target: f64) -> (f64, f64) {
     let err = target - car.body_velocity().x;
     ((0.5 * err).clamp(0.0, 1.0), (-0.5 * err).clamp(0.0, 1.0))
 }
 
-/// Peak full-throttle engine power [kW] and its rpm, up to the rev limiter.
 pub fn peak_power(def: &CarDefinition) -> (f64, f64) {
     let p = def.params.drivetrain();
     (100..=(p.engine.rev_limit_rpm / 10.0) as u32)
@@ -457,13 +356,10 @@ pub fn peak_power(def: &CarDefinition) -> (f64, f64) {
         .fold((0.0, 0.0), |best, x| if x.0 > best.0 { x } else { best })
 }
 
-/// Standing start, full throttle, automatic clutch, upshifts at `shift_rpm`:
-/// time to `kmh` [s] (NaN if not reached in 30 s).
 pub fn acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
     acceleration_with(Car::new(def.clone()), kmh, shift_rpm)
 }
 
-/// [`acceleration`] with a prepared car (e.g. its aids switched off).
 pub fn acceleration_with(mut car: Car, kmh: f64, shift_rpm: f64) -> f64 {
     let mut t = 0.0;
     while t < 30.0 {
@@ -479,12 +375,6 @@ pub fn acceleration_with(mut car: Car, kmh: f64, shift_rpm: f64) -> f64 {
     f64::NAN
 }
 
-/// Standing start, automatic clutch, upshifts at `shift_rpm`, the throttle
-/// held where the driven tires are near their peak slip, as a driver or
-/// traction control does: full while the fastest driven wheel slips less
-/// than 12 % (plus 0.5 m/s at walking pace, where a slip ratio means
-/// little), closing by 4 per unit of slip past it (shut at 37 %). Time to
-/// `kmh` [s] (NaN if not reached in 30 s).
 pub fn launched_acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
     const SLIP: f64 = 0.12;
     let mut car = Car::new(def.clone());
@@ -506,8 +396,6 @@ pub fn launched_acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f
     f64::NAN
 }
 
-/// Full throttle from rest to `kmh` with the steering wheel held straight
-/// (upshifts at `shift_rpm`): the torque the driver's hands hold.
 pub fn torque_steer(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> TorqueSteer {
     let mut car = Car::new(def.clone());
     let (mut sum, mut n, mut peak) = (0.0, 0.0_f64, 0.0_f64);
@@ -525,12 +413,6 @@ pub fn torque_steer(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> TorqueStee
     TorqueSteer { mean: sum / n.max(1.0), peak }
 }
 
-/// Understeer gradient [deg/g] from a ramp steer at 20 m/s (8 deg/s at the
-/// wheel from 3 s), the speed held by a PI throttle against a pull of
-/// `pull_g` at the CG, opposite the motion (0.25 g: a 25 % grade's worth,
-/// the driven wheels carrying 0.25 g of drive at a steady speed, with an
-/// acceleration's load transfer). From the 0.1-0.4 g range, against the
-/// kinematic angle at the speed it is doing.
 pub fn ramp_gradient(def: &CarDefinition, pull_g: f64) -> f64 {
     const SPEED: f64 = 20.0;
     let mut car = Car::new(def.clone());
@@ -566,16 +448,13 @@ pub fn ramp_gradient(def: &CarDefinition, pull_g: f64) -> f64 {
     (d1 - d0) / (a1 - a0)
 }
 
-/// Slow steering ramp (8 deg/s at the wheel) at 20 m/s until the car is past
-/// the limit.
 pub fn ramp_steer(def: &CarDefinition) -> RampSteer {
     ramp_steer_with(Car::new(def.clone()))
 }
 
-/// [`ramp_steer`] with a prepared car (e.g. tires at another temperature).
 pub fn ramp_steer_with(mut car: Car) -> RampSteer {
     const SPEED: f64 = 20.0;
-    const RATE: f64 = 8.0; // deg/s, steering wheel
+    const RATE: f64 = 8.0;
     let def = car.definition().clone();
     let p = &def.params;
     car.set_speed(SPEED);
@@ -588,7 +467,7 @@ pub fn ramp_steer_with(mut car: Car) -> RampSteer {
         let (throttle, brake) = hold_speed(&car, SPEED);
         let out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
         let ay = out.acceleration.y / GRAVITY;
-        let tq = -out.steering_torque; // restoring torque is negative in a left turn
+        let tq = -out.steering_torque;
         if ay > r.max_ay {
             r.max_ay = ay;
         }
@@ -616,16 +495,12 @@ pub fn ramp_steer_with(mut car: Car) -> RampSteer {
     r
 }
 
-/// A slow ramp steer (2 deg/s at the steering wheel) at 100 km/h, the speed
-/// held, to 0.1 g: the torque's build-up about the straight ahead (the
-/// on-centre feel; a quasi-static stand-in for the ISO 13674-1 weave).
 pub fn on_centre(def: &CarDefinition) -> OnCentre {
     const SPEED: f64 = 100.0 / 3.6;
-    const RATE: f64 = 2.0; // deg/s, steering wheel
+    const RATE: f64 = 2.0;
     let mut car = Car::new(def.clone());
     car.set_speed(SPEED);
     let mut r = OnCentre::default();
-    // Settle straight first, then ramp.
     let (settle, mut t) = (1.0_f64, 0.0_f64);
     let (mut sgg, mut sgt, mut sdd, mut sdt) = (0.0, 0.0, 0.0, 0.0);
     while t < settle + 20.0 {
@@ -651,7 +526,6 @@ pub fn on_centre(def: &CarDefinition) -> OnCentre {
     r
 }
 
-/// 3 deg road-wheel step steer at 25 m/s.
 pub fn step_steer(def: &CarDefinition) -> StepSteer {
     const SPEED: f64 = 25.0;
     const STEP_AT: f64 = 1.0;
@@ -682,19 +556,14 @@ pub fn step_steer(def: &CarDefinition) -> StepSteer {
     }
 }
 
-/// Full pedal from `kmh` to a stop.
 pub fn braking(def: &CarDefinition, kmh: f64) -> Braking {
     braking_with(Car::new(def.clone()), kmh)
 }
 
-/// [`braking`] with a prepared car.
 pub fn braking_with(car: Car, kmh: f64) -> Braking {
     braking_at(car, kmh, 1.0)
 }
 
-/// The stop from `kmh` at the constant pedal (0.30 to 1 in steps of 0.05)
-/// that is shortest, and that pedal: with no ABS in the sim, a stand-in
-/// for a road car's published stops.
 pub fn threshold_braking(def: &CarDefinition, kmh: f64) -> (Braking, f64) {
     (6..=20)
         .map(|k| f64::from(k) * 0.05)
@@ -702,7 +571,6 @@ pub fn threshold_braking(def: &CarDefinition, kmh: f64) -> (Braking, f64) {
         .fold((Braking { distance: f64::INFINITY, ..Default::default() }, 0.0), |best, x| if x.0.distance < best.0.distance { x } else { best })
 }
 
-/// A stop from `kmh` with the brake pedal held at `pedal` [0..=1].
 pub fn braking_at(mut car: Car, kmh: f64, pedal: f64) -> Braking {
     car.set_speed(kmh / 3.6);
     let (mut b, mut t90, mut t20) = (Braking::default(), None, None);
@@ -725,29 +593,19 @@ pub fn braking_at(mut car: Car, kmh: f64, pedal: f64) -> Braking {
     b
 }
 
-/// A full-pedal stop through the ABS (APE-264): the stop, and how the
-/// front-left wheel's pressure cycles.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AbsStop {
     pub braking: Braking,
-    /// Pressure dumps a second on the front-left wheel while the ABS works
-    /// [Hz], and how long it worked [s].
     pub cycle_hz: f64,
     pub controlled: f64,
-    /// The front-left pressure's range over the controlled part, as a
-    /// share of full pedal [-].
     pub pressure_range: [f64; 2],
-    /// Mean front slip while controlled [-].
     pub mean_front_slip: f64,
 }
 
-/// A stop from `kmh` at `pedal` with the aids as `car` has them, the ABS's
-/// cycles counted on the front-left wheel.
 pub fn abs_braking(car: Car, kmh: f64, pedal: f64) -> AbsStop {
     abs_braking_at(car, kmh, pedal, DT)
 }
 
-/// [`abs_braking`] stepped at `dt` [s].
 pub fn abs_braking_at(mut car: Car, kmh: f64, pedal: f64, dt: f64) -> AbsStop {
     car.set_speed(kmh / 3.6);
     let mut s = AbsStop { pressure_range: [f64::INFINITY, f64::NEG_INFINITY], ..Default::default() };
@@ -787,8 +645,6 @@ pub fn abs_braking_at(mut car: Car, kmh: f64, pedal: f64, dt: f64) -> AbsStop {
     s
 }
 
-/// Flat asphalt whose grip is `left` left of the line y = 0 and `right`
-/// right of it: a split-friction road (APE-264).
 #[derive(Debug, Clone, Copy)]
 pub struct SplitMu {
     pub left: f64,
@@ -806,9 +662,6 @@ impl apex_core::surface::Surface for SplitMu {
     }
 }
 
-/// The chassis rig's kerb: the left of the road (y > 0.3 m)
-/// carries a kerb from x = 0 to 12 m, 30 mm high with 6 mm ridges every
-/// 0.5 m, ramped up and down over 0.25 m.
 #[derive(Debug, Clone, Copy)]
 pub struct KerbStrip;
 
@@ -838,26 +691,15 @@ impl apex_core::surface::Surface for KerbStrip {
     }
 }
 
-/// A full-pedal stop on a split-friction road (APE-264), the steering
-/// wheel held straight or a driver steering against the yaw.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SplitStop {
     pub distance: f64,
-    /// The largest steering-wheel angle the driver used [deg] (0 held
-    /// straight).
     pub correction: f64,
-    /// The heading turned by the stop [deg] (+ left) and the peak yaw rate
-    /// [deg/s] (magnitude).
     pub heading: f64,
     pub peak_yaw_rate: f64,
-    /// How far the car moved sideways [m] (+ left).
     pub lateral: f64,
 }
 
-/// A stop from `kmh` at full pedal with the left wheels on grip `left`
-/// and the right on `right`: the wheel held straight, or with `steer` a
-/// driver holding the heading (the steering wheel at 12 deg per degree of
-/// heading and 1.2 deg per deg/s of yaw rate, after a 0.2 s reaction).
 pub fn split_mu_braking(mut car: Car, kmh: f64, left: f64, right: f64, steer: bool) -> SplitStop {
     const REACTION: f64 = 0.2;
     car.set_surface(SplitMu { left, right });
@@ -887,9 +729,6 @@ pub fn split_mu_braking(mut car: Car, kmh: f64, left: f64, right: f64, steer: bo
     s
 }
 
-/// The steering-wheel angle [rad] that gives 0.3 g at 80 km/h on a slowly
-/// increasing steer (13.5 deg/s, FMVSS 126's), the speed held: the sine
-/// with dwell's unit amplitude.
 pub fn swa_for_03g(def: &CarDefinition) -> f64 {
     let mut car = Car::new(def.clone());
     let speed = 80.0 / 3.6;
@@ -907,31 +746,20 @@ pub fn swa_for_03g(def: &CarDefinition) -> f64 {
     f64::NAN
 }
 
-/// FMVSS 126's sine with dwell (APE-264): from 80 km/h, coasting, a 0.7 Hz
-/// sine of the steering wheel to the left, held 0.5 s at its second peak.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SineWithDwell {
-    /// The steering wheel's amplitude [deg].
     pub amplitude: f64,
-    /// The yaw rate's peak after the reversal [deg/s].
     pub peak_yaw_rate: f64,
-    /// The yaw rate 1.00 s and 1.75 s after the steering ends, as a share
-    /// of that peak [%] (FMVSS 126: at most 35 and 20).
     pub yaw_after_1s: f64,
     pub yaw_after_175s: f64,
-    /// Lateral displacement 1.07 s after the steering begins [m] (FMVSS
-    /// 126: at least 1.83 m for a car this heavy).
     pub lateral_107: f64,
-    /// ESC braked a wheel during the test.
     pub esc_braked: bool,
 }
 
-/// The sine with dwell at steering-wheel amplitude `amplitude` [rad].
 pub fn sine_with_dwell(mut car: Car, amplitude: f64) -> SineWithDwell {
     const F: f64 = 0.7;
     let speed = 80.0 / 3.6;
     car.set_speed(speed);
-    // Settle at speed.
     for _ in 0..1000 {
         let (throttle, brake) = hold_speed(&car, speed);
         car.step(&Controls { throttle, brake, ..Default::default() }, DT);
@@ -976,29 +804,17 @@ pub fn sine_with_dwell(mut car: Car, amplitude: f64) -> SineWithDwell {
     r
 }
 
-/// Repeated hard stops (APE-188): how a car's brakes heat, settle and fade.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FadeTest {
-    /// Each stop starts here [m/s] and ends at [`FADE_STOP_SPEED`].
     pub speed: f64,
-    /// Brake pedal, held through each stop (no modulation, so the stop
-    /// follows the pads' friction) [0..=1].
     pub pedal: f64,
-    /// Time at `speed` before each stop, cooling [s].
     pub cruise: f64,
     pub stops: usize,
 }
 
-/// A stop ends below this [m/s].
 pub const FADE_STOP_SPEED: f64 = 1.0;
 
 impl FadeTest {
-    /// The standard test for `def`: from 80 % of its top speed on the
-    /// limiter, with the pedal where the brakes give 1 g of torque at their
-    /// window's friction (`m g r / max_torque`: below the tires' limit, so
-    /// no wheel locks and the stop is the brakes'), 5 s at that speed
-    /// between stops (a fade test: far less cooling than a lap gives), 20
-    /// stops.
     pub fn standard(def: &CarDefinition) -> Self {
         let p = &def.params;
         let radius = |front: bool| if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
@@ -1010,39 +826,25 @@ impl FadeTest {
     }
 }
 
-/// One stop of a [`FadeTest`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Stop {
-    /// Stopping distance [m] and time [s] from `speed` to
-    /// [`FADE_STOP_SPEED`], and the mean deceleration [g].
     pub distance: f64,
     pub time: f64,
     pub mean_decel: f64,
-    /// Front-left disc as the stop began and its hottest [K]; the hottest
-    /// front-left pad and rear-left disc [K] (0 for brakes without
-    /// temperatures).
     pub disc_start: f64,
     pub disc_peak: f64,
     pub pad_peak: f64,
     pub rear_disc_peak: f64,
-    /// Lowest front pad friction relative to the window's [-].
     pub friction: f64,
-    /// The hottest front-left caliper over the stop and the cruise after
-    /// it [K], the most vapour in it [m^3], and the longest front pedal
-    /// travel in the stop [share of the stroke] (APE-222).
     pub caliper_peak: f64,
     pub vapour_peak: f64,
     pub travel_peak: f64,
 }
 
-/// Runs `test` on `car` as given (its brakes as set: `Car::new` warm, or
-/// at ambient), calling `each` after every step with the time, the car,
-/// its controls and output (for a log). Straight line on its surface.
 pub fn repeated_stops(car: Car, test: &FadeTest, each: impl FnMut(f64, &Car, &Controls, &CarOutput)) -> Vec<Stop> {
     repeated_stops_car(car, test, each).0
 }
 
-/// [`repeated_stops`], and the car as the last stop ends.
 pub fn repeated_stops_car(mut car: Car, test: &FadeTest, mut each: impl FnMut(f64, &Car, &Controls, &CarOutput)) -> (Vec<Stop>, Car) {
     let mut t = 0.0;
     let mut stops: Vec<Stop> = Vec::with_capacity(test.stops);
@@ -1055,7 +857,6 @@ pub fn repeated_stops_car(mut car: Car, test: &FadeTest, mut each: impl FnMut(f6
             let c = Controls { throttle, brake, ..Default::default() };
             let out = car.step(&c, DT);
             t += DT;
-            // The calipers heat on after the stop that heated the pads.
             if let (Some(s), Some(b)) = (stops.last_mut(), car.brake_temperatures()) {
                 s.caliper_peak = s.caliper_peak.max(b[0].caliper);
                 s.vapour_peak = s.vapour_peak.max(b[0].vapour);
@@ -1088,7 +889,6 @@ pub fn repeated_stops_car(mut car: Car, test: &FadeTest, mut each: impl FnMut(f6
     (stops, car)
 }
 
-/// Runs every manoeuvre.
 pub fn measure(def: &CarDefinition) -> Measurements {
     let (peak_power, peak_power_rpm) = peak_power(def);
     let (threshold_braking, threshold_pedal) = threshold_braking(def, 100.0);
@@ -1108,7 +908,6 @@ pub fn measure(def: &CarDefinition) -> Measurements {
     }
 }
 
-/// Each target with its measured value and whether it passes.
 pub fn check<'a>(targets: &'a [Target], m: &Measurements) -> Vec<(&'a Target, f64, bool)> {
     targets
         .iter()
@@ -1140,8 +939,6 @@ mod tests {
         assert!(failed.is_empty(), "{failed:#?}\n{m:#?}");
     }
 
-    /// Cars without the aids' tables have none (their steps are as before
-    /// APE-264, bit for bit: the aids are skipped entirely).
     #[test]
     fn cars_without_aid_tables_have_no_aids() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -1149,8 +946,6 @@ mod tests {
         assert_eq!(car.aids(), None);
     }
 
-    /// Without a progressive rack the gear is the file's ratio at every
-    /// angle, exactly (APE-279: the contact kick through it is unchanged).
     #[test]
     fn constant_gear_cars_keep_their_ratio() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -1161,8 +956,6 @@ mod tests {
         }
     }
 
-    /// The FF1600 driven through its fronts or all four wheels meets its
-    /// layout's estimated targets (APE-218).
     #[test]
     fn layout_variants_meet_their_targets() {
         let def = ff1600();
@@ -1177,9 +970,6 @@ mod tests {
         }
     }
 
-    /// Torque steer is the shafts' doing: equal half-shafts (0.55 m each,
-    /// mirror images) hardly pull, unequal ones do, and the RWD car not at
-    /// all (its fronts carry no drive).
     #[test]
     fn equal_half_shafts_do_not_steer_on_power() {
         let def = ff1600();
@@ -1192,9 +982,6 @@ mod tests {
         assert!(rwd.mean.abs() < 0.1 * unequal.mean.abs(), "rwd {rwd:?}");
     }
 
-    /// The joints' angles follow the suspension and the steer: the hub
-    /// rises towards the inner joints (40 mm above it) in bump, flattening
-    /// the shafts, and turns away from them with the steer.
     #[test]
     fn cv_joint_angles_follow_the_travel_and_the_steer() {
         let fwd = layout_variant(&ff1600(), DriveLayout::Front);
@@ -1227,28 +1014,11 @@ mod tests {
 
     #[test]
     fn braking_distance_agrees_with_the_mean_deceleration() {
-        // v^2 / (2 a) from the measured mean deceleration, within the
-        // ramp-in and the last few km/h.
         let b = braking(&ff1600(), 100.0);
         let ideal = (100.0_f64 / 3.6).powi(2) / (2.0 * b.mean_decel * GRAVITY);
         assert!((b.distance / ideal - 1.0).abs() < 0.12, "{b:?} vs {ideal:.1} m");
     }
 
-    /// On the brush (APE-167) the FF1600 corners like it does on the MF it
-    /// is fitted to: ramp-steer grip limit 1.386 vs 1.328 g isothermally
-    /// with the rear anti-roll bar (APE-380; 1.372 vs 1.322 g without: the
-    /// bar takes load transfer off the limiting fronts, which the brush's
-    /// steeper load sensitivity rewards more). The excess is the friction
-    /// law's deliberate load sensitivity (APE-168): mu falls ~11 % per
-    /// doubling of load against this MF's ~3 - 6 %, so tires below the
-    /// nominal load grip more (a corner carries ~1.4 kN static against 1.5 /
-    /// 2 kN nominal front / rear; on constant mu with the base's shape modes,
-    /// APE-195, it is 1.320 g). Understeer 0.55 vs 0.61 deg/g. It brakes a
-    /// little harder (1.23 vs 1.17 g isothermally, 1.18 vs 1.13 g with the
-    /// temperatures): the flash heating takes its sliding friction down past
-    /// the peak like the MF's (APE-207; it was 1.43 g when the law hardly
-    /// fell with sliding speed). Its steering is lighter (6.1 vs 8.7 N m at
-    /// 1 g): the brush's trail is 19 mm, the MF's 27 mm.
     #[test]
     fn the_ff1600_on_brush_tires_corners_like_on_the_magic_formula() {
         let def = ff1600();
@@ -1264,7 +1034,6 @@ mod tests {
         let b = braking_with(car(crate::TireModel::Brush), 100.0);
         let bm = braking_with(car(crate::TireModel::MagicFormula), 100.0);
         assert!(b.mean_decel > bm.mean_decel, "{b:?}");
-        // A placed car keeps its tire model.
         let mut c = car(crate::TireModel::Brush);
         c.place(1.0, 2.0, 0.5);
         assert_eq!(c.tire_model(), crate::TireModel::Brush);
@@ -1279,10 +1048,6 @@ mod tests {
         assert!(!mass.2);
     }
 
-    /// APE-188's rig scenario on the FF1600, from ambient: the first stops
-    /// are long (cold pads), those in the window the shortest at the 1 g
-    /// the pedal is set for, then the discs climb into fade and settle
-    /// there, the stops growing again.
     #[test]
     fn repeated_stops_bite_cold_settle_and_fade() {
         let def = ff1600();
@@ -1294,8 +1059,6 @@ mod tests {
         let (first, last) = (stops[0], stops[stops.len() - 1]);
         assert!((best.friction - 1.0).abs() < 1e-9 && (best.mean_decel - 1.0).abs() < 0.03, "{best:?}");
         assert!(first.distance > 1.08 * best.distance && first.friction < 0.85, "{first:?} vs {best:?}");
-        // Into fade: the fronts' friction 0.81 by the last stop with 54.9 %
-        // of the braking on them (APE-375; under 0.8 at 60 %).
         assert!(last.distance > 1.08 * best.distance && last.friction < 0.85, "{last:?} vs {best:?}");
         for w in stops.windows(2) {
             assert!(w[1].disc_peak > w[0].disc_peak, "{stops:#?}");
@@ -1303,11 +1066,6 @@ mod tests {
         assert!(last.disc_peak - stops[stops.len() - 2].disc_peak < 5.0, "not settled: {stops:#?}");
     }
 
-    /// APE-222 on the same test: fresh dry fluid and new pads hold (the
-    /// calipers well under boiling, the pedal at its sound travel); fluid
-    /// that has taken up water with pads worn to 2 mm boils: the pedal
-    /// goes long, then to the floor and the stops grow, and it comes back
-    /// as the calipers cool. The pads wear most in the hottest stops.
     #[test]
     fn repeated_stops_boil_wet_fluid_through_worn_pads() {
         let def = ff1600();
@@ -1338,8 +1096,6 @@ mod tests {
         assert!(floored >= first_boil, "{wet:#?}");
         let (at, worst) = wet.iter().enumerate().map(|(i, s)| (i, s.distance)).fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
         assert!(worst > 1.8 * dry[floored].distance, "{worst} vs {}", dry[floored].distance);
-        // It comes back as the fluid condenses (with APE-382's thinner
-        // discs it boils again in the later stops: stop 19 holds, 20 not).
         let back = wet[at + 1..].iter().map(|s| s.distance).fold(f64::INFINITY, f64::min);
         assert!(back < 0.5 * worst, "it comes back as the fluid condenses: {wet:#?}");
     }

@@ -1,56 +1,17 @@
-//! Where every number in a car's data files comes from (APE-370).
-//!
-//! A car's provenance file (`data/provenance/<car>.toml`, named after the
-//! car file; not in `data/cars`, where every file is a car) gives each
-//! numeric parameter of the car, tire and wheel files
-//! a [`Kind`]: fixed by the class regulations, published for a real car,
-//! inferred from those by stated arithmetic or physics, our estimate, or a
-//! modelling choice that is no property of the real car. It also holds the
-//! registry of sources the regulation, published and inferred values cite.
-//!
-//! [`audit`] walks every leaf of every listed file (a number, a boolean or
-//! an array of them; strings are paths and labels, not parameters) and
-//! resolves it to the entry whose key pattern matches it most specifically.
-//! It reports a leaf no entry covers, an entry that resolves no leaf in a
-//! file it names, two equally specific entries for one leaf, a regulation,
-//! published or inferred entry that cites no known source, and an inline
-//! tag in a data file (`# ... [est]` on the parameter's line or its table
-//! header) that disagrees with the provenance file. `cargo test` runs it on
-//! every car file that has a provenance file; `chassis-rig` prints
-//! [`Audit::summary`].
-//!
-//! Key patterns are dotted paths whose segments match a table or key name,
-//! or any one with `*`; a pattern matches a leaf when it matches the leaf's
-//! leading segments, so `brakes.*.pad` covers every key under both axles'
-//! pads. The most segments wins, then the fewest wildcards.
-
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Where a parameter's value comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
-    /// Fixed by the class regulations.
     Reg,
-    /// Published for a real car or its parts (manufacturer, datasheet,
-    /// standard or a secondary listing).
     Pub,
-    /// Worked out from regulation or published values by stated arithmetic
-    /// or physics (a tire's radius from its size).
     Inf,
-    /// Our estimate for the class: plausible, not measured.
     Est,
-    /// Set for how the car drives (APE-385): tuned on the wheel or on
-    /// what the sim does with it, its physical form kept, its value not
-    /// measured or published. The single-seater ladder's made-up cars are
-    /// tuned for feel.
     Feel,
-    /// A modelling or numerical choice, not a property of the real car
-    /// (sample spacing, solver elements, low-speed stabilising damping).
     Model,
 }
 
@@ -72,53 +33,36 @@ impl Kind {
         Kind::ALL.into_iter().find(|k| k.label() == s)
     }
 
-    /// Whether a value of this kind must cite a source.
     pub fn needs_source(self) -> bool {
         matches!(self, Kind::Reg | Kind::Pub | Kind::Inf)
     }
 }
 
-/// One entry of the source registry.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
-    /// Short id the entries cite, `S1`, `S2`, ...
     pub id: String,
     pub title: String,
     pub url: String,
-    /// regulation, manufacturer, builder (a race-engine or chassis
-    /// builder's sheet or manual), datasheet, standard, reference or
-    /// secondary.
     pub kind: String,
-    /// How the source can be had (a public PDF, a web page, ...) and how
-    /// far to trust it.
     pub access: String,
 }
 
-/// The provenance of the parameters one key pattern covers.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
-    /// The data files (relative to the data directory) the pattern
-    /// applies to.
     pub files: Vec<String>,
-    /// Dotted key pattern, `*` for any one segment.
     pub key: String,
     pub kind: Kind,
-    /// Ids from the source registry.
     #[serde(default)]
     pub sources: Vec<String>,
     pub note: String,
 }
 
-/// A car's provenance file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provenance {
-    /// The car file it describes, relative to the data directory.
     pub car: String,
-    /// Every data file it covers (the car file and the tire and wheel
-    /// files it names).
     pub files: Vec<String>,
     #[serde(rename = "source")]
     pub sources: Vec<Source>,
@@ -126,22 +70,18 @@ pub struct Provenance {
     pub entries: Vec<Entry>,
 }
 
-/// The provenance file for `car_file` (both relative to the data
-/// directory): `provenance/<the car file's name>`.
 pub fn path_for(car_file: &str) -> String {
     let name = car_file.rsplit(['/', '\\']).next().unwrap_or(car_file);
     format!("provenance/{name}")
 }
 
 impl Provenance {
-    /// Load `file` (relative to `data_dir`).
     pub fn load(data_dir: &Path, file: &str) -> Result<Self, String> {
         let p = data_dir.join(file);
         let text = fs::read_to_string(&p).map_err(|e| format!("reading {}: {e}", p.display()))?;
         toml::from_str(&text).map_err(|e| format!("{file}: {e}"))
     }
 
-    /// The provenance file of `car_file`, if it has one.
     pub fn for_car(data_dir: &Path, car_file: &str) -> Option<Result<Self, String>> {
         let file = path_for(car_file);
         data_dir.join(&file).exists().then(|| Self::load(data_dir, &file))
@@ -152,33 +92,23 @@ impl Provenance {
     }
 }
 
-/// One parameter of a data file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Leaf {
-    /// Relative to the data directory.
     pub file: String,
-    /// Dotted key path.
     pub path: String,
-    /// The value as written (arrays compact).
     pub value: String,
 }
 
-/// A leaf and the entry it resolved to.
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub leaf: Leaf,
-    /// Index into [`Provenance::entries`].
     pub entry: usize,
 }
 
-/// The result of [`audit`].
 #[derive(Debug, Clone)]
 pub struct Audit {
     pub provenance: Provenance,
-    /// Every leaf that resolved, in file order.
     pub resolved: Vec<Resolved>,
-    /// What is wrong; empty when the provenance file is complete and
-    /// consistent.
     pub problems: Vec<String>,
 }
 
@@ -187,7 +117,6 @@ impl Audit {
         self.provenance.entries[r.entry].kind
     }
 
-    /// Parameters per kind.
     pub fn counts(&self) -> BTreeMap<Kind, usize> {
         let mut counts: BTreeMap<Kind, usize> = Kind::ALL.iter().map(|k| (*k, 0)).collect();
         for r in &self.resolved {
@@ -196,8 +125,6 @@ impl Audit {
         counts
     }
 
-    /// One line of counts, then each sourced (reg, pub, inf) parameter with
-    /// its value and sources, then the problems.
     pub fn summary(&self, provenance_file: &str) -> String {
         let counts = self.counts();
         let total: usize = counts.values().sum();
@@ -230,9 +157,6 @@ impl Audit {
     }
 }
 
-/// Every parameter of one data file: numbers, booleans and arrays of them,
-/// each array one leaf (arrays of inline tables, the tire's targets,
-/// included). Strings are paths and labels, not parameters.
 pub fn leaves(file: &str, text: &str) -> Result<Vec<Leaf>, String> {
     let table: toml::Table = text.parse().map_err(|e| format!("{file}: {e}"))?;
     let mut out = Vec::new();
@@ -257,22 +181,14 @@ fn compact(v: &toml::Value) -> String {
     if s.len() > 60 { format!("{}...", &s[..s.floor_char_boundary(57)]) } else { s }
 }
 
-/// An inline provenance tag in a data file: on a parameter's line (it
-/// covers that key, and every key of an inline table) or on a table
-/// header (it covers that table's own keys, not its sub-tables).
 #[derive(Debug, Clone, PartialEq)]
 pub struct InlineTag {
     pub line: usize,
-    /// The key path the line names.
     pub path: String,
-    /// Whether it is a table header's tag.
     pub header: bool,
     pub kind: Kind,
 }
 
-/// The inline tags of a data file: the first `[reg`, `[pub`, `[inf`, `[est`
-/// or `[model` (then `]`, `:`, `,` or a space) in a line's comment.
-/// Comment-only lines are prose about the next lines and are not read.
 pub fn inline_tags(text: &str) -> Vec<InlineTag> {
     let mut table = String::new();
     let mut out = Vec::new();
@@ -289,7 +205,7 @@ pub fn inline_tags(text: &str) -> Vec<InlineTag> {
             let key = key.trim().trim_matches('"');
             (if table.is_empty() { key.to_string() } else { format!("{table}.{key}") }, false)
         } else {
-            continue; // the continuation of a multi-line array
+            continue;
         };
         if let Some(kind) = comment.and_then(first_tag) {
             out.push(InlineTag { line: i + 1, path, header, kind });
@@ -298,7 +214,6 @@ pub fn inline_tags(text: &str) -> Vec<InlineTag> {
     out
 }
 
-/// A line split at its first `#` outside a quoted string.
 fn split_comment(line: &str) -> (&str, Option<&str>) {
     let mut quoted = false;
     for (i, c) in line.char_indices() {
@@ -326,8 +241,6 @@ fn first_tag(comment: &str) -> Option<Kind> {
     None
 }
 
-/// Whether `pattern` matches the leading segments of `path`, and how
-/// specifically: (segments, literal segments).
 fn specificity(pattern: &str, path: &str) -> Option<(usize, usize)> {
     let pat: Vec<&str> = pattern.split('.').collect();
     let segs: Vec<&str> = path.split('.').collect();
@@ -347,7 +260,6 @@ fn specificity(pattern: &str, path: &str) -> Option<(usize, usize)> {
     Some((pat.len(), literal))
 }
 
-/// Check `provenance` against the data files under `data_dir`.
 pub fn audit(data_dir: &Path, provenance: Provenance) -> Result<Audit, String> {
     let mut problems = Vec::new();
     let read = |rel: &str| -> Result<String, String> {
@@ -355,7 +267,6 @@ pub fn audit(data_dir: &Path, provenance: Provenance) -> Result<Audit, String> {
         fs::read_to_string(&p).map_err(|e| format!("reading {}: {e}", p.display()))
     };
 
-    // The files: the car and every tire and wheel file it names.
     let car_text = read(&provenance.car)?;
     let car: toml::Table = car_text.parse().map_err(|e| format!("{}: {e}", provenance.car))?;
     let mut named = vec![provenance.car.clone()];
@@ -374,7 +285,6 @@ pub fn audit(data_dir: &Path, provenance: Provenance) -> Result<Audit, String> {
         }
     }
 
-    // Sources: unique ids, every cited one known.
     let mut ids = std::collections::HashSet::new();
     for s in &provenance.sources {
         if !ids.insert(s.id.as_str()) {
@@ -434,7 +344,6 @@ pub fn audit(data_dir: &Path, provenance: Provenance) -> Result<Audit, String> {
                 }
             }
         }
-        // Inline tags must agree.
         for tag in inline_tags(&text) {
             for (path, kind) in &kinds {
                 let covered = if tag.header {
@@ -471,8 +380,6 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
     }
 
-    /// Every car file with a provenance file passes its audit, and every
-    /// car file has one.
     #[test]
     fn every_car_is_fully_sourced() {
         let dir = data_dir().join("cars");
@@ -517,7 +424,6 @@ mod tests {
         assert_eq!(specificity("a.b.c", "a.b"), None);
     }
 
-    /// The audit catches each kind of fault.
     #[test]
     fn audit_reports_faults() {
         let dir = std::env::temp_dir().join(format!("apex-provenance-{}", std::process::id()));

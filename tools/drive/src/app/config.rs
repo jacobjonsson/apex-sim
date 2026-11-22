@@ -1,6 +1,3 @@
-//! `config/controls.toml`: the controls, display, sky and sound settings
-//! and how they are read, checked and saved.
-
 use apex_platform::dinput::{Device, InputState};
 use crate::quality::{Preset, Quality};
 use crate::menu::input::MenuButtons;
@@ -15,8 +12,6 @@ use std::path::Path;
 use super::AnyResult;
 
 pub(crate) const CONFIG_PATH: &str = "config/controls.toml";
-/// The driver's compiled pipelines kept between runs
-/// (`RenderOptions::pipeline_cache`).
 const PIPELINE_CACHE: &str = "out/pipeline-cache";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,7 +22,6 @@ pub(crate) struct PedalAxis {
 }
 
 impl PedalAxis {
-    /// 0 released .. 1 pressed; 0 for an axis the device does not have.
     pub(crate) fn read(&self, s: &InputState) -> f64 {
         let span = self.pressed - self.released;
         match s.axes.get(self.axis) {
@@ -37,20 +31,15 @@ impl PedalAxis {
     }
 }
 
-/// H-pattern shifter: H shifters report each gear slot as a button.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShifterMap {
-    /// Substring of the shifter's product name.
     pub(crate) device: String,
-    /// Button (0-based) for each forward gear, 1st first.
     pub(crate) gears: Vec<u32>,
     pub(crate) reverse: Option<u32>,
 }
 
 impl ShifterMap {
-    /// Lever position from the device's buttons: -1 reverse, 0 neutral
-    /// (no slot pressed), 1.. gears.
     pub(crate) fn lever(&self, mask: u128) -> i32 {
         let on = |b: u32| b < 128 && mask >> b & 1 == 1;
         if self.reverse.is_some_and(on) {
@@ -60,7 +49,6 @@ impl ShifterMap {
     }
 }
 
-/// Where the shifter's buttons come from.
 pub(crate) enum ShifterInput {
     Pedals,
     Wheel,
@@ -78,45 +66,20 @@ pub(crate) fn gear_label(gear: i32) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ControlsConfig {
-    /// Substring of the wheelbase's product name.
     pub(crate) wheel_device: String,
-    /// Substring of the pedal set's product name.
     pub(crate) pedal_device: String,
-    /// Total rotation set in the wheelbase software (lock to lock) [deg].
     pub(crate) wheel_rotation_deg: f64,
-    /// The base's peak torque [N m], used to convert to device units.
     pub(crate) base_max_torque_nm: f64,
-    /// Car steering torque to rim torque: the rack command is torque x
-    /// gain / `base_max_torque_nm` (full scale 1), and the column feel
-    /// uses the same gain. 1.0 is true N m at the rim for the rack only
-    /// with `ffb_max_output` 1.0, which scales the command.
     pub(crate) ffb_gain: f64,
-    /// Output scale and hard cap, fraction of the base's peak torque:
-    /// the FFB thread multiplies the rack command (clamped to -1..=1)
-    /// by it, then caps the total with the soft lock and column at it.
-    /// Raising it makes the wheel stronger; it does not move the clip
-    /// point (a command of 1, see `ffb_gain`).
     pub(crate) ffb_max_output: f64,
-    /// Old column-damping stand-in, now ignored: column friction and
-    /// damping come from the car (`[steering.column]` in the car file).
-    /// Still accepted so existing configs load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ffb_damping: Option<f64>,
-    /// Vertical field of view of the 3D view [deg].
     #[serde(default = "default_fov")]
     pub(crate) vertical_fov_deg: f64,
-    /// The brake pedal's reading taken as its travel, not its force
-    /// (APE-238, `apex_vehicle::brakes`, the pedal's sensor): on a
-    /// load-cell pedal a long pedal (boiling fluid) is felt as brakes
-    /// that bite later and less, instead of not at all.
     #[serde(default)]
     pub(crate) brake_long_pedal: bool,
-    /// With `brake_long_pedal`: how far past a sound circuit's full
-    /// pedal the pedal's stop goes [-] (0.25: full pressure at 80 %).
     #[serde(default = "default_pedal_reserve")]
     pub(crate) brake_pedal_reserve: f64,
-    /// The driver aids of a car that has them (APE-264): ABS, traction
-    /// control, stability control. On unless switched off.
     #[serde(default = "default_on")]
     pub(crate) abs: bool,
     #[serde(default = "default_on")]
@@ -128,7 +91,6 @@ pub(crate) struct ControlsConfig {
     pub(crate) clutch: Option<PedalAxis>,
     #[serde(default)]
     pub(crate) buttons: ButtonMap,
-    /// H-pattern shifter; absent = sequential (paddles, arrow keys).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shifter: Option<ShifterMap>,
     #[serde(default)]
@@ -137,16 +99,13 @@ pub(crate) struct ControlsConfig {
     pub(crate) dash: DashConfig,
     #[serde(default)]
     pub(crate) audio: AudioConfig,
-    /// Wheel buttons for the front end (`drive calibrate-menu`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) menu_buttons: Option<MenuButtons>,
 }
 
-/// Sound (`[audio]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct AudioConfig {
-    /// Master volume 0..1 (`--volume` overrides it).
     pub(crate) volume: f64,
 }
 
@@ -156,12 +115,9 @@ impl Default for AudioConfig {
     }
 }
 
-/// The wheel's dash and rev lights (`[dash]`, see `dash.rs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct DashConfig {
-    /// Publish telemetry for wheel dash software (SimPro Manager,
-    /// SimHub) while driving, as Assetto Corsa's shared memory.
     pub(crate) enabled: bool,
 }
 
@@ -171,41 +127,25 @@ impl Default for DashConfig {
     }
 }
 
-/// Renderer settings (`[display]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct DisplayConfig {
-    /// The preset the renderer's costlier settings come from.
     pub(crate) quality: Quality,
-    /// Over the preset: MSAA samples per pixel; 1 = off. The GPU's best
-    /// at or below.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) msaa_samples: Option<u32>,
     pub(crate) hud: bool,
-    /// Over the preset: sun shadows (the car on the track, and on
-    /// itself).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) shadows: Option<bool>,
-    /// Over the preset: screen-space ambient occlusion (contact
-    /// darkening).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ambient_occlusion: Option<bool>,
-    /// Exposure follows the light (low sun, cloud shadows); off: fixed.
     pub(crate) auto_exposure: bool,
-    /// The driver's head moves a little with the g-forces (`head.rs`):
-    /// off by default.
     pub(crate) head_movement: bool,
-    /// The picture's grade after the tone curve (APE-193,
-    /// `apex_render::Grade`): contrast about the middle tones, 0 (none)
-    /// .. 1; saturation, 1 as it is.
     pub(crate) contrast: f32,
     pub(crate) saturation: f32,
     pub(crate) triple_screen: TripleScreenConfig,
     pub(crate) sky: SkyConfig,
 }
 
-/// The grade the sim looks right with (APE-193): matched to photographs
-/// of the circuits from the same spots.
 const LOOK: Grade = Grade { contrast: 0.25, saturation: 1.0 };
 
 impl Default for DisplayConfig {
@@ -227,7 +167,6 @@ impl Default for DisplayConfig {
 }
 
 impl DisplayConfig {
-    /// The quality preset with what `[display]` sets itself over it.
     pub(crate) fn preset(&self) -> Preset {
         let mut p = self.quality.preset();
         if let Some(m) = self.msaa_samples {
@@ -260,36 +199,21 @@ impl DisplayConfig {
     }
 }
 
-/// The sky (`[display.sky]`): when it is (the sun is where it is then,
-/// seen from the track), how much cloud, how hazy. Setting both
-/// `sun_elevation_deg` and `sun_bearing_deg` places the sun by hand
-/// instead of by the clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct SkyConfig {
-    /// The day: `MM-DD` (in [`DEFAULT_YEAR`]) or `YYYY-MM-DD`.
     pub(crate) date: String,
-    /// Local time at the track, `HH:MM`.
     pub(crate) time: String,
-    /// The sun's elevation above the horizon [deg], by hand.
     pub(crate) sun_elevation_deg: Option<f64>,
-    /// The sun's bearing, clockwise from true north [deg], by hand.
     pub(crate) sun_bearing_deg: Option<f64>,
-    /// Share of the sky in cloud, 0 (clear) .. 1 (overcast).
     pub(crate) cloud_cover: f64,
-    /// Meteorological visibility at the ground [km].
     pub(crate) visibility_km: f64,
-    /// Rain falling, 0 (none) .. 1 (heavy, ~15 mm/h): drawn only (the
-    /// track's grip follows its wetness). It brings cloud and haze.
     pub(crate) rain: f64,
 }
 
-/// The year a `MM-DD` date is in (the sun's path barely changes from
-/// year to year).
 pub(crate) const DEFAULT_YEAR: i32 = 2026;
 
 impl Default for SkyConfig {
-    /// A summer afternoon: 20 June, 14:00.
     fn default() -> Self {
         let s = SkySettings::default();
         Self {
@@ -304,21 +228,15 @@ impl Default for SkyConfig {
     }
 }
 
-/// Where the sun is seen from: a track's place in the library.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Place {
-    /// The track's id, for the report.
     pub(crate) id: String,
-    /// Latitude, longitude [deg].
     pub(crate) location: [f64; 2],
-    /// Bearing of true north in the track's frame [deg].
     pub(crate) true_north_deg: f64,
     time_zone: TimeZone,
 }
 
 impl Place {
-    /// The library entry `track_id` names; the library's first track's
-    /// for the proving ground or a track file the library does not list.
     pub(crate) fn of(data: &Path, track_id: Option<&str>) -> AnyResult<Self> {
         let lib = TrackLibrary::load(data)?;
         let entry = track_id.and_then(|id| lib.tracks.iter().find(|t| t.id == id)).unwrap_or(&lib.tracks[0]);
@@ -329,8 +247,6 @@ impl Place {
 }
 
 impl SkyConfig {
-    /// The sky's settings at `place`, with what the sun's position came
-    /// from (for the report).
     pub(crate) fn settings(&self, place: &Place) -> AnyResult<(SkySettings, String)> {
         if !(0.0..=1.0).contains(&self.cloud_cover) {
             return Err(format!("[display.sky] cloud_cover {}: expected 0 .. 1", self.cloud_cover).into());
@@ -369,9 +285,6 @@ impl SkyConfig {
             }
             _ => return Err("[display.sky] set both sun_elevation_deg and sun_bearing_deg, or neither".into()),
         };
-        // Rain falls from a sky at least 85 % clouded (overcast in
-        // heavy rain), and it shortens the visibility: ~9 km in light
-        // rain, 3 km in heavy.
         let (cloud_cover, visibility_km) = if self.rain > 0.0 {
             (self.cloud_cover.max(0.85 + 0.15 * self.rain), self.visibility_km.min(40.0 / (1.0 + 12.0 * self.rain)))
         } else {
@@ -379,8 +292,6 @@ impl SkyConfig {
         };
         let settings = SkySettings {
             sun_elevation: elevation,
-            // The track's frame: true bearings turned by where true
-            // north is in it.
             sun_bearing: bearing + place.true_north_deg.to_radians(),
             cloud_cover,
             visibility: visibility_km * 1000.0,
@@ -389,9 +300,6 @@ impl SkyConfig {
     }
 }
 
-/// Triple-screen rig geometry (`[display.triple_screen]`), measured on
-/// the rig. Defaults: three 27 in 16:9 monitors (598 mm lit width),
-/// 18 mm between lit areas, 650 mm from the eye, sides turned in 60 deg.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct TripleScreenConfig {
@@ -400,10 +308,6 @@ pub(crate) struct TripleScreenConfig {
     pub(crate) bezel_mm: f64,
     pub(crate) distance_mm: f64,
     pub(crate) side_angle_deg: f64,
-    /// The eye's height above the screens' centres: monitors set lower
-    /// than the eye show the dash and the steering wheel's top on the
-    /// centre screen (at 0 the rev counter is half off its bottom and
-    /// the rim below it). Measure on the rig.
     pub(crate) eye_height_mm: f64,
     pub(crate) span_all_monitors: bool,
 }
@@ -445,28 +349,23 @@ impl TripleScreenConfig {
     }
 }
 
-/// Wheel button indices (0-based) for in-car functions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ButtonMap {
     pub(crate) upshift: Option<u32>,
     pub(crate) downshift: Option<u32>,
     pub(crate) reset: Option<u32>,
-    /// Starter (optional; the S key always works).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) starter: Option<u32>,
-    /// Pause (optional; the P key always works; APE-42).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pause: Option<u32>,
 }
 
 impl ButtonMap {
-    /// True if the button went from released to pressed.
     pub(crate) fn pressed(button: Option<u32>, now: u128, before: u128) -> bool {
         button.is_some_and(|b| b < 128 && (now & !before) >> b & 1 == 1)
     }
 
-    /// True while the button is held.
     pub(crate) fn held(button: Option<u32>, now: u128) -> bool {
         button.is_some_and(|b| b < 128 && now >> b & 1 == 1)
     }
@@ -485,19 +384,15 @@ fn default_on() -> bool {
 }
 
 impl ControlsConfig {
-    /// What the driver's brake pedal measures (APE-238).
     pub(crate) fn brake_pedal(&self) -> PedalSensor {
         if self.brake_long_pedal { PedalSensor::Travel { reserve: self.brake_pedal_reserve.clamp(0.0, 2.0) } } else { PedalSensor::Force }
     }
 
-    /// The driver aids switched on (APE-264).
     pub(crate) fn driver_aids(&self) -> DriverAids {
         DriverAids { abs: self.abs, tc: self.traction_control, esc: self.stability_control }
     }
 }
 
-/// A config's text loads as driving reads it (the front end checks a
-/// calibration against it before writing).
 pub(crate) fn check_config(text: &str) -> Result<(), String> {
     toml::from_str::<ControlsConfig>(text).map(|_| ()).map_err(|e| e.to_string())
 }
@@ -513,11 +408,6 @@ pub(crate) fn save_config(cfg: &ControlsConfig) -> AnyResult<()> {
     Ok(())
 }
 
-// -------------------------------------------------------------------- drive
-
-/// A config for the render loop when no wheel is driven (preview,
-/// replay): the field of view and `[display]` from config/controls.toml
-/// if there is one, nothing else.
 pub(crate) fn render_only_config(cfg: Option<&ControlsConfig>) -> ControlsConfig {
     ControlsConfig {
         wheel_device: String::new(),

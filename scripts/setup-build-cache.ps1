@@ -1,14 +1,3 @@
-# Shares one compiler cache (sccache) between every checkout and worktree on
-# this machine: run once per machine. See README.md, "Builds for agents".
-#
-#   powershell -ExecutionPolicy Bypass -File scripts/setup-build-cache.ps1           # set up
-#   powershell -ExecutionPolicy Bypass -File scripts/setup-build-cache.ps1 -Remove   # undo
-#
-# It installs sccache with `cargo install sccache --locked` when it is not on
-# PATH, then sets `[build] rustc-wrapper` in your user-level
-# ~/.cargo/config.toml, which every cargo run on this machine reads. Nothing
-# in the repository names sccache, so machines without it (and CI) build
-# with plain cargo.
 param([switch]$Remove)
 $ErrorActionPreference = 'Stop'
 

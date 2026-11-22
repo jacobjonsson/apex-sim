@@ -1,9 +1,3 @@
-//! Server-sent events (`GET /api/events`): every open browser hears when a
-//! track's edits or notes file changes on disk (from the editor, the
-//! command line or another agent), when a build's files change, and how a
-//! job is going. One watcher thread polls the files' modification times;
-//! each client has a channel the hub sends to.
-
 use crate::util::mtime_ms;
 use crate::workspace::{Build, TrackInfo, Workspace};
 use serde_json::{Value, json};
@@ -14,13 +8,9 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-/// How often the watcher looks at the files.
 pub const POLL: Duration = Duration::from_millis(500);
-/// A comment line this often keeps the connection open through proxies
-/// and lets a gone client be noticed.
 pub const HEARTBEAT: Duration = Duration::from_secs(15);
 
-/// The clients listening.
 #[derive(Debug, Default)]
 pub struct Hub {
     clients: Mutex<Vec<Sender<String>>>,
@@ -33,7 +23,6 @@ impl Hub {
         rx
     }
 
-    /// Send an event to every client (dropping those gone).
     pub fn send(&self, event: &Value) {
         let text = event.to_string();
         self.clients.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|c| c.send(text.clone()).is_ok());
@@ -45,8 +34,6 @@ impl Hub {
     }
 }
 
-/// Write events from `rx` to a client until it goes: `data: {...}`
-/// lines, a `: heartbeat` comment every HEARTBEAT.
 pub fn stream(rx: &Receiver<String>, w: &mut dyn Write) {
     let mut hello = || -> std::io::Result<()> {
         w.write_all(b"retry: 2000\n\n")?;
@@ -68,7 +55,6 @@ pub fn stream(rx: &Receiver<String>, w: &mut dyn Write) {
     }
 }
 
-/// What the watcher last saw of one track.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Seen {
     edits: Option<u64>,
@@ -77,8 +63,6 @@ struct Seen {
     preview: Vec<Option<u64>>,
 }
 
-/// The files of a build whose change is a new build: the track file, its
-/// heightmap, scenery and ground.
 pub fn build_files(ws: &Workspace, t: &TrackInfo, build: Build) -> Vec<PathBuf> {
     let (dir, file) = ws.build_files(t, build);
     let track = dir.join(&file);
@@ -96,11 +80,6 @@ fn look(ws: &Workspace, t: &TrackInfo) -> Seen {
     }
 }
 
-/// The events between what was last sent for a track and a new look,
-/// and what has then been sent. Edits and notes are written whole (one
-/// event each); a build writes several files over a second or two, so it
-/// is sent once its files have stood still for one poll (`prev`, the look
-/// before this one, agrees).
 fn changes(id: &str, sent: &Seen, prev: &Seen, now: &Seen) -> (Vec<Value>, Seen) {
     let mut out = Vec::new();
     let mut next = sent.clone();
@@ -123,10 +102,7 @@ fn changes(id: &str, sent: &Seen, prev: &Seen, now: &Seen) -> (Vec<Value>, Seen)
     (out, next)
 }
 
-/// Poll the tracks' files forever, sending what changed. The track list
-/// is read again every few seconds (a new recipe shows up).
 pub fn watch(ws: &Workspace, hub: &Hub) {
-    // Per track: what the events sent so far say, and the last look.
     let mut seen: HashMap<String, (Seen, Seen)> = HashMap::new();
     let mut tracks = ws.tracks();
     let mut listed = Instant::now();
@@ -156,8 +132,6 @@ pub fn watch(ws: &Workspace, hub: &Hub) {
 mod tests {
     use super::*;
 
-    /// A change to the edits or notes is its event at once; a build's
-    /// once its files stand still for a poll; nothing changed, none.
     #[test]
     fn changes_become_events() {
         let a = Seen { edits: Some(1), notes: None, current: vec![Some(1), Some(2)], preview: vec![None] };
@@ -166,13 +140,11 @@ mod tests {
         let kinds = |v: &[Value]| v.iter().map(|e| format!("{}:{}", e["type"].as_str().unwrap(), e["build"].as_str().unwrap_or(""))).collect::<Vec<_>>();
         let (ev, sent) = changes("z", &a, &a, &b);
         assert_eq!(kinds(&ev), ["edits:", "notes:"]);
-        // The next poll sees the same files: the builds are done.
         let (ev, sent) = changes("z", &sent, &b, &b);
         assert_eq!(kinds(&ev), ["build:current", "build:preview"]);
         assert!(changes("z", &sent, &b, &b).0.is_empty());
     }
 
-    /// Events reach a subscriber; a gone one is dropped.
     #[test]
     fn the_hub_sends_to_its_clients() {
         let hub = Hub::default();

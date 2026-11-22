@@ -1,7 +1,3 @@
-// Small DOM helpers and the shared colours of the map, the profiles and
-// the panels (the CSS custom properties carry the same values).
-
-/** Creates an element: h('div', {class: 'x', onclick}, child, 'text', ...). */
 export function h(tag, props, ...children) {
   const el = document.createElement(tag);
   if (props) {
@@ -27,30 +23,25 @@ function append(el, children) {
   }
 }
 
-/** Replaces an element's children. */
 export function fill(el, ...children) {
   el.replaceChildren();
   append(el, children);
   return el;
 }
 
-/** A number with fixed decimals, or a dash. */
 export function num(v, d = 1) {
   return v === null || v === undefined || !Number.isFinite(v) ? '–' : v.toFixed(d);
 }
 
-/** A number with a sign. */
 export function signed(v, d = 1) {
   if (!Number.isFinite(v)) return '–';
   return (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(d);
 }
 
-/** A <span class="mono"> number. */
 export function mono(text) {
   return h('span', { class: 'mono' }, text);
 }
 
-/** localStorage, wrapped (it may throw or be empty). */
 export const store = {
   get(key, fallback) {
     try {
@@ -61,11 +52,10 @@ export const store = {
     }
   },
   set(key, value) {
-    try { localStorage.setItem(`track-editor.${key}`, JSON.stringify(value)); } catch { /* private window */ }
+    try { localStorage.setItem(`track-editor.${key}`, JSON.stringify(value)); } catch {  }
   },
 };
 
-/** Colours that carry information (map, profiles, legends). */
 export const C = {
   left: '#4fc1c9',
   right: '#c48fe0',
@@ -94,10 +84,10 @@ export const C = {
   accent: '#7f9fc4',
   edit: {
     centreline: '#f0f0f0',
-    edge: null, // the side's colour
-    kerb: null, // the kerb kind's colour
-    runoff: null, // the surface's colour
-    barrier: null, // the barrier kind's colour
+    edge: null,
+    kerb: null,
+    runoff: null,
+    barrier: null,
     stand: '#9fb0f0',
     start: '#ffffff',
     pit_lane: '#b8bec6',
@@ -110,7 +100,6 @@ export const C = {
   diffNeg: '#c48fe0',
 };
 
-/** The colour of an edit on the map. */
 export function editColour(kind, e) {
   switch (kind) {
     case 'edge': return e.side === 'right' ? C.right : C.left;
@@ -121,7 +110,6 @@ export function editColour(kind, e) {
   }
 }
 
-/** A modal dialog: resolves with the clicked action's value (or null on Escape). */
 export function modal(title, body, actions) {
   const root = document.getElementById('modal');
   document.getElementById('modal-title').textContent = title;
@@ -140,7 +128,6 @@ export function modal(title, body, actions) {
     fill(bar, actions.map((a) => h('button', { class: a.class || '', onclick: () => done(typeof a.value === 'function' ? a.value() : a.value) }, a.label)));
     root.hidden = false;
     const first = root.querySelector('textarea, input');
-    // Never the destructive action by default: the input, else the first button.
     (first || bar.firstChild).focus();
   });
 }

@@ -1,6 +1,3 @@
-//! A small JSON reader: enough for the Overpass API's output (objects,
-//! arrays, numbers, strings with escapes), without a dependency.
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
@@ -110,7 +107,7 @@ impl Parser<'_> {
     }
 
     fn string(&mut self) -> Result<String, String> {
-        self.i += 1; // opening quote
+        self.i += 1;
         let mut out = String::new();
         loop {
             let Some(&c) = self.b.get(self.i) else { return Err(self.err("unterminated string")) };
@@ -142,8 +139,6 @@ impl Parser<'_> {
                     }
                 }
                 _ => {
-                    // A run of plain bytes (whole UTF-8 sequences: the run
-                    // ends only at an ASCII quote or backslash).
                     let start = self.i - 1;
                     while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\' {
                         self.i += 1;

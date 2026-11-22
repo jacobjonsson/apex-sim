@@ -1,58 +1,21 @@
-//! Evidence bundles (APE-331): one directory per run holding everything
-//! needed to judge and reproduce it.
-//!
-//! ```text
-//! out/evidence/
-//!   latest                         the newest bundle's id
-//!   <id>/                          verify-20261117T011710Z-e6733be-dirty-1a2b3c4d
-//!     manifest.json                the report, its paths relative to here
-//!     report.txt                   the same for people (`Report::render`)
-//!     files/<check id>/<name>      each check's evidence, copied
-//!     inputs/worktree.diff         `git diff HEAD --binary`: the uncommitted changes
-//!     inputs/untracked/<path>      untracked files (up to UNTRACKED_LIMIT in all)
-//! ```
-//!
-//! Every artifact carries its SHA-256 and size, so a reference to it
-//! (`sha256:<hex>`) holds wherever the bundle is copied, and the
-//! manifest's own digest (over everything but the `bundle` block, which
-//! records it) names the bundle's content: the id ends in its first eight
-//! hex digits. [`check`] re-hashes a bundle against its manifest.
-//!
-//! The manifest's `reproduce` block says how to rebuild the tree (the
-//! commit, then the diff and the untracked files), and each check's
-//! `rerun` reruns it there. Old bundles go: the newest `keep` of a tool
-//! stay (`APEX_EVIDENCE_KEEP`, default [`DEFAULT_KEEP`]; a preview's shots
-//! are some 160 MB).
-
 use crate::{Artifact, BundleInfo, Report, Reproduce, sha256, slash};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Bundles kept per tool when `APEX_EVIDENCE_KEEP` does not say.
 pub const DEFAULT_KEEP: usize = 5;
-/// Untracked files are copied up to this many bytes in all [B]; past it
-/// they are listed by name.
 pub const UNTRACKED_LIMIT: u64 = 20 << 20;
 
-/// How many bundles of a tool to keep.
 pub fn keep() -> usize {
     std::env::var("APEX_EVIDENCE_KEEP").ok().and_then(|v| v.parse().ok()).filter(|&n| n >= 1).unwrap_or(DEFAULT_KEEP)
 }
 
-/// A file or directory name made of safe characters.
 fn safe(s: &str) -> String {
     let t: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.+".contains(c) { c } else { '_' }).collect();
     t.chars().take(120).collect()
 }
 
-/// Bundle `report` under `out` (relative paths in it resolve against
-/// `root`, the workspace): copy and hash its evidence, add the
-/// uncommitted changes, write the manifest and `out/latest`, prune old
-/// bundles of the same tool. `report` gets the hashes and the bundle's
-/// id; the manifest (paths relative to the bundle) is returned with its
-/// directory.
 pub fn write(report: &mut Report, root: &Path, out: &Path, prefix: &str, keep: usize) -> Result<(Report, PathBuf), String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let tmp = out.join(format!(".tmp-{}-{nanos}", std::process::id()));
@@ -81,19 +44,15 @@ pub fn write(report: &mut Report, root: &Path, out: &Path, prefix: &str, keep: u
     result
 }
 
-/// The manifest's digest: SHA-256 of its compact JSON without the
-/// `bundle` block.
 pub fn digest(manifest: &Report) -> String {
     let mut m = manifest.clone();
     m.bundle = None;
     sha256::of_bytes(serde_json::to_string(&m).unwrap_or_default().as_bytes())
 }
 
-/// Copy the evidence and the inputs into `dir`; the manifest.
 fn fill(report: &mut Report, root: &Path, dir: &Path) -> Result<Report, String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut manifest = report.clone();
-    // A file shared by several checks (the test log) is copied once.
     let mut copied: HashMap<String, (String, String, u64)> = HashMap::new();
     let mut taken: HashMap<String, usize> = HashMap::new();
     for (c, check) in report.checks.iter_mut().enumerate() {
@@ -131,7 +90,6 @@ fn fill(report: &mut Report, root: &Path, dir: &Path) -> Result<Report, String> 
                     m.sha256 = Some(hash);
                     m.bytes = Some(bytes);
                 }
-                // Not there (a step that did not get far): kept, unhashed.
                 None => {
                     m.sha256 = None;
                     m.bytes = None;
@@ -144,13 +102,10 @@ fn fill(report: &mut Report, root: &Path, dir: &Path) -> Result<Report, String> 
     Ok(manifest)
 }
 
-/// The uncommitted changes, and the steps that rebuild the tree.
 fn inputs(report: &Report, root: &Path, dir: &Path) -> Result<Reproduce, String> {
     let git = |args: &[&str]| Command::new("git").current_dir(root).args(args).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
     let mut r = Reproduce { commit: report.provenance.commit.clone(), ..Reproduce::default() };
     let abs = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-    // `<bundle>`: the bundle's directory (`dir` is a temporary one until
-    // the digest names it).
     let at = |rel: &str| format!("<bundle>/{rel}");
     let Some(commit) = &r.commit else {
         r.steps.push("not a git checkout: the tree cannot be rebuilt from this bundle".into());
@@ -193,8 +148,6 @@ fn inputs(report: &Report, root: &Path, dir: &Path) -> Result<Reproduce, String>
     Ok(r)
 }
 
-/// Remove `prefix`'s bundles in `out` past the newest `keep` (ids sort by
-/// time), never `current`.
 fn prune(out: &Path, prefix: &str, keep: usize, current: &str) {
     let Ok(entries) = fs::read_dir(out) else { return };
     let mut ids: Vec<String> = entries
@@ -209,9 +162,6 @@ fn prune(out: &Path, prefix: &str, keep: usize, current: &str) {
     }
 }
 
-/// Check a bundle against its manifest: every artifact there with the
-/// size and hash recorded, and the manifest's digest. The problems found
-/// (none: intact).
 pub fn check(dir: &Path) -> Result<Vec<String>, String> {
     let (manifest, _) = Report::read(&dir.join("manifest.json"))?;
     let mut problems = Vec::new();
@@ -236,7 +186,6 @@ pub fn check(dir: &Path) -> Result<Vec<String>, String> {
     Ok(problems)
 }
 
-/// The newest bundle in `out` (`out/latest`).
 pub fn latest(out: &Path) -> Option<PathBuf> {
     let id = fs::read_to_string(out.join("latest")).ok()?;
     let dir = out.join(id.trim());
@@ -277,7 +226,6 @@ mod tests {
         assert_eq!(lap.sha256.as_deref(), Some(sha256::of_bytes(b"lap 1 57.1 s\n").as_str()));
         assert_eq!(report.checks[0].evidence[0].sha256, lap.sha256, "the report gets the hashes too");
         assert_eq!(report.checks[0].evidence[0].path, "logs/lap.log", "and keeps its own paths");
-        // Copied once, shared.
         assert_eq!(manifest.checks[1].evidence[0].path, lap.path);
         let back = Report::read(&dir).unwrap().0;
         assert_eq!(back.status, Status::Fail);
@@ -286,7 +234,6 @@ mod tests {
         assert!(problems[0].contains("missing.replay"));
         fs::write(dir.join("files/verify.lap/lap.log"), "lap 1 50.0 s\n").unwrap();
         assert!(check(&dir).unwrap().iter().any(|p| p.contains("changed since bundling")));
-        // Pruned to the newest two.
         for k in 0..3 {
             report.started_utc = format!("2026-11-17T01:0{}:00Z", 6 + k);
             write(&mut report, &root, &out, "verify", 2).unwrap();

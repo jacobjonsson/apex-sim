@@ -1,54 +1,3 @@
-//! `cargo xtask sensitivity` (APE-436): which of the FF1600's parameters
-//! move its lap time and handling targets, so we know which few to
-//! measure.
-//!
-//! Every numeric parameter of the car, tire and wheel files the car's
-//! provenance file covers (`data/provenance/ff1600_placeholder.toml`) is
-//! scaled by `1 - step` and `1 + step` in turn, one at a time, and the
-//! frozen headless cases rerun on each copy:
-//!
-//! - `chassis`: `chassis-rig --validation-only` (the validation table:
-//!   mass, power, 0-100, lateral g, understeer gradient, braking...), ~2 s
-//! - `lap`: `drive lap 3 --pace grip` at Zandvoort in the envelope's fixed
-//!   conditions (Windows only: drive needs DirectInput to build): the robot
-//!   plans at a fixed share of the car's own grip, its ramp-steer limit
-//!   (APE-438), so a change of grip moves its pace and the lap with it
-//! - `lap-fixed`: the same lap at the car's fixed reference pace (1.1 g),
-//!   as the envelope drives it, for comparison: it sees power, mass, drag
-//!   and gearing but hardly grip (APE-436)
-//!
-//! For each parameter and metric the elasticity is the metric's relative
-//! change over the parameter's, `(m+ - m-) / (2 step m0)`: 1 means a 10 %
-//! change moves the metric 10 %. Parameters are ranked by the lap time's
-//! elasticity and by their largest over the validation targets, each with
-//! its provenance kind, so the estimated ones that matter stand out.
-//!
-//! What a step scales: a non-zero float; each element of a numeric array
-//! of up to four (`path[i]`); every element of a longer one (`path[*]`);
-//! the last column of a table of rows (`path[*][-1]`: a curve's values,
-//! not its axis, e.g. torque against rpm). Integers, booleans, zeros and
-//! arrays of tables are listed as skipped: a relative step is undefined
-//! or meaningless for them.
-//!
-//! The lap time is not a smooth function of a parameter: the robot's
-//! decisions are discrete, and a small change can tip one of them. With
-//! either rear tire's surface heat capacity or cold window 10 % down,
-//! sector 1 is 35-44 ms quicker on every lap while the other sectors move
-//! by at most 1 ms, and 10 % up moves nothing. So each parameter's lap
-//! response is classified against a noise floor (`--lap-noise`, 0.05 s):
-//! `noise` when neither side moves the lap past it, `monotone` when the two
-//! sides move it in opposite directions, `not monotone` otherwise (both
-//! faster or both slower, or one side alone past the floor: a step, not a
-//! slope). Only monotone responses are ranked by their elasticity, and
-//! only they count towards an estimate's score.
-//!
-//! Each run gets its own copy of the five files under
-//! `out/sensitivity/work/<run>/data/` (the car naming its tire and wheel
-//! copies by absolute path); runs go in parallel over `--jobs` workers.
-//! `drive lap` always writes a replay (3.9 MB); only the base run's is kept.
-//! Results: `out/sensitivity/sensitivity.md` (rankings) and
-//! `sensitivity.json` (every parameter, run and metric).
-
 use apex_vehicle::provenance::{self, Kind, Provenance};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -64,16 +13,10 @@ use super::{cargo, root, round, run_logged, tail};
 
 const OUT: &str = "out/sensitivity";
 const CASES: [&str; 3] = ["chassis", "lap", "lap-fixed"];
-/// The lap metric the lap ranking is by.
 const LAP_TIME: &str = "lap.best";
-/// The same at the fixed pace.
 const LAP_FIXED_TIME: &str = "lap_fixed.best";
-/// The pace the robot planned the grip-paced lap at, g.
 const LAP_PACE: &str = "lap.pace_g";
-/// The chassis metrics the target ranking is over.
 const TARGET_PREFIX: &str = "chassis.validation.";
-/// The default lap-time noise floor, s: above the robot's discrete steps
-/// (35-44 ms measured, see the module docs).
 const LAP_NOISE_S: f64 = 0.05;
 
 const USAGE: &str = "usage: cargo xtask sensitivity [--step F] [--cases CASE[,CASE]] [--kinds KIND[,KIND]|all]
@@ -176,7 +119,6 @@ impl Options {
     }
 }
 
-/// What a step scales in a leaf's value.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Scale {
     Scalar,
@@ -185,15 +127,12 @@ enum Scale {
     LastColumn,
 }
 
-/// One swept parameter.
 #[derive(Debug, Clone)]
 struct Param {
     file: String,
-    /// Dotted key path.
     path: String,
     scale: Scale,
     kind: Kind,
-    /// The value as written (an element's alone).
     value: String,
 }
 
@@ -208,18 +147,15 @@ impl Param {
         format!("{}:{}{suffix}", self.file, self.path)
     }
 
-    /// The name with the file as `car`, `tire.f`, `wheel.r`...
     fn short(&self) -> String {
         short_name(&self.name())
     }
 }
 
-/// A `file:path` name with its file shortened ([`short_file`]).
 fn short_name(name: &str) -> String {
     name.split_once(':').map_or_else(|| name.to_string(), |(f, p)| format!("{}:{p}", short_file(f)))
 }
 
-/// `cars/x.toml` -> `car`, `tires/x_front_y.toml` -> `tire.f`.
 fn short_file(file: &str) -> String {
     let (dir, stem) = file.split_once('/').unwrap_or(("", file));
     let mut s = dir.strip_suffix('s').unwrap_or(dir).to_string();
@@ -231,7 +167,6 @@ fn short_file(file: &str) -> String {
     if s.is_empty() { file.to_string() } else { s }
 }
 
-/// A leaf not swept, and why.
 #[derive(Debug, Clone)]
 struct Skipped {
     name: String,
@@ -240,7 +175,6 @@ struct Skipped {
     why: &'static str,
 }
 
-/// The parameters a leaf gives, or why it gives none.
 fn classify(file: &str, path: &str, kind: Kind, v: &toml::Value, params: &mut Vec<Param>, skipped: &mut Vec<Skipped>) {
     let mut skip = |name: String, value: String, why| skipped.push(Skipped { name, kind, value, why });
     let base = format!("{file}:{path}");
@@ -276,7 +210,6 @@ fn compact(v: &toml::Value) -> String {
     if s.len() > 40 { format!("{}...", &s[..s.floor_char_boundary(37)]) } else { s }
 }
 
-/// Multiplies the part of `table`'s value at `p` that the step scales.
 fn scale(table: &mut toml::Table, p: &Param, factor: f64) -> Result<(), String> {
     let mut keys = p.path.split('.');
     let first = keys.next().unwrap_or_default();
@@ -305,7 +238,6 @@ fn scale(table: &mut toml::Table, p: &Param, factor: f64) -> Result<(), String> 
     Ok(())
 }
 
-/// The car file and the tire and wheel files it names.
 struct Files {
     car: String,
     texts: BTreeMap<String, String>,
@@ -321,9 +253,6 @@ impl Files {
         Ok(Self { car: prov.car.clone(), texts })
     }
 
-    /// Writes a copy of every file under `dir/data/`, `p` scaled by
-    /// `factor` in its, the car naming its tire and wheel copies by
-    /// absolute path.
     fn write(&self, dir: &Path, change: Option<(&Param, f64)>) -> Result<(), String> {
         let data = dir.join("data");
         for (file, text) in &self.texts {
@@ -390,7 +319,6 @@ fn build(cases: &[String], log: &str) -> Result<Exes, String> {
     Ok(e)
 }
 
-/// One run: the base (no change) or a parameter at one factor.
 #[derive(Debug, Clone, Copy)]
 struct Job {
     param: Option<usize>,
@@ -400,7 +328,6 @@ struct Job {
 #[derive(Debug, Default)]
 struct RunResult {
     metrics: BTreeMap<String, f64>,
-    /// Case and what went wrong.
     failures: Vec<String>,
     seconds: f64,
 }
@@ -420,8 +347,6 @@ fn run_job(job: Job, id: &str, files: &Files, params: &[Param], exes: &Exes, cas
         let mut cmd = match case.as_str() {
             "chassis" => {
                 let mut c = Command::new(exes.chassis.as_deref().unwrap_or(Path::new("chassis-rig")));
-                // chassis-rig reads data/ from its working directory, and
-                // finds the car's validation targets by its relative name.
                 c.current_dir(&dir).arg(&files.car).arg(dir.join("chassis-out")).arg("--validation-only").arg("--summary").arg(&summary);
                 c
             }
@@ -444,7 +369,6 @@ fn run_job(job: Job, id: &str, files: &Files, params: &[Param], exes: &Exes, cas
         let _ = fs::remove_file(&summary);
         let ok = run_logged(&mut cmd, &log.to_string_lossy());
         if case != "chassis" && job.param.is_some() {
-            // Nothing reads a perturbed run's replay; 785 of them are ~3 GB.
             let _ = fs::remove_file(dir.join(format!("{case}.replay")));
         }
         let doc = fs::read_to_string(&summary).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -462,9 +386,6 @@ fn run_job(job: Job, id: &str, files: &Files, params: &[Param], exes: &Exes, cas
     r
 }
 
-/// A case's finite metrics from its summary, as the envelope names them
-/// (`chassis.validation...`, `lap.best`...), a `lap-fixed` run's as
-/// `lap_fixed.`, with the pace a lap's robot planned at (`lap.pace_g`).
 fn case_metrics(case: &str, doc: &Value) -> Vec<(String, f64)> {
     let (kind, prefix) = if case == "chassis" { ("chassis", "chassis".to_string()) } else { ("lap", case.replace('-', "_")) };
     let mut v: Vec<(String, f64)> = flatten(kind, doc)
@@ -482,19 +403,13 @@ fn case_metrics(case: &str, doc: &Value) -> Vec<(String, f64)> {
     v
 }
 
-/// A run's log's last line, its error when it failed: often the car
-/// refusing a changed value that must agree with others (the steering
-/// ratio with the rack and tie rods, the fuel with the tank).
 fn last_line(log: &Path) -> String {
     let text = fs::read_to_string(log).unwrap_or_default();
     let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("exited non-zero");
-    // The car file's path is in the run's folder, named above already.
     let line = line.rsplit_once(".toml: ").map_or(line, |(_, rest)| rest);
     line.strip_prefix("drive: ").unwrap_or(line).to_string()
 }
 
-/// A metric's elasticity from the base and the two runs: central when
-/// both are there, one-sided when one is missing.
 fn elasticity(base: f64, minus: Option<f64>, plus: Option<f64>, step: f64) -> Option<f64> {
     if base == 0.0 || !base.is_finite() {
         return None;
@@ -508,15 +423,10 @@ fn elasticity(base: f64, minus: Option<f64>, plus: Option<f64>, step: f64) -> Op
     e.is_finite().then_some(e)
 }
 
-/// How the lap time answers a parameter's two steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Response {
-    /// Neither side moves the lap past the noise floor.
     Noise,
-    /// Past the floor, the two sides in opposite directions: a slope.
     Monotone,
-    /// Past the floor, but both sides the same way or one side alone: a
-    /// step of the robot's, not a slope.
     NotMonotone,
 }
 
@@ -530,8 +440,6 @@ impl Response {
     }
 }
 
-/// The lap response from its changes at `1 - step` and `1 + step` (s, run
-/// minus base) and the noise floor; `None` when a side has no lap time.
 fn response(minus: Option<f64>, plus: Option<f64>, noise: f64) -> Option<Response> {
     let (m, p) = (minus?, plus?);
     Some(if m.abs() < noise && p.abs() < noise {
@@ -543,31 +451,24 @@ fn response(minus: Option<f64>, plus: Option<f64>, noise: f64) -> Option<Respons
     })
 }
 
-/// One parameter's results.
 #[derive(Debug)]
 struct Swept {
     param: Param,
     minus: RunResult,
     plus: RunResult,
-    /// Metric -> elasticity.
     elasticities: BTreeMap<String, f64>,
-    /// How the lap time answers, when the lap case ran.
     lap_response: Option<Response>,
 }
 
 impl Swept {
-    /// The lap time's elasticity, whatever its response.
     fn lap_raw(&self) -> Option<f64> {
         self.elasticities.get(LAP_TIME).copied()
     }
 
-    /// The lap time's elasticity when the response is a slope past the
-    /// noise floor; noise and robot steps rank nothing.
     fn lap(&self) -> Option<f64> {
         self.lap_raw().filter(|_| self.lap_response == Some(Response::Monotone))
     }
 
-    /// The largest |elasticity| over the validation targets, and which.
     fn target(&self) -> Option<(&str, f64)> {
         self.elasticities
             .iter()
@@ -576,7 +477,6 @@ impl Swept {
             .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
     }
 
-    /// Lap and target score together: the larger of the two.
     fn score(&self) -> f64 {
         self.lap().map_or(0.0, f64::abs).max(self.target().map_or(0.0, |t| t.1.abs()))
     }
@@ -956,13 +856,9 @@ mod tests {
     #[test]
     fn lap_responses_against_the_noise_floor() {
         let r = |m, p| response(Some(m), Some(p), 0.05).unwrap();
-        // Within the floor either way.
         assert_eq!(r(-0.03, 0.04), Response::Noise);
-        // A slope: past the floor, opposite ways.
         assert_eq!(r(-0.2, 0.18), Response::Monotone);
-        // The robot step measured on the rear tires: one side alone.
         assert_eq!(r(-0.06, 0.0), Response::NotMonotone);
-        // Both sides faster.
         assert_eq!(r(-0.1, -0.08), Response::NotMonotone);
         assert_eq!(response(None, Some(0.1), 0.05), None);
     }

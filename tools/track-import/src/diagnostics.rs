@@ -1,26 +1,3 @@
-//! Diagnostics written for every import, into `out/track-import/<track>/`
-//! (git-ignored), to look at before trusting a build:
-//!
-//! - `overlay.png`: the LiDAR as hillshade relief (lit from the north-west,
-//!   heights exaggerated 2x), with the mapped grass edges (green), the raw
-//!   OpenStreetMap outline (yellow), the built asphalt edges (cyan), the
-//!   centreline (red) and the start/finish line (magenta). Edges that do
-//!   not follow the relief's verges, or a centreline off the asphalt, show
-//!   up here first;
-//! - `intensity.png` (when the recipe uses LiDAR intensity): the same
-//!   lines on the intensity (dark asphalt, bright grass, paint and kerbs),
-//!   to check the measured edges against the asphalt;
-//! - with the aerial photo (APE-316): `photo.png`, the lines on the photo;
-//!   `photo_band.png`, on its asphalt-ness band (what the edges are
-//!   measured in: dark asphalt, bright verges, lines and kerbs); and
-//!   `photo_closeups.png`, 80 m squares at 0.2 m a pixel round the
-//!   start/finish line and the five tightest corners, the photo above its
-//!   band;
-//! - `profile.svg`: elevation, bank and width along the lap;
-//! - `report.txt`: the build's numbers and a checklist (loads, no
-//!   self-overlap, centreline on asphalt, start line, length, heights,
-//!   grade, bank, width, LiDAR coverage), each `ok`, `WARN` or `FAIL`.
-
 use crate::build::{Built, EdgeSource};
 use crate::geotiff::{Photo, Raster};
 use std::fmt::Write as _;
@@ -28,57 +5,36 @@ use std::path::Path;
 
 type P = (f64, f64);
 
-/// A line on the grid and its colour (the kerbs' outer edges).
 pub type Outline = (Vec<P>, [u8; 3]);
 
-/// What the loaded track says about itself (from `apex_track`).
 #[derive(Debug, Clone)]
 pub struct TrackFacts {
     pub length: f64,
     pub stations: usize,
-    /// Narrowest and widest asphalt [m].
     pub width: (f64, f64),
-    /// Separate parts whose asphalt overlaps: (s1, s2, distance).
     pub asphalt_overlaps: Vec<(f64, f64, f64)>,
-    /// Separate parts whose kerbs overlap (the asphalt does not).
     pub kerb_overlaps: Vec<(f64, f64, f64)>,
-    /// Stations whose centre is not on asphalt or paint in the track mesh.
     pub centre_off_mesh: usize,
-    /// Lowest height of the track surface [m] (z = 0 is the ground plane).
     pub z_min: f64,
-    /// The pit lane: its length [m] and how many of its cross-sections'
-    /// centres are not on asphalt.
     pub pit: Option<(f64, usize)>,
 }
 
-/// Everything the diagnostics look at.
 #[derive(Debug)]
 pub struct Inputs<'a> {
     pub name: &'a str,
     pub dtm: &'a Raster,
-    /// What the terrain's heights are measured from (e.g. Ordnance Datum).
     pub datum: &'a str,
-    /// What the edges are measured in besides the mapped grass: LiDAR
-    /// intensity tiles, or the photo's band (empty: neither).
     pub intensity: &'a EdgeSource<'a>,
-    /// The aerial photo, when the edges were measured in it.
     pub photo: Option<&'a Photo>,
-    /// The raw OpenStreetMap lap, grid coordinates.
     pub outline: &'a [P],
-    /// Mapped grass edge segments and closed grass areas, grid coordinates.
     pub edges: &'a [(P, P)],
     pub grass: &'a [Vec<P>],
     pub built: &'a Built,
-    /// Lines describing the lap's ways and how they were found.
     pub lap: &'a [String],
-    /// Outline points outside the recipe's bbox.
     pub outside_bbox: usize,
-    /// The loaded track, or why it did not load.
     pub track: &'a Result<TrackFacts, String>,
-    /// The pit lane as built, and whether the recipe wants one.
     pub pit: Option<&'a crate::pit::Built>,
     pub pit_wanted: bool,
-    /// The kerbs' outer edges (grid) and their colours.
     pub kerbs: &'a [Outline],
 }
 
@@ -89,7 +45,6 @@ pub enum Status {
     Fail,
 }
 
-/// The checklist: (status, line).
 pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
     use Status::{Fail, Ok, Warn};
     let b = i.built;
@@ -131,7 +86,6 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
         _ => {}
     }
 
-    // Centreline against the mapped grass.
     let inside = b.stations.iter().filter(|s| i.grass.iter().any(|g| inside(g, (s[0], s[1])))).count();
     let nearest = b.stations.iter().map(|s| i.edges.iter().map(|&(a, c)| segment_distance((s[0], s[1]), a, c)).fold(f64::MAX, f64::min)).fold(f64::MAX, f64::min);
     let near_limit = 0.25 * b.width;
@@ -189,8 +143,6 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
     out
 }
 
-/// Writes overlay.png, profile.svg and report.txt into `dir`; returns the
-/// checklist.
 pub fn write(dir: &Path, i: &Inputs, build_report: &[String]) -> Result<Vec<(Status, String)>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let save = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).map_err(|e| format!("{}: {e}", dir.join(name).display()));
@@ -249,7 +201,6 @@ fn min_max(v: &[f64]) -> (f64, f64) {
     v.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)))
 }
 
-/// Point in polygon (even-odd), the polygon closed or not.
 fn inside(poly: &[P], p: P) -> bool {
     let n = poly.len();
     let mut c = false;
@@ -269,13 +220,10 @@ fn segment_distance(p: P, a: P, b: P) -> f64 {
     dist(p, (a.0 + t * dx, a.1 + t * dy))
 }
 
-// ---- overlay ----
-
 struct Canvas {
     w: usize,
     h: usize,
     rgb: Vec<u8>,
-    /// Grid position of the top-left corner and metres per pixel.
     x0: f64,
     y1: f64,
     scale: f64,
@@ -293,7 +241,6 @@ impl Canvas {
         }
     }
 
-    /// A line `thick` pixels wide between grid points.
     fn line(&mut self, a: P, b: P, c: [u8; 3], thick: i64) {
         let ((ax, ay), (bx, by)) = (self.px(a), self.px(b));
         let steps = (bx - ax).abs().max((by - ay).abs()).ceil().max(1.0) as usize;
@@ -318,47 +265,33 @@ impl Canvas {
     }
 }
 
-/// Largest overlay side [px]; bigger areas get more metres per pixel.
 const MAX_SIDE: f64 = 2400.0;
-/// Intensity drawn white at and above this (grass reads ~150-500, asphalt ~40).
 const INTENSITY_WHITE: f64 = 500.0;
-/// Relief around the track [m].
 const OVERLAY_MARGIN: f64 = 60.0;
 
-/// What the lines are drawn on.
 #[derive(Clone, Copy)]
 enum Background<'a> {
-    /// The LiDAR hillshade.
     Relief,
-    /// The edge source's band, white at this value.
     Band(f64),
-    /// The aerial photo.
     Photo(&'a Photo),
 }
 
-/// The lines over the whole track.
 fn overlay(i: &Inputs, bg: Background) -> Vec<u8> {
     let st = &i.built.stations;
     let (x_lo, x_hi) = min_max(&st.iter().map(|s| s[0]).collect::<Vec<_>>());
     let (y_lo, y_hi) = min_max(&st.iter().map(|s| s[1]).collect::<Vec<_>>());
     let (x0, y1) = (x_lo - OVERLAY_MARGIN, y_hi + OVERLAY_MARGIN);
     let (span_x, span_y) = (x_hi - x_lo + 2.0 * OVERLAY_MARGIN, y_hi - y_lo + 2.0 * OVERLAY_MARGIN);
-    // The photo's finer than the LiDAR's 1 m: down to the side's limit.
     let floor = if matches!(bg, Background::Relief) || i.photo.is_none() { 1.0 } else { 0.0 };
     let scale = (span_x.max(span_y) / MAX_SIDE).max(floor);
     let (w, h) = ((span_x / scale).ceil() as usize, (span_y / scale).ceil() as usize);
     png(w, h, &draw(i, bg, Canvas { w, h, rgb: vec![0; 3 * w * h], x0, y1, scale }).rgb)
 }
 
-/// A closeup's side [m] and pixel [m].
 const CLOSEUP: f64 = 80.0;
 const CLOSEUP_PIXEL: f64 = 0.2;
-/// Tight corners at least this far apart along the lap [m].
 const CORNER_APART: f64 = 150.0;
 
-/// The start/finish line and the five tightest corners (the sharpest
-/// heading change over 40 m, at least CORNER_APART apart), by distance:
-/// the photo above its band, side by side.
 fn closeups(i: &Inputs, photo: &Photo) -> Vec<u8> {
     let st = &i.built.stations;
     let n = st.len();
@@ -399,11 +332,9 @@ fn closeups(i: &Inputs, photo: &Photo) -> Vec<u8> {
     png(w, h, &sheet)
 }
 
-/// The background and the lines on canvas `c`.
 fn draw(i: &Inputs, bg: Background, mut c: Canvas) -> Canvas {
     let st = &i.built.stations;
     let (w, h, x0, y1, scale) = (c.w, c.h, c.x0, c.y1, c.scale);
-    // Hillshade: light from the north-west, 45 degrees up.
     let light = {
         let v = (-1.0f64, 1.0f64, std::f64::consts::SQRT_2);
         let l = (v.0 * v.0 + v.1 * v.1 + v.2 * v.2).sqrt();
@@ -489,8 +420,6 @@ fn draw(i: &Inputs, bg: Background, mut c: Canvas) -> Canvas {
     c
 }
 
-// ---- PNG (stored deflate: no compression, no dependencies) ----
-
 fn crc32(bytes: &[u8]) -> u32 {
     let mut c = !0u32;
     for &b in bytes {
@@ -515,11 +444,10 @@ fn adler32(bytes: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// An 8-bit RGB PNG.
 pub fn png(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(h * (3 * w + 1));
     for row in rgb.chunks(3 * w) {
-        raw.push(0); // filter: none
+        raw.push(0);
         raw.extend_from_slice(row);
     }
     let mut z = vec![0x78, 0x01];
@@ -551,16 +479,12 @@ pub fn png(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
     out
 }
 
-// ---- profile plots ----
-
-/// A step of 1, 2 or 5 x 10^k giving about `count` ticks over `span`.
 fn tick_step(span: f64, count: f64) -> f64 {
     let raw = (span / count).max(1e-9);
     let p = 10f64.powf(raw.log10().floor());
     [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * p).find(|&s| s >= raw).unwrap_or(10.0 * p)
 }
 
-/// Elevation (from the start line), bank and width against distance.
 fn profile(name: &str, st: &[[f64; 5]]) -> String {
     let (w, panel, left, top, gap) = (1000.0, 180.0, 60.0, 40.0, 40.0);
     let plot_w = w - left - 20.0;
@@ -618,7 +542,6 @@ fn profile(name: &str, st: &[[f64; 5]]) -> String {
 }
 
 fn fmt_tick(v: f64, step: f64) -> String {
-    // No "-0" from rounding.
     let v = if v.abs() < 1e-6 * step { 0.0 } else { v };
     if step >= 1.0 { format!("{v:.0}") } else { format!("{v:.1}") }
 }
@@ -638,7 +561,6 @@ mod tests {
         let p = png(2, 1, &[255, 0, 0, 0, 255, 0]);
         assert_eq!(&p[..8], b"\x89PNG\r\n\x1a\n");
         assert!(p.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));
-        // A large image spans several stored blocks.
         let big = png(300, 300, &vec![7; 300 * 300 * 3]);
         assert!(big.len() > 300 * 300 * 3);
     }
@@ -653,8 +575,6 @@ mod tests {
         assert_eq!(tick_step(3.0, 5.0), 1.0);
     }
 
-    /// A 100 m square lap, 10 m wide, with grass mapped either side; then
-    /// with a grass area over part of it and the track failing to load.
     #[test]
     fn checklist_flags_a_centreline_on_grass() {
         use crate::build::Heightmap;

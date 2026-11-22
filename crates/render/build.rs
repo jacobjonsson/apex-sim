@@ -1,41 +1,9 @@
-//! Compiles the renderer's shaders to DXIL when the crate is built
-//! (APE-404), with the DirectX Shader Compiler pinned in `dxc.toml`.
-//!
-//! Every entry point of `src/shaders.hlsl` ([`ENTRY_POINTS`]) is compiled
-//! to shader model 6.0, once for each MSAA sample count the renderer may
-//! pick (`MSAA_SAMPLES` = 1, 2, 4, 8), by `dxc.exe` run as a process, a
-//! thread per job. `dxil.dll` beside it validates and signs each one, so
-//! the runtime takes the bytecode as it is: nothing is compiled or
-//! converted when the program starts. DXC's output is deterministic, so
-//! an entry point that does not read `MSAA_SAMPLES` comes out the same at
-//! every count and is kept once. The blobs go into one file in `OUT_DIR`
-//! (each at a 4-byte boundary) and `src/dxil.rs` embeds it with a table
-//! of where each entry point's bytecode lies, by sample count.
-//!
-//! Release builds (no debug assertions) optimise (`-O3`) and strip the
-//! debug and reflection data; debug builds keep debug info in the
-//! bytecode (`-Zi -Od -Qembed_debug`) for PIX and the debug layer.
-//! Warnings fail the build (`-WX`). The language is HLSL 2021 (`-HV
-//! 2021`, APE-407): `&&`, `||` and `?:` take scalars and short-circuit;
-//! on vectors, `and()`, `or()` and `select()`.
-//!
-//! The compiler is looked for in `APEX_DXC_DIR`, else
-//! `%LOCALAPPDATA%\apex-sim\dxc\<version>` (`cargo xtask dxc fetch` puts
-//! it there). `APEX_DXC_FLAGS` adds flags to try (`-Gis`: strict IEEE
-//! rounding), to see how far a change of the compiler's rounding moves
-//! the pictures. The build reruns when the shaders, the pin, the
-//! compiler's files, `APEX_DXC_DIR` or `APEX_DXC_FLAGS` change, and only
-//! then.
-//!
-//! Off Windows nothing is compiled (the renderer is Windows only).
-
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Every entry point the renderer uses (`vs_*` vertex, `ps_*` pixel).
 const ENTRY_POINTS: [&str; 38] = [
     "vs_main",
     "vs_colored",
@@ -77,14 +45,11 @@ const ENTRY_POINTS: [&str; 38] = [
     "ps_visor_drop",
 ];
 
-/// The MSAA sample counts compiled for (`supported_samples` in d3d12.rs
-/// picks one of these).
 const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
 
 const SHADER_MODEL: &str = "6_0";
 const SOURCE: &str = "src/shaders.hlsl";
 const PIN: &str = "dxc.toml";
-/// HLSL 2021 (it was 2018, FXC's rules, until APE-407).
 const LANGUAGE: [&str; 2] = ["-HV", "2021"];
 
 fn main() {
@@ -126,8 +91,6 @@ fn main() {
     } else {
         flags.extend(["-O3", "-Qstrip_debug", "-Qstrip_reflect"]);
     }
-    // Extra flags to try (`APEX_DXC_FLAGS="-Gis"`: strict IEEE): how
-    // much the pictures move with the compiler's rounding (APE-405).
     let extra = std::env::var("APEX_DXC_FLAGS").unwrap_or_default();
     flags.extend(extra.split_whitespace());
     let source = std::fs::canonicalize(SOURCE).expect("src/shaders.hlsl");
@@ -151,8 +114,6 @@ fn main() {
     });
     let results = results.into_inner().unwrap_or_else(|p| p.into_inner());
 
-    // One file of every distinct blob, each at a 4-byte boundary; each
-    // entry point's (offset, length) per sample count.
     let mut blob_file: Vec<u8> = Vec::new();
     let mut spans: Vec<[(u32, u32); 4]> = vec![[(0, 0); 4]; ENTRY_POINTS.len()];
     let mut seen: Vec<(Vec<u8>, (u32, u32))> = Vec::new();
@@ -185,7 +146,6 @@ fn main() {
     write(&out.join("dxil.rs"), generated(&compiler, &spans, &blob_file).as_bytes());
 }
 
-/// The `version` line of `dxc.toml`.
 fn pinned_version() -> String {
     let text = std::fs::read_to_string(PIN).expect("crates/render/dxc.toml");
     text.lines()
@@ -193,8 +153,6 @@ fn pinned_version() -> String {
         .expect("dxc.toml has a version = \"...\" line")
 }
 
-/// `APEX_DXC_DIR`, else `%LOCALAPPDATA%\apex-sim\dxc\<version>` (as
-/// `cargo xtask dxc` installs it).
 fn dxc_dir(version: &str) -> PathBuf {
     if let Some(d) = std::env::var_os("APEX_DXC_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
@@ -203,11 +161,8 @@ fn dxc_dir(version: &str) -> PathBuf {
     Path::new(&local).join("apex-sim").join("dxc").join(version)
 }
 
-/// One job's result: its signed DXIL, or DXC's message.
 type Compiled = Result<Vec<u8>, String>;
 
-/// One entry point at one sample count: its signed DXIL, or DXC's
-/// message.
 fn compile(dxc: &Path, source: &Path, entry: &str, samples: u32, flags: &[&str], target: &Path) -> Compiled {
     let profile = format!("{}_{SHADER_MODEL}", &entry[..2]);
     let out = Command::new(dxc)
@@ -224,9 +179,6 @@ fn compile(dxc: &Path, source: &Path, entry: &str, samples: u32, flags: &[&str],
         return Err(format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)));
     }
     let code = std::fs::read(target).map_err(|e| format!("{}: {e}", target.display()))?;
-    // A DXIL container: "DXBC", then the validator's 16-byte digest, all
-    // zero when nothing signed it (dxil.dll missing or refused it), which
-    // the runtime would refuse.
     if code.len() < 32 || &code[..4] != b"DXBC" {
         return Err(format!("{} is not a DXIL container", target.display()));
     }
@@ -236,8 +188,6 @@ fn compile(dxc: &Path, source: &Path, entry: &str, samples: u32, flags: &[&str],
     Ok(code)
 }
 
-/// `dxil.rs` for `src/dxil.rs` to include: the compiler's description,
-/// the blob file's size and each entry point's spans.
 fn generated(compiler: &str, spans: &[[(u32, u32); 4]], blobs: &[u8]) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "// Generated by crates/render/build.rs (APE-404). Do not edit.");
@@ -254,8 +204,6 @@ fn generated(compiler: &str, spans: &[[(u32, u32); 4]], blobs: &[u8]) -> String 
     s
 }
 
-/// Writes `bytes` to `path` unless it already holds them (so an
-/// unchanged result leaves its timestamp alone).
 fn write(path: &Path, bytes: &[u8]) {
     if std::fs::read(path).is_ok_and(|old| old == bytes) {
         return;

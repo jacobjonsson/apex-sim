@@ -18,7 +18,8 @@ cargo run --release -p apex-track-editor -- serve      # http://127.0.0.1:8417
   from its recipe (`data/tracks/import/<id>.toml`) and raw inputs
   (`data/raw/<id>/`). The editor never edits a track file. Hand fixes go
   into the **edits file**, `data/tracks/edits/<id>.edits.toml`
-  (`tools/track-import/src/edits.rs` has the schema), which every build
+  (its types are in `tools/track-import/src/edits.rs`; a worked example
+  is `tools/track-import/testdata/zandvoort_example.edits.toml`), which every build
   applies, so a rebuild keeps them.
 - **Positions in edits are on the source grid** (easting, northing in
   metres: RD New for Zandvoort, the National Grid in England, UTM

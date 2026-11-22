@@ -1,10 +1,3 @@
-//! GPU test: the car's woven and clear materials (APE-92). Carbon fibre
-//! shows its weave up close and fades to the weave's average where the tows
-//! are too small to see (no shimmer); a gauge's cover glass lets what is
-//! behind it through, reflecting a little of the sky over it.
-//!
-//! Needs a Direct3D 12 device and a desktop to open a (small, brief) window
-//! on; without either it prints why and passes.
 #![cfg(windows)]
 
 use apex_core::math::{Quat, Vec3};
@@ -15,8 +8,6 @@ use apex_render::{Camera, GrainAxis, Material, Mesh, MeshInstance, Overlay, Rend
 const W: u32 = 320;
 const H: u32 = 200;
 
-/// Mean and standard deviation of the luminance (sRGB values, Rec. 709
-/// weights) of the pixels in the box of half size `r` round the centre.
 fn stats(shot: &Screenshot, r: u32) -> (f64, f64) {
     let (cx, cy) = (shot.width / 2, shot.height / 2);
     let mut v = Vec::new();
@@ -32,8 +23,6 @@ fn stats(shot: &Screenshot, r: u32) -> (f64, f64) {
     (mean, var.sqrt())
 }
 
-/// A square plate `size` across facing -x (towards a camera looking +x),
-/// uv its y and z [m].
 fn plate(size: f64) -> Mesh {
     let mut m = cuboid(Vec3::new(0.004, size, size));
     for v in &mut m.vertices {
@@ -59,8 +48,6 @@ fn carbon_shows_its_weave_and_glass_shows_through() {
     let large = renderer.add_mesh(&plate(20.0)).unwrap();
     let origin = Vec3::new(2500.0, -1800.0, 30.0);
     let overlay = Overlay::new();
-    // Looking along +x, a little down so the sky lights the plates' faces
-    // (turned up by 20 deg towards the eye).
     let tilt = Quat::from_axis_angle(Vec3::Y, 0.35);
     let mut shoot = |meshes: &[MeshInstance], fov: f64| {
         let scene = Scene {
@@ -81,16 +68,12 @@ fn carbon_shows_its_weave_and_glass_shows_through() {
     let plain = Material::paint([0.045, 0.045, 0.05], 0.4);
     let at = |id, d: f64, m| MeshInstance::new(id, origin + Vec3::new(d, 0.0, 0.0), tilt, m);
 
-    // Up close (0.6 m, tows ~10 px): the weave shows as a pattern the plain
-    // lacquer does not have.
     let (fov_near, near) = (0.35, 0.6);
     let (_, sd_plain) = stats(&shoot(&[at(small, near, plain)], fov_near), 40);
     let (mean_near, sd_near) = stats(&shoot(&[at(small, near, carbon)], fov_near), 40);
     eprintln!("near: carbon mean {mean_near:.1} sd {sd_near:.1}, plain sd {sd_plain:.1}");
     assert!(sd_near > 3.0 * sd_plain.max(0.5), "no weave: sd {sd_near:.2} vs plain {sd_plain:.2}");
 
-    // Far off (60 m on a wide lens, tows a tenth of a pixel): faded to the
-    // average, smooth like the plain lacquer and about as bright.
     let (fov_far, far) = (0.6, 60.0);
     let (mean_plain, sd_plain_far) = stats(&shoot(&[at(large, far, plain)], fov_far), 40);
     let (mean_far, sd_far) = stats(&shoot(&[at(large, far, carbon)], fov_far), 40);
@@ -98,9 +81,6 @@ fn carbon_shows_its_weave_and_glass_shows_through() {
     assert!(sd_far < sd_plain_far + 2.0, "the weave shimmers far off: sd {sd_far:.2}");
     assert!((mean_far - mean_plain).abs() < 0.25 * mean_plain + 3.0, "far: {mean_far:.1} vs {mean_plain:.1}");
 
-    // Glass in front of a lit panel: the panel shows through, dimmed by
-    // the few per cent the glass reflects (of the sky, far fainter here
-    // than the panel) and no more.
     let panel = Material::emissive([0.2, 0.6, 0.1]);
     let behind = at(small, 1.0, panel);
     let bare = shoot(&[behind], fov_near);
@@ -111,16 +91,12 @@ fn carbon_shows_its_weave_and_glass_shows_through() {
     assert!(b > 0.95 * a && b < a + 25.0, "glass: {a:.1} -> {b:.1}");
 }
 
-/// Luminance (sRGB values, Rec. 709 weights) of pixel (x, y).
 fn lum(shot: &Screenshot, x: u32, y: u32) -> f64 {
     let i = ((y * shot.width + x) * 4) as usize;
     let c = &shot.rgba[i..i + 3];
     0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2])
 }
 
-/// The sun's highlight round the middle of the view: its width and
-/// height [px] where it is over half way from the plate's darkest to its
-/// brightest, through its brightest pixel.
 fn highlight(shot: &Screenshot) -> (u32, u32) {
     let (cx, cy, r) = (shot.width / 2, shot.height / 2, 70);
     let mut peak = (0.0, cx, cy);
@@ -148,13 +124,6 @@ fn highlight(shot: &Screenshot) -> (u32, u32) {
     (run(1, 0) + run(-1, 0), run(0, 1) + run(0, -1))
 }
 
-/// Brushed metal draws the sun's highlight out across its grain, which
-/// runs along the mesh's z; turned metal's grain runs round the mesh's z
-/// (here along the plate's y, the axis 0.6 m behind it), so its highlight
-/// is drawn out the other way. Plain metal of the same roughness lies
-/// between. (APE-118) Turned round the mesh's y instead (a wheel's axis),
-/// the grain runs up the plate, so its highlight is drawn out as
-/// brushed metal's is; brushed along y, as turned metal's. (APE-126)
 #[test]
 fn brushed_metal_draws_the_highlight_out_across_its_grain() {
     let _gpu = apex_platform::gpu_lock::for_test();
@@ -169,12 +138,8 @@ fn brushed_metal_draws_the_highlight_out_across_its_grain() {
     };
     window.pump();
     renderer.set_sky(&apex_render::sky::SkySettings { cloud_cover: 0.0, ..Default::default() }).unwrap();
-    // A plate 3 m square in its y and z, its face 0.6 m along its x.
     let plate = renderer.add_mesh(&cuboid(Vec3::new(0.004, 3.0, 3.0)).transformed(Quat::IDENTITY, Vec3::new(0.6, 0.0, 0.0))).unwrap();
     let origin = Vec3::new(-1200.0, 900.0, 25.0);
-    // Looking away from the sun, level; the plate 2 m ahead, turned to
-    // mirror the sun at the middle of the view: its x on the half vector,
-    // its y level (across the image), its z up the image.
     let sun = renderer.sun();
     let ahead = Vec3::new(-sun.x, -sun.y, 0.0).try_normalize().unwrap();
     let look = Quat::from_axis_angle(Vec3::Z, ahead.y.atan2(ahead.x));

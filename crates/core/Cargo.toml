@@ -7,7 +7,6 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# Tracy profiling hooks (`apex_core::profile`). Off: they compile to nothing.
 tracy = ["dep:tracy-client"]
 
 [dependencies]
@@ -15,7 +14,6 @@ triple_buffer.workspace = true
 tracy-client = { workspace = true, optional = true }
 
 [dev-dependencies]
-# The counting allocator, for tests/csv_recorder_allocations.rs.
 apex-platform.workspace = true
 
 [lints]

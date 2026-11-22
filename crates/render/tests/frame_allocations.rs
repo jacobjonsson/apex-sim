@@ -1,14 +1,3 @@
-//! GPU test: a steady frame allocates nothing on the heap (APE-326,
-//! docs/ARCHITECTURE.md rule 4). A scene with every kind of static mesh
-//! (opaque, crowns, hazes, leaf cards, fences, shadow casters only),
-//! uploaded meshes (opaque and spoke blur), a box, triple screens, both
-//! mirrors, particles, rain on a wet track (the reflections), skid marks
-//! and an overlay, drawn with shadows, AO and the auto exposure; after a
-//! few frames to settle, the frames after count no allocation on this
-//! thread.
-//!
-//! Needs a Direct3D 12 device and a desktop to open a (small, brief) window
-//! on; without either it prints why and passes.
 #![cfg(windows)]
 
 use apex_core::math::{Quat, Vec3};
@@ -25,8 +14,6 @@ static ALLOC: CountingAlloc = CountingAlloc;
 const W: u32 = 960;
 const H: u32 = 180;
 
-/// A square `side` [m] across facing up at `at` (track coordinates in
-/// its uv), of `material`.
 fn square(at: Vec3, side: f32, material: Material) -> StaticMesh {
     let h = 0.5 * side;
     let c = [(-h, -h), (h, -h), (h, h), (-h, h)];
@@ -41,7 +28,6 @@ fn square(at: Vec3, side: f32, material: Material) -> StaticMesh {
     }
 }
 
-/// A unit cube's faces, for the uploaded meshes.
 fn cube() -> Mesh {
     let mut m = Mesh::new();
     for (n, u, v) in [(Vec3::X, Vec3::Y, Vec3::Z), (-Vec3::X, Vec3::Z, Vec3::Y), (Vec3::Y, Vec3::Z, Vec3::X), (-Vec3::Y, Vec3::X, Vec3::Z), (Vec3::Z, Vec3::X, Vec3::Y), (-Vec3::Z, Vec3::Y, Vec3::X)] {
@@ -70,7 +56,6 @@ fn a_steady_frame_allocates_nothing() {
         Err(e) => return eprintln!("skipped: no Direct3D 12 device ({e})"),
     };
     window.pump();
-    // Far from the origin, as on a track, looking along +x.
     let eye = Vec3::new(1800.0, -2400.0, 1.2);
     let ahead = |x: f64, y: f64, z: f64| eye + Vec3::new(x, y, z);
     let statics = [
@@ -94,7 +79,6 @@ fn a_steady_frame_allocates_nothing() {
     let boxes = [BoxInstance { center: ahead(6.0, -1.5, -0.7), size: Vec3::new(1.0, 1.0, 1.0), orientation: Quat::IDENTITY, color: [0.2, 0.2, 0.8] }];
     let triple = TripleScreen { screen_width: 0.598, bezel: 0.018, distance: 0.65, side_angle: 60f64.to_radians(), eye_height: 0.0 };
     let screens = triple.screens(f64::from(W) / 3.0 / f64::from(H));
-    // Both mirrors behind the eye, facing it.
     let mirrors = [-0.4, 0.4].map(|y| Mirror { center: ahead(-0.5, y, 0.0), right: Vec3::Y, up: Vec3::Z, half_width: 0.1, half_height: 0.05 });
     let particles: Vec<Particle> = (0..40)
         .map(|k| Particle {
@@ -114,7 +98,6 @@ fn a_steady_frame_allocates_nothing() {
     let camera = Camera { position: eye, orientation: Quat::IDENTITY, vertical_fov: 1.0 };
     let frame = |r: &mut Renderer, k: u32| {
         let scene = Scene {
-            // The camera creeping forward, the time going on.
             camera: Camera { position: eye + Vec3::new(0.01 * f64::from(k), 0.0, 0.0), ..camera },
             boxes: &boxes,
             meshes: &meshes,
@@ -139,8 +122,6 @@ fn a_steady_frame_allocates_nothing() {
         r.add_decals(&[decal]);
         r.render(&scene).unwrap();
     };
-    // Settling: the lists grow to their size, the GPU's timings and the
-    // exposure's grid start coming back.
     for k in 0..20 {
         window.pump();
         frame(&mut r, k);

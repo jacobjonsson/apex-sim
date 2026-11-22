@@ -1,15 +1,3 @@
-// Height and bank edits along the lap (APE-424): the importer's maths
-// (tools/track-import/src/elevation.rs) on a built track's stations, so the
-// profiles can show an edit before it is built, and the helpers the tools
-// use to place and move its points. Pure: no DOM, `node --test` covers it.
-//
-// An edit is points [E, N, value] in driving order; `what` height [m] or
-// bank [deg, left edge up +]; `mode` set (the value there: a height in the
-// terrain's datum, the build's z plus its frame origin's height) or shift
-// (added to the measured). Between the points a monotone cubic through the
-// offsets (value minus measured, or the shift), flat at the ends; beyond
-// them the offset fades out over `blend` metres (quintic smoothstep).
-
 import { sOfGrid, stationAtS, wrapS, cm } from './geometry.js';
 
 export const DEFAULT_BLEND = 30;
@@ -21,7 +9,6 @@ export const HEIGHT_RANGE = [-500, 6000];
 export const MIN_SPACING = 2;
 export const MAX_SPAN = 0.5;
 
-/** Fritsch-Carlson slopes for a monotone cubic through (u, d); flat at the ends. */
 export function slopes(u, d) {
   const n = u.length;
   const m = new Array(n).fill(0);
@@ -36,14 +23,12 @@ export function slopes(u, d) {
   return m;
 }
 
-/** 1 at 0, 0 from 1 on: one minus the quintic smoothstep. */
 export function fade(t) {
   if (t <= 0) return 1;
   if (t >= 1) return 0;
   return 1 - t * t * t * (t * (6 * t - 15) + 10);
 }
 
-/** The offset at x [m from the first point along the lap], faded beyond the ends. */
 export function offsetAt(u, d, m, blend, x) {
   const n = u.length;
   const last = u[n - 1];
@@ -57,7 +42,6 @@ export function offsetAt(u, d, m, blend, x) {
   return (2 * t3 - 3 * t2 + 1) * d[k] + (t3 - 2 * t2 + t) * h * m[k] + (-2 * t3 + 3 * t2) * d[k + 1] + (t3 - t2) * h * m[k + 1];
 }
 
-/** A station series' value at s, straight between stations (closed lap). */
 export function valueAt(t, v, s) {
   s = wrapS(s, t.length);
   const n = t.n;
@@ -74,11 +58,6 @@ export function valueAt(t, v, s) {
   return v[lo] + f * (v[hi] - v[lo]);
 }
 
-/**
- * Whether points at lap distances `ss` are in driving order, MIN_SPACING
- * apart, their stretch and blend short of the whole lap (as the importer
- * wants them).
- */
 export function inOrder(ss, length, blend) {
   if (ss.some((v) => v == null)) return false;
   const u = ss.map((v) => wrapS(v - ss[0], length));
@@ -86,17 +65,10 @@ export function inOrder(ss, length, blend) {
   return u[u.length - 1] <= MAX_SPAN * length && u[u.length - 1] + 2 * blend <= length - 1;
 }
 
-/** Each point's s on the track (null where the track cannot place it). */
 export function pointS(t, edit) {
   return (edit.points || []).map((p) => sOfGrid(t, p));
 }
 
-/**
- * Applies one edit to `v` (per station of `t`: absolute height [m] or bank
- * [deg]) in place, as the importer does. Returns {ok, error, from, to,
- * points: [{s, before, after}], changed: count, lo, hi} (lo..hi: the s
- * range it touches, blend included).
- */
 export function applyEdit(t, edit, v) {
   const L = t.length;
   const at = pointS(t, edit);
@@ -129,12 +101,6 @@ export function applyEdit(t, edit, v) {
   };
 }
 
-/**
- * A build's height (track frame [m]) and bank [deg] per station with the
- * enabled elevation edits applied in order, and each edit's outcome by id.
- * `edits`: the elevation list. Heights go through the datum (the frame's
- * origin height) as `set` values are in it.
- */
 export function edited(t, edits) {
   const z0 = t.origin[2] || 0;
   const z = Float64Array.from(t.z, (v) => v + z0);
@@ -148,7 +114,6 @@ export function edited(t, edits) {
   return { z, bank, results };
 }
 
-/** The grid point [E, N] (cm) of the lap's centre at s. */
 export function gridAtS(t, s) {
   s = wrapS(s, t.length);
   const i = stationAtS(t, s);
@@ -159,34 +124,26 @@ export function gridAtS(t, s) {
   return [cm(t.origin[0] + x), cm(t.origin[1] + y)];
 }
 
-/** A point's value rounded as the file keeps it (mm for heights, 0.01 deg for banks). */
 export function roundValue(what, v) {
   return what === 'bank' ? Math.round(v * 100) / 100 : Math.round(v * 1000) / 1000;
 }
 
-/**
- * Where a new point at s goes in an edit's points (driving order from its
- * first point): the index to insert at.
- */
 export function insertIndex(t, edit, s) {
   const at = pointS(t, edit);
   if (!at.length || at[0] == null) return 0;
   const L = t.length;
   const span = wrapS(at[at.length - 1] - at[0], L);
   const x = wrapS(s - at[0], L);
-  // Before the first (closer behind it than ahead of the last): first.
   if (x > span && L - x < x - span) return 0;
   let k = 1;
   while (k < at.length && wrapS(at[k] - at[0], L) < x) k++;
   return k;
 }
 
-/** The value a point at s would take to leave the profile `v` (absolute) as it is. */
 export function neutralValue(edit, vAbs) {
   return edit.mode === 'shift' ? 0 : vAbs;
 }
 
-/** Problems the server would refuse (as ElevationEdit::check). */
 export function problems(e) {
   const out = [];
   const id = e.id;

@@ -1,64 +1,3 @@
-//! Targets: what a tire is meant to do, stated in its own file (APE-198).
-//!
-//! The optional `[targets]` section of a tire file lists properties of the
-//! steady-state tire, each with the value wanted, a tolerance and a source
-//! note. `tire-rig report` measures them on the brush (and, for reference,
-//! on the Magic Formula when the file has one) and `tire-rig fit` fits the
-//! brush's free parameters to them (`target_fit`). Every target is optional.
-//!
-//! ```toml
-//! [targets]
-//! provisional = true  # placeholders until sourced targets replace them
-//! peak_mu_y = [       # one entry per load [N]
-//!   { load = 750.0, value = 1.58, tolerance = 0.04, source = "..." },
-//!   { load = 1500.0, value = 1.40, tolerance = 0.02, source = "..." },
-//! ]
-//! mu_loss_per_doubling = { loads = [750.0, 3000.0], value = 0.12, tolerance = 0.02, source = "..." }
-//! working_range_c = { value = [51.0, 79.0], tolerance = 2.0, source = "..." }
-//! ```
-//!
-//! Per load (`load` [N]):
-//!
-//! - `peak_mu_y`, `peak_mu_x`: peak Fy / Fz over slip angle, peak Fx / Fz
-//!   over driving slip ratio [-];
-//! - `peak_slip_angle_deg`, `peak_slip_ratio`: where they peak [deg], [-]
-//!   (on a plateau, a constant-mu brush in full sliding, where it starts);
-//! - `cornering_stiffness`, `slip_stiffness`: dFy/dalpha [N/rad] and
-//!   dFx/dkappa [N] at zero slip;
-//! - `trail`: pneumatic trail at zero slip [m];
-//! - `relaxation_length_y`: lateral relaxation length in the linear range
-//!   [m], on the carcass of `[structure]` (`Brush::relaxation_lengths`).
-//!   `fit_carcass = true` lets the fit set `lateral_carcass_stiffness`;
-//!   otherwise it only suggests a value;
-//! - `camber_thrust_per_deg`: Fy at zero slip per degree of camber [N/deg],
-//!   from -2 to +2 deg;
-//! - `locked_mu`: -Fx / Fz of a locked wheel (slip ratio -1) [-].
-//!
-//! Single:
-//!
-//! - `mu_loss_per_doubling`: the fall of peak mu_y per doubling of load
-//!   between `loads` [N], 1 - (mu_hi / mu_lo)^(1 / log2(hi / lo)) [-];
-//! - `working_range_c`: the surface temperatures between which peak Fy is
-//!   within 3 % of its peak (Pirelli's definition) [degC];
-//! - `warm_up_c`: the surface temperature at which peak Fy, warming up,
-//!   reaches 90 % of its peak [degC].
-//!
-//! The temperature targets are at the nominal load and need a friction law
-//! (`[brush.friction]`): a constant-mu brush has no window and fails them.
-//!
-//! Everything is measured in steady state, pure slip and no camber (but the
-//! camber target), at the friction law's reference speed and surface
-//! temperature (a constant-mu brush does not depend on them). A target
-//! passes when |measured - value| <= tolerance, in the value's unit.
-//!
-//! The report and the fit read a tire file through [`TuningTire`], which
-//! needs no Magic Formula: a tire can be defined by its patch geometry
-//! (`nominal_load`, `unloaded_radius`, `[structure]`), its targets and,
-//! optionally, a `[brush]` to start from or a `[brush.friction]` alone (the
-//! law's shape, the rest left to the fit). [`Tire`] itself keeps the MF
-//! mandatory: it is every car's default model, and the wheel's transient,
-//! bore torque and thermal paths read it whichever model drives.
-
 use crate::brush::{Brush, BrushInput, Carcass};
 use crate::brush_fit;
 use crate::friction::FrictionLaw;
@@ -68,8 +7,6 @@ use crate::tire::{flat_half_length, Structure, Tire};
 use serde::Deserialize;
 use std::fmt::Write as _;
 
-/// A single target: the value wanted, how far off still passes, and where
-/// the value comes from.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -78,7 +15,6 @@ pub struct Target {
     pub source: String,
 }
 
-/// A target at a load [N].
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoadTarget {
@@ -88,8 +24,6 @@ pub struct LoadTarget {
     pub source: String,
 }
 
-/// The relaxation length at a load [N], and whether the fit may set the
-/// lateral carcass stiffness for it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelaxationTarget {
@@ -101,7 +35,6 @@ pub struct RelaxationTarget {
     pub fit_carcass: bool,
 }
 
-/// The fall of peak mu per doubling of load between two loads [N].
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LossTarget {
@@ -111,7 +44,6 @@ pub struct LossTarget {
     pub source: String,
 }
 
-/// A range (low, high), each end within the tolerance.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RangeTarget {
@@ -120,11 +52,9 @@ pub struct RangeTarget {
     pub source: String,
 }
 
-/// The `[targets]` section of a tire file (module docs).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Targets {
-    /// Placeholders until sourced targets replace them.
     pub provisional: bool,
     pub peak_mu_y: Vec<LoadTarget>,
     pub peak_mu_x: Vec<LoadTarget>,
@@ -186,7 +116,6 @@ impl Targets {
         Ok(())
     }
 
-    /// The per-load targets but the relaxation length, by name.
     fn load_lists(&self) -> [(&'static str, &[LoadTarget]); 9] {
         [
             ("peak_mu_y", &self.peak_mu_y),
@@ -210,34 +139,22 @@ impl Targets {
     }
 }
 
-/// What the report and the fit need from a tire file, which need not have
-/// Magic Formula sections (module docs).
 #[derive(Debug, Clone)]
 pub struct TuningTire {
-    /// Reference load [N] (the temperature targets' load).
     pub nominal_load: f64,
-    /// Unloaded radius R0 [m].
     pub unloaded_radius: f64,
     pub structure: Structure,
-    /// The file's `[brush]`, complete.
     pub brush: Option<Brush>,
-    /// A friction law given without the rest of the brush (a `[brush]`
-    /// holding only `[brush.friction]` and, optionally, `elements`).
     pub friction: Option<FrictionLaw>,
-    /// Cells of such a partial brush.
     pub elements: Option<usize>,
     pub targets: Option<Targets>,
-    /// The whole tire, when the file has its Magic Formula.
     pub tire: Option<Tire>,
 }
 
-/// Top-level keys a tire file without a Magic Formula may have.
 const TARGET_ONLY_KEYS: [&str; 5] = ["nominal_load", "unloaded_radius", "structure", "brush", "targets"];
-/// The Magic Formula's sections.
 const MF_SECTIONS: [&str; 4] = ["lateral", "longitudinal", "aligning", "combined"];
 
 impl TuningTire {
-    /// Read a tire file, with or without its Magic Formula sections.
     pub fn from_toml_str(s: &str) -> Result<Self, ParamError> {
         let mut table: toml::Table = s.parse().map_err(ParamError::Parse)?;
         if MF_SECTIONS.iter().any(|k| table.contains_key(*k)) {
@@ -289,24 +206,16 @@ impl TuningTire {
         self.tire.as_ref().map(|t| &t.mf)
     }
 
-    /// The brush's contact half-length at load `fz` [m] (`Tire::brush_half_length`).
     pub fn half_length(&self, brush: &Brush, fz: f64) -> f64 {
         brush.patch_length_factor * flat_half_length(self.unloaded_radius, self.structure.vertical_stiffness, fz)
     }
 
-    /// The carcass translation of `[structure]`.
     pub fn carcass(&self) -> Carcass {
         let s = &self.structure;
         Carcass { stiffness_x: s.longitudinal_carcass_stiffness, stiffness_y: s.lateral_carcass_stiffness, damping_x: 0.0, damping_y: 0.0 }
     }
 }
 
-// Measurements on the brush.
-
-/// Peak of the brush's steady force in pure slip at its reference speed
-/// and temperature, lateral (over slip angle [rad]) or longitudinal (over
-/// driving slip ratio): (slip, force [N]). On a plateau (a constant-mu
-/// brush in full sliding) the slip where it is first reached (within 1e-6).
 pub fn brush_peak(t: &TuningTire, brush: &Brush, fz: f64, lateral: bool) -> (f64, f64) {
     let a = t.half_length(brush, fz);
     let (speed, temperature) = (brush.reference_speed(), brush.reference_temperature());
@@ -329,26 +238,21 @@ pub fn brush_peak(t: &TuningTire, brush: &Brush, fz: f64, lateral: bool) -> (f64
     (hi, peak)
 }
 
-/// Slip stiffnesses at zero slip, measured by a small slip (1e-4):
-/// (dFx/dkappa [N], dFy/dalpha [N/rad]).
 pub fn brush_slip_stiffness(t: &TuningTire, brush: &Brush, fz: f64) -> [f64; 2] {
     let a = t.half_length(brush, fz);
     const SLIP: f64 = 1e-4;
     [brush.steady_state(fz, a, SLIP, 0.0, 1.0).forces.fx / SLIP, brush.steady_state(fz, a, 0.0, SLIP, 1.0).forces.fy / SLIP]
 }
 
-/// Pneumatic trail at zero slip [m].
 pub fn brush_trail(t: &TuningTire, brush: &Brush, fz: f64) -> f64 {
     let f = brush.steady_state(fz, t.half_length(brush, fz), 0.0, 1e-4, 1.0).forces;
     -f.mz / f.fy
 }
 
-/// Lateral relaxation length in the linear range [m], on `t`'s carcass.
 pub fn brush_relaxation_y(t: &TuningTire, brush: &Brush, fz: f64) -> f64 {
     brush.relaxation_lengths(t.half_length(brush, fz), &t.carcass())[1]
 }
 
-/// Camber thrust at zero slip per degree [N/deg], from -2 to +2 deg.
 pub fn brush_camber_per_deg(t: &TuningTire, brush: &Brush, fz: f64) -> f64 {
     let a = t.half_length(brush, fz);
     let fy = |deg: f64| {
@@ -358,14 +262,10 @@ pub fn brush_camber_per_deg(t: &TuningTire, brush: &Brush, fz: f64) -> f64 {
     (fy(2.0) - fy(-2.0)) / 4.0
 }
 
-/// -Fx / Fz of a locked wheel [-].
 pub fn brush_locked_mu(t: &TuningTire, brush: &Brush, fz: f64) -> f64 {
     -brush.steady_state(fz, t.half_length(brush, fz), -1.0, 0.0, 1.0).forces.fx / fz
 }
 
-/// Peak Fy at the nominal load and the law's reference speed against
-/// surface temperature, around its reference temperature: (degC, N). Empty
-/// without a friction law.
 pub fn brush_temperature_curve(t: &TuningTire, brush: &Brush) -> Vec<(f64, f64)> {
     let Some(law) = brush.friction else { return Vec::new() };
     let fz = t.nominal_load;
@@ -376,13 +276,10 @@ pub fn brush_temperature_curve(t: &TuningTire, brush: &Brush) -> Vec<(f64, f64)>
         .collect()
 }
 
-/// The fall per doubling of load from mu `lo` at `fz_lo` to `hi` at `fz_hi`.
 pub fn loss_per_doubling(fz_lo: f64, lo: f64, fz_hi: f64, hi: f64) -> f64 {
     1.0 - (hi / lo).powf(1.0 / (fz_hi / fz_lo).log2())
 }
 
-/// Where a curve of (temperature, grip) first reaches 90 % of its peak
-/// coming from the cold side; none if it starts above that.
 pub fn warm_up(curve: &[(f64, f64)]) -> Option<f64> {
     let i = (0..curve.len()).fold(0, |b, j| if curve[j].1 > curve[b].1 { j } else { b });
     let floor = 0.9 * curve[i].1;
@@ -392,16 +289,11 @@ pub fn warm_up(curve: &[(f64, f64)]) -> Option<f64> {
     })
 }
 
-/// The working range of a curve (`brush_fit::working_range`), none when it
-/// does not fall below 97 % on both sides within the curve.
 fn working_range(curve: &[(f64, f64)]) -> Option<(f64, f64)> {
     let (_, lo, hi) = brush_fit::working_range(curve);
     (lo > curve[0].0 && hi < curve[curve.len() - 1].0).then_some((lo, hi))
 }
 
-// The same on the Magic Formula.
-
-/// Peak of the MF's pure-slip force: (slip, force).
 fn mf_peak(mf: &MagicFormula, fz: f64, lateral: bool) -> (f64, f64) {
     if lateral {
         (brush_fit::peak_slip(|al| mf.pure_lateral(fz, al, 0.0), 30f64.to_radians()), mf.peak_lateral(fz, 0.0))
@@ -410,23 +302,15 @@ fn mf_peak(mf: &MagicFormula, fz: f64, lateral: bool) -> (f64, f64) {
     }
 }
 
-/// The MF's grip against surface temperature (its thermal window), on the
-/// temperatures of `brush_temperature_curve` or around its own optimum.
 fn mf_temperature_curve(tire: &Tire, brush: Option<&Brush>) -> Vec<(f64, f64)> {
     let centre = brush.and_then(|b| b.friction).map_or(tire.thermal.optimum_temperature_c, |l| l.reference_temperature_c);
     brush_fit::sweep_temperatures(centre).into_iter().map(|tc| (tc, tire.thermal.temperature_grip(tc + ZERO_CELSIUS))).collect()
 }
 
-// The report.
-
-/// One target checked: the brush's value (none: it cannot be measured,
-/// which fails) and the MF's, for reference.
 #[derive(Debug, Clone)]
 pub struct Check {
-    /// The target's name in the file (with "low" / "high" for a range).
     pub name: String,
     pub unit: &'static str,
-    /// Decimals to print values with.
     pub decimals: usize,
     pub load: Option<f64>,
     pub target: f64,
@@ -437,7 +321,6 @@ pub struct Check {
 }
 
 impl Check {
-    /// Tolerance less the error: >= 0 passes.
     pub fn margin(&self, value: Option<f64>) -> Option<f64> {
         value.map(|v| self.tolerance - (v - self.target).abs())
     }
@@ -447,13 +330,10 @@ impl Check {
     }
 }
 
-/// Every target of a tire checked on a brush.
 #[derive(Debug, Clone)]
 pub struct Report {
     pub checks: Vec<Check>,
     pub provisional: bool,
-    /// The brush's reference road speed [m/s] and surface temperature
-    /// [degC] (none: constant mu).
     pub speed: f64,
     pub temperature_c: Option<f64>,
     pub nominal_load: f64,
@@ -468,7 +348,6 @@ impl Report {
         self.checks.iter().filter(|c| !c.passes()).count()
     }
 
-    /// The report as a table, then the sources.
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         let conditions = match self.temperature_c {
@@ -485,7 +364,6 @@ impl Report {
         let signed = |v: Option<f64>, d: usize| v.map_or_else(|| "n/a".to_owned(), |v| format!("{v:+.d$}"));
         for c in &self.checks {
             let d = c.decimals;
-            // A survey's rows have no target: values only.
             let survey = c.target.is_nan();
             let finite = |v: Option<f64>| v.filter(|v| v.is_finite());
             let _ = writeln!(
@@ -521,8 +399,6 @@ impl Report {
     }
 }
 
-/// Check `brush` on `t` against `t`'s targets (`brush` need not be the
-/// file's: the fit reports its own).
 pub fn report(t: &TuningTire, brush: &Brush, targets: &Targets) -> Report {
     let mf = t.mf();
     let mut checks = Vec::new();
@@ -599,9 +475,6 @@ pub fn report(t: &TuningTire, brush: &Brush, targets: &Targets) -> Report {
     }
 }
 
-/// Targets at 0.5, 1 and 2 x Fz0 with no values, to survey a tire that has
-/// none yet (`tire-rig report` prints what its brush does): every value
-/// and tolerance NaN, so nothing passes.
 pub fn survey(t: &TuningTire, with_law: bool) -> Targets {
     let fz0 = t.nominal_load;
     let at = |f: f64| LoadTarget { load: f * fz0, value: f64::NAN, tolerance: f64::NAN, source: "survey: no [targets]".into() };
@@ -637,9 +510,6 @@ mod tests {
         files.into_iter().map(|p| (p.clone(), fs::read_to_string(&p).expect("readable"))).collect()
     }
 
-    /// Every tire file in data/tires with `[targets]` passes its own report
-    /// (APE-198), as `tire-rig report` judges it. Under a second in a debug
-    /// build (the temperature sweep, 51 peak searches on the law, most of it).
     #[test]
     fn tire_files_pass_their_targets() {
         let mut checked = 0;
@@ -661,12 +531,10 @@ mod tests {
         let tire = Tire::from_toml_str(FRONT).unwrap();
         let targets = tire.targets.as_ref().expect("the FF1600 front has [targets]");
         assert!(!targets.peak_mu_y.is_empty() && !targets.peak_mu_y[0].source.is_empty());
-        // Without the section, and with an empty one.
         let (head, rest) = FRONT.split_once("[targets]").unwrap();
         let without = format!("{head}{}", &rest[rest.find("\n[").unwrap()..]);
         assert!(Tire::from_toml_str(&without).unwrap().targets.is_none());
         assert!(Tire::from_toml_str(&format!("{without}\n[targets]\n")).unwrap().targets.unwrap().is_empty());
-        // Every entry needs a value, a tolerance and a source; no stray keys.
         let entry = "\n[targets]\npeak_mu_y = [{ load = 1500.0, value = 1.4, tolerance = 0.02, source = \"x\" }]\n";
         assert!(Tire::from_toml_str(&format!("{without}{entry}")).is_ok());
         for bad in [entry.replace(", source = \"x\"", ""), entry.replace("tolerance = 0.02", "tolerance = 0.0"), entry.replace("value", "valeu"), entry.replace("peak_mu_y", "peak_my_y")] {

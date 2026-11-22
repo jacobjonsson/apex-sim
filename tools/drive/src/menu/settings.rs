@@ -1,55 +1,26 @@
-//! The settings screen's values, read from and written to
-//! config/controls.toml (the file `drive calibrate` writes; its schema is
-//! `ControlsConfig` in app/config.rs).
-//!
-//! Writing edits the file's text in place: only the lines of the values
-//! that changed are rewritten (a trailing comment kept), a missing key is
-//! added to its table and a missing table appended, so the rest of the
-//! file (comments, order, keys this screen does not know) is untouched.
-//! Every edit is read back before it is kept.
-
 use super::calibrate::{Axis, Pedal};
 use super::input::MenuButtons;
 use crate::quality::Quality;
 use toml::{Table, Value};
 
-/// What the settings screen changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
-    /// `[display] quality`.
     pub quality: Quality,
-    /// `[display] hud`.
     pub hud: bool,
-    /// `[display] auto_exposure`.
     pub auto_exposure: bool,
-    /// `[display.triple_screen] enabled`.
     pub triple_screen: bool,
-    /// `ffb_gain`: car steering torque to rim torque.
     pub ffb_gain: f64,
-    /// `ffb_max_output`: share of the base's peak torque a full command
-    /// reaches.
     pub ffb_max_output: f64,
-    /// `wheel_rotation_deg`: lock to lock, as set in the wheelbase's own
-    /// software.
     pub wheel_rotation_deg: f64,
-    /// `brake_long_pedal`: the brake pedal's reading taken as travel
-    /// (APE-238).
     pub brake_long_pedal: bool,
-    /// `brake_pedal_reserve`: how far past a sound full pedal its stop
-    /// goes, with `brake_long_pedal`.
     pub brake_pedal_reserve: f64,
-    /// `abs`, `traction_control`, `stability_control`: the driver aids of
-    /// a car that has them (APE-264).
     pub abs: bool,
     pub traction_control: bool,
     pub stability_control: bool,
-    /// `[audio] volume`, 0..1.
     pub volume: f64,
 }
 
 impl Default for Settings {
-    /// What `drive` uses when the config leaves them out (the wheel's own
-    /// values have no default: `drive calibrate` writes them).
     fn default() -> Self {
         Self {
             quality: Quality::default(),
@@ -69,10 +40,8 @@ impl Default for Settings {
     }
 }
 
-/// Master volume without `[audio] volume` or `--volume`.
 pub const DEFAULT_VOLUME: f64 = 0.7;
 
-/// The rows of the settings screen that change something, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Quality,
@@ -125,7 +94,6 @@ impl Field {
         }
     }
 
-    /// The section it is listed under.
     pub fn section(self) -> &'static str {
         match self {
             Field::Quality | Field::Hud | Field::AutoExposure | Field::TripleScreen => "GRAPHICS",
@@ -136,7 +104,6 @@ impl Field {
         }
     }
 
-    /// What it does, for the help panel.
     pub fn help(self) -> &'static str {
         match self {
             Field::Quality => {
@@ -175,22 +142,17 @@ impl Field {
         }
     }
 
-    /// Bool fields toggle; the others step.
     pub fn is_toggle(self) -> bool {
         matches!(self, Field::Hud | Field::AutoExposure | Field::TripleScreen | Field::LongPedal | Field::Abs | Field::TractionControl | Field::StabilityControl)
     }
 }
 
-/// `v` stepped by `steps` of `step`, kept in `lo..=hi` and on the step
-/// grid (no 0.30000000000000004).
 fn stepped(v: f64, steps: i32, step: f64, lo: f64, hi: f64) -> f64 {
     let n = (v / step).round() + f64::from(steps);
-    // Rounded to a millionth: 12 x 0.05 is 0.6, not 0.6000000000000001.
     ((n * step * 1e6).round() / 1e6).clamp(lo, hi)
 }
 
 impl Settings {
-    /// Step `field` by `dir` (+1 right, -1 left); toggles flip either way.
     pub fn change(&mut self, field: Field, dir: i32) {
         match field {
             Field::Quality => {
@@ -212,7 +174,6 @@ impl Settings {
         }
     }
 
-    /// `field`'s value as the screen shows it.
     pub fn value_text(&self, field: Field) -> String {
         let on = |b: bool| if b { "On" } else { "Off" }.to_string();
         match field {
@@ -237,7 +198,6 @@ impl Settings {
         }
     }
 
-    /// The settings in a config's text; what it leaves out at its default.
     pub fn from_toml(text: &str) -> Result<Self, String> {
         let t: Table = toml::from_str(text).map_err(|e| e.to_string())?;
         let d = Self::default();
@@ -264,10 +224,6 @@ impl Settings {
         })
     }
 
-    /// The config `text` with the values that differ from `before` set to
-    /// this one's. A new quality preset also drops `[display]`'s own MSAA,
-    /// shadow and AO overrides (as `--quality` does), so the preset is what
-    /// is drawn. Checked by reading the result back.
     pub fn write_into(&self, before: &Settings, text: &str) -> Result<String, String> {
         let mut out = text.to_string();
         let mut set = |table: &str, key: &str, value: String| out = set_value(&out, table, key, &value);
@@ -323,9 +279,6 @@ impl Settings {
     }
 }
 
-/// The controls the config names, for the settings and controls screens
-/// (the calibrations on the controls screen set them, as `drive
-/// calibrate*` does).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ControlsInfo {
     pub wheel: Option<String>,
@@ -333,9 +286,7 @@ pub struct ControlsInfo {
     pub base_max_torque_nm: Option<f64>,
     pub clutch: bool,
     pub shifter: bool,
-    /// Upshift, downshift, reset, starter.
     pub buttons: [Option<i64>; 4],
-    /// The config as read (empty if it does not read).
     table: Table,
 }
 
@@ -357,26 +308,21 @@ impl ControlsInfo {
         }
     }
 
-    /// The button `key` in `table` maps (0-based), if any.
     pub fn button(&self, table: &str, key: &str) -> Option<u32> {
         get(&self.table, table, key).and_then(Value::as_integer).and_then(|b| u32::try_from(b).ok())
     }
 
-    /// A pedal's axis and travel, if the config has it.
     pub fn pedal(&self, pedal: Pedal) -> Option<Axis> {
         let number = |key| get(&self.table, pedal.table(), key).and_then(as_f64);
         let axis = get(&self.table, pedal.table(), "axis").and_then(Value::as_integer).and_then(|a| usize::try_from(a).ok())?;
         Some(Axis { axis, released: number("released")?, pressed: number("pressed")? })
     }
 
-    /// The wheel buttons for the menus (`[menu_buttons]`), the shift
-    /// paddles stepping values where left and right are not set.
     pub fn menu_buttons(&self) -> MenuButtons {
         let set = self.table.get("menu_buttons").cloned().and_then(|v| v.try_into::<MenuButtons>().ok()).unwrap_or_default();
         set.or_paddles(self.button("buttons", "upshift"), self.button("buttons", "downshift"))
     }
 
-    /// The H-pattern shifter's device and its gear slots, if there is one.
     pub fn shifter_slots(&self) -> Option<(String, usize, bool)> {
         let device = get(&self.table, "shifter", "device").and_then(Value::as_str)?;
         let gears = get(&self.table, "shifter", "gears").and_then(Value::as_array).map_or(0, Vec::len);
@@ -388,7 +334,6 @@ fn as_f64(v: &Value) -> Option<f64> {
     v.as_float().or_else(|| v.as_integer().map(|i| i as f64))
 }
 
-/// `key` in the table at dotted path `table` ("" = the root).
 fn get<'a>(t: &'a Table, table: &str, key: &str) -> Option<&'a Value> {
     let mut at = t;
     for part in table.split('.').filter(|p| !p.is_empty()) {
@@ -397,15 +342,12 @@ fn get<'a>(t: &'a Table, table: &str, key: &str) -> Option<&'a Value> {
     at.get(key)
 }
 
-/// A float as TOML writes it: always with a decimal point, no float noise.
 fn float(v: f64) -> String {
     let s = format!("{:.4}", v);
     let s = s.trim_end_matches('0');
     if s.ends_with('.') { format!("{s}0") } else { s.to_string() }
 }
 
-/// The table a line opens (`[a.b]` -> "a.b"), or None. Array tables
-/// (`[[x]]`) count as a table no key of ours lives in.
 fn header(line: &str) -> Option<String> {
     let t = line.trim();
     if t.starts_with("[[") {
@@ -416,7 +358,6 @@ fn header(line: &str) -> Option<String> {
     Some(inner[..end].split('.').map(|p| p.trim().trim_matches('"')).collect::<Vec<_>>().join("."))
 }
 
-/// Where a line's `#` comment starts (outside strings), if it has one.
 fn comment_at(line: &str) -> Option<usize> {
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -439,7 +380,6 @@ fn comment_at(line: &str) -> Option<usize> {
     None
 }
 
-/// The key a `key = value` line sets (bare or quoted), or None.
 fn line_key(line: &str) -> Option<String> {
     let t = line.trim_start();
     if t.starts_with('#') || t.starts_with('[') {
@@ -450,8 +390,6 @@ fn line_key(line: &str) -> Option<String> {
     (!key.is_empty()).then(|| key.to_string())
 }
 
-/// Brackets opened minus closed outside strings and comments: a value
-/// that runs over several lines (a long array) until it is back to 0.
 fn bracket_depth(line: &str) -> i32 {
     let code = &line[..comment_at(line).unwrap_or(line.len())];
     let mut quote: Option<char> = None;
@@ -469,7 +407,6 @@ fn bracket_depth(line: &str) -> i32 {
     depth
 }
 
-/// One parsed line: which table it is in, and the key it sets.
 struct Line<'a> {
     text: &'a str,
     table: String,
@@ -490,7 +427,6 @@ fn lines(text: &str) -> Vec<Line<'_>> {
                 key = line_key(line);
             }
         }
-        // A value spilling onto the next lines (only after `key =`).
         depth = (depth + if depth > 0 || key.is_some() { bracket_depth(line) } else { 0 }).max(0);
         out.push(Line { text: line, table: table.clone(), key });
     }
@@ -501,16 +437,10 @@ fn join(lines: &[String], text: &str) -> String {
     lines.join(if text.contains("\r\n") { "\r\n" } else { "\n" })
 }
 
-/// `text` with `key` in `table` ("" = the root, "a.b" for `[a.b]`) set to
-/// the TOML `value`: its line rewritten (keeping the indent and any
-/// trailing comment), or added after the table's last key, or the table
-/// appended. Everything else stays as it was.
 pub fn set_value(text: &str, table: &str, key: &str, value: &str) -> String {
     let parsed = lines(text);
     let mut out: Vec<String> = parsed.iter().map(|l| l.text.to_string()).collect();
     if let Some(i) = parsed.iter().position(|l| l.table == table && l.key.as_deref() == Some(key)) {
-        // A key line always has its `=`; the indent and key stay as they
-        // were, written `key = value`.
         let line = parsed[i].text;
         let eq = line.find('=').unwrap_or(line.len());
         let comment = comment_at(line).filter(|&c| c > eq).map(|c| {
@@ -521,8 +451,6 @@ pub fn set_value(text: &str, table: &str, key: &str, value: &str) -> String {
         return join(&out, text);
     }
     let new_line = format!("{key} = {value}");
-    // The table's last key line (multi-line values end where the next
-    // line starts a key, a header or a blank).
     let content = |l: &Line| header(l.text).is_none() && !l.text.trim().is_empty() && !l.text.trim_start().starts_with('#');
     let last_in_table = parsed.iter().rposition(|l| l.table == table && content(l));
     let header_line = parsed.iter().position(|l| header(l.text).as_deref() == Some(table));
@@ -530,8 +458,6 @@ pub fn set_value(text: &str, table: &str, key: &str, value: &str) -> String {
         (Some(last), _) => out.insert(last + 1, new_line),
         (None, Some(h)) => out.insert(h + 1, new_line),
         (None, None) if table.is_empty() => {
-            // No root keys yet: before the first table (after the file's
-            // leading comments).
             let first = parsed.iter().position(|l| header(l.text).is_some()).unwrap_or(out.len());
             out.insert(first, new_line);
             if first < parsed.len() {
@@ -553,8 +479,6 @@ pub fn set_value(text: &str, table: &str, key: &str, value: &str) -> String {
     join(&out, text)
 }
 
-/// `text` without the line that sets `key` in `table` (if any), and the
-/// lines its value runs on to.
 pub fn remove_key(text: &str, table: &str, key: &str) -> String {
     let parsed = lines(text);
     let Some(i) = parsed.iter().position(|l| l.table == table && l.key.as_deref() == Some(key)) else {
@@ -570,9 +494,6 @@ pub fn remove_key(text: &str, table: &str, key: &str) -> String {
     join(&out, text)
 }
 
-/// `text` without the table `table` (its header and keys, and a blank line
-/// after them); comments after its last key stay, as they may be the next
-/// table's. Unchanged if it has no such table.
 pub fn remove_table(text: &str, table: &str) -> String {
     let parsed = lines(text);
     let Some(h) = parsed.iter().position(|l| header(l.text).as_deref() == Some(table)) else {
@@ -580,9 +501,7 @@ pub fn remove_table(text: &str, table: &str) -> String {
     };
     let content = |l: &Line| !l.text.trim().is_empty() && !l.text.trim_start().starts_with('#');
     let last = parsed.iter().rposition(|l| l.table == table && content(l)).unwrap_or(h).max(h);
-    // The blank after it, unless that is the file's final newline.
     let end = if last + 2 < parsed.len() && parsed[last + 1].text.trim().is_empty() { last + 2 } else { last + 1 };
-    // The last table: the blank before it goes instead.
     let at_end = parsed[end..].iter().all(|l| l.text.trim().is_empty());
     let h = if at_end && h > 0 && parsed[h - 1].text.trim().is_empty() { h - 1 } else { h };
     let out: Vec<String> = parsed.iter().enumerate().filter(|(j, _)| *j < h || *j >= end).map(|(_, l)| l.text.to_string()).collect();
@@ -593,7 +512,6 @@ pub fn remove_table(text: &str, table: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A config as `drive calibrate` writes it, then edited by hand.
     const CONFIG: &str = "# Written by `drive calibrate`.\n\
 # Edit wheel_rotation_deg to match SimPro Manager.\n\
 \n\
@@ -654,20 +572,15 @@ screen_width_mm = 598.0\n";
         s.change(Field::WheelRotation, 4);
         let text = s.write_into(&before, CONFIG).unwrap();
         assert_eq!(Settings::from_toml(&text).unwrap(), s);
-        // Edited in place, the comment kept.
         assert!(text.contains("ffb_gain = 0.65 # felt right on 2026-11-02\n"), "{text}");
         assert!(text.contains("wheel_rotation_deg = 1020.0\n"));
         assert!(text.contains("[display]\nhud = false\n"), "{text}");
         assert!(text.contains("[display.triple_screen]\nenabled = true\nscreen_width_mm = 598.0\n"));
-        // A preset replaces the config's own MSAA.
         assert!(text.contains("quality = \"medium\"") && !text.contains("msaa_samples"));
-        // New table at the end.
         assert!(text.ends_with("[audio]\nvolume = 0.6\n"), "{text}");
-        // Everything else as it was: the header comments, the buttons...
         for line in CONFIG.lines().filter(|l| !["ffb_gain", "wheel_rotation_deg", "hud", "enabled", "msaa_samples"].iter().any(|k| l.starts_with(k))) {
             assert!(text.lines().any(|t| t == line), "lost {line:?}");
         }
-        // ...and a second edit is still in place, not appended.
         let mut again = s;
         again.change(Field::Volume, 1);
         let text2 = again.write_into(&s, &text).unwrap();
@@ -684,22 +597,17 @@ screen_width_mm = 598.0\n";
         let text = s.write_into(&before, &crlf).unwrap();
         assert!(text.contains("[display]\r\nmsaa_samples = 4\r\nhud = true\r\nauto_exposure = false\r\n"), "{text:?}");
         assert!(!text.replace("\r\n", "").contains('\n'));
-        // An empty file gets its root keys and tables.
         let t = set_value("", "", "ffb_gain", "0.7");
         let t = set_value(&t, "display.triple_screen", "enabled", "true");
         let back: Table = toml::from_str(&t).unwrap();
         assert_eq!(back["ffb_gain"].as_float(), Some(0.7));
         assert_eq!(back["display"]["triple_screen"]["enabled"].as_bool(), Some(true));
-        // Root keys go before the first table.
         let t = set_value("# c\n[display]\nhud = true\n", "", "ffb_gain", "0.7");
         assert_eq!(t, "# c\nffb_gain = 0.7\n\n[display]\nhud = true\n");
-        // `key=value` and a `#` inside a string.
         let t = set_value("name=\"a # b\"\nffb_gain=0.5\n", "", "ffb_gain", "0.6");
         assert_eq!(t, "name=\"a # b\"\nffb_gain = 0.6\n");
         let t = set_value("name = \"a # b\" # note\n", "", "name", "\"c\"");
         assert_eq!(t, "name = \"c\" # note\n");
-        // A key of the same name in another table is left alone, and a
-        // multi-line array does not hide the table's keys.
         let t = set_value("[a]\nhud = 1\n[display]\nlist = [\n  1,\n  2,\n]\nhud = true\n", "display", "hud", "false");
         assert_eq!(t, "[a]\nhud = 1\n[display]\nlist = [\n  1,\n  2,\n]\nhud = false\n");
         assert_eq!(remove_key("[display]\nmsaa_samples = 4\nhud = true\n", "display", "msaa_samples"), "[display]\nhud = true\n");
@@ -709,11 +617,9 @@ screen_width_mm = 598.0\n";
     fn tables_are_removed_whole_and_nothing_else() {
         let t = "a = 1\n\n[clutch]\naxis = 3\nreleased = 1.0\n\n# The buttons.\n[buttons]\nreset = 2\n\n[clutch.extra]\nx = 1\n";
         assert_eq!(remove_table(t, "clutch"), "a = 1\n\n# The buttons.\n[buttons]\nreset = 2\n\n[clutch.extra]\nx = 1\n");
-        // The last table, and its blank before.
         assert_eq!(remove_table("a = 1\n\n[shifter]\ngears = [\n  1,\n  2,\n]\n", "shifter"), "a = 1\n");
         assert_eq!(remove_table("[shifter]\ngears = [1]\n", "shifter"), "");
         assert_eq!(remove_table(t, "nothing"), t);
-        // A key whose value runs over lines goes whole.
         assert_eq!(remove_key("[shifter]\ngears = [\n  1,\n  2,\n]\nreverse = 6\n", "shifter", "gears"), "[shifter]\nreverse = 6\n");
         let crlf = t.replace('\n', "\r\n");
         assert_eq!(remove_table(&crlf, "buttons"), "a = 1\r\n\r\n[clutch]\r\naxis = 3\r\nreleased = 1.0\r\n\r\n# The buttons.\r\n[clutch.extra]\r\nx = 1\r\n");

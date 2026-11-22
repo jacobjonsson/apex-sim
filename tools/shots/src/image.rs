@@ -1,11 +1,7 @@
-//! 8-bit RGB images and what the commands do to them: crop, resize,
-//! labelled grids, per-pixel differences.
-
 use std::path::Path;
 
 use crate::font;
 
-/// An 8-bit RGB image, row-major from the top.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Img {
     pub width: usize,
@@ -13,12 +9,9 @@ pub struct Img {
     pub px: Vec<[u8; 3]>,
 }
 
-/// Canvas behind and between the tiles.
 const BACKGROUND: [u8; 3] = [22, 22, 24];
-/// Label bars above the tiles.
 const LABEL_BG: [u8; 3] = [44, 44, 48];
 const LABEL_TEXT: [u8; 3] = [222, 222, 222];
-/// The box drawn around a diff's change.
 const BBOX: [u8; 3] = [0, 190, 255];
 
 impl Img {
@@ -51,7 +44,6 @@ impl Img {
                     3 => ([p[0], p[1], p[2]], 65535),
                     _ => ([p[0], p[1], p[2]], p[3]),
                 };
-                // Transparency goes over black.
                 rgb.map(|s| to8(((u32::from(s) * u32::from(alpha)) / 65535) as u16))
             })
             .collect();
@@ -75,9 +67,6 @@ impl Img {
         Img { width: r.w, height: r.h, px }
     }
 
-    /// Resize to `width` x `height`: each output pixel averages the source
-    /// pixels it covers, so shrinking is a box filter and enlarging is
-    /// nearest neighbour (crisp pixels for zoomed details).
     pub fn resize(&self, width: usize, height: usize) -> Img {
         if (width, height) == (self.width, self.height) {
             return self.clone();
@@ -107,13 +96,11 @@ impl Img {
         out
     }
 
-    /// Scale by `factor` (sides rounded, at least 1 px).
     pub fn scale(&self, factor: f64) -> Img {
         let side = |s: usize| ((s as f64 * factor).round() as usize).max(1);
         self.resize(side(self.width), side(self.height))
     }
 
-    /// Paste `src` with its top-left at (x, y), clipped.
     pub fn blit(&mut self, src: &Img, x: usize, y: usize) {
         for sy in 0..src.height.min(self.height.saturating_sub(y)) {
             let w = src.width.min(self.width.saturating_sub(x));
@@ -130,7 +117,6 @@ impl Img {
         }
     }
 
-    /// A rectangle's outline, `t` pixels thick, inside `r`.
     pub fn outline(&mut self, r: Rect, t: usize, c: [u8; 3]) {
         let t = t.min(r.w).min(r.h);
         self.fill(Rect { h: t, ..r }, c);
@@ -144,7 +130,6 @@ impl Img {
     }
 }
 
-/// A pixel rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub x: usize,
@@ -159,8 +144,6 @@ impl std::fmt::Display for Rect {
     }
 }
 
-/// `--rect x,y,w,h` in pixels, or as fractions of the image's width and
-/// height when any value has a decimal point (`0.4,0.3,0.2,0.2`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RectSpec {
     Pixels([usize; 4]),
@@ -192,7 +175,6 @@ impl RectSpec {
         }
     }
 
-    /// The rectangle on a `width` x `height` image, clipped to it.
     pub fn resolve(&self, width: usize, height: usize) -> Result<Rect, String> {
         let [x, y, w, h] = match *self {
             RectSpec::Pixels(v) => v,
@@ -208,10 +190,6 @@ impl RectSpec {
     }
 }
 
-/// A grid of labelled tiles, `cols` across, each cell as big as the largest
-/// tile. Tiles are scaled by `zoom` first, less if that would make the grid's
-/// longest side exceed `max_side` (0: no limit); returns the image and the
-/// factor used.
 pub fn grid(tiles: &[(Img, String)], cols: usize, zoom: f64, max_side: usize) -> (Img, f64) {
     let cols = cols.clamp(1, tiles.len().max(1));
     let rows = tiles.len().div_ceil(cols);
@@ -221,7 +199,6 @@ pub fn grid(tiles: &[(Img, String)], cols: usize, zoom: f64, max_side: usize) ->
     let label_scale = |cell_w: usize| if cell_w >= 360 { 2 } else { 1 };
     let label_h = |cell_w: usize| 11 * label_scale(cell_w);
 
-    // The grid's size with the tiles scaled by `f` (sides rounded as `scale`).
     let side = |s: usize, f: f64| ((s as f64 * f).round() as usize).max(1);
     let size = |f: f64| {
         let cw = tiles.iter().map(|t| side(t.0.width, f)).max().unwrap_or(1);
@@ -230,13 +207,11 @@ pub fn grid(tiles: &[(Img, String)], cols: usize, zoom: f64, max_side: usize) ->
     };
     let mut factor = zoom;
     if max_side > 0 {
-        // Gaps and label bars stay the same size; fit the tiles in the rest.
         let fixed_w = (cols + 1) * gap;
         let fixed_h = (rows + 1) * gap + rows * label_h(side(max_w, zoom));
         let fit_w = max_side.saturating_sub(fixed_w) as f64 / (cols * max_w) as f64;
         let fit_h = max_side.saturating_sub(fixed_h) as f64 / (rows * max_h) as f64;
         factor = factor.min(fit_w).min(fit_h);
-        // Rounding (and a label bar that changed size) can still overshoot.
         for _ in 0..100 {
             let (w, h) = size(factor);
             if w.max(h) <= max_side {
@@ -262,7 +237,6 @@ pub fn grid(tiles: &[(Img, String)], cols: usize, zoom: f64, max_side: usize) ->
     (out, factor)
 }
 
-/// `text` cut to `chars`, keeping its end (where file names differ).
 fn shorten(text: &str, chars: usize) -> String {
     let n = text.chars().count();
     if n <= chars {
@@ -275,24 +249,16 @@ fn shorten(text: &str, chars: usize) -> String {
     format!("..{tail}")
 }
 
-/// What `diff` measures.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffStats {
-    /// Mean absolute difference over all pixels and channels, 0 .. 255.
     pub mean: f64,
-    /// Largest per-pixel difference (the largest channel's).
     pub max: u8,
-    /// Pixels whose largest channel difference is above the threshold.
     pub changed: usize,
     pub total: usize,
-    /// Bounding box of the changed pixels.
     pub bbox: Option<Rect>,
-    /// The 99th percentile of the changed pixels' difference: the heat
-    /// map's full scale.
     pub p99: u8,
 }
 
-/// Per-pixel difference (largest channel's absolute difference) and stats.
 pub fn diff(a: &Img, b: &Img, threshold: u8) -> Result<(Vec<u8>, DiffStats), String> {
     if (a.width, a.height) != (b.width, b.height) {
         return Err(format!(
@@ -336,9 +302,6 @@ pub fn diff(a: &Img, b: &Img, threshold: u8) -> Result<(Vec<u8>, DiffStats), Str
     Ok((d, stats))
 }
 
-/// The heat map: `under` dimmed to grey, changed pixels (above
-/// `threshold`) coloured dark red, red, yellow, white up to `full`, the
-/// change's bounding box outlined.
 pub fn heat_map(under: &Img, d: &[u8], threshold: u8, full: u8, bbox: Option<Rect>) -> Img {
     let full = f64::from(full.max(threshold.saturating_add(1)));
     let px = under
@@ -357,7 +320,6 @@ pub fn heat_map(under: &Img, d: &[u8], threshold: u8, full: u8, bbox: Option<Rec
     let mut out = Img { width: under.width, height: under.height, px };
     if let Some(r) = bbox {
         let t = (under.width.max(under.height) / 600).max(1);
-        // Around the change, not over it.
         let grow = |v: usize| v.saturating_sub(t);
         let (x, y) = (grow(r.x), grow(r.y));
         let r = Rect { x, y, w: (r.x + r.w + t).min(out.width) - x, h: (r.y + r.h + t).min(out.height) - y };
@@ -380,7 +342,6 @@ fn ramp(t: f64) -> [u8; 3] {
 mod tests {
     use super::*;
 
-    /// A gradient so crops and shifts are recognisable.
     fn gradient(w: usize, h: usize) -> Img {
         let px = (0..w * h).map(|i| [(i % w) as u8, (i / w) as u8, 7]).collect();
         Img { width: w, height: h, px }
@@ -400,7 +361,6 @@ mod tests {
     fn rects_in_fractions_and_clipped() {
         let r = RectSpec::parse("0.25,0.5,0.5,0.25").unwrap().resolve(40, 20).unwrap();
         assert_eq!(r, Rect { x: 10, y: 10, w: 20, h: 5 });
-        // Past the edge is clipped; wholly outside is an error.
         assert_eq!(RectSpec::parse("30,10,50,50").unwrap().resolve(40, 20).unwrap(), Rect { x: 30, y: 10, w: 10, h: 10 });
         assert!(RectSpec::parse("40,0,5,5").unwrap().resolve(40, 20).is_err());
         assert!(RectSpec::parse("1,2,3").is_err());
@@ -433,7 +393,6 @@ mod tests {
         let a = gradient(100, 50);
         let mut b = a.clone();
         b.fill(Rect { x: 20, y: 10, w: 10, h: 10 }, [255, 255, 255]);
-        // One pixel changed by less than the threshold doesn't count.
         b.px[0][2] += 3;
         let (_, s) = diff(&a, &b, 8).unwrap();
         assert_eq!(s.changed, 100);
@@ -441,9 +400,7 @@ mod tests {
         assert_eq!(s.bbox, Some(Rect { x: 20, y: 10, w: 10, h: 10 }));
         assert_eq!(s.max, 255 - 7);
         assert!(s.mean > 0.0);
-        // Different sizes are refused.
         assert!(diff(&a, &gradient(100, 49), 8).is_err());
-        // The heat map marks the square, not the rest.
         let (d, s) = diff(&a, &b, 8).unwrap();
         let h = heat_map(&a, &d, 8, s.p99, None);
         assert_eq!(h.at(25, 15), [255, 255, 255]);
@@ -456,26 +413,21 @@ mod tests {
         let b = Img::new(30, 20, [0, 0, 255]);
         let (g, f) = grid(&[(a, "a".into()), (b, "b".into())], 2, 1.0, 0);
         assert_eq!(f, 1.0);
-        // Two cells, three gaps across; a gap, an 11 px label bar, the tile, a gap down.
         assert_eq!((g.width, g.height), (2 * 30 + 3 * 4, 4 + 11 + 20 + 4));
         assert_eq!(g.at(4, 4 + 11), [255, 0, 0]);
         assert_eq!(g.at(4 + 30 + 4, 4 + 11), [0, 0, 255]);
         assert_eq!(g.at(4, 4 + 10), LABEL_BG);
-        // Something of the label is drawn.
         assert!((0..30).any(|x| g.at(4 + x, 4 + 4) == LABEL_TEXT));
 
-        // Zoomed, and held to a size cap.
         let big = Img::new(1000, 500, [9; 3]);
         let tiles = vec![(big.clone(), "x".into()), (big, "y".into())];
         let (g, f) = grid(&tiles, 2, 3.0, 1200);
         assert!(g.width <= 1200 && g.height <= 1200, "{}x{}", g.width, g.height);
         assert!(f < 1.0);
-        // Many small tiles whose rounding used to overshoot the cap.
         let t = Img::new(160, 90, [5; 3]);
         let many: Vec<_> = (0..29).map(|i| (t.clone(), i.to_string())).collect();
         let (g, _) = grid(&many, 4, 1.0, 240);
         assert!(g.width <= 240 && g.height <= 240, "{}x{}", g.width, g.height);
-        // A grid of three with two columns wraps.
         let t = Img::new(10, 10, [1; 3]);
         let (g, _) = grid(&[(t.clone(), String::new()), (t.clone(), String::new()), (t, String::new())], 2, 1.0, 0);
         assert_eq!(g.height, 2 * (11 + 10) + 3 * 4);

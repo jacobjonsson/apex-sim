@@ -1,36 +1,3 @@
-//! Live telemetry streaming: rows from a running sim to a plotter, over UDP
-//! on localhost.
-//!
-//! The sim side must never wait on it. A real-time thread (physics at
-//! 1 kHz) pushes each row into a fixed-size single-producer ring with
-//! atomic stores only: no lock, no allocation, no system call. When the
-//! ring is full the row is dropped and counted. A background `telemetry`
-//! thread drains the ring and sends datagrams; a slow or missing listener
-//! only ever costs that thread.
-//!
-//! Every row carries the producer's sequence number (counting dropped rows
-//! too), so a receiver sees both kinds of loss (ring overflow and UDP) as
-//! gaps.
-//!
-//! One stream can carry several *lanes*: independent row sets with their
-//! own channels, rate and producer thread, e.g. physics rows at 1 kHz (lane
-//! 0, [`Streamer::push`]) and the force-feedback thread's output per tick
-//! (lane 1, a [`Producer`] moved to that thread). Each lane has its own
-//! ring, so producers never share anything.
-//!
-//! Wire format, little endian, one message per datagram:
-//!
-//! ```text
-//! header   "APXT" | version u8 = 2 | kind u8 | lane u16 | session u32
-//! kind 0   schema: rate_hz f64 | n u16 | n x (name: len u8 + utf-8,
-//!          unit: len u8 + utf-8)          (resent every second)
-//! kind 1   rows:   n u16 | rows u16 | rows x (seq u64 | n x f64)
-//! ```
-//!
-//! Version 1 had a reserved zero where `lane` is; it still decodes, as lane 0.
-//! `session` changes each time a sim starts, so a plotter can tell a
-//! restarted sim from a gap.
-
 use super::Channel;
 use crate::profile_scope;
 use std::io;
@@ -40,36 +7,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Default UDP port the plotter listens on.
 pub const DEFAULT_PORT: u16 = 47_474;
 const MAGIC: &[u8; 4] = b"APXT";
 const VERSION: u8 = 2;
-/// Version 1 (no lanes) still decodes, as lane 0.
 const VERSION_1: u8 = 1;
 const KIND_SCHEMA: u8 = 0;
 const KIND_ROWS: u8 = 1;
 const HEADER_BYTES: usize = 12;
-/// Datagrams stay well under the 64 KiB UDP limit.
 pub const MAX_DATAGRAM: usize = 8192;
-/// How often the schema is resent, so a plotter can join at any time.
 const SCHEMA_INTERVAL: Duration = Duration::from_secs(1);
-/// Sender's sleep when the ring is empty: bounds the added delay.
 const IDLE_SLEEP: Duration = Duration::from_millis(4);
 
-// ------------------------------------------------------------------- ring
-
-/// Fixed-size single-producer, single-consumer ring of rows. Values are
-/// stored as f64 bits in atomics, so it is safe code throughout.
 #[derive(Debug)]
 struct Ring {
     width: usize,
     capacity: u64,
-    /// `capacity * (1 + width)` slots: the row's sequence number, then values.
     slots: Box<[AtomicU64]>,
-    /// Rows pushed (producer) and popped (consumer); `head - tail <= capacity`.
     head: AtomicU64,
     tail: AtomicU64,
-    /// Rows offered, including dropped ones: the next sequence number.
     offered: AtomicU64,
     dropped: AtomicU64,
     closed: AtomicBool,
@@ -97,7 +52,6 @@ impl Ring {
         &self.slots[i..i + n]
     }
 
-    /// Producer only. Never blocks: a full ring drops the row.
     fn push(&self, row: &[f64]) -> bool {
         let seq = self.offered.fetch_add(1, Ordering::Relaxed);
         let head = self.head.load(Ordering::Relaxed);
@@ -114,8 +68,6 @@ impl Ring {
         true
     }
 
-    /// Consumer only: the oldest row's sequence number, its values appended
-    /// to `out`.
     fn pop(&self, out: &mut Vec<f64>) -> Option<u64> {
         let tail = self.tail.load(Ordering::Relaxed);
         if tail == self.head.load(Ordering::Acquire) {
@@ -129,14 +81,9 @@ impl Ring {
     }
 }
 
-// ----------------------------------------------------------------- sender
-
-/// Counters from a [`Streamer`] lane.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamStats {
-    /// Rows offered by the producer.
     pub rows: u64,
-    /// Rows dropped because the ring was full.
     pub dropped: u64,
 }
 
@@ -146,8 +93,6 @@ impl Ring {
     }
 }
 
-/// One lane of a stream: its channels, nominal row rate and ring size in
-/// rows (how long the sender thread may stall before rows are dropped).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lane {
     pub channels: Vec<Channel>,
@@ -155,35 +100,23 @@ pub struct Lane {
     pub capacity: usize,
 }
 
-/// The real-time side of a telemetry stream: push rows, never wait.
-///
-/// Dropping it stops the sender thread (after it sends what is queued).
-/// Rows a [`Producer`] pushes after that are dropped and counted.
 #[derive(Debug)]
 pub struct Streamer {
-    /// One ring per lane; lane 0 is [`Self::push`]'s.
     rings: Vec<Arc<Ring>>,
-    /// Producers of lanes 1.. not yet handed out.
     producers: Vec<Option<Producer>>,
     sender: Option<thread::JoinHandle<()>>,
 }
 
-/// The pushing end of one lane, for another thread (e.g. the force-feedback
-/// thread). Not `Clone`: a lane has exactly one producer.
 #[derive(Debug)]
 pub struct Producer {
     ring: Arc<Ring>,
 }
 
 impl Producer {
-    /// Number of channels per row.
     pub fn width(&self) -> usize {
         self.ring.width
     }
 
-    /// Queue one row. Lock-free and wait-free (atomic stores only, no
-    /// allocation or system call); a full ring drops the row and returns
-    /// false.
     pub fn push(&self, row: &[f64]) -> bool {
         debug_assert_eq!(row.len(), self.ring.width, "telemetry row width mismatch");
         self.ring.push(row)
@@ -195,16 +128,10 @@ impl Producer {
 }
 
 impl Streamer {
-    /// Start a stream of `channels` rows at a nominal `rate_hz`, sent to
-    /// `target` (normally `127.0.0.1:47474`). `capacity` is the ring size in
-    /// rows: how long the sender thread may stall before rows are dropped.
     pub fn start(channels: Vec<Channel>, rate_hz: f64, target: impl ToSocketAddrs, capacity: usize) -> io::Result<Self> {
         Self::start_lanes(vec![Lane { channels, rate_hz, capacity }], target)
     }
 
-    /// Start a stream of several lanes (at least one). Lane 0 is pushed
-    /// with [`Self::push`]; take the others' producers with
-    /// [`Self::take_producer`].
     pub fn start_lanes(lanes: Vec<Lane>, target: impl ToSocketAddrs) -> io::Result<Self> {
         if lanes.is_empty() || lanes.len() > usize::from(u16::MAX) || lanes.iter().any(|l| l.channels.is_empty() || l.capacity == 0) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "telemetry lanes need channels and a capacity"));
@@ -230,30 +157,23 @@ impl Streamer {
         Ok(Self { rings, producers, sender: Some(sender) })
     }
 
-    /// Number of channels per row (lane 0).
     pub fn width(&self) -> usize {
         self.rings[0].width
     }
 
-    /// The producer of `lane` (1..), once; None for lane 0 (that is
-    /// [`Self::push`]), a lane that does not exist or one already taken.
     pub fn take_producer(&mut self, lane: usize) -> Option<Producer> {
         self.producers.get_mut(lane.checked_sub(1)?)?.take()
     }
 
-    /// Queue one row (one value per channel) on lane 0. Lock-free and
-    /// wait-free; a full ring drops the row and returns false.
     pub fn push(&self, row: &[f64]) -> bool {
         debug_assert_eq!(row.len(), self.rings[0].width, "telemetry row width mismatch");
         self.rings[0].push(row)
     }
 
-    /// Lane 0's counters.
     pub fn stats(&self) -> StreamStats {
         self.rings[0].stats()
     }
 
-    /// A lane's counters (None if there is no such lane).
     pub fn lane_stats(&self, lane: usize) -> Option<StreamStats> {
         self.rings.get(lane).map(|r| r.stats())
     }
@@ -282,11 +202,8 @@ fn send_loop(rings: &[Arc<Ring>], socket: &UdpSocket, target: SocketAddr, sessio
     let mut seqs = Vec::new();
     let mut packet = Vec::with_capacity(MAX_DATAGRAM);
     loop {
-        // Read `closed` before draining, so rows pushed before the close
-        // are all sent (all rings close together).
         let closed = rings[0].closed.load(Ordering::Acquire);
         if last_schema.is_none_or(|t| t.elapsed() >= SCHEMA_INTERVAL) {
-            // A send error (no route, buffer full) only loses this datagram.
             for schema in schemas {
                 let _ = socket.send_to(schema, target);
             }
@@ -322,9 +239,6 @@ fn send_loop(rings: &[Arc<Ring>], socket: &UdpSocket, target: SocketAddr, sessio
     }
 }
 
-// --------------------------------------------------------------- protocol
-
-/// Rows of `width` channels that fit in one datagram.
 pub fn rows_per_datagram(width: usize) -> usize {
     ((MAX_DATAGRAM - HEADER_BYTES - 4) / (8 + 8 * width)).clamp(1, usize::from(u16::MAX))
 }
@@ -338,7 +252,6 @@ fn header(buf: &mut Vec<u8>, kind: u8, lane: u16, session: u32) {
 }
 
 fn push_str(buf: &mut Vec<u8>, s: &str) {
-    // Truncate at a char boundary to fit the u8 length.
     let mut end = s.len().min(255);
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -347,13 +260,10 @@ fn push_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&s.as_bytes()[..end]);
 }
 
-/// The schema datagram: channel names and units, and the nominal row rate
-/// (lane 0).
 pub fn encode_schema(session: u32, rate_hz: f64, channels: &[Channel]) -> Vec<u8> {
     encode_schema_lane(session, 0, rate_hz, channels)
 }
 
-/// [`encode_schema`] for one lane.
 pub fn encode_schema_lane(session: u32, lane: u16, rate_hz: f64, channels: &[Channel]) -> Vec<u8> {
     let mut buf = Vec::new();
     header(&mut buf, KIND_SCHEMA, lane, session);
@@ -366,13 +276,10 @@ pub fn encode_schema_lane(session: u32, lane: u16, rate_hz: f64, channels: &[Cha
     buf
 }
 
-/// A rows datagram into `buf` (cleared first). `values` holds
-/// `seqs.len() * width` values, row-major. Lane 0.
 pub fn encode_rows(buf: &mut Vec<u8>, session: u32, width: usize, seqs: &[u64], values: &[f64]) {
     encode_rows_lane(buf, session, 0, width, seqs, values);
 }
 
-/// [`encode_rows`] for one lane.
 pub fn encode_rows_lane(buf: &mut Vec<u8>, session: u32, lane: u16, width: usize, seqs: &[u64], values: &[f64]) {
     assert_eq!(values.len(), seqs.len() * width, "telemetry rows width mismatch");
     buf.clear();
@@ -387,11 +294,9 @@ pub fn encode_rows_lane(buf: &mut Vec<u8>, session: u32, lane: u16, width: usize
     }
 }
 
-/// A decoded datagram.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     Schema { session: u32, lane: u16, rate_hz: f64, channels: Vec<Channel> },
-    /// `values` holds `seqs.len() * width` values, row-major.
     Rows { session: u32, lane: u16, width: usize, seqs: Vec<u64>, values: Vec<f64> },
 }
 
@@ -427,8 +332,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decode one datagram; `None` for anything that is not a well-formed
-/// version-1 or -2 message (stray traffic on the port is ignored).
 pub fn decode(datagram: &[u8]) -> Option<Message> {
     let mut r = Reader(datagram);
     if r.take(4)? != MAGIC {
@@ -440,7 +343,6 @@ pub fn decode(datagram: &[u8]) -> Option<Message> {
     }
     let kind = r.u8()?;
     let lane = r.u16()?;
-    // Version 1's reserved field was always written as zero.
     let lane = if version == VERSION_1 { 0 } else { lane };
     let session = r.u32()?;
     let msg = match kind {
@@ -473,9 +375,6 @@ pub fn decode(datagram: &[u8]) -> Option<Message> {
     r.0.is_empty().then_some(msg)
 }
 
-// --------------------------------------------------------------- receiver
-
-/// The plotter's side: a UDP socket on the stream port.
 #[derive(Debug)]
 pub struct Receiver {
     socket: UdpSocket,
@@ -483,7 +382,6 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// Listen on `127.0.0.1:port`.
     pub fn bind(port: u16) -> io::Result<Self> {
         let socket = UdpSocket::bind(("127.0.0.1", port))?;
         socket.set_nonblocking(true)?;
@@ -494,14 +392,11 @@ impl Receiver {
         self.socket.local_addr()
     }
 
-    /// Every message waiting now (never blocks).
     pub fn poll(&mut self) -> Vec<Message> {
         let mut out = Vec::new();
         loop {
             match self.socket.recv_from(&mut self.buf) {
                 Ok((n, _)) => out.extend(decode(&self.buf[..n])),
-                // WouldBlock: nothing left. Windows also reports an earlier
-                // ICMP "port unreachable" here (ConnectionReset): skip it.
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                 Err(_) => break,
             }
@@ -509,8 +404,6 @@ impl Receiver {
         out
     }
 
-    /// Wait up to `timeout` for the first message, then take what else is
-    /// waiting.
     pub fn wait(&mut self, timeout: Duration) -> Vec<Message> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -579,8 +472,6 @@ mod tests {
         assert_eq!(ring.dropped.load(Ordering::Relaxed), 6);
         let mut out = Vec::new();
         assert_eq!(ring.pop(&mut out), Some(0));
-        // Room for one more: it gets the next sequence number, so the gap
-        // (rows 4..=9 dropped) is visible downstream.
         assert!(ring.push(&[10.0, 0.0]));
         let mut seqs = Vec::new();
         while let Some(s) = ring.pop(&mut out) {
@@ -592,8 +483,6 @@ mod tests {
 
     #[test]
     fn ring_keeps_rows_whole_across_threads() {
-        // Producer and consumer race; every row popped must be one the
-        // producer wrote (values all equal its sequence number).
         let ring = Arc::new(Ring::new(8, 16));
         let producer = {
             let ring = Arc::clone(&ring);
@@ -634,7 +523,7 @@ mod tests {
             assert!(streamer.push(&[i as f64 * 1e-3, i as f64, -(i as f64)]));
         }
         let stats = streamer.stats();
-        drop(streamer); // flushes the queue
+        drop(streamer);
         assert_eq!(stats, StreamStats { rows: 500, dropped: 0 });
         let mut schema = None;
         let mut seqs = Vec::new();
@@ -658,8 +547,6 @@ mod tests {
 
     #[test]
     fn push_costs_no_more_than_a_few_microseconds() {
-        // The physics thread pays only for the atomic stores. Nobody listens
-        // on the target port; the sender's failures are its own problem.
         let streamer = Streamer::start(vec![Channel::new("x", "-"); 30], 1000.0, ("127.0.0.1", 9), 4096).unwrap();
         let row = [1.0; 30];
         let t = Instant::now();
@@ -669,7 +556,6 @@ mod tests {
             std::hint::spin_loop();
         }
         let per_push = t.elapsed() / n;
-        // Generous for a debug build on a loaded CI machine; ~50 ns optimised.
         assert!(per_push < Duration::from_micros(5), "{per_push:?} per push");
     }
 
@@ -681,8 +567,6 @@ mod tests {
         encode_rows_lane(&mut rows, 3, 7, 1, &[5], &[2.5]);
         let Some(Message::Rows { lane, seqs, values, .. }) = decode(&rows) else { panic!("no rows") };
         assert_eq!((lane, seqs, values), (7, vec![5], vec![2.5]));
-        // A version-1 datagram (reserved field zero) decodes as lane 0, and
-        // its reserved field is ignored even if set.
         rows[4] = 1;
         rows[6] = 9;
         assert!(matches!(decode(&rows), Some(Message::Rows { lane: 0, .. })));
@@ -703,7 +587,6 @@ mod tests {
         assert!(streamer.take_producer(2).is_none(), "no such lane");
         let producer = streamer.take_producer(1).unwrap();
         assert!(streamer.take_producer(1).is_none(), "one producer per lane");
-        // The second lane's producer lives on its own thread.
         let other = thread::spawn(move || {
             for i in 0..300 {
                 assert!(producer.push(&[-(i as f64)]));

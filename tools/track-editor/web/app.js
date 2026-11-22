@@ -1,9 +1,3 @@
-// The track editor's browser app (APE-412, APE-414, APE-415): wires the
-// server's API to the map, the profiles and the panels, and keeps the
-// state they share (track, build, edits and their history, notes, the s
-// cursor, jobs). Everything that can be pure lives in geometry.js,
-// edits.js and hash.js.
-
 import { api, connectEvents } from './api.js';
 import { h, fill, store, modal, num, signed } from './dom.js';
 import { prepareTrack, locate, stationAtS, sOfGrid, frameToGrid, gridToFrame, deltaS } from './geometry.js';
@@ -60,10 +54,10 @@ const app = {
 
   show: Object.fromEntries(OVERLAYS.map((o) => [o.key, o.on])),
   layers: Object.fromEntries(TILE_LAYERS.map((l) => [l.key, { on: l.on, op: l.op }])),
-  layerState: {}, // key -> message when the server cannot draw it
+  layerState: {},
   stamp: { current: 0, preview: 0 },
 
-  cursor: null, // {s, i, src, offset?, x?, y?}
+  cursor: null,
   pinned: null,
 
   author: store.get('author', 'jacob'),
@@ -81,9 +75,7 @@ const app = {
 
   requestRender() { this.map.requestRender(); },
 };
-window.trackEditor = app; // for the console and browser checks
-
-// ---------------------------------------------------------------- views
+window.trackEditor = app;
 
 const map = new MapView($('map'), {
   draw: (ctx, m) => drawMap(ctx, m),
@@ -127,7 +119,6 @@ function drawMap(ctx, m) {
   ctx.fillStyle = mapBg;
   ctx.fillRect(0, 0, m.canvas.width, m.canvas.height);
   if (!t) return;
-  // Tiles in device pixels.
   const b = m.bounds(0);
   const dpr = m.dpr;
   const view = { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, dppm: m.scale * dpr, toScreen: (x, y) => { const p = m.toScreen(x, y); return [p[0] * dpr, p[1] * dpr]; } };
@@ -138,7 +129,6 @@ function drawMap(ctx, m) {
   }
   tiles.endFrame(view);
 
-  // The track in the frame.
   m.worldTransform(ctx);
   const show = app.show;
   const other = app.build === 'current' ? app.geo.preview : app.geo.current;
@@ -159,7 +149,6 @@ function drawMap(ctx, m) {
       ctx.restore();
     }
   }
-  // Screen space: labels, edits, notes, the cursor.
   m.screenTransform(ctx);
   drawLabels(ctx, m, t, show);
   app.tools.draw(ctx);
@@ -242,14 +231,7 @@ app.selectFinding = (id) => {
 
 app.sOfGrid = (p) => sOfGrid(app.geo.current || app.primary, p);
 
-// ------------------------------------------------- elevation edits (APE-424)
-
 let elevationCache = null;
-/**
- * The current build's height (frame [m]) and bank [deg] per station with
- * the elevation edits as they stand here applied (before any build): {z,
- * bank, results}, or null without elevation edits or a current build.
- */
 app.elevation = () => {
   const t = app.geo.current;
   const list = app.edits.elevation || [];
@@ -261,23 +243,12 @@ app.elevation = () => {
   return value;
 };
 
-/**
- * The profile's value at s as shown on a build `t`: height in the
- * terrain's datum [m] or bank [deg]; with the edits applied on the current
- * build (`edited`), else as built.
- */
 app.profileAt = (t, what, s, edited = true) => {
   const live = edited && t === app.geo.current ? app.elevation() : null;
   if (what === 'bank') return Ev.valueAt(t, live ? live.bank : t.bank_deg, s);
   return Ev.valueAt(t, live ? live.z : t.z, s) + (t.origin[2] || 0);
 };
 
-/**
- * A point at s on the shown build: into the selected elevation edit if it
- * is of this kind, else a new one (the tool's mode and blend). `value`: the
- * height (terrain datum) or bank, or the shift; null keeps the profile as
- * it is there. Returns the edit's id.
- */
 app.addElevationPoint = (what, s, value) => {
   const t = app.primary;
   if (!t) return null;
@@ -300,11 +271,6 @@ app.addElevationPoint = (what, s, value) => {
   return id;
 };
 
-/**
- * An elevation edit's mode or kind changed: its values said again in the
- * new terms where they can be (set <-> shift against the current build's
- * measured profile), else the profile as it is at each point.
- */
 app.setElevationKind = (id, key, to) => {
   const t = app.geo.current || app.primary;
   app.change(`${id}: ${key}`, (e) => {
@@ -322,14 +288,12 @@ app.setElevationKind = (id, key, to) => {
 };
 
 function updateScaleBar() {
-  const target = 110 / map.scale; // metres in ~110 px
+  const target = 110 / map.scale;
   const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000];
   const m = steps.reduce((a, b) => (b <= target ? b : a), 1);
   $('scalebar-bar').style.width = `${m * map.scale}px`;
   $('scalebar-text').textContent = `${m >= 1000 ? `${m / 1000} km` : `${m} m`} · ${num(1 / map.scale, 2)} m/px`;
 }
-
-// ---------------------------------------------------------------- hash
 
 let hashTimer = null;
 let applyingHash = false;
@@ -362,8 +326,6 @@ function applyHashView(p) {
   }
   return false;
 }
-
-// ---------------------------------------------------------------- loading
 
 function message(text) {
   const el = $('map-msg');
@@ -419,7 +381,6 @@ async function loadTrack(id, hashView) {
   app.track = app.tracks.find((t) => t.id === id);
   $('track-picker').value = id;
   app.geo = { current: null, preview: null };
-  // The last track's edits and notes are on another grid: gone before the first draw.
   app.edits = E.normalize({}); app.editsMeta = null; app.notes = [];
   app.selected = null; app.selectedNote = null; app.pinned = null; app.cursor = null;
   app.findings = []; app.findingsBand = null; app.selectedFinding = null;
@@ -427,8 +388,6 @@ async function loadTrack(id, hashView) {
   app.layerState = {};
   tiles.reset();
   message(`Loading ${app.track.name}…`);
-  // Which tile layers have data, asked alongside the geometry and applied
-  // before the first draw (no tile is asked of a layer without data).
   const layers = api.layers(id).catch((e) => e);
   try {
     app.geo.current = prepareTrack(await api.geometry(id, 'current'));
@@ -451,11 +410,6 @@ async function loadTrack(id, hashView) {
   writeHash();
 }
 
-/**
- * Which tile layers the track has data for (`/api/track/{id}/layers`, or
- * the error asking for it): the rest greyed out in the layers menu; a
- * track without raw data starts on its own heightmap.
- */
 function applyLayers(list) {
   if (list instanceof Error) list = null;
   const have = new Map((list || []).map((l) => [l.name, l.available]));
@@ -465,7 +419,6 @@ function applyLayers(list) {
   }
   app.noRaw = !app.track.has_raw || (!!list && !have.get('photo') && !have.get('hillshade'));
   if (app.noRaw) {
-    // First run without raw data: the build's own heightmap is all there is.
     for (const l of TILE_LAYERS) if (app.layerState[l.key]) app.layers[l.key].on = false;
     if (have.get('heightmap') !== false) app.layers.heightmap = { on: true, op: 1 };
     banner(`${app.track.name} has no raw data here (${app.track.raw || 'no recipe'}): the map shows the built track's own heightmap. The aerial photo, the LiDAR layers and the corner names need the raw inputs (track-editor fetch ${app.track.id}).`, [], 0, null, 'raw');
@@ -477,15 +430,10 @@ function applyLayers(list) {
   map.requestRender();
 }
 
-/**
- * The Build tab after a reload: a job still running (followed again), the
- * last build's and laps' results from this server's jobs, else the last
- * preview summary on disk.
- */
 async function loadLastJobs() {
   const id = app.track.id;
   let list = [];
-  try { list = await api.jobs(id); } catch { /* an older server: no jobs list */ }
+  try { list = await api.jobs(id); } catch {  }
   if (!app.track || app.track.id !== id) return;
   const full = async (j) => { try { return await api.job(j.id); } catch { return null; } };
   const purpose = (j) => (j.kind === 'lap' ? 'laps' : j.target === 'apply' ? 'apply' : 'preview');
@@ -500,7 +448,7 @@ async function loadLastJobs() {
     const j = await full(build);
     if (j) app.lastBuild = { ...(j.result || {}), target: j.target, jobError: j.status === 'failed' ? j.error : null };
   } else {
-    try { app.lastBuild = { ...(await api.summary(id, 'preview')).summary, target: 'preview' }; } catch { /* none yet */ }
+    try { app.lastBuild = { ...(await api.summary(id, 'preview')).summary, target: 'preview' }; } catch {  }
   }
   if (lap) {
     const j = await full(lap);
@@ -517,7 +465,6 @@ async function loadPreview() {
   }
 }
 
-/** Reloads one build's geometry (after a build), keeping the view on the same ground. */
 async function reloadGeometry(build) {
   const before = app.primary;
   const centre = before ? frameToGrid(before.origin, map.cx, map.cy) : null;
@@ -565,8 +512,6 @@ function updateBuildToggle() {
   }
 }
 
-// ---------------------------------------------------------------- edits
-
 async function loadEdits(keepSelection) {
   try {
     const r = await api.edits(app.track.id);
@@ -601,7 +546,6 @@ function updateSaveState() {
   $('edits-count').textContent = app.editsAvailable ? `${E.list(app.edits).length}` : '';
 }
 
-/** A change to the edits: history first, then fn(edits). */
 app.change = (label, fn) => {
   app.history.record(app.edits);
   fn(app.edits);
@@ -651,7 +595,6 @@ app.save = async () => {
   }
   try {
     const r = await api.saveEdits(app.track.id, E.toWire(app.edits), app.editsMeta ? app.editsMeta.mtime : null);
-    // Keep the history: the saved state is now the reference for "unsaved".
     app.editsMeta = { path: r.path, mtime: r.mtime, text: r.text };
     app.saved = E.fingerprint(r.edits || app.edits);
     clearBanner('edits');
@@ -659,14 +602,12 @@ app.save = async () => {
     renderPanel('edits');
     return true;
   } catch (e) {
-    // 409: {error, current: the file's state now, current_mtime}.
     if (e.status === 409) return conflict(e.body && e.body.current ? { ...e.body.current, mtime: e.body.current_mtime ?? e.body.current.mtime } : null);
     app.error('Save failed', e);
     return false;
   }
 };
 
-/** The file changed on disk since it was read: theirs, or overwrite with ours. */
 async function conflict(theirs) {
   const choice = await modal('The edits file changed on disk', h('div', null,
     h('p', null, 'Someone (an agent, or another tab) saved the edits file after it was read here.'),
@@ -685,7 +626,6 @@ async function conflict(theirs) {
   return false;
 }
 
-/** An `edits` event: reload if nothing is unsaved here, else ask. */
 async function editsChangedOutside() {
   let r;
   try { r = await api.edits(app.track.id); } catch { return; }
@@ -705,10 +645,6 @@ async function editsChangedOutside() {
 
 let bannerToken = 0;
 let bannerTag = null;
-/**
- * A line over the map: `kind` 'error' for a failure; actions as buttons,
- * else an OK; `tag` names it for clearBanner.
- */
 function banner(text, actions, timeout, kind, tag = null) {
   const el = $('banner');
   const token = ++bannerToken;
@@ -721,7 +657,6 @@ function banner(text, actions, timeout, kind, tag = null) {
 }
 app.banner = banner;
 
-/** Hides the banner if it is the one tagged so. */
 function clearBanner(tag) {
   if (bannerTag === tag) $('banner').hidden = true;
 }
@@ -735,7 +670,6 @@ app.select = (id, reveal) => {
   app.profiles.requestRender();
 };
 
-/** The frame points of an edit (for zoom-to and its s range). */
 function editFramePoints(id) {
   const f = E.find(app.edits, id);
   const t = app.primary;
@@ -757,7 +691,6 @@ app.zoomToEdit = (id) => {
   map.fit([x0 - pad, y0 - pad, x1 + pad, y1 + pad]);
 };
 
-/** The selected edit's (or note's) s range on the shown build, for the profiles. */
 app.selectedRange = () => {
   const t = app.primary;
   if (!t) return null;
@@ -771,7 +704,6 @@ app.selectedRange = () => {
       const pts = E.handles(f.kind, f.edit).map((hd) => sOf(E.handlePoint(f.edit, hd))).filter((v) => v != null);
       if (!pts.length) return null;
       if (f.kind === 'elevation') {
-        // Where it applies: its points and the blend either side.
         const blend = Number.isFinite(f.edit.blend) ? f.edit.blend : Ev.DEFAULT_BLEND;
         a = pts[0] - blend; b = pts[pts.length - 1] + blend;
         const L = t.length;
@@ -791,8 +723,6 @@ app.selectedRange = () => {
   }
   return null;
 };
-
-// ---------------------------------------------------------------- notes
 
 app.loadNotes = async () => {
   if (!app.track) return;
@@ -843,8 +773,6 @@ app.newNote = async (at, s) => {
   } catch (e) { app.error('Cannot pin the note', e); }
 };
 
-// ---------------------------------------------------------------- jobs
-
 app.previewBuild = async () => {
   if (app.dirty && !(await app.save())) return;
   await startJob('preview', () => api.build(app.track.id, { target: 'preview', edits: true }));
@@ -858,7 +786,6 @@ app.apply = async () => {
   if (app.dirty && !(await app.save())) return;
   const ok = await modal('Apply the edits to data/?', h('div', null,
     h('p', null, 'This rebuilds ', h('span', { class: 'mono' }, app.track.file), ', its heightmap and scenery in ', h('span', { class: 'mono' }, 'data/'), ' from the recipe and the edits file.'),
-    // Only a track the FF1600 envelope pins (Zandvoort) has frozen inputs (APE-427).
     app.track.frozen
       ? h('p', null, 'The FF1600 envelope\'s frozen track inputs change with it: ', h('span', { class: 'mono' }, 'cargo xtask envelope'), ' will need review, and saving the reference again needs Jacob\'s approval.')
       : h('p', null, 'No governed reference pins this track\'s files; its library entry\'s robot_lap window may need measuring again (', h('span', { class: 'mono' }, 'drive lap 3'), ').'),
@@ -889,21 +816,16 @@ async function startJob(purpose, start) {
   pollJob();
 }
 
-/** Polls the active job (every 500 ms without events, 2 s with them as a safety net). */
 function pollJob() {
   clearTimeout(pollTimer);
   const j = app.activeJob;
   if (!j || j.status !== 'running' || !j.id) return;
   pollTimer = setTimeout(async () => {
-    try { onJob(await api.job(j.id)); } catch { /* next time */ }
+    try { onJob(await api.job(j.id)); } catch {  }
     pollJob();
   }, app.events === 'open' ? 2000 : 500);
 }
 
-/**
- * A job's state, from an event (`lines`: the output new since the last
- * event) or a poll (`log`: all of it).
- */
 function onJob(job) {
   const j = app.activeJob;
   if (!j || !job || job.id !== j.id) return;
@@ -958,8 +880,6 @@ function updateJobStatus() {
 }
 setInterval(() => { if (app.activeJob && app.activeJob.status === 'running') { updateJobStatus(); } }, 1000);
 
-// ---------------------------------------------------------------- events
-
 function onEvent(ev) {
   if (!ev || !app.track) return;
   switch (ev.type) {
@@ -973,14 +893,11 @@ function onEvent(ev) {
   }
 }
 
-/** Without events: notes every 15 s while the page is visible. */
 function startFallbackPolling() {
   setInterval(() => {
     if (document.visibilityState === 'visible' && app.notesAvailable) app.loadNotes();
   }, 15000);
 }
-
-// ---------------------------------------------------------------- chrome
 
 function showTab(name) {
   if (!panels[name]) name = 'inspect';
@@ -1161,7 +1078,7 @@ function onKey(ev) {
       if (app.selected) { const id = app.selected; app.change(`delete ${id}`, (e) => E.remove(e, id)); app.select(null); }
       break;
     case 'Escape':
-      if (app.view3d.on) app.view3d.toggle(false); // focus elsewhere than the 3D view
+      if (app.view3d.on) app.view3d.toggle(false);
       else if (app.selected) app.select(null);
       else if (app.pinned != null) app.pinStation(null);
       break;

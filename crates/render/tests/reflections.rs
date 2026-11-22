@@ -1,11 +1,3 @@
-//! GPU smoke test: screen-space reflections on wet ground (APE-110). A red
-//! lamp stands on an asphalt square far from the origin; seen low along the
-//! square, its reflection shows in the wet surface below it, and not in the
-//! dry one, nor with the reflections off (the prefiltered sky alone cannot
-//! show it).
-//!
-//! Needs a Direct3D 12 device and a desktop to open a (small, brief) window
-//! on; without either it prints why and passes.
 #![cfg(windows)]
 
 use apex_core::math::{Quat, Vec3};
@@ -18,7 +10,6 @@ use apex_render::{
 const W: u32 = 320;
 const H: u32 = 200;
 const FOV: f64 = 1.0;
-/// The camera's height over the square and how far it looks down [rad].
 const EYE: f64 = 1.2;
 const PITCH: f64 = 0.1;
 
@@ -26,7 +17,6 @@ fn origin() -> Vec3 {
     Vec3::new(2500.0, -1800.0, 30.0)
 }
 
-/// An 80 m asphalt square at z = 0 round the origin, with track coordinates.
 fn square() -> StaticMesh {
     let c = [(-40.0f32, -40.0f32), (40.0, -40.0), (40.0, 40.0), (-40.0, 40.0)];
     StaticMesh {
@@ -45,7 +35,6 @@ fn camera() -> Camera {
     Camera { position: origin() + Vec3::new(-20.0, 0.0, EYE), orientation: Quat::from_axis_angle(Vec3::Y, PITCH), vertical_fov: FOV }
 }
 
-/// The pixel a point (relative to the origin) shows at from `camera()`.
 fn pixel(p: Vec3) -> (f64, f64) {
     let rel = p - Vec3::new(-20.0, 0.0, EYE);
     let (s, c) = PITCH.sin_cos();
@@ -56,7 +45,6 @@ fn pixel(p: Vec3) -> (f64, f64) {
     (0.5 * f64::from(W) * (1.0 - f * rel.y / (depth * aspect)), 0.5 * f64::from(H) * (1.0 - f * up / depth))
 }
 
-/// Mean red over green and blue of the pixels `(x0..x1, y0..y1)`.
 fn redness(shot: &Screenshot, x0: u32, x1: u32, y0: u32, y1: u32) -> f64 {
     let mut sum = 0.0;
     for y in y0..y1 {
@@ -88,11 +76,7 @@ fn shoot(r: &mut Renderer, wetness: f32) -> Screenshot {
     shoot_after(r, wetness, 0, 0.0)
 }
 
-/// The shot after `frames` frames, the camera coming towards `camera()`
-/// by `step` [m] a frame: the reflections blend each frame with the last
-/// (APE-140).
 fn shoot_after(r: &mut Renderer, wetness: f32, frames: usize, step: f64) -> Screenshot {
-    // A 1.5 m red lamp standing on the square 12 m ahead of the camera.
     let lamp = r.add_mesh(&cuboid(Vec3::new(1.5, 1.5, 1.5))).unwrap();
     let meshes = [MeshInstance::new(lamp, origin() + Vec3::new(-8.0, 0.0, 0.75), Quat::IDENTITY, Material::emissive([3.0, 0.05, 0.05]))];
     let overlay = Overlay::new();
@@ -116,8 +100,6 @@ fn a_lamp_stands_reflected_in_wet_ground_and_not_in_dry() {
     };
     let Some(mut r) = renderer(&mut window, true) else { return };
     r.add_static_mesh(&square()).unwrap();
-    // Where the lamp and its mirror image (as deep below the surface as the
-    // lamp stands above it) show: the image's rows, inside its width.
     let (cx, top) = pixel(Vec3::new(-8.0, 0.0, 1.5));
     let (_, base) = pixel(Vec3::new(-8.0, 0.0, 0.0));
     let (_, below) = pixel(Vec3::new(-8.0, 0.0, -1.5));
@@ -136,18 +118,14 @@ fn a_lamp_stands_reflected_in_wet_ground_and_not_in_dry() {
     assert!(d < 5.0, "dry: no image of the lamp, {d:.1}");
     assert!(w > d + 15.0, "wet: the lamp's image, {w:.1} vs dry {d:.1}");
     assert!(beside(&wet) < 0.5 * w, "the image is under the lamp, not beside it");
-    // Blended over frames, it stays (the last frames' reflections are of
-    // the same surface, and kept to this frame's range).
     let settled = shoot_after(&mut r, 1.0, 6, 0.0);
     let s = image(&settled);
     println!("redness below the lamp after 6 frames: {s:.1}");
     assert!((s - w).abs() < 0.25 * w, "settled {s:.1} vs first frame {w:.1}");
-    // And driving towards it, the surface found where it was each frame.
     let driven = image(&shoot_after(&mut r, 1.0, 12, 0.15));
     println!("redness below the lamp, driving up to it: {driven:.1}");
     assert!((driven - w).abs() < 0.25 * w, "driven {driven:.1} vs first frame {w:.1}");
 
-    // Without the reflections the wet surface shows the sky alone.
     drop(r);
     let mut window = Window::new("apex-render reflections test", W, H).unwrap();
     let Some(mut r) = renderer(&mut window, false) else { return };

@@ -1,105 +1,8 @@
-//! Replays: every input that reaches the car, recorded per fixed physics
-//! step, and played back into a fresh car to the same bits.
-//!
-//! The physics is deterministic (`docs/CONVENTIONS.md`, Time): the same
-//! car, track, weather and per-step inputs give the same state, bit for bit,
-//! in the same build. So a replay stores no state, only the session's setup
-//! (header) and what the car was told, in order: the controls of each step
-//! and the discrete commands between steps (reset, shifts, starter, H
-//! lever). Wall-clock pacing, device polling, FFB and telemetry never reach
-//! the car and are not recorded. The file ends with the step count and the
-//! car's final [`Car::state_digest`], so playback can prove it ended where
-//! the recording did.
-//!
-//! # File format (version 14, little-endian)
-//!
-//! ```text
-//! magic        8 bytes  "APEXRPLY"
-//! version      u16      14 (1 to 13 are read too: 1 has no track id or
-//!                       digest; bit 3 of the flags and the recover op are
-//!                       new in 5, the fuel in 8, bit 5 of the flags in 9,
-//!                       the brakes in 10, bit 6 of the flags in 11. 3 to
-//!                       13 carry a grid slot, 4 to 13 a field of robot
-//!                       cars, 6 to 13 a race and 7 to 13 qualifying and
-//!                       a grid, after the start digest (APE-24, APE-37,
-//!                       APE-39): read, and a recording that used them
-//!                       is refused, as the sim is practice only now,
-//!                       APE-386)
-//! dt           f64      physics step [s]
-//! car          str      car file, relative to data/   (str = u16 length + UTF-8)
-//! track        str      track file, relative to data/; empty = proving ground
-//! track id     str      track library id; empty = none (v2 only)
-//! track digest u8 + u64 1 and Track::data_digest, or 0 and 0 (v2 only)
-//! wetness      u8 + f64 1 and the --wet override, or 0 and 0.0 (track's own)
-//! air, road    f64 f64  ambient temperatures [K]
-//! flags        u8       bit 0 warm tires, 1 thermal grip, 2 auto-start,
-//!                       3 damage (v5), 4 brush tire model (APE-167;
-//!                       0 in older files: Magic Formula), 5 warm brakes
-//!                       (v9, APE-222; before it bit 0 warmed both),
-//!                       6 cold engine (v11, APE-259: the driver's
-//!                       engine at the air's temperature and off; before
-//!                       it warm and idling)
-//! source       str      who drove ("driver", "robot", ...), informational
-//! start digest u64      Car::state_digest of the car as set up, before step 1
-//! fuel         u8 + f64 1 and the car's fuel at the start [kg]
-//!                       (`Car::set_fuel`), or 0 and 0: none carried, the
-//!                       car as its `[mass]` weighs it (v8, APE-189)
-//! brakes       u8 + 6 x f64   bit 0 the driver's pads given, 1 the fluid's
-//!                       water given, 2 the brake pedal read as travel,
-//!                       3 4 5 the driver's ABS, traction control, ESC
-//!                       switched off (v12, APE-264; before it all on);
-//!                       the pads [m] FL FR RL RR (`Car::set_pad_thickness`;
-//!                       0 without), the car's fluid water [%]
-//!                       (`[brakes.fluid] water_percent`; 0 without) and
-//!                       the pedal's reserve (`PedalSensor::Travel`; 0
-//!                       without) (v10, APE-238; before it new pads, the
-//!                       car file's fluid, a force pedal); bit 6 the
-//!                       driver started in the pit box (v13)
-//! body         ops until the end op (or the end of the file, if cut short)
-//! ```
-//!
-//! Ops, each starting with a tag byte:
-//!
-//! ```text
-//! 0x80 | m     one physics step; m says what changed since the previous step
-//!              bit 0 steering, 1 throttle, 2 brake, 3 clutch value,
-//!              bit 4 clutch pedal present (Controls::clutch is Some).
-//!              Each changed value follows, in that order, as the XOR of its
-//!              f64 bits with the previous step's: a length n (1..=8) and
-//!              the n low bytes (the XOR's zero high bytes are dropped).
-//!              Before the first step every value is 0.0 and the clutch absent.
-//! 0x01         reset (back to the start, tires keep their temperatures)
-//! 0x02 0x03    shift up, shift down (sequential)
-//! 0x04 0x05    starter released, held
-//! 0x06         H lever: none (sequential shifting)
-//! 0x07 i32     H lever position (-1 R, 0 N, 1.. gears)
-//! 0x08 u64     the other cars' combined state digest at the end (v4 to
-//!              13, with a field; never in a file this build plays)
-//! 0x09 3 x f64 back on the track (v5): placed at x, y [m] heading yaw
-//!              [rad], at rest, tires and damage kept
-//! 0x7F         end: u64 steps, u64 final Car::state_digest
-//! ```
-//!
-//! Starter and lever are written only when they change (they are setters,
-//! called every frame); a reset forgets the last values, so the first call on
-//! the new car is always written. Changed values are XOR-coded against the
-//! previous step, so nearby values cost fewer bytes and unchanged ones none:
-//! measured 12.0 bytes per step for `drive lap 2` (the robot modulates
-//! steering, throttle and brake every step; 144 s, 1.72 MB, 12 kB/s), 8.9
-//! for the track preview, 2.2 on the proving ground (constant pedals). Raw
-//! f64 controls would be 33.
-//!
-//! Exactness needs the same build and the same data: the header names the
-//! car and track files (and the track's library id), the start digest
-//! catches a changed car or tire file, and the track digest a changed track
-//! file or heightmap. The file is written when the session ends.
-
 use apex_vehicle::{Car, Controls, DriverAids, PedalSensor};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"APEXRPLY";
 pub const VERSION: u16 = 14;
-/// The oldest version this build reads.
 const OLDEST_VERSION: u16 = 1;
 
 const TAG_STEP: u8 = 0x80;
@@ -120,66 +23,36 @@ const BRAKE: u8 = 1 << 2;
 const CLUTCH: u8 = 1 << 3;
 const CLUTCH_PRESENT: u8 = 1 << 4;
 
-/// The session's setup: everything besides the inputs that decides how the
-/// car moves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Header {
     pub dt: f64,
     pub car: String,
-    /// None: the proving ground.
     pub track: Option<String>,
-    /// The track's library id; None for the proving ground, a file the
-    /// library does not list, or a version 1 file.
     pub track_id: Option<String>,
-    /// `Track::data_digest` of the track as recorded; None for the proving
-    /// ground or a version 1 file.
     pub track_digest: Option<u64>,
-    /// `--wet` override; None keeps the track file's.
     pub wetness: Option<f64>,
-    /// Air and road temperature [K].
     pub air: f64,
     pub road: f64,
     pub warm_tires: bool,
-    /// The brakes started in their window (APE-222; files before version
-    /// 9: as `warm_tires`, which warmed both).
     pub warm_brakes: bool,
-    /// The driver's engine started cold, at the air's temperature, and
-    /// off (APE-259; files before version 11: warm and idling).
     pub cold_engine: bool,
     pub thermal_grip: bool,
     pub auto_start: bool,
-    /// Barrier hits bend the car (APE-31).
     pub damage: bool,
-    /// The tires ran on the brush model (`--tire-model brush`).
     pub brush_tires: bool,
-    /// Who drove: informational.
     pub source: String,
-    /// The car's state digest before the first step: playback with changed
-    /// car or tire data (or a different start) shows up here.
     pub start_digest: u64,
-    /// The car's fuel at the start [kg] (APE-189); None: none carried
-    /// (and every file before version 8).
     pub fuel: Option<f64>,
-    /// The driver's brake pads at the start [m] (APE-238); None: new (and
-    /// every file before version 10).
     pub pads: Option<[f64; 4]>,
-    /// The car's brake fluid water [%] set over the car file's; None:
-    /// the car file's.
     pub fluid_water: Option<f64>,
-    /// What the driver's brake pedal measured (force before version 10).
     pub brake_pedal: PedalSensor,
-    /// The driver's aids switched on (APE-264; all before version 12).
     pub aids: DriverAids,
-    /// The driver started a practice session in the pit box (before
-    /// version 13: at the track's start position).
     pub pit_start: bool,
 }
 
-/// Something the car was told between steps.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
     Reset,
-    /// Back on the track at (x, y) heading yaw.
     Recover(f64, f64, f64),
     ShiftUp,
     ShiftDown,
@@ -187,15 +60,12 @@ pub enum Command {
     Lever(Option<i32>),
 }
 
-/// The end marker: how many steps were recorded and where the car was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct End {
     pub steps: u64,
     pub digest: u64,
 }
 
-/// What can tell the car what to do besides the per-step controls. The
-/// robot drives through this, so a recording wrapper sees what it does.
 pub trait CarInputs {
     fn car(&self) -> &Car;
     fn shift_up(&mut self);
@@ -222,7 +92,6 @@ impl CarInputs for Car {
     }
 }
 
-/// A car whose commands are also written to a tape.
 pub struct Taped<'a> {
     pub car: &'a mut Car,
     pub tape: &'a mut TapeWriter,
@@ -250,13 +119,8 @@ impl CarInputs for Taped<'_> {
     }
 }
 
-/// New storage is taken in blocks this big, so a long session never copies
-/// what it already recorded (no reallocation stall on the physics thread).
 const BLOCK: usize = 1 << 20;
 
-/// Records a session. Call [`Self::command`] (or drive through [`Taped`])
-/// for every command as it is given, and [`Self::step`] with each step's
-/// controls just before `Car::step`.
 #[derive(Debug)]
 pub struct TapeWriter {
     blocks: Vec<Vec<u8>>,
@@ -310,7 +174,6 @@ impl TapeWriter {
         w
     }
 
-    /// Steps recorded so far.
     pub fn steps(&self) -> u64 {
         self.steps
     }
@@ -323,7 +186,6 @@ impl TapeWriter {
         self.blocks.last_mut().expect("at least one block").extend_from_slice(bytes);
     }
 
-    /// The controls of the step about to be taken.
     pub fn step(&mut self, c: &Controls) {
         let mut op = [0u8; 1 + 4 * 9];
         let mut n = 1;
@@ -351,8 +213,6 @@ impl TapeWriter {
         self.steps += 1;
     }
 
-    /// A command given to the car (before the next step). Starter and lever
-    /// are written only when they change.
     pub fn command(&mut self, cmd: Command) {
         match cmd {
             Command::Reset => {
@@ -361,8 +221,6 @@ impl TapeWriter {
                 self.put(&[TAG_RESET]);
             }
             Command::Recover(x, y, yaw) => {
-                // A fresh drivetrain, as after a reset: the setters write
-                // again.
                 self.starter = None;
                 self.lever = None;
                 let mut op = [0u8; 25];
@@ -397,7 +255,6 @@ impl TapeWriter {
     }
 
 
-    /// The finished file, ended with `car`'s state (the car the inputs drove).
     pub fn finish(mut self, car: &Car) -> Vec<u8> {
         let mut end = [0u8; 17];
         end[0] = TAG_END;
@@ -407,7 +264,6 @@ impl TapeWriter {
         self.blocks.concat()
     }
 
-    /// Finish and write to `path` (creating its directory). Returns the size.
     pub fn save(self, car: &Car, path: &Path) -> std::io::Result<usize> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
@@ -424,29 +280,21 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(b);
 }
 
-/// A parsed replay file.
 #[derive(Debug, Clone)]
 pub struct Tape {
     pub header: Header,
     bytes: Vec<u8>,
-    /// Where the ops start.
     body: usize,
-    /// Steps in the body (counted while checking it).
     steps: u64,
-    /// None if the file was cut short (the session did not finish writing).
     pub end: Option<End>,
 }
 
-/// Why an op could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bad {
-    /// The bytes ran out mid-op: a file cut short.
     Short,
-    /// Not a valid op: a corrupt file.
     Invalid,
 }
 
-/// Reads the bytes in order.
 struct Cursor<'a> {
     b: &'a [u8],
     pos: usize,
@@ -479,7 +327,6 @@ impl Cursor<'_> {
     }
 }
 
-/// One decoded op.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Op {
     Step(Controls),
@@ -488,15 +335,12 @@ enum Op {
     End(End),
 }
 
-/// Decoder state carried from step to step (the XOR references).
 #[derive(Debug, Clone, Copy, Default)]
 struct Decoder {
     prev: [u64; 4],
 }
 
 impl Decoder {
-    /// The next op. On failure the cursor and the decoder are left where the
-    /// bad op started.
     fn next(&mut self, c: &mut Cursor) -> Result<Op, Bad> {
         let start = c.pos;
         let op = self.decode(c);
@@ -555,8 +399,6 @@ impl Tape {
         Self::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Parse and check a whole file. A file cut off mid-op plays up to the
-    /// last whole op (`end` is None); anything malformed is an error.
     pub fn parse(bytes: Vec<u8>) -> Result<Self, String> {
         let mut c = Cursor { b: &bytes, pos: 0 };
         if c.take(MAGIC.len()) != Ok(MAGIC.as_slice()) {
@@ -597,13 +439,10 @@ impl Tape {
         Ok(Self { header, bytes, body, steps, end })
     }
 
-    /// The header after the magic and version.
     fn header(c: &mut Cursor, version: u16) -> Result<Header, String> {
         Self::header_fields(c, version).map_err(|_| "header cut short".to_string())?
     }
 
-    /// [`Self::header`]: Err(Bad) for a file cut short, Ok(Err) for one
-    /// this build will not play.
     fn header_fields(c: &mut Cursor, version: u16) -> Result<Result<Header, String>, Bad> {
         let dt = c.f64()?;
         let car = c.str()?;
@@ -624,9 +463,6 @@ impl Tape {
         let flags = c.u8()?;
         let source = c.str()?;
         let start_digest = c.u64()?;
-        // Before version 14: the grid slot, the field, the robots, a race,
-        // qualifying and the grid (APE-386 took them out). One car in
-        // practice plays; anything else is refused.
         let mut multi = Vec::new();
         if (3..=13).contains(&version) {
             let flag = c.u8()?;
@@ -706,23 +542,19 @@ impl Tape {
         }))
     }
 
-    /// Steps recorded.
     pub fn steps(&self) -> u64 {
         self.steps
     }
 
-    /// The file's size [bytes].
     pub fn size_bytes(&self) -> usize {
         self.bytes.len()
     }
 
-    /// Plays the tape from the start.
     pub fn player(&self) -> Player<'_> {
         Player { cursor: Cursor { b: &self.bytes, pos: self.body }, decoder: Decoder::default(), steps: 0, resets: 0, done: false }
     }
 }
 
-/// Plays a tape into a car.
 pub struct Player<'a> {
     cursor: Cursor<'a>,
     decoder: Decoder,
@@ -732,10 +564,6 @@ pub struct Player<'a> {
 }
 
 impl Player<'_> {
-    /// Gives `car` the commands recorded before the next step and returns
-    /// that step's controls, for `car.step(&controls, dt)`. None once the
-    /// tape is over (commands after the last step have been given).
-    /// `reset` builds the car a reset puts on the grid from the old one.
     pub fn next_step(&mut self, car: &mut Car, reset: impl Fn(&Car) -> Car) -> Option<Controls> {
         if self.done {
             return None;
@@ -768,12 +596,10 @@ impl Player<'_> {
         None
     }
 
-    /// Steps played so far.
     pub fn steps(&self) -> u64 {
         self.steps
     }
 
-    /// Resets played so far.
     pub fn resets(&self) -> u64 {
         self.resets
     }
@@ -830,8 +656,6 @@ mod tests {
         (track, new_car)
     }
 
-    /// Everything the car holds that evolves, rendered exactly (f64 Debug
-    /// round-trips): a stricter check than the digest.
     fn state(car: &Car) -> String {
         format!(
             "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
@@ -845,9 +669,6 @@ mod tests {
         )
     }
 
-    /// The robot drives a lap (plus a reset and a few seconds more on the
-    /// new car) while recording; playing the file into a fresh car ends in
-    /// the same state, bit for bit.
     #[test]
     fn replay_of_a_robot_lap_ends_bit_identical() {
         let (track, new_car) = setup();
@@ -869,7 +690,6 @@ mod tests {
         let mut after_reset = None;
         while after_reset.is_none_or(|n| n > 0) && t < 200.0 {
             if timer.laps.len() == 1 && after_reset.is_none() {
-                // Back to the grid, as R does in drive.
                 tape.command(Command::Reset);
                 car = reset(&car);
                 pilot.reset();
@@ -903,13 +723,9 @@ mod tests {
         assert_eq!(replayed.state_digest(), car.state_digest());
         assert_eq!(state(&replayed), state(&car));
         assert_eq!(replayed.state.position.x.to_bits(), car.state.position.x.to_bits());
-        // A different track position than the grid: it really drove.
         assert!((car.state.position - new_car().state.position).length() > 10.0);
     }
 
-    /// A 1e-12 rad nudge to one step's steering ends somewhere else: the
-    /// digest check has teeth. (One ulp of 0.3 rad at the wheel can vanish
-    /// in the division by the steering ratio, so it is not a fair probe.)
     #[test]
     fn a_tiny_steering_nudge_changes_the_end_state() {
         let (_, new_car) = setup();
@@ -929,8 +745,6 @@ mod tests {
         assert_ne!(run(false), run(true));
     }
 
-    /// Every op round-trips exactly, odd values included; starter and lever
-    /// repeats are dropped, and a reset makes the next ones count again.
     #[test]
     fn ops_round_trip() {
         let steps = [
@@ -945,12 +759,12 @@ mod tests {
             Some(Command::Starter(false)),
             Some(Command::Lever(Some(1))),
             None,
-            Some(Command::Starter(false)), // repeat: dropped
-            Some(Command::Lever(Some(1))), // repeat: dropped
+            Some(Command::Starter(false)),
+            Some(Command::Lever(Some(1))),
             Some(Command::ShiftUp),
             None,
             Some(Command::Reset),
-            Some(Command::Starter(false)), // after a reset: kept
+            Some(Command::Starter(false)),
             Some(Command::Lever(Some(-1))),
             None,
             Some(Command::Lever(None)),
@@ -959,7 +773,7 @@ mod tests {
             None,
             None,
             None,
-            Some(Command::ShiftUp), // after the last step
+            Some(Command::ShiftUp),
         ];
         let proving = Header { wetness: Some(0.4), track: None, track_id: None, track_digest: None, warm_tires: false, start_digest: 77, ..header() };
         let mut w = TapeWriter::new(&proving);
@@ -1003,7 +817,6 @@ mod tests {
             }
             got.push(op);
         }
-        // Bitwise: -0.0 != 0.0 and NaN-free, so compare the bits.
         let bits = |ops: &[Op]| -> Vec<String> {
             ops.iter()
                 .map(|op| match op {
@@ -1021,10 +834,6 @@ mod tests {
         assert_eq!(bits(&got), bits(&expected));
     }
 
-    /// The header round-trips (version 14). Files from version 1 to 13
-    /// still read: their grid slot, field, race, qualifying and grid
-    /// (after the start digest) skipped for one car in practice, and the
-    /// file refused, saying why, for anything else (APE-386).
     #[test]
     fn track_id_and_digest_round_trip_and_version_1_still_reads() {
         let h = header();
@@ -1040,7 +849,6 @@ mod tests {
         assert_eq!(tape.header.aids, DriverAids { abs: true, tc: false, esc: false });
         assert!(tape.header.pit_start);
 
-        // Version 13: the old multi-car fields after the start digest.
         let digest_end = 8 + 2 + 8 + (2 + h.car.len()) + (2 + h.track.as_ref().unwrap().len()) + (2 + "zandvoort".len() + 1 + 8) + (1 + 8) + 8 + 8 + 1 + (2 + h.source.len()) + 8;
         let legacy = |slot: u8, field: u32, laps: u32, qualifying: u32, grid: &[u32]| {
             let mut b = vec![slot];
@@ -1066,36 +874,27 @@ mod tests {
         };
         let v13 = with(legacy(0, 1, 0, 0, &[]));
         assert_eq!(Tape::parse(v13.clone()).expect("version 13 reads").header, h);
-        // Robot cars, a race, qualifying or a grid: refused, saying why.
         for (bytes, why) in [(with(legacy(1, 12, 0, 0, &[])), "robot cars"), (with(legacy(0, 1, 5, 0, &[])), "a race"), (with(legacy(0, 1, 0, 600, &[])), "qualifying"), (with(legacy(0, 1, 0, 0, &[2, 1])), "a grid order")] {
             let e = Tape::parse(bytes).expect_err("refused");
             assert!(e.contains(why) && e.contains("practice only"), "{e}");
         }
         let (v4, header_len) = (v13, header_len + 36);
 
-        // Version 12: the same bytes, but the brakes' bit 6 means
-        // nothing: the driver started at the track's start position.
         let mut v12 = v4.clone();
         v12[8] = 12;
         let h = Header { pit_start: false, ..h };
         assert_eq!(Tape::parse(v12).expect("version 12 reads").header, h);
 
-        // Version 11: the same bytes, but the brakes' bits 3-5 mean
-        // nothing: every aid on (APE-264).
         let mut v11 = v4.clone();
         v11[8] = 11;
         let h = Header { aids: DriverAids::default(), ..h };
         assert_eq!(Tape::parse(v11).expect("version 11 reads").header, h);
 
-        // Version 10: the same bytes, but bit 6 of the flags means
-        // nothing: the engine starts warm (APE-259).
         let mut v10 = v4.clone();
         v10[8] = 10;
         let h = Header { cold_engine: false, ..h };
         assert_eq!(Tape::parse(v10).expect("version 10 reads").header, h);
 
-        // Version 9: without the brakes (APE-238; u8 and six f64 close
-        // the header): new pads, the car file's fluid, a force pedal.
         let brakes = 1 + 6 * 8;
         let mut v9 = v4[..header_len - brakes].to_vec();
         v9.extend_from_slice(&v4[header_len..]);
@@ -1104,8 +903,6 @@ mod tests {
         assert_eq!(Tape::parse(v9.clone()).expect("version 9 reads").header, h);
         let (v4, header_len) = (v9, header_len - brakes);
 
-        // Warm brakes apart from warm tires (APE-222, version 9) round-trip;
-        // in version 8 the same bytes start the brakes as the tires.
         let apart = Header { warm_tires: false, warm_brakes: true, ..h.clone() };
         assert_eq!(Tape::parse(TapeWriter::new(&apart).finish(&Car::new(setup_def()))).unwrap().header, apart);
         let mut v8 = v4.clone();
@@ -1113,7 +910,6 @@ mod tests {
         let h = Header { warm_brakes: true, ..h };
         assert_eq!(Tape::parse(v8).expect("version 8 reads").header, h);
 
-        // Version 7: without the fuel (u8 and f64 close the header).
         let mut v7 = v4[..header_len - 9].to_vec();
         v7.extend_from_slice(&v4[header_len..]);
         v7[8] = 7;
@@ -1121,8 +917,6 @@ mod tests {
         assert_eq!(Tape::parse(v7.clone()).expect("version 7 reads").header, h);
         let (v4, header_len) = (v7, header_len - 9);
 
-        // Version 6: without qualifying and the grid (u32 and an empty
-        // u16 close the header).
         let tail = 4 + 2;
         let mut v6 = v4[..header_len - tail].to_vec();
         v6.extend_from_slice(&v4[header_len..]);
@@ -1130,24 +924,18 @@ mod tests {
         assert_eq!(Tape::parse(v6.clone()).expect("version 6 reads").header, h);
         let (v4, header_len) = (v6, header_len - tail);
 
-        // Version 5: without the race (u32 laps and u64 seed close the
-        // header).
         let mut v5 = v4[..header_len - 12].to_vec();
         v5.extend_from_slice(&v4[header_len..]);
         v5[8] = 5;
         assert_eq!(Tape::parse(v5.clone()).expect("version 5 reads").header, h);
         let (v4, header_len) = (v5, header_len - 12);
 
-        // Version 3: without the field (u32, flags and pace close the
-        // header).
         let mut v3 = v4[..header_len - 13].to_vec();
         v3.extend_from_slice(&v4[header_len..]);
         v3[8] = 3;
         assert_eq!(Tape::parse(v3.clone()).expect("version 3 reads").header, h);
         let header_len = header_len - 13;
 
-        // Version 2: the same file without the grid slot (its flag and u32
-        // close the header).
         let mut v2 = v3[..header_len - 5].to_vec();
         v2.extend_from_slice(&v3[header_len..]);
         v2[8] = 2;
@@ -1155,7 +943,6 @@ mod tests {
         assert_eq!(two.header, h);
         assert_eq!((two.steps(), two.end), (tape.steps(), tape.end));
 
-        // Version 1: the same file without the id and digest fields.
         let at = 8 + 2 + 8 + (2 + h.car.len()) + (2 + h.track.as_ref().unwrap().len());
         let mut v1 = v2[..at].to_vec();
         v1.extend_from_slice(&v2[at + 2 + "zandvoort".len() + 1 + 8..]);
@@ -1170,8 +957,6 @@ mod tests {
         CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap()
     }
 
-    /// A file cut off mid-op plays up to the last whole op; garbage, other
-    /// versions and lying end markers are errors.
     #[test]
     fn cut_and_corrupt_files() {
         let mut w = TapeWriter::new(&header());
@@ -1181,8 +966,6 @@ mod tests {
         let full = w.finish(&Car::new(setup_def()));
         let ok = Tape::parse(full.clone()).unwrap();
         assert_eq!((ok.steps(), ok.end.map(|e| e.steps)), (100, Some(100)));
-        // Cut at every length past the header: never an error, never more
-        // steps than were recorded, no end marker.
         for cut in ok.body..full.len() - 1 {
             let t = Tape::parse(full[..cut].to_vec()).unwrap_or_else(|e| panic!("cut at {cut}: {e}"));
             assert!(t.end.is_none() && t.steps() <= 100);
@@ -1203,7 +986,7 @@ mod tests {
         assert!(Tape::parse(junk).is_err(), "bytes after the end");
         let mut lie = full.clone();
         let n = lie.len();
-        lie[n - 16] = 99; // end's step count
+        lie[n - 16] = 99;
         assert!(Tape::parse(lie).is_err());
         let mut garbage = full[..ok.body].to_vec();
         garbage.extend_from_slice(&[0x55; 64]);

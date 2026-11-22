@@ -1,47 +1,13 @@
-//! Property and metamorphic tests of the car's physics (APE-334).
-//!
-//! A *case* is a car on the flat proving ground (`FlatGround`: level
-//! asphalt everywhere, no barriers) set going at a speed and yaw rate, then
-//! driven by a few segments of constant throttle, brake and steering. A
-//! *property* generates cases from a seed within its constraints, runs
-//! them, and checks something that must hold:
-//!
-//! - every step, the car's invariants ([`apex_vehicle::invariants`]: finite
-//!   state, physical bounds), in every property;
-//! - relations between runs that the physics implies under stated
-//!   assumptions ([`PROPERTIES`]): the same run twice is bit-identical;
-//!   a symmetric car steered the other way mirrors its path; moved or
-//!   turned on level ground, it drives the same path moved or turned; a
-//!   coasting car does not speed up; a firmer brake below the lock stops
-//!   no longer; a car in the air falls at g; a braked car stands still.
-//!
-//! A failing case is *shrunk*: segments dropped, durations halved, inputs
-//! zeroed, while it still fails the same way, to a minimal case that is
-//! written as a TOML file (`out/props/<property>/<seed>.toml`) with the
-//! step, the time, the car's state there, and the command that reruns it.
-//! Faults can be injected (`--inject nan@1500`: the velocity made NaN at
-//! step 1500) to check that the checks catch them.
-//!
-//! Every case comes from its seed alone (SplitMix64), so `props run NAME
-//! --seed S --cases 1` repeats case S of any campaign. Cases that once
-//! failed are kept in `data/props/regressions.toml` and rerun by `cargo
-//! test` (and `props regressions`).
-
 use apex_vehicle::invariants::{self, Limits};
 pub use apex_vehicle::invariants::{Fault, Inject};
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, GRAVITY};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// The physics step [s] (the game's).
 pub const DT: f64 = 1e-3;
 
-/// The car the properties drive.
 pub const CAR: &str = "cars/ff1600_placeholder.toml";
 
-// ---------------------------------------------------------------------- rng
-
-/// SplitMix64: small, fast and the same on every machine.
 #[derive(Debug, Clone)]
 pub struct Rng(u64);
 
@@ -58,56 +24,38 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    /// Uniform in [lo, hi).
     pub fn range(&mut self, lo: f64, hi: f64) -> f64 {
         lo + (hi - lo) * ((self.next_u64() >> 11) as f64 / (1u64 << 53) as f64)
     }
 
-    /// True with probability `p`.
     pub fn chance(&mut self, p: f64) -> bool {
         self.range(0.0, 1.0) < p
     }
 
-    /// An integer in lo..=hi.
     pub fn int(&mut self, lo: u64, hi: u64) -> u64 {
         lo + self.next_u64() % (hi - lo + 1)
     }
 }
 
-// --------------------------------------------------------------------- case
-
-/// A stretch of constant inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Segment {
-    /// [s]
     pub dur: f64,
     pub throttle: f64,
     pub brake: f64,
-    /// Steering-wheel angle [rad], left positive.
     pub steer: f64,
 }
 
 
-/// One case: where the car starts, how it is driven, and what a property
-/// compares it with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Case {
-    /// The seed it was generated from (0: written by hand or shrunk from
-    /// one; `origin` says which).
     pub seed: u64,
-    /// Speed along the heading at the start [m/s].
     pub speed: f64,
-    /// Yaw rate at the start [rad/s], left positive.
     pub yaw_rate: f64,
-    /// Height of the body above where it would stand [m] (the free-fall
-    /// property).
     #[serde(default)]
     pub drop: f64,
     pub segments: Vec<Segment>,
-    /// What the property compares with: a place [m, m] and turn [rad]
-    /// (translation, rotation), a second brake pedal or throttle.
     #[serde(default)]
     pub shift: [f64; 3],
     #[serde(default)]
@@ -125,7 +73,6 @@ impl Case {
         (self.duration() / DT).round() as u64
     }
 
-    /// The inputs at step `k`.
     fn controls(&self, k: u64) -> Controls {
         let t = k as f64 * DT;
         let mut at = 0.0;
@@ -138,7 +85,6 @@ impl Case {
         self.segments.last().map_or(Controls::default(), |s| Controls { steering_wheel_angle: s.steer, throttle: s.throttle, brake: s.brake, clutch: None })
     }
 
-    /// A rough size, to tell a smaller case from a larger one.
     fn size(&self) -> f64 {
         self.duration() * 10.0
             + self.segments.len() as f64 * 5.0
@@ -150,14 +96,9 @@ impl Case {
     }
 }
 
-// ------------------------------------------------------------------ running
-
-/// The car the properties drive, loaded once.
 #[derive(Debug, Clone)]
 pub struct Lab {
     pub def: CarDefinition,
-    /// The brake pedal that stops shortest from 100 km/h: below it the
-    /// wheels do not lock (`validation::threshold_braking`).
     pub lock_pedal: f64,
     pub limits: Limits,
 }
@@ -170,45 +111,33 @@ impl Lab {
     }
 }
 
-/// How a run is set up beyond its case.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Frame {
-    /// Start here [m, m], turned this far [rad].
     pub x: f64,
     pub y: f64,
     pub yaw: f64,
-    /// Steering and yaw rate negated.
     pub mirror: bool,
-    /// The brake pedal or throttle replaced, in every segment that uses it.
     pub brake: Option<f64>,
     pub throttle: Option<f64>,
 }
 
-/// A sample of a run every [`SAMPLE`] steps: time and the car's state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
     pub step: u64,
     pub pos: [f64; 3],
     pub vel: [f64; 3],
-    /// Yaw rate, world frame [rad/s].
     pub yaw_rate: f64,
     pub digest: u64,
-    /// Every wheel off the ground.
     pub airborne: bool,
-    /// The largest wheel slip ratio, either sign (0 before the first step).
     pub slip: f64,
 }
 
-/// Steps between samples.
 pub const SAMPLE: u64 = 10;
 
-/// Why a case failed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Failure {
-    /// What broke: an invariant's name, or the property's own check.
     pub what: String,
     pub detail: String,
-    /// Where: the step and time, and the car's state there.
     pub step: Option<u64>,
     pub t: Option<f64>,
     pub state: Option<String>,
@@ -224,7 +153,6 @@ impl std::fmt::Display for Failure {
     }
 }
 
-/// Drive `case` in `frame`: the samples, or the first broken invariant.
 pub fn simulate(lab: &Lab, case: &Case, frame: Frame) -> Result<Vec<Sample>, Failure> {
     let mut car = Car::new(lab.def.clone());
     car.place(frame.x, frame.y, frame.yaw);
@@ -251,7 +179,6 @@ pub fn simulate(lab: &Lab, case: &Case, frame: Frame) -> Result<Vec<Sample>, Fai
             && inj.step == k
         {
             inj.fault.apply(&mut car);
-            // A fault shows before the step that would carry it on.
             if let Some(v) = invariants::check(&car, out_last.as_ref(), &lab.limits).first() {
                 return Err(Failure { what: v.invariant.to_string(), detail: v.detail.clone(), step: Some(k), t: Some(k as f64 * DT), state: Some(invariants::snapshot(&car, out_last.as_ref())) });
             }
@@ -281,29 +208,18 @@ pub fn simulate(lab: &Lab, case: &Case, frame: Frame) -> Result<Vec<Sample>, Fai
     Ok(samples)
 }
 
-// --------------------------------------------------------------- properties
-
-/// A property: what it checks, when that holds, how cases are drawn and
-/// the check. `check` returns the largest error it measured (in `unit`,
-/// against `tolerance`; None when the case turned out to be outside the
-/// assumptions, so says nothing) or why the case fails.
 #[derive(Debug)]
 pub struct Property {
     pub name: &'static str,
     pub about: &'static str,
-    /// When the relation holds: the assumptions the cases are drawn within.
     pub assumes: &'static str,
     pub unit: &'static str,
-    /// The error allowed [`unit`]; why it is that big is in `about`.
     pub tolerance: f64,
     pub generate: fn(&mut Rng) -> Case,
-    /// Pull a (shrunk) case back within the assumptions.
     pub fit: fn(&mut Case),
     pub check: fn(&Lab, &Case, f64) -> Result<Option<f64>, Failure>,
 }
 
-/// Random segments: 1 to `max` of 0.1 to `long` s, inputs within the
-/// given ranges (each input zero a quarter of the time).
 fn segments(rng: &mut Rng, max: u64, long: f64, throttle: f64, brake: f64, steer: f64) -> Vec<Segment> {
     (0..rng.int(1, max))
         .map(|_| {
@@ -322,13 +238,10 @@ fn blank(seed: u64) -> Case {
 
 fn no_fit(_: &mut Case) {}
 
-/// The invariants alone, on any driving.
 fn invariants_check(lab: &Lab, case: &Case, _: f64) -> Result<Option<f64>, Failure> {
     simulate(lab, case, Frame::default()).map(|_| Some(0.0))
 }
 
-/// The largest difference between two runs' paths [m], after mapping the
-/// second's positions by `map`; the first sample where it passes `tol`.
 fn path_error(a: &[Sample], b: &[Sample], tol: f64, map: impl Fn(&Sample) -> [f64; 2]) -> Result<f64, (f64, u64)> {
     if a.len() != b.len() {
         return Err((f64::INFINITY, a.len().min(b.len()) as u64 * SAMPLE));
@@ -349,7 +262,6 @@ fn diverged(what: &str, e: f64, step: u64, tol: f64, unit: &str) -> Failure {
     Failure { what: what.into(), detail: format!("{e:.3e} {unit} apart, over {tol:.1e} {unit}"), step: Some(step), t: Some(step as f64 * DT), state: None }
 }
 
-/// The properties, by name.
 pub static PROPERTIES: [Property; 9] = [
     Property {
         name: "invariants",
@@ -532,11 +444,9 @@ pub static PROPERTIES: [Property; 9] = [
             c.other = c.other.max(0.1);
         },
         check: |lab, case, tol| {
-            // Both pedals scaled into 0.2 .. the lock pedal.
             let scale = |p: f64| 0.2 + (lab.lock_pedal - 0.2) * ((p - 0.1) / 0.9).clamp(0.0, 1.0);
             let p = case.segments.first().map_or(0.5, |s| s.brake);
             let (soft, firm) = if scale(p) <= scale(case.other) { (scale(p), scale(case.other)) } else { (scale(case.other), scale(p)) };
-            // The stopping distance, and whether a wheel locked on the way.
             let dist = |pedal: f64| -> Result<(f64, bool), Failure> {
                 let a = simulate(lab, case, Frame { brake: Some(pedal), ..Frame::default() })?;
                 let stop = a.iter().position(|s| s.vel[0].hypot(s.vel[1]) < 0.3).ok_or(Failure { what: "brake_monotone".into(), detail: format!("did not stop at pedal {pedal:.3}"), step: None, t: None, state: None })?;
@@ -582,8 +492,6 @@ pub static PROPERTIES: [Property; 9] = [
             if air.len() <= settle + 1 {
                 return Ok(None);
             }
-            // The most the drag can change the velocity per (m/s)^2 and
-            // second: sea-level air, as the car's (car.rs).
             let k = 0.5 * 1.225 * lab.def.params.aero.drag_area / lab.def.params.mass.mass;
             let (s0, mut worst) = (air[settle], 0.0f64);
             let mut drag = 0.0;
@@ -639,12 +547,10 @@ pub static PROPERTIES: [Property; 9] = [
     },
 ];
 
-/// The property called `name`.
 pub fn find(name: &str) -> Option<&'static Property> {
     PROPERTIES.iter().find(|p| p.name == name)
 }
 
-/// Case `seed` of `p`.
 pub fn generate(p: &Property, seed: u64) -> Case {
     let mut c = (p.generate)(&mut Rng::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ fnv(p.name)));
     c.seed = seed;
@@ -657,18 +563,12 @@ fn fnv(s: &str) -> u64 {
     h.finish()
 }
 
-/// A wheel slipping more than this is locking [-].
 pub const LOCK_SLIP: f64 = 0.25;
 
-/// Run `case` of `p`: its error (None: outside the assumptions), or why it
-/// fails.
 pub fn check(lab: &Lab, p: &Property, case: &Case) -> Result<Option<f64>, Failure> {
     (p.check)(lab, case, p.tolerance)
 }
 
-// ---------------------------------------------------------------- shrinking
-
-/// The smaller cases to try in place of `c`, smallest change first.
 fn candidates(c: &Case) -> Vec<Case> {
     let mut out = Vec::new();
     let n = c.segments.len();
@@ -679,8 +579,6 @@ fn candidates(c: &Case) -> Vec<Case> {
             out.push(x);
         }
     };
-    // Fewer segments: the last ones first (a fault late in a case needs
-    // the time before it, so its segments then shorten instead).
     for i in (0..n).rev() {
         if n > 1 {
             with(&|x| {
@@ -707,9 +605,6 @@ fn candidates(c: &Case) -> Vec<Case> {
     out
 }
 
-/// A failing case of `p` shrunk while it fails the same way (the same
-/// invariant or check): the smallest found, its failure, and how many
-/// cases were tried.
 pub fn shrink(lab: &Lab, p: &Property, case: &Case, failure: &Failure, budget: usize) -> (Case, Failure, usize) {
     let mut best = case.clone();
     let mut fail = failure.clone();
@@ -737,14 +632,10 @@ pub fn shrink(lab: &Lab, p: &Property, case: &Case, failure: &Failure, budget: u
     (best, fail, tried)
 }
 
-/// A case file: the property and its case (what `props run --case`
-/// reads, and what a failure writes, with the failure, the state there and
-/// the rerun command as comments above).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaseFile {
     pub property: String,
-    /// What it found (for a kept regression: the issue that fixed it).
     #[serde(default)]
     pub note: String,
     pub case: Case,
@@ -770,12 +661,8 @@ impl CaseFile {
     }
 }
 
-/// Where kept cases live, under the data directory: cases that once failed
-/// (copied from `out/props/`), rerun by `cargo test` and `props
-/// regressions`.
 pub const KEPT: &str = "props/cases";
 
-/// Every kept case under `data`: its path and file.
 pub fn kept(data: &Path) -> Result<Vec<(String, CaseFile)>, String> {
     let dir = data.join(KEPT);
     let mut files: Vec<_> = match std::fs::read_dir(&dir) {
@@ -808,9 +695,6 @@ mod tests {
         LAB.get_or_init(|| Lab::load(&data()).expect("the FF1600"))
     }
 
-    /// Every property holds on its first cases (the campaigns run more:
-    /// `props run all`). The cases on every core, as `props run` runs
-    /// them: one after another they take ~15 s.
     #[test]
     fn every_property_holds() {
         const SEEDS: u64 = 12;
@@ -833,7 +717,6 @@ mod tests {
                 .collect();
             workers.into_iter().flat_map(|w| w.join().expect("a case panicked")).collect()
         });
-        // In the cases' order: each property's seeds together.
         results.sort_by_key(|r| r.0);
         let mut bad = Vec::new();
         for (p, chunk) in PROPERTIES.iter().zip(results.chunks(SEEDS as usize)) {
@@ -850,7 +733,6 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
-    /// A case comes from its seed alone.
     #[test]
     fn cases_repeat_from_their_seed() {
         for p in &PROPERTIES {
@@ -859,8 +741,6 @@ mod tests {
         }
     }
 
-    /// An injected fault fails at its step, names what broke, shows the
-    /// state, and shrinks to the least driving that still reaches it.
     #[test]
     fn injected_faults_fail_where_they_happen_and_shrink() {
         let p = find("invariants").unwrap();
@@ -880,8 +760,6 @@ mod tests {
         }
     }
 
-    /// A failure's case file reads back to the same case and fails again
-    /// the same way.
     #[test]
     fn a_case_file_reruns() {
         let p = find("invariants").unwrap();
@@ -899,8 +777,6 @@ mod tests {
         assert!(Inject::parse("boom@1").is_err() && Inject::parse("nan").is_err());
     }
 
-    /// The kept cases (data/props/cases) hold, or fall outside their
-    /// property's assumptions; none fails again.
     #[test]
     fn kept_cases_never_fail_again() {
         let kept = kept(&data()).expect("the kept cases read");

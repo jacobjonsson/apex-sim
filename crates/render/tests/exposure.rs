@@ -1,11 +1,3 @@
-//! GPU test: auto exposure. The renderer measures the scene's luminance on
-//! the GPU, reads it back and adapts: an evening scene (the sun 6 deg up)
-//! settles on more exposure than the same view at midday, by about the
-//! share of the difference in light `exposure.rs` makes up; and with auto
-//! exposure off the exposure stays the fixed one.
-//!
-//! Needs a Direct3D 12 device and a desktop to open a (small, brief) window
-//! on; without either it prints why and passes.
 #![cfg(windows)]
 
 use apex_core::math::{Quat, Vec3};
@@ -16,13 +8,8 @@ use apex_render::{Camera, Overlay, RenderOptions, Renderer, Scene};
 
 const W: u32 = 320;
 const H: u32 = 200;
-/// The time the auto exposure adapts by per frame [s]: a fixed one
-/// (`Renderer::set_fixed_frame_time`), so settling takes as many frames
-/// as at 30 fps whatever the GPU's pace, not 7.5 s of the clock.
 const FRAME: f64 = 1.0 / 30.0;
 
-/// Render the view over the grass towards the horizon for `seconds` of
-/// frames and return the exposure and the scene key reached.
 fn settle(renderer: &mut Renderer, window: &mut Window, seconds: f64) -> (f64, f64) {
     let overlay = Overlay::new();
     let camera = Camera {
@@ -60,11 +47,8 @@ fn an_evening_scene_settles_on_more_exposure_than_midday() {
     let darker = midday_key - evening_key;
     let opened = (evening / midday).log2();
     assert!(darker > 1.5, "the evening is darker: {darker} stops");
-    // Settled (6 s is four of the time constants opening up): the share
-    // of the difference made up, within a tenth of a stop.
     assert!((opened - COMPENSATION * darker).abs() < 0.1, "opened {opened} stops for {darker} stops darker");
 
-    // Off: the fixed exposure, whatever the scene.
     drop(renderer);
     let options = RenderOptions { auto_exposure: false, ..options };
     let mut renderer = Renderer::new(window.hwnd(), W, H, &options).unwrap();

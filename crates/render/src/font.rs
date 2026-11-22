@@ -1,43 +1,17 @@
-//! A vector font for the front end, drawn through the overlay's shaped
-//! quads: every glyph is a few strokes of one width (lines and circular
-//! arcs, round capped), so it is smooth at any size and its weight is just
-//! the stroke's width. The letters are squared-off rounds (straight sides
-//! joined by quarter circles) in the manner of a race number or a pit
-//! board, with a large x-height so body text reads small. Original, hand
-//! defined below; digits are all one width, so times and numbers line up.
-//!
-//! Glyphs are drawn in units where the capitals are 10 tall: baseline 0,
-//! x-height 7, descenders to -3. Each is a list of paths separated by `;`:
-//!   - `x,y x,y,r x,y ...`: a polyline; a third number rounds that corner
-//!     with a fillet of radius r (shortened to fit the segments beside it);
-//!     a leading `z` closes it (every corner may then be rounded);
-//!   - `.x,y`: a dot;
-//!   - `a cx,cy,r,start,sweep`: an arc, angles in degrees anticlockwise
-//!     from +x (y up).
-
 use crate::Overlay;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// Stroke width as a share of the capital height.
 pub const LIGHT: f32 = 0.075;
 pub const REGULAR: f32 = 0.105;
 pub const BOLD: f32 = 0.155;
 
-/// Glyph units per capital height.
 const CAP: f32 = 10.0;
-/// Space between neighbouring strokes' edges [units].
 const GAP: f32 = 1.9;
-/// The same, for [`glyph_paths`]' users: two glyphs sit their widths, a
-/// stroke and this apart [units of a tenth of the capital height].
 pub const LETTER_GAP: f32 = GAP;
-/// A word space [units].
 const SPACE: f32 = 3.6;
-/// A dot's diameter, in stroke widths.
 const DOT: f32 = 1.35;
 
-/// How text is drawn: its capital height [px], stroke weight (a share of
-/// that height) and extra space between letters [px].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextStyle {
     pub size: f32,
@@ -62,27 +36,22 @@ impl TextStyle {
         self.weight(LIGHT)
     }
 
-    /// Extra space between letters, as a share of the capital height.
     pub const fn spaced(self, share: f32) -> Self {
         Self { tracking: share * self.size, ..self }
     }
 
-    /// Pixels per glyph unit.
     fn unit(self) -> f32 {
         self.size / CAP
     }
 
-    /// The stroke's width [px].
     pub fn stroke(self) -> f32 {
         self.weight * self.size
     }
 
-    /// Height of the lower-case letters [px].
     pub fn x_height(self) -> f32 {
         0.7 * self.size
     }
 
-    /// How far descenders reach below the baseline [px].
     pub fn descent(self) -> f32 {
         0.3 * self.size + 0.5 * self.stroke()
     }
@@ -91,8 +60,6 @@ impl TextStyle {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Stroke {
     Line([f32; 2], [f32; 2]),
-    /// Centre, radius, start angle and signed sweep [rad] (y up,
-    /// anticlockwise positive).
     Arc([f32; 2], f32, f32, f32),
     Dot([f32; 2]),
 }
@@ -103,7 +70,6 @@ struct Glyph {
     strokes: Vec<Stroke>,
 }
 
-/// (character, width [units], strokes).
 const GLYPHS: &[(char, f32, &str)] = &[
     ('A', 8.0, "0,0 0,10,3 8,10,3 8,0; 0,4.6 8,4.6"),
     ('B', 7.5, "0,0 0,10 6.2,10,2.4 6.2,5.3,2.4 0,5.3; 0,5.3 7.5,5.3,2.6 7.5,0,2.6 0,0"),
@@ -202,7 +168,6 @@ const GLYPHS: &[(char, f32, &str)] = &[
     ('|', 0.0, "0,11 0,-1"),
     ('~', 5.6, "a 1.4,4.4,1.4,180,-180; a 4.2,4.4,1.4,180,180"),
     ('\u{b0}', 2.6, "z 0,7.4,1.2 0,10,1.2 2.6,10,1.2 2.6,7.4,1.2"),
-    // Superscript two (m^2): the 2 at under half size, its foot at 5.6.
     ('\u{b2}', 3.2, "0,10 3.2,10,1.2 3.2,7.9,1.2 0,7.9,1.1 0,5.6 3.2,5.6"),
     ('\u{b7}', 0.0, ".0,4.4"),
     ('\u{d7}', 5.0, "0,1.8 5,6.8; 0,6.8 5,1.8"),
@@ -215,13 +180,11 @@ const GLYPHS: &[(char, f32, &str)] = &[
     ('\u{2713}', 7.0, "0,4.6 2.6,1.2 7,8.6"),
 ];
 
-/// Every glyph, built once.
 fn glyphs() -> &'static HashMap<char, Glyph> {
     static GLYPH_MAP: OnceLock<HashMap<char, Glyph>> = OnceLock::new();
     GLYPH_MAP.get_or_init(|| GLYPHS.iter().map(|&(c, width, def)| (c, Glyph { width, strokes: parse(def) })).collect())
 }
 
-/// `ch`'s glyph, or the question mark's (and None for a space).
 fn glyph(ch: char) -> Option<&'static Glyph> {
     if ch == ' ' {
         return None;
@@ -230,7 +193,6 @@ fn glyph(ch: char) -> Option<&'static Glyph> {
     map.get(&ch).or_else(|| map.get(&'?'))
 }
 
-/// Whether `ch` has a glyph of its own.
 pub fn has_glyph(ch: char) -> bool {
     ch == ' ' || glyphs().contains_key(&ch)
 }
@@ -239,7 +201,6 @@ fn numbers(s: &str) -> Vec<f32> {
     s.split(',').map(|v| v.trim().parse::<f32>().unwrap_or_else(|_| panic!("font: bad number {v:?}"))).collect()
 }
 
-/// One glyph's strokes from its definition (see the module docs).
 fn parse(def: &str) -> Vec<Stroke> {
     let mut strokes = Vec::new();
     for path in def.split(';').map(str::trim).filter(|p| !p.is_empty()) {
@@ -261,17 +222,12 @@ fn parse(def: &str) -> Vec<Stroke> {
     strokes
 }
 
-/// A polyline through `points` ([x, y] or [x, y, radius]) with its corners
-/// rounded as asked: lines between the fillets' tangent points, and an arc
-/// for each fillet.
 fn filleted(points: &[Vec<f32>], closed: bool, out: &mut Vec<Stroke>) {
     let n = points.len();
     let at = |i: usize| [points[i % n][0], points[i % n][1]];
     let radius = |i: usize| points[i % n].get(2).copied().unwrap_or(0.0);
     let sub = |a: [f32; 2], b: [f32; 2]| [a[0] - b[0], a[1] - b[1]];
     let len = |v: [f32; 2]| v[0].hypot(v[1]);
-    // Where each vertex's fillet starts and ends (the vertex itself when it
-    // is sharp, or an end of an open path).
     let mut ends = Vec::with_capacity(n);
     for i in 0..n {
         let p = at(i);
@@ -309,13 +265,6 @@ fn filleted(points: &[Vec<f32>], closed: bool, out: &mut Vec<Stroke>) {
     }
 }
 
-/// A glyph as plain geometry, for drawing it outside the overlay (a race
-/// number painted on a car): its width between the centres of its
-/// outermost strokes, and each stroke's centreline as a polyline (arcs cut
-/// into pieces of at most `max_angle` [rad]; a dot is one point), in
-/// units of a tenth of the capital height, baseline at y 0, y up. Drawn
-/// with round caps and joins `weight` x 10 units wide, it is the overlay's
-/// glyph. None for a space or a character without a glyph.
 pub fn glyph_paths(ch: char, max_angle: f32) -> Option<(f32, Vec<Vec<[f32; 2]>>)> {
     if !glyphs().contains_key(&ch) {
         return None;
@@ -341,7 +290,6 @@ pub fn glyph_paths(ch: char, max_angle: f32) -> Option<(f32, Vec<Vec<[f32; 2]>>)
     Some((g.width, paths))
 }
 
-/// How far the pen moves for `ch` [units], stroke width `stroke` [units].
 fn advance_units(ch: char, stroke: f32) -> f32 {
     match glyph(ch) {
         None => SPACE,
@@ -349,8 +297,6 @@ fn advance_units(ch: char, stroke: f32) -> f32 {
     }
 }
 
-/// Width of `text` drawn in `style` [px], from the left edge of its first
-/// stroke to the right edge of its last.
 pub fn text_width(text: &str, style: TextStyle) -> f32 {
     let stroke = style.weight * CAP;
     let mut w = 0.0;
@@ -362,8 +308,6 @@ pub fn text_width(text: &str, style: TextStyle) -> f32 {
     if n == 0 { 0.0 } else { w - GAP * style.unit() - style.tracking }
 }
 
-/// Draw `text` with the top of its capitals at `y` and its left edge at
-/// `x` [px]; returns its width.
 pub fn draw_text(o: &mut Overlay, x: f32, y: f32, style: TextStyle, text: &str, color: [f32; 4]) -> f32 {
     let u = style.unit();
     let stroke_units = style.weight * CAP;
@@ -379,8 +323,6 @@ pub fn draw_text(o: &mut Overlay, x: f32, y: f32, style: TextStyle, text: &str, 
                         let (a, b) = (p(a), p(b));
                         o.line(a[0], a[1], b[0], b[1], width, color);
                     }
-                    // y flips: an anticlockwise sweep (y up) turns clockwise
-                    // on screen, where the overlay's angles run clockwise.
                     Stroke::Arc(c, r, start, sweep) => {
                         let c = p(c);
                         o.arc(c[0], c[1], r * u, -start, -sweep, width, color);
@@ -397,20 +339,16 @@ pub fn draw_text(o: &mut Overlay, x: f32, y: f32, style: TextStyle, text: &str, 
     text_width(text, style)
 }
 
-/// Draw `text` right-aligned to `right`.
 pub fn draw_text_right(o: &mut Overlay, right: f32, y: f32, style: TextStyle, text: &str, color: [f32; 4]) -> f32 {
     let w = text_width(text, style);
     draw_text(o, right - w, y, style, text, color)
 }
 
-/// Draw `text` centred on `centre`.
 pub fn draw_text_centred(o: &mut Overlay, centre: f32, y: f32, style: TextStyle, text: &str, color: [f32; 4]) -> f32 {
     let w = text_width(text, style);
     draw_text(o, centre - 0.5 * w, y, style, text, color)
 }
 
-/// `text` broken into lines no wider than `width` [px], at spaces (a word
-/// longer than a line gets a line of its own).
 pub fn wrap(text: &str, style: TextStyle, width: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
@@ -432,7 +370,6 @@ pub fn wrap(text: &str, style: TextStyle, width: f32) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// The window pixels a drawing lights (coverage over a half).
     fn lit(o: &Overlay, w: usize, h: usize) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for y in 0..h {
@@ -456,8 +393,6 @@ mod tests {
                 let ok = match *s {
                     Stroke::Line(a, b) => inside(a) && inside(b),
                     Stroke::Dot(c) => inside(c),
-                    // The arc's ends (the fillets' round off corners inside
-                    // the box).
                     Stroke::Arc(c, r, start, sweep) => {
                         assert!(r > 0.0 && sweep.abs() <= std::f32::consts::TAU, "{ch:?}");
                         let end = |a: f32| [c[0] + r * a.cos(), c[1] + r * a.sin()];
@@ -471,7 +406,6 @@ mod tests {
 
     #[test]
     fn fillets_join_their_lines_smoothly() {
-        // An O: four sides and four quarter circles, end to end.
         let g = &glyphs()[&'O'];
         let arcs: Vec<_> = g.strokes.iter().filter(|s| matches!(s, Stroke::Arc(..))).collect();
         let lines: Vec<_> = g.strokes.iter().filter(|s| matches!(s, Stroke::Line(..))).collect();
@@ -479,7 +413,6 @@ mod tests {
         for a in arcs {
             let Stroke::Arc(c, r, start, sweep) = *a else { unreachable!() };
             assert!((r - 3.0).abs() < 1e-4 && (sweep.abs() - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
-            // Each end of the arc meets the end of a line.
             for ang in [start, start + sweep] {
                 let e = [c[0] + r * ang.cos(), c[1] + r * ang.sin()];
                 let meets = lines.iter().any(|l| {
@@ -489,8 +422,6 @@ mod tests {
                 assert!(meets, "arc end {e:?}");
             }
         }
-        // A fillet too big for its sides is shrunk to fit: the S's left
-        // side (4.8 long) holds two of 2.5.
         let s = &glyphs()[&'S'];
         assert!(s.strokes.iter().all(|st| match *st {
             Stroke::Line(a, b) => (a[0] - b[0]).hypot(a[1] - b[1]) >= -1e-4,
@@ -508,14 +439,10 @@ mod tests {
         let px = lit(&o, 320, 50);
         let (x0, x1) = (px.iter().map(|p| p.0).min().unwrap(), px.iter().map(|p| p.0).max().unwrap());
         let (y0, y1) = (px.iter().map(|p| p.1).min().unwrap(), px.iter().map(|p| p.1).max().unwrap());
-        // Stroke edges at the measured ends, within a pixel.
         assert!((x0 as f32 - 10.0).abs() <= 1.0, "left {x0}");
         assert!((x1 as f32 + 1.0 - (10.0 + w)).abs() <= 1.0, "right {x1} vs {}", 10.0 + w);
-        // Capitals from y to y + size (plus half a stroke), the p's
-        // descender below.
         assert!((y0 as f32 - (10.0 - 0.5 * style.stroke())).abs() <= 1.0, "top {y0}");
         assert!(y1 as f32 > 30.0 + 0.25 * style.size, "descender {y1}");
-        // Bold is wider, tracked text wider still.
         assert!(text_width("Apex", style.bold()) > text_width("Apex", style));
         assert!(text_width("Apex", style.spaced(0.2)) > text_width("Apex", style.bold()));
         assert_eq!(text_width("", style), 0.0);
@@ -529,7 +456,6 @@ mod tests {
         for ch in ('A'..='Z').chain('a'..='z').chain('0'..='9').chain(".,:;!?'\"-+=/%()[]_<>".chars()) {
             assert!(has_glyph(ch), "{ch:?}");
         }
-        // No glyph: drawn as a question mark, not skipped.
         let mut o = Overlay::new();
         draw_text(&mut o, 0.0, 0.0, style, "\u{1}", [1.0; 4]);
         assert!(!o.quads().is_empty());
@@ -538,8 +464,6 @@ mod tests {
         assert!(space.quads().is_empty());
     }
 
-    /// Every printable ASCII character has a glyph of its own (APE-138: a
-    /// `#` drew as a `?`), none the same strokes as another.
     #[test]
     fn every_printable_ascii_character_has_a_glyph() {
         let missing: String = (' '..='~').filter(|&ch| !has_glyph(ch)).collect();
@@ -567,4 +491,3 @@ mod tests {
         assert_eq!(wrap("Supercalifragilistic", style, 10.0), ["Supercalifragilistic"]);
     }
 }
-

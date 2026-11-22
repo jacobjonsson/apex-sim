@@ -1,23 +1,17 @@
-//! Lap timing glue for the drive tool: the car's tires for track limits,
-//! console lines for timing events, and the HUD's lap panel.
-
 use crate::hud::{LapInfo, SectorInfo, lap_text, sector_text};
 use apex_track::{Lap, LapTimer, SECTORS, TimingEvents, WheelContacts};
 use apex_vehicle::{Car, CarOutput};
 
-/// The tires' contact points from the last step, with their tread widths.
 pub fn wheel_contacts(car: &Car, out: &CarOutput) -> WheelContacts {
     let def = car.definition();
     let (f, r) = (def.front_tire.structure.tread_width, def.rear_tire.structure.tread_width);
     WheelContacts { points: out.corners.map(|c| c.contact), tread_widths: [f, f, r, r] }
 }
 
-/// "25.123 / 23.456 / 22.789"
 pub fn sectors_text(sectors: &[f64; SECTORS]) -> String {
     sectors.iter().map(|&s| sector_text(Some(s))).collect::<Vec<_>>().join(" / ")
 }
 
-/// Why a lap does not count, for the console.
 pub fn validity_text(lap: &Lap) -> String {
     match lap.invalid {
         None => "valid".into(),
@@ -28,8 +22,6 @@ pub fn validity_text(lap: &Lap) -> String {
     }
 }
 
-/// Console lines for one step's timing events (`timer` already updated).
-/// Empty (no allocation) when nothing happened.
 pub fn event_lines(ev: &TimingEvents, timer: &LapTimer) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(i) = ev.invalidated {
@@ -54,7 +46,6 @@ pub fn event_lines(ev: &TimingEvents, timer: &LapTimer) -> Vec<String> {
     lines
 }
 
-/// The HUD's lap panel.
 pub fn lap_info(timer: &LapTimer, time: f64) -> LapInfo {
     let current = timer.current(time);
     let lap = timer.in_progress();
@@ -86,9 +77,6 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    /// The robot laps Zandvoort inside the track limits: every lap valid,
-    /// three sectors adding up to the lap, the best sectors and ideal lap
-    /// reported, and the HUD and console follow along.
     #[test]
     fn robot_laps_are_valid_with_sectors() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -124,17 +112,13 @@ mod tests {
         for lap in &timer.laps {
             assert!(lap.valid() && lap.excursions == 0, "{lap:?}");
             assert!((lap.sectors.iter().sum::<f64>() - lap.time).abs() < 1e-9);
-            // Thirds of the lap (Zandvoort's file names no sector lines).
             assert!(lap.sectors.iter().all(|&s| (45.0..60.0).contains(&s)), "{:?}", lap.sectors);
         }
-        // Never close to all four tires off (the robot follows the centreline).
         assert!(closest < -2.0, "{closest}");
         let ideal = timer.ideal().unwrap();
         assert!(ideal <= timer.best().unwrap() + 1e-9);
-        // Console: S1, S2 and the LAP line per lap.
         assert_eq!(lines.len(), 6, "{lines:?}");
         assert!(lines[2].starts_with("LAP 1: ") && lines[2].ends_with("valid"), "{}", lines[2]);
-        // HUD mid lap 2 (after sector 2): this lap's S1, S2, last lap's S3.
         let info = mid_lap.unwrap();
         assert_eq!(info.number, 2);
         assert!(!info.invalid);
@@ -143,12 +127,6 @@ mod tests {
         assert!(info.sectors[2].best, "lap 1's S3 is the best so far");
     }
 
-    /// The real car and its tires (tread widths from the tire files):
-    /// started on the grass 8.5 m left of the grid (the start straight is
-    /// 12.4 m wide there) and driven straight down the verge, its lap is
-    /// invalid from the line; riding the left kerbs all lap (robot line
-    /// 4.1 m left: Zandvoort narrows to 9.6 m, where a wider line puts the
-    /// inner tires on the edge) is legal.
     #[test]
     fn real_car_off_the_edge_invalidates_its_lap() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -161,7 +139,6 @@ mod tests {
             car.place(x - offset * yaw.sin(), y + offset * yaw.cos(), yaw);
             car
         };
-        // Straight down the grass beside the start straight for 8 s.
         let mut car = new_car(8.5);
         let mut timer = LapTimer::new();
         let mut events = Vec::new();
@@ -180,14 +157,6 @@ mod tests {
         assert!(events[0].s < 1.0, "invalid from the line: {:?}", events[0]);
         assert_eq!(lap.excursions, 1);
 
-        // A robot lap on the left kerbs. Gently: the left wheels run on the
-        // grass, and powering out of the right-handers on it at 0.5 g ran
-        // the car 0.27 m wider once the tires' combined grip stopped
-        // exceeding the friction ellipse (APE-204). At 0.4 g, with the
-        // cross-section profile's few millimetres there (APE-358), the
-        // left wheels' run over Scheivlak's run-off took the car to 0.03 m
-        // of all four off; 0.38 g keeps the margins it had (1.3 m out, the
-        // inner tire 0.2 m in).
         let mut car = new_car(0.0);
         let mut pilot = Autopilot::new();
         pilot.offset = 4.1;
@@ -212,21 +181,12 @@ mod tests {
             -closest
         );
         assert!(lap.valid());
-        // (With the gravel traps and paved run-off beyond the left edge,
-        // APE-356, the outer tire runs up to 1.3 m wide and the inner one
-        // comes to 0.2 m inside.)
         assert!(outermost > 0.5 && closest < -0.15, "{outermost} {closest}");
     }
 
-    /// The FF1600 rolling into a gravel trap at 25 m/s (clutch in, no
-    /// brakes) loses speed several times faster than on the grass beside
-    /// it, and from a standstill in the trap it still drives out, slowly;
-    /// on paved run-off it rolls as on the track.
     #[test]
     fn gravel_trap_stops_a_car_that_can_still_drive_out() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        // A long straight along +x, gravel 25 m deep on its right, paved
-        // run-off 15 m on its left, from 50 m to 450 m.
         let text = r#"
             name = "gravel test"
             width = 12.0
@@ -246,11 +206,7 @@ mod tests {
             depth = 15.0
         "#;
         let track = Arc::new(Track::from_toml_str(text).expect("track"));
-        // The same without the zones: grass verges.
         let plain = Arc::new(Track::from_toml_str(text.split("[[runoff]]").next().unwrap()).expect("track"));
-        // Speed along the car [m/s] after `seconds` from `v0`, rolling
-        // `offset` from the centreline at s = 150 m along the track, and
-        // what it started on.
         let run = |track: &Arc<Track>, offset: f64, v0: f64, controls: apex_vehicle::Controls, seconds: f64| {
             let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
             let mut car = Car::new(def);
@@ -283,8 +239,6 @@ mod tests {
         assert_eq!((m_gravel, m_paved), (apex_track::Material::Gravel, apex_track::Material::RunoffAsphalt));
         assert!(gravel > 2.5 && gravel > 3.0 * grass, "gravel {gravel:.2} vs grass {grass:.2}");
         assert!((paved - track_decel).abs() < 0.1, "paved run-off {paved:.2} vs track {track_decel:.2}");
-        // Stopped in the trap, full throttle (the automatic clutch, from
-        // the gear it starts in): out it crawls.
         let full = apex_vehicle::Controls { throttle: 1.0, ..Default::default() };
         let (v, _) = run(&track, -16.0, 0.0, full, 4.0);
         println!("from a standstill in the gravel, 4 s of full throttle in first: {v:.2} m/s");
@@ -303,13 +257,6 @@ mod tests {
         assert_eq!(sectors_text(&lap.sectors), "25.000 / 24.000 / 22.500");
     }
 
-    /// Painted lines (grip 0.9, apex_track::Material::Line) change the
-    /// robot's laps only where a tire is on one: bit-identical up to the
-    /// first step with a contact point on paint (the start/finish line; the
-    /// robot never reaches the edge lines), lap times within three
-    /// milliseconds (the robot carries the crossing's tiny difference on
-    /// round Zandvoort's 2:32 lap: lap 1 0.22 ms apart, lap 2 2.18 ms;
-    /// round the old 0:57 Apex Park lap it stayed under 1.4 ms).
     #[test]
     fn painted_lines_change_the_robot_lap_only_at_the_lines() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -354,8 +301,6 @@ mod tests {
         for (a, b) in laps_a.iter().zip(&laps_b) {
             assert!((a - b).abs() < 3e-3, "lap {a} vs {b}");
         }
-        // Only the three start/finish line crossings: 1 m of paint plus the
-        // 2.45 m wheelbase, the first slowly out of the grid.
         assert!(steps_on_lines < 400, "{steps_on_lines} steps on paint");
     }
 }

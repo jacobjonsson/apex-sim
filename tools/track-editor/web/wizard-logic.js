@@ -1,15 +1,6 @@
-// The import wizard's pure logic (APE-417): a local projection for the
-// lap map, chaining the ways picked into a lap (oriented, joined, closed,
-// its length), what the recipe says about the lap, the start line on it,
-// and the recipe's box. No DOM: tested in test/wizard.test.mjs.
-
-const R = 6371008.8; // mean Earth radius [m]
+const R = 6371008.8;
 const DEG = Math.PI / 180;
 
-/**
- * An equirectangular projection about (lat0, lon0): metres east (x) and
- * north (y). Good to well under a metre over a circuit's few kilometres.
- */
 export function projection(lat0, lon0) {
   const kx = R * DEG * Math.cos(lat0 * DEG);
   const ky = R * DEG;
@@ -20,7 +11,6 @@ export function projection(lat0, lon0) {
   };
 }
 
-/** Distance [m] between two [lat, lon] points (as the importer's lap module). */
 export function metres(a, b) {
   const lat = 0.5 * (a[0] + b[0]) * DEG;
   const dy = (b[0] - a[0]) * 111195;
@@ -28,30 +18,16 @@ export function metres(a, b) {
   return Math.hypot(dx, dy);
 }
 
-/** Length [m] of a [lat, lon] polyline. */
 export function polylineLength(points) {
   let s = 0;
   for (let i = 1; i < points.length; i++) s += metres(points[i - 1], points[i]);
   return s;
 }
 
-/** Adds a way to the end of the lap, or takes it out if it is in. */
 export function toggleWay(order, id) {
   return order.includes(id) ? order.filter((x) => x !== id) : [...order, id];
 }
 
-/**
- * The ways picked, in driving order, as a lap. `ways` is a map (or object)
- * id -> {id, name, nodes, points, oneway}. Each way is driven from the node
- * the one before ended at: forwards when it starts there, backwards when it
- * ends there (not for a one-way way). The first way's direction is the one
- * that meets the second.
- *
- * Returns { legs: [{id, reversed}], chained, breaks: [k: leg k does not
- * start where k-1 ends], closed, length [m], points [[lat, lon]] (the
- * closing point not repeated), reversed: count, against: [ids driven
- * against oneway], missing: [ids not in ways] }.
- */
 export function chainLap(ways, order) {
   const get = (id) => (ways instanceof Map ? ways.get(id) : ways[id]);
   const out = { legs: [], chained: true, breaks: [], closed: false, length: 0, points: [], reversed: 0, against: [], missing: [] };
@@ -65,7 +41,6 @@ export function chainLap(ways, order) {
   if (!list.length) { out.chained = false; return out; }
   const first = (w, rev) => (rev ? w.nodes[w.nodes.length - 1] : w.nodes[0]);
   const last = (w, rev) => (rev ? w.nodes[0] : w.nodes[w.nodes.length - 1]);
-  // The first way: the direction that meets the second (forward if neither).
   let rev0 = false;
   if (list.length > 1) {
     const b = list[1];
@@ -99,19 +74,10 @@ export function chainLap(ways, order) {
   return out;
 }
 
-/** The legs of a server candidate ({ways: [{id, reversed}]}) as an order. */
 export function candidateOrder(c) {
   return (c && c.ways ? c.ways : []).map((w) => w.id);
 }
 
-/**
- * What the recipe says about a closed lap: `ways` in order when every way
- * is driven forwards (the importer's `osm::chain` needs that), else the
- * start node on the first forward leg and a layout hint through every way
- * (its shortest such loop is this one). `startNode`: a tagged start/finish
- * node, `start`: a [lat, lon] placed by hand (either may be null).
- * Returns {mode, ways?, start_node?, hint?, start?} or {error}.
- */
 export function lapRecipe(lap, ways, { startNode = null, start = null } = {}) {
   if (!lap || !lap.legs.length) return { error: 'no ways picked' };
   if (!lap.chained) return { error: `the ways do not join (at way ${lap.breaks.map((k) => lap.legs[k].id).join(', ')})` };
@@ -126,8 +92,6 @@ export function lapRecipe(lap, ways, { startNode = null, start = null } = {}) {
     else return { error: 'place the start line (or tag a start/finish node)', ...r };
     return r;
   }
-  // Some way runs backwards: from a node on a forward leg, the shortest
-  // loop through every way.
   const fwd = lap.legs.find((l) => !l.reversed && (!onLap || get(l.id).nodes.includes(startNode)));
   const leg = fwd || lap.legs.find((l) => !l.reversed);
   if (!leg) return { error: 'the lap runs against every way it uses: the importer drives ways from their first node' };
@@ -138,10 +102,6 @@ export function lapRecipe(lap, ways, { startNode = null, start = null } = {}) {
   return r;
 }
 
-/**
- * The point of a polyline ([[x, y]], closed when `closed`) nearest p:
- * {i (segment), t, point, d (distance), s (along it from its start)}.
- */
 export function nearestOnPolyline(pts, p, closed = true) {
   let best = null, s0 = 0;
   const n = pts.length;
@@ -159,17 +119,12 @@ export function nearestOnPolyline(pts, p, closed = true) {
   return best;
 }
 
-/** Distance from p to a polyline [[x, y]] (open). */
 export function distanceToPolyline(pts, p) {
   if (pts.length === 1) return Math.hypot(p[0] - pts[0][0], p[1] - pts[0][1]);
   const r = nearestOnPolyline(pts, p, false);
   return r ? r.d : Infinity;
 }
 
-/**
- * The recipe's box round the lap's [lat, lon] points with `margin` metres
- * more on each side, rounded out to 1e-4 degrees: [south, west, north, east].
- */
 export function bboxAround(points, margin = 150) {
   let s = Infinity, w = Infinity, n = -Infinity, e = -Infinity;
   for (const [lat, lon] of points) {
@@ -183,7 +138,6 @@ export function bboxAround(points, margin = 150) {
   return [down(s - dlat), down(w - dlon), up(n + dlat), up(e + dlon)];
 }
 
-/** A Nominatim box grown by `margin` metres each side (for the raceways query). */
 export function growBox([s, w, n, e], margin) {
   const dlat = margin / 111195;
   const dlon = margin / (111195 * Math.cos(0.5 * (s + n) * DEG));
@@ -191,14 +145,12 @@ export function growBox([s, w, n, e], margin) {
   return [r(s - dlat), r(w - dlon), r(n + dlat), r(e + dlon)];
 }
 
-/** How the lap's length compares with the one expected [km]: {diff (fraction), ok (within 3 %)}. */
 export function lengthCheck(lengthM, expectedKm) {
   if (!(expectedKm > 0) || !(lengthM > 0)) return null;
   const diff = lengthM / (expectedKm * 1000) - 1;
   return { diff, ok: Math.abs(diff) <= 0.03 };
 }
 
-/** A recipe id from a name: lower case, digits and _ ("Brands Hatch GP" -> "brands_hatch_gp"). */
 export function slug(name) {
   const s = String(name || '')
     .normalize('NFD').replace(/[̀-ͯ]/g, '')
@@ -206,27 +158,24 @@ export function slug(name) {
   return /^[a-z]/.test(s) ? s : s ? `t_${s}`.slice(0, 40) : '';
 }
 
-/** Whether an id is one a recipe can take. */
 export function validId(id) {
   return /^[a-z][a-z0-9_]{0,39}$/.test(id || '');
 }
 
-/** "85.3 MB". */
 export function fmtBytes(b) {
   if (!Number.isFinite(b)) return '–';
-  if (b <= 0) return '0 KB'; // nothing (not "1 KB")
+  if (b <= 0) return '0 KB';
   if (b >= 1e9) return `${(b / 1e9).toFixed(2)} GB`;
   if (b >= 1e6) return `${(b / 1e6).toFixed(1)} MB`;
   return `${Math.max(1, Math.round(b / 1e3))} KB`;
 }
 
-/** The hosts a plan downloads from, with their files' estimated bytes. */
 export function hostsOf(files) {
   const m = new Map();
   for (const f of files || []) {
     if (!f.url || !/^(download|replace)$/.test(f.action || '')) continue;
     let host = f.url;
-    try { host = new URL(f.url).host; } catch { /* keep the text */ }
+    try { host = new URL(f.url).host; } catch {  }
     const e = m.get(host) || { host, files: 0, bytes: 0 };
     e.files++; e.bytes += f.bytes || 0;
     m.set(host, e);

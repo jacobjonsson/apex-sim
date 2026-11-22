@@ -1,6 +1,3 @@
-//! `drive` (and `drive menu`'s session): the live driving loop with the
-//! wheel, pedals and force feedback, and the dash.
-
 use apex_core::phase::{self, Phase};
 use apex_core::clock::FixedStep;
 use apex_core::latency::{self, Measured};
@@ -38,14 +35,10 @@ use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, PhysicsOut, Shared, handoffs
 use super::telemetry::{FFB_LANE, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
 use super::venue::{Ended, Venue, format_lap, recover, save_replay, surface_text};
 
-/// Soft lock reaches full opposing force this far past the car's lock.
 const SOFT_LOCK_RAMP: f64 = 10.0 * std::f64::consts::PI / 180.0;
 
-/// Longest a starter press cranks [s].
 const STARTER_MAX_CRANK: f64 = 3.0;
 
-/// Push-button starter: a press cranks until the engine runs (past half
-/// idle) or for `STARTER_MAX_CRANK`; holding the button keeps cranking.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StarterButton {
     crank_until: f64,
@@ -58,7 +51,6 @@ impl Default for StarterButton {
 }
 
 impl StarterButton {
-    /// Whether the starter is engaged at `time` [s].
     pub(crate) fn update(&mut self, car: &Car, pressed: bool, held: bool, time: f64) -> bool {
         if pressed {
             self.crank_until = time + STARTER_MAX_CRANK;
@@ -91,8 +83,6 @@ pub(crate) fn drive(
         cfg.dash.enabled = false;
     }
     console::install_ctrl_c_handler()?;
-    // The driver's brake pedal as the config reads it (APE-238).
-    // And the aids it switches on (APE-264).
     let venue = &Venue { brake_pedal: cfg.brake_pedal(), aids: cfg.driver_aids(), ..venue.clone() };
 
     let shared = Arc::new(Shared::default());
@@ -104,8 +94,6 @@ pub(crate) fn drive(
             .spawn(move || physics(cfg, &venue, &car_file, &shared, to_render, stream_port, &record))?
     };
 
-    // Whatever happens on the render side, physics must be stopped and
-    // joined: that is what zeroes the wheel's force on the way out.
     let render_result = render_loop(&cfg, venue, &shared, from_physics, &physics_thread, display, &[], None);
     shared.stop.store(true, Ordering::SeqCst);
     let physics_result = physics_thread.join().map_err(|_| "physics thread panicked")?;
@@ -126,13 +114,8 @@ pub(crate) fn drive(
     Ok(Ended { restart: shared.restart.load(Ordering::SeqCst) })
 }
 
-/// The session's 100 Hz log, written as the session runs.
 const SESSION_CSV: &str = "out/drive/session.csv";
-/// The session's latency summary, next to session.csv.
 const SESSION_LATENCY_PATH: &str = "out/drive/session_latency.csv";
-/// The car's column friction and damping (N m and rad/s at the car's
-/// steering wheel, ISO) in the FFB thread's device units (output
-/// fraction, axis units, + = right), through the same gain as the rack.
 pub(crate) fn column_feel(column: &ColumnParams, gain: f64, base_max_torque: f64, half_rotation: f64) -> ColumnFeel {
     ColumnFeel {
         friction: column.friction * gain / base_max_torque,
@@ -141,10 +124,8 @@ pub(crate) fn column_feel(column: &ColumnParams, gain: f64, base_max_torque: f64
     }
 }
 
-/// Physics steps between dash updates (100 Hz).
 const DASH_EVERY: u64 = 10;
 
-/// The dash's session page: car, track, rev limit.
 fn dash_session(venue: &Venue, car_file: &str) -> dash::Session {
     let stem = |f: &str| Path::new(f).file_stem().map_or_else(|| f.to_string(), |s| s.to_string_lossy().into_owned());
     let track = match (&venue.track_id, &venue.track) {
@@ -161,7 +142,6 @@ fn dash_session(venue: &Venue, car_file: &str) -> dash::Session {
     }
 }
 
-/// The dash's view of the car and the lap.
 fn dash_frame(car: &Car, out: &CarOutput, controls: &Controls, timer: &LapTimer, time: f64, distance: f64) -> dash::Frame {
     let corners = [FL, FR, RL, RR];
     let sectors = timer.in_progress().map(|l| l.sector_times()).unwrap_or_default();
@@ -172,7 +152,7 @@ fn dash_frame(car: &Car, out: &CarOutput, controls: &Controls, timer: &LapTimer,
     };
     dash::Frame {
         speed_kmh: car.body_velocity().x.abs() * 3.6,
-        rpm: out.drivetrain.mean_rpm, // as the ECU counts it (APE-245)
+        rpm: out.drivetrain.mean_rpm,
         gear: out.drivetrain.gear,
         throttle: controls.throttle,
         brake: controls.brake,
@@ -184,7 +164,6 @@ fn dash_frame(car: &Car, out: &CarOutput, controls: &Controls, timer: &LapTimer,
         brake_disc_c: corners.map(|i| car.brake_temperatures().map_or(0.0, |b| b[i].disc - ZERO_CELSIUS)),
         fuel_l: car.fuel().zip(car.definition().params.fuel).map_or(0.0, |(kg, t)| kg / t.density_kg_per_l),
         brake_pressure: {
-            // What reaches the pads against what the pedal asks for.
             let b = &car.definition().params.brakes;
             let temps = car.brake_temperatures();
             let vapour = |i: usize| temps.map_or(0.0, |t| t[i].vapour + t[i + 1].vapour);
@@ -205,10 +184,8 @@ fn dash_frame(car: &Car, out: &CarOutput, controls: &Controls, timer: &LapTimer,
     }
 }
 
-/// Physics thread: inputs, car, force feedback, telemetry, at 1 kHz.
 fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shared>, mut to_render: PhysicsOut, stream_port: Option<u16>, record: &Path) -> AnyResult<Vec<Measured>> {
     profile::thread_name("physics");
-    // The last snapshot published, the next one carries on from.
     let mut snap = Snapshot::default();
     let def = &venue.def;
     let di = DirectInput::new()?;
@@ -221,15 +198,10 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let steering = &def.params.steering;
     let half_rotation = (cfg.wheel_rotation_deg / 2.0).to_radians();
     let car_lock = steering.lock();
-    // The stream starts first: the FFB thread pushes its final output
-    // (after the soft lock and column feel) into the stream's FFB lane.
     let mut streamer = start_stream(stream_port, true);
     let ffb = ForceFeedback::start(FfbConfig {
         device: DeviceSelector::ProductNameContains(cfg.wheel_device.clone()),
         max_output: cfg.ffb_max_output,
-        // The end stop and the column's losses are rendered on the FFB
-        // thread: they need the freshest wheel speed. The rack force
-        // (tires through the kingpins) comes from physics.
         soft_lock: Some(SoftLock::new(car_lock, half_rotation, SOFT_LOCK_RAMP)),
         column: Some(column_feel(&steering.felt_column(), cfg.ffb_gain, cfg.base_max_torque_nm, half_rotation)),
         output_tap: streamer.as_mut().and_then(|s| s.take_producer(FFB_LANE)),
@@ -248,8 +220,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         Some(c) => println!("clutch: pedal (axis {})", c.axis),
         None => println!("clutch: automatic (no clutch axis in {CONFIG_PATH}; `drive calibrate` detects one)"),
     }
-    // The H-pattern shifter is optional: if it is configured but not
-    // connected, sequential shifting (paddles, arrows) stays available.
     let mut shifter: Option<(&ShifterMap, ShifterInput)> = match &cfg.shifter {
         None => None,
         Some(map) if pedal_info.product_name.contains(&map.device) => Some((map, ShifterInput::Pedals)),
@@ -321,18 +291,13 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let dt = clock.dt();
     let mut car = venue.new_car();
     let mut sound_tap = SoundTap::new(&car);
-    // The barriers it can hit (APE-29), on a track.
     let mut barriers = venue.barriers();
     if venue.pit_box().is_some() {
         println!("practice: you start in the pit lane; the lap timing starts at the start/finish line");
     }
-    // Every input that reaches the car, for `drive replay`.
     let mut tape = TapeWriter::new(&venue.replay_header("driver"));
     let mut timer = LapTimer::new();
     let mut track_hint = None;
-    // The 100 Hz log in column chunks from a pool a helper thread fills
-    // (APE-396); it writes each full chunk to session.csv and reuses it, so
-    // the log holds a few chunks however long the session (APE-400).
     fs::create_dir_all("out/drive")?;
     let mut rec = CsvRecorder::start(telemetry_channels(), BufWriter::new(File::create(SESSION_CSV)?))?;
     let mut row = Vec::with_capacity(telemetry_channels().len());
@@ -351,8 +316,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let mut dropped = Duration::ZERO;
     let mut resets = 0;
     let mut steps: u64 = 0;
-    // Each step's phases and allocations, printed as the session ends
-    // (APE-318).
     let mut meter = StepMeter::on_this_thread();
 
     let result: AnyResult<()> = loop {
@@ -361,7 +324,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         if console::stop_requested() || shared.stop.load(Ordering::SeqCst) {
             break Ok(());
         }
-        // F5: this session again (`sessions` runs it anew).
         if shared.restart.load(Ordering::SeqCst) {
             println!("-- restart --");
             break Ok(());
@@ -374,7 +336,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         last = now;
         dropped += plan.dropped;
 
-        // Inputs, once per frame (both are at most ~1 ms old).
         let polled = {
             profile_scope!("pedal poll");
             pedals.poll()
@@ -387,10 +348,8 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         controls.throttle = cfg.throttle.read(&p);
         controls.brake = cfg.brake.read(&p);
         controls.clutch = cfg.clutch.as_ref().map(|c| c.read(&p));
-        // Device +X is clockwise (right); ISO steering angle is positive left.
         let (wheel, wheel_stamp) = ffb.wheel_position_stamped();
         controls.steering_wheel_angle = -wheel * half_rotation;
-        // Latency is measured from the older of the two inputs.
         let input_stamp = latency::oldest(wheel_stamp, pedal_stamp);
 
         let buttons = ffb.wheel_buttons();
@@ -404,7 +363,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             timer.abort();
             resets += 1;
         }
-        // Commands go to the car through the tape, so the replay has them.
         let mut inputs = Taped { car: &mut car, tape: &mut tape };
         if ButtonMap::pressed(b.upshift, buttons, prev_buttons) || shared.shift_up.swap(0, Ordering::SeqCst) > 0 {
             inputs.shift_up();
@@ -436,8 +394,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             shifter = None;
         }
 
-        // Paused (APE-42): no steps (the time is let go, not caught up
-        // after), no force on the wheel, the engine quiet.
         let paused = shared.paused.load(Ordering::SeqCst);
         if paused {
             ffb_out = 0.0;
@@ -452,8 +408,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             let (impulse, scrape) = crate::walls::impulse_and_scrape(&barriers, &car, dt);
             sound_tap.touch(impulse, scrape);
             to_render.sound.publish(sound_tap.update(&car, &out, &controls, venue.track.as_deref(), dt));
-            // Rack torque (ISO, + = turns wheel left) to device (+ = right).
-            // Column friction and damping are added on the FFB thread.
             let device = -out.steering_torque * cfg.ffb_gain / cfg.base_max_torque_nm;
             ffb_out = device;
             ffb.set_torque_stamped(device, input_stamp);
@@ -469,7 +423,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             {
                 d.publish(&dash_frame(&car, &out, &controls, &timer, sim_time, distance));
             }
-            // Every step to the live stream (1 kHz), every 10th to the log.
             let log = steps.is_multiple_of(10);
             if log || streamer.is_some() {
                 let _phase = phase::enter(Phase::Telemetry);
@@ -482,7 +435,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
                     rec.record(&row);
                 }
             }
-            // The step ends before its text (a lap's lines) is built.
             meter.end();
             if let Some(ev) = lap_events {
                 for line in laps::event_lines(&ev, &timer) {
@@ -500,8 +452,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         let t = (now - start).as_secs_f64();
         if t >= next_print {
             next_print += 0.5;
-            // The FFB thread clamps the command to -1..=1 and then scales
-            // it by ffb_max_output: it clips above 1, not above the cap.
             let clip = if ffb_out.abs() > 1.0 { "CLIP" } else { "" };
             let lap = timer.current(steps as f64 * dt).map_or("  -:--.---".to_string(), format_lap);
             println!(
@@ -534,7 +484,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         sleeper.sleep_until(now + PHYSICS_LOOP_SLEEP);
     };
 
-    // The dash goes back to idle and the beacon exits.
     drop(dash_out);
     let stats = ffb.stats();
     let ffb_latency = ffb.latency();
@@ -543,7 +492,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let pool_misses = rec.pool_misses();
     rec.finish()?;
     save_replay(tape, &car, record);
-    // The pads this session ends with, for the next (APE-238).
     if let Some(p) = car.pad_thickness() {
         match pads::save(Path::new(pads::PADS_PATH), car_file, p) {
             Ok(()) => println!("pads:   {:.2} / {:.2} / {:.2} / {:.2} mm left, kept in {} (--pads carried)", p[FL] * 1e3, p[FR] * 1e3, p[RL] * 1e3, p[RR] * 1e3, pads::PADS_PATH),

@@ -1,16 +1,7 @@
-// The map: a 2D canvas in the track frame (x east, y up), device-pixel
-// exact. Drag pans, the wheel zooms about the cursor; it draws only when
-// something asked for a frame. Tools get the pointer first (see tools.js).
-
-const MIN_SCALE = 0.02; // CSS px a metre
+const MIN_SCALE = 0.02;
 const MAX_SCALE = 64;
 
 export class MapView {
-  /**
-   * `hooks`: draw(ctx, map) for the frame; pointer(kind, ev, world) from
-   * the tools, returning true when it took the event; hover(world|null);
-   * viewChanged().
-   */
   constructor(canvas, hooks) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d', { alpha: false });
@@ -20,7 +11,7 @@ export class MapView {
     this.frameTimes = [];
     this.pending = false;
     this.drag = null;
-    this.mouse = null; // last pointer position in CSS px
+    this.mouse = null;
     new ResizeObserver(() => this.resize()).observe(canvas);
     this.resize();
     this.bindInput();
@@ -39,35 +30,29 @@ export class MapView {
     this.requestRender();
   }
 
-  /** Frame point -> CSS px. */
   toScreen(x, y) {
     return [(x - this.cx) * this.scale + this.w / 2, this.h / 2 - (y - this.cy) * this.scale];
   }
 
-  /** CSS px -> frame point. */
   toWorld(sx, sy) {
     return [(sx - this.w / 2) / this.scale + this.cx, (this.h / 2 - sy) / this.scale + this.cy];
   }
 
-  /** The frame rectangle on screen, grown by `pad` CSS px. */
   bounds(pad = 0) {
     const [x0, y1] = this.toWorld(-pad, -pad);
     const [x1, y0] = this.toWorld(this.w + pad, this.h + pad);
     return { x0, y0, x1, y1 };
   }
 
-  /** Draw in frame metres from here on (lineWidth in metres: use px()). */
   worldTransform(ctx = this.ctx) {
     const k = this.scale * this.dpr;
     ctx.setTransform(k, 0, 0, -k, (this.w / 2 - this.cx * this.scale) * this.dpr, (this.h / 2 + this.cy * this.scale) * this.dpr);
   }
 
-  /** Draw in CSS px from here on. */
   screenTransform(ctx = this.ctx) {
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
   }
 
-  /** CSS px in frame metres. */
   px(v) {
     return v / this.scale;
   }
@@ -79,23 +64,17 @@ export class MapView {
     this.hooks.viewChanged();
   }
 
-  /** Fit a frame rectangle [x0, y0, x1, y1]. */
   fit(b) {
-    // Clear of what floats over the map: the toolbar on the left, the
-    // tool's hint on top, the readout and scale bar below (CSS px).
     const inset = this.w > 700 ? { l: 140, t: 52, r: 24, b: 44 } : { l: 8, t: 8, r: 8, b: 8 };
     const w = this.w - inset.l - inset.r, hgt = this.h - inset.t - inset.b;
     const s = Math.min(w / Math.max(1, b[2] - b[0]), hgt / Math.max(1, b[3] - b[1])) * 0.96;
-    // The box's centre goes to the middle of the free rectangle.
     const dx = (inset.l - inset.r) / 2 / s, dy = (inset.b - inset.t) / 2 / s;
     this.setView((b[0] + b[2]) / 2 - dx, (b[1] + b[3]) / 2 - dy, s);
   }
 
-  /** Zoom by a factor about a CSS px point. */
   zoomAt(factor, sx, sy) {
     const [wx, wy] = this.toWorld(sx, sy);
     const s = Math.min(MAX_SCALE, Math.max(MIN_SCALE, this.scale * factor));
-    // Keep the world point under the cursor.
     this.cx = wx - (sx - this.w / 2) / s;
     this.cy = wy - (this.h / 2 - sy) / s;
     this.scale = s;
@@ -140,7 +119,6 @@ export class MapView {
         return;
       }
       if (ev.button !== 0) return;
-      // The tools may take the press (a handle to drag).
       if (this.hooks.pointer('down', ev, world, [sx, sy])) {
         this.drag = { kind: 'tool', sx, sy, moved: 0, id: ev.pointerId };
       } else {
@@ -194,13 +172,11 @@ export class MapView {
     c.addEventListener('wheel', (ev) => {
       ev.preventDefault();
       const [sx, sy] = this.eventPoint(ev);
-      // Pixel deltas (trackpads) zoom smoothly, line deltas by steps.
       const dy = ev.deltaMode === 1 ? ev.deltaY * 33 : ev.deltaY;
       this.zoomAt(Math.exp(-dy * 0.0015), sx, sy);
     }, { passive: false });
   }
 
-  /** Mean and 95th percentile of recent draw times [ms]. */
   drawStats() {
     const a = [...this.frameTimes].sort((x, y) => x - y);
     if (!a.length) return null;

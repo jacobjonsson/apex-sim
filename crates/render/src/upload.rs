@@ -1,29 +1,3 @@
-//! Meshes into GPU memory without holding up the frames (APE-128).
-//!
-//! A [`MeshPacker`] (from [`Renderer::packer`](crate::Renderer::packer);
-//! it works on any thread) lays a batch of meshes end to end in one buffer
-//! in GPU memory, each mesh's vertices then its indices: it writes them
-//! through a staging buffer in the upload heap of at most
-//! [`STAGING_BYTES`], copies each chunk on the renderer's copy queue and
-//! waits for that copy (on its own fence: never for the frames being
-//! drawn) before the staging buffer is written again or freed. What it
-//! hands back ([`PackedMeshes`], [`PackedStatics`]) is in GPU memory and
-//! finished copying, so the render thread only adds it to the scene
-//! (`Renderer::add_packed_meshes`, `add_packed_statics`): a front end
-//! packs a track or a car on its worker and the render thread neither
-//! uploads nor waits.
-//!
-//! The buffer is created in the common state and copied into on the copy
-//! queue (buffers are promoted to the copy destination implicitly and
-//! decay back to common when the copy's command list completes); the
-//! direct queue promotes it to the vertex and index buffer states when it
-//! first draws from it. The copy is complete before the buffer leaves the
-//! packer, so no frame reads it early.
-//!
-//! Textures go the same way (`MeshPacker::upload_texture`, APE-137): the
-//! sky's tables and the track's maps are uploaded on the worker that made
-//! them, and the render thread only points descriptors at them.
-
 use crate::d3d12::card_reach;
 use crate::shadow::bounding_sphere;
 use crate::texture::BlockArray;
@@ -38,18 +12,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::{Error, HRESULT, Interface, Result};
 
-/// The most a batch stages in the upload heap at a time [bytes]: a batch
-/// larger than this goes over in chunks, each copied before the next is
-/// written, so a track of any size holds no more than this in system
-/// memory for its upload.
 pub const STAGING_BYTES: u64 = 32 << 20;
 
-/// Each mesh's vertices and its indices start on this [bytes].
 const ALIGN: u64 = 256;
 const ZEROS: [u8; ALIGN as usize] = [0; ALIGN as usize];
 
-/// One mesh in a packed buffer: where its vertices and indices are, and
-/// its bounding sphere (mesh coordinates).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Part {
     pub vertex_offset: u64,
@@ -61,18 +28,13 @@ pub(crate) struct Part {
     pub radius: f64,
 }
 
-/// Meshes in one GPU buffer, copied and ready to draw: for
-/// `Renderer::add_packed_meshes`. Dropped unused, their memory is freed.
 #[derive(Debug)]
 pub struct PackedMeshes {
-    /// None when nothing in the batch has anything to draw.
     pub(crate) buffer: Option<ID3D12Resource>,
-    /// One per mesh packed, in order; None for an empty mesh.
     pub(crate) parts: Vec<Option<Part>>,
 }
 
 impl PackedMeshes {
-    /// How many meshes were packed (empty ones included).
     pub fn len(&self) -> usize {
         self.parts.len()
     }
@@ -81,14 +43,12 @@ impl PackedMeshes {
         self.parts.is_empty()
     }
 
-    /// The size of the GPU buffer [bytes].
     pub fn bytes(&self) -> u64 {
         // SAFETY: reading the description of a buffer we own.
         self.buffer.as_ref().map_or(0, |b| unsafe { b.GetDesc() }.Width)
     }
 }
 
-/// What a static mesh keeps besides its geometry.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StaticInfo {
     pub origin: Vec3,
@@ -96,14 +56,9 @@ pub(crate) struct StaticInfo {
     pub draw_range: [f64; 2],
     pub cast_shadows: bool,
     pub shadow_only: bool,
-    /// How far leaf cards reach past their vertices [m] (`card_reach`):
-    /// added to the bounding sphere.
     pub reach: f32,
 }
 
-/// Static meshes in one GPU buffer, copied and ready to draw: for
-/// `Renderer::add_packed_statics`. Meshes with nothing to draw are left
-/// out.
 #[derive(Debug)]
 pub struct PackedStatics {
     pub(crate) meshes: PackedMeshes,
@@ -111,7 +66,6 @@ pub struct PackedStatics {
 }
 
 impl PackedStatics {
-    /// How many static meshes it holds.
     pub fn len(&self) -> usize {
         self.info.len()
     }
@@ -120,15 +74,11 @@ impl PackedStatics {
         self.info.is_empty()
     }
 
-    /// The size of the GPU buffer [bytes].
     pub fn bytes(&self) -> u64 {
         self.meshes.bytes()
     }
 }
 
-/// Packs meshes into GPU memory on whatever thread calls it, through the
-/// renderer's copy queue. Cheap to clone; one per worker is fine, and so
-/// is sharing one.
 #[derive(Debug, Clone)]
 pub struct MeshPacker {
     device: ID3D12Device,
@@ -136,7 +86,6 @@ pub struct MeshPacker {
 }
 
 impl MeshPacker {
-    /// A packer with its own copy queue on `device`.
     pub(crate) fn new(device: &ID3D12Device) -> Result<Self> {
         // SAFETY: creating a queue on a device we hold.
         let queue: ID3D12CommandQueue = unsafe {
@@ -145,15 +94,11 @@ impl MeshPacker {
         Ok(Self { device: device.clone(), queue })
     }
 
-    /// Pack `meshes` (dynamic meshes, drawn through `Scene::meshes`) into
-    /// one buffer. Fails on an index past its mesh's vertices.
     pub fn pack_meshes(&self, meshes: &[&Mesh]) -> Result<PackedMeshes> {
         let geometry: Vec<(&[MeshVertex], &[u32])> = meshes.iter().map(|m| (m.vertices.as_slice(), m.indices.as_slice())).collect();
         self.pack(&geometry)
     }
 
-    /// Pack `meshes` (static meshes) into one buffer, leaving out the ones
-    /// with nothing to draw. Fails on an index past its mesh's vertices.
     pub fn pack_statics(&self, meshes: &[StaticMesh]) -> Result<PackedStatics> {
         let kept: Vec<&StaticMesh> = meshes.iter().filter(|m| !m.indices.is_empty() && !m.vertices.is_empty()).collect();
         let geometry: Vec<(&[MeshVertex], &[u32])> = kept.iter().map(|m| (m.vertices.as_slice(), m.indices.as_slice())).collect();
@@ -169,7 +114,6 @@ impl MeshPacker {
         if meshes.iter().any(|(v, i)| i.iter().any(|&i| i as usize >= v.len())) {
             return Err(Error::new(HRESULT(-1), "mesh index out of range"));
         }
-        // Where everything goes.
         let align = |n: u64| n.div_ceil(ALIGN) * ALIGN;
         let mut size = 0u64;
         let parts: Vec<Option<Part>> = meshes
@@ -210,26 +154,12 @@ impl MeshPacker {
 }
 
 impl MeshPacker {
-    /// A texture in GPU memory filled from tightly packed subresources (in
-    /// Direct3D's order: every mip of the first array slice, then the next
-    /// slice's; a 3D texture's depth slices one after another) of
-    /// `texel_bytes` per texel (per 4 x 4 block, block-compressed), copied
-    /// on the copy queue. Waits for that copy (its own fence, never the
-    /// frames in flight), so the texture is ready to read when it returns
-    /// and the staging buffer is not freed while the copy reads it.
-    ///
-    /// The texture is made in the common state; the copy queue promotes it
-    /// to the copy destination implicitly and it decays back to common when
-    /// the copy completes. The renderer moves it from common to the pixel
-    /// shader resource state at the start of the first frame that draws
-    /// with it (`Renderer::fresh_textures`).
     pub(crate) fn upload_texture(&self, desc: &D3D12_RESOURCE_DESC, subresources: &[&[u8]], texel_bytes: usize) -> Result<ID3D12Resource> {
         let count = subresources.len() as u32;
         let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources.len()];
         let mut total = 0u64;
         // SAFETY: the layout array holds `count` entries.
         unsafe { self.device.GetCopyableFootprints(desc, 0, count, 0, Some(layouts.as_mut_ptr()), None, None, Some(&mut total)) };
-        // Rows of texels, or of 4 x 4 blocks.
         let block = if block_compressed(desc.Format) { 4 } else { 1 };
         for (layout, data) in layouts.iter().zip(subresources) {
             let fp = layout.Footprint;
@@ -292,18 +222,12 @@ impl MeshPacker {
     }
 }
 
-/// Whether `format` is stored in 4 x 4 blocks (BC1 .. BC7).
-/// The textured meshes' arrays in GPU memory ([`MeshPacker::upload_mesh_textures`]),
-/// for `Renderer::set_uploaded_mesh_textures`: colour, orm and normals,
-/// each with its layer and mip counts.
 #[derive(Debug, Clone)]
 pub struct UploadedMeshTextures {
     pub(crate) arrays: [(ID3D12Resource, DXGI_FORMAT, u32, u32); 3],
 }
 
 impl MeshPacker {
-    /// Upload packed mesh textures ([`crate::MeshTextures::pack`]) on the
-    /// copy queue: sRGB BC3 colour, BC3 orm, BC5 normals.
     pub fn upload_mesh_textures(&self, packed: &PackedMeshTextures) -> Result<UploadedMeshTextures> {
         let one = |a: &BlockArray, format: DXGI_FORMAT| -> Result<(ID3D12Resource, DXGI_FORMAT, u32, u32)> {
             let desc = D3D12_RESOURCE_DESC {
@@ -330,17 +254,12 @@ fn block_compressed(format: DXGI_FORMAT) -> bool {
     (DXGI_FORMAT_BC1_TYPELESS.0..=DXGI_FORMAT_BC5_SNORM.0).contains(&format.0) || (DXGI_FORMAT_BC6H_TYPELESS.0..=DXGI_FORMAT_BC7_UNORM_SRGB.0).contains(&format.0)
 }
 
-/// Streams bytes into a GPU buffer through a bounded staging buffer: a
-/// chunk is copied (and waited for) each time the staging fills.
 struct Copier<'a> {
     packer: &'a MeshPacker,
     target: &'a ID3D12Resource,
     staging: ID3D12Resource,
-    /// The staging buffer, mapped for as long as it lives.
     mapped: *mut u8,
     capacity: u64,
-    /// Bytes written into the staging buffer, and where in the target
-    /// they go: one run, `start .. start + fill`.
     fill: u64,
     start: u64,
     allocator: ID3D12CommandAllocator,
@@ -370,8 +289,6 @@ impl<'a> Copier<'a> {
         }
     }
 
-    /// Write `bytes` to land at `offset` in the target: at or after the
-    /// end of the last write, the gap (alignment padding) zeroed.
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         let end = self.start + self.fill;
         debug_assert!(offset >= end, "writes go forward");
@@ -384,7 +301,6 @@ impl<'a> Copier<'a> {
         self.put(bytes)
     }
 
-    /// Append `bytes` to the run staged.
     fn put(&mut self, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
             let n = (self.capacity - self.fill).min(bytes.len() as u64) as usize;
@@ -399,8 +315,6 @@ impl<'a> Copier<'a> {
         Ok(())
     }
 
-    /// Copy what is staged into the target and wait for the copy, so the
-    /// staging buffer can be written again.
     fn flush(&mut self) -> Result<()> {
         if self.fill == 0 {
             return Ok(());
@@ -435,8 +349,6 @@ impl<'a> Copier<'a> {
 
 impl Drop for Copier<'_> {
     fn drop(&mut self) {
-        // Whatever happened, the staging buffer is not freed while a copy
-        // may still read it.
         // SAFETY: as in `flush`.
         unsafe {
             if self.fence_value > 0 && self.fence.GetCompletedValue() < self.fence_value {
@@ -447,7 +359,6 @@ impl Drop for Copier<'_> {
     }
 }
 
-/// A committed buffer of `size` bytes in `heap`.
 fn create_buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
     let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {

@@ -1,44 +1,21 @@
-//! Map layers in the track frame, cut from the raw rasters on the source
-//! grid (the frame is the grid shifted, so no reprojection), as tiles for
-//! the browser or one view for `track-editor render`.
-//!
-//! Tile scheme: level `z` has `2^-z` metres a pixel (z = 0: 1 m, z = 2:
-//! 0.25 m, z = -3: 8 m); a tile is [`TILE`] pixels square, and tile (tx,
-//! ty) covers x in [tx, tx + 1) * TILE * res and y in [ty, ty + 1) * TILE *
-//! res, its first image row at the north (largest y).
-//!
-//! Every layer samples one level of its raster's mip pyramid (`rasters`):
-//! the coarsest whose pixels are no larger than the view's. Opaque tiles
-//! go out as JPEG (`jpeg_enc`), tiles with transparency as PNG.
-
 use crate::rasters::{Pyramid, RgbPyramid};
 use std::sync::Arc;
 
-/// Pixels a tile side.
 pub const TILE: usize = 256;
 
-/// Lowest and highest tile level.
 pub const LEVELS: std::ops::RangeInclusive<i32> = -6..=4;
 
-/// Metres a pixel at level `z`.
 pub fn resolution(z: i32) -> f64 {
     2f64.powi(-z)
 }
 
-/// A map layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Layer {
-    /// The aerial photo.
     Photo,
-    /// The ground model lit from the north-west, heights x2.
     Hillshade,
-    /// Surface minus ground (trees, buildings, barriers): 0.5 .. 25 m.
     Height,
-    /// The photo's asphalt-ness band the edges are measured in.
     Asphalt,
-    /// The ground model's slope, 0 .. 15 degrees.
     Slope,
-    /// The built track's own heightmap, lit like `Hillshade`.
     Heightmap,
 }
 
@@ -61,21 +38,15 @@ impl Layer {
     }
 }
 
-/// The rasters the layers are drawn from (those a track has), all on the
-/// source grid.
 #[derive(Debug, Clone, Default)]
 pub struct Sources {
     pub photo: Option<Arc<RgbPyramid>>,
     pub dtm: Option<Arc<Pyramid>>,
     pub dsm: Option<Arc<Pyramid>>,
-    /// The built track's heightmap, moved onto the grid.
     pub heightmap: Option<Arc<Pyramid>>,
-    /// The photo's asphalt-ness band (its service's: PDOK's or IGN's).
     pub band: Option<fn([u8; 3]) -> f32>,
 }
 
-/// A north-up view: `w` x `h` pixels of `res` metres, its top-left corner
-/// at track frame (x0, y1), the frame's origin at `origin` on the grid.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View {
     pub origin: [f64; 2],
@@ -87,27 +58,21 @@ pub struct View {
 }
 
 impl View {
-    /// Tile (tx, ty) at level z.
     pub fn tile(z: i32, tx: i64, ty: i64, origin: [f64; 2]) -> Self {
         let res = resolution(z);
         let side = TILE as f64 * res;
         Self { origin, x0: tx as f64 * side, y1: (ty + 1) as f64 * side, res, w: TILE, h: TILE }
     }
 
-    /// The grid position of pixel (col, row)'s centre.
     pub fn grid_at(&self, col: usize, row: usize) -> [f64; 2] {
         [self.origin[0] + self.x0 + (col as f64 + 0.5) * self.res, self.origin[1] + self.y1 - (row as f64 + 0.5) * self.res]
     }
 
-    /// The pixel position (fractional, from the top-left corner) of a
-    /// track frame point.
     pub fn px(self, x: f64, y: f64) -> [f64; 2] {
         [(x - self.x0) / self.res, (self.y1 - y) / self.res]
     }
 }
 
-/// A layer over a view as RGBA, transparent where it has no data; None
-/// when the track has no raster for it.
 pub fn render(layer: Layer, src: &Sources, v: &View) -> Option<Vec<u8>> {
     let mut rgba = vec![0u8; v.w * v.h * 4];
     let mut put = |f: &dyn Fn([f64; 2]) -> Option<[u8; 4]>| {
@@ -154,22 +119,18 @@ pub fn render(layer: Layer, src: &Sources, v: &View) -> Option<Vec<u8>> {
     Some(rgba)
 }
 
-/// Heights are drawn this many times steeper in the hillshade.
 const EXAGGERATION: f64 = 2.0;
 
-/// Grey for a gradient lit from the north-west, 45 degrees up.
 fn shade(gx: f64, gy: f64) -> [u8; 4] {
     let (nx, ny, nz) = (-gx * EXAGGERATION, -gy * EXAGGERATION, 1.0);
     let norm = (nx * nx + ny * ny + nz * nz).sqrt();
     let h = std::f64::consts::FRAC_1_SQRT_2;
-    // Towards the light: west and north, up.
     let (lx, ly, lz) = (-h * h, h * h, h);
     let lit = ((nx * lx + ny * ly + nz * lz) / norm).max(0.0);
     let g = (30.0 + 225.0 * lit).round().clamp(0.0, 255.0) as u8;
     [g, g, g, 255]
 }
 
-/// Linear between colour stops (value, rgb).
 fn ramp(stops: &[(f64, [f64; 3])], v: f64) -> [u8; 3] {
     let k = stops.iter().position(|s| s.0 >= v).unwrap_or(stops.len() - 1);
     let (a, b) = if k == 0 { (stops[0], stops[0]) } else { (stops[k - 1], stops[k]) };
@@ -181,8 +142,6 @@ fn ramp(stops: &[(f64, [f64; 3])], v: f64) -> [u8; 3] {
     out
 }
 
-/// Objects' height above the ground: clear below 0.5 m, then purple to
-/// yellow up to 25 m.
 pub const HEIGHT_FROM: f64 = 0.5;
 fn height_colour(dh: f64) -> Option<[u8; 4]> {
     if dh.is_nan() || dh < HEIGHT_FROM {
@@ -192,20 +151,15 @@ fn height_colour(dh: f64) -> Option<[u8; 4]> {
     Some([c[0], c[1], c[2], 220])
 }
 
-/// Slope [deg]: white when flat, through yellow and orange to dark red
-/// at 15 degrees and over.
 fn slope_colour(deg: f64) -> [u8; 4] {
     let c = ramp(&[(0.0, [250.0, 250.0, 250.0]), (2.0, [255.0, 232.0, 150.0]), (5.0, [245.0, 160.0, 60.0]), (9.0, [205.0, 55.0, 40.0]), (15.0, [100.0, 0.0, 30.0])], deg);
     [c[0], c[1], c[2], 255]
 }
 
-/// Whether every pixel is clear.
 pub fn is_empty(rgba: &[u8]) -> bool {
     rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0)
 }
 
-/// A tile's bytes and content type: JPEG when it is opaque all over, PNG
-/// when it has transparency.
 pub fn encode(w: usize, h: usize, rgba: &[u8]) -> (&'static str, Vec<u8>) {
     if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
         ("image/jpeg", crate::jpeg_enc::encode_rgba(w, h, rgba, JPEG_QUALITY))
@@ -214,11 +168,8 @@ pub fn encode(w: usize, h: usize, rgba: &[u8]) -> (&'static str, Vec<u8>) {
     }
 }
 
-/// The quality the opaque tiles are coded at.
 pub const JPEG_QUALITY: u8 = 85;
 
-/// An 8-bit RGBA PNG, deflated with the fixed codes and runs of repeated
-/// pixels (clear areas shrink to nearly nothing).
 pub fn png_rgba(w: usize, h: usize, rgba: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(h * (4 * w + 1));
     for row in rgba.chunks(4 * w) {
@@ -246,7 +197,6 @@ pub fn png_rgba(w: usize, h: usize, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Deflate bits, LSB first.
 #[derive(Default)]
 struct BitsOut {
     out: Vec<u8>,
@@ -255,7 +205,6 @@ struct BitsOut {
 }
 
 impl BitsOut {
-    /// `n` bits of `v`, LSB first (header fields, extra bits).
     fn bits(&mut self, v: u32, n: u32) {
         self.acc |= u64::from(v) << self.n;
         self.n += n;
@@ -266,7 +215,6 @@ impl BitsOut {
         }
     }
 
-    /// A Huffman code (its bits MSB first).
     fn code(&mut self, code: u32, len: u32) {
         let rev = code.reverse_bits() >> (32 - len);
         self.bits(rev, len);
@@ -280,7 +228,6 @@ impl BitsOut {
     }
 }
 
-/// The fixed literal/length code of a symbol (RFC 1951, 3.2.6).
 fn fixed_code(sym: u32) -> (u32, u32) {
     match sym {
         0..=143 => (0x30 + sym, 8),
@@ -293,8 +240,6 @@ fn fixed_code(sym: u32) -> (u32, u32) {
 const LEN_BASE: [u32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LEN_EXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 
-/// One fixed-code block: literals, and runs repeating the pixel before
-/// (distance 4).
 fn deflate_fixed(data: &[u8]) -> Vec<u8> {
     let mut w = BitsOut::default();
     w.bits(1, 1);
@@ -312,7 +257,6 @@ fn deflate_fixed(data: &[u8]) -> Vec<u8> {
             let (c, l) = fixed_code(257 + k as u32);
             w.code(c, l);
             w.bits(n as u32 - LEN_BASE[k], LEN_EXTRA[k]);
-            // Distance 4: code 3, five bits.
             w.code(3, 5);
             i += n;
         } else {
@@ -355,8 +299,6 @@ mod tests {
     use super::*;
     use crate::rasters::Level;
 
-    /// Tile (0, 0) at level 0 starts at the frame's origin, rows from the
-    /// north; a level-1 tile is half the size.
     #[test]
     fn tile_pixels_sit_on_the_frame() {
         assert_eq!(View::tile(0, 0, 0, [100.0, 200.0]).grid_at(0, 255), [100.5, 200.5]);
@@ -367,8 +309,6 @@ mod tests {
         assert_eq!(resolution(-3), 8.0);
     }
 
-    /// A photo pixel's colour comes back at its centre; outside is clear;
-    /// the asphalt band of a grey photo is black.
     #[test]
     fn layers_sample_their_rasters() {
         let mut p = apex_track_import::geotiff::Photo::blank(4, 4, (0.0, 4.0), 1.0, None);
@@ -378,15 +318,12 @@ mod tests {
         let src = Sources { photo: Some(Arc::new(RgbPyramid::of_photo(&p))), ..Sources::default() };
         let v = View::tile(0, 0, 0, [0.0, 0.0]);
         let t = render(Layer::Photo, &src, &v).unwrap();
-        // Rows 252..256 cover y 4..0 on the grid.
         let o = 4 * (253 * TILE + 1);
         assert_eq!(&t[o..o + 4], &[10, 20, 30, 255]);
         assert_eq!(t[3], 0);
         assert!(render(Layer::Hillshade, &src, &v).is_none());
         let a = render(Layer::Asphalt, &src, &v).unwrap();
         assert_eq!(&a[o..o + 4], &[0, 0, 0, 255]);
-        // A slope of 1 in 10 rising east faces west, towards the light:
-        // lit more than flat ground; 5.7 degrees.
         let data: Vec<f32> = (0..100).map(|k| (k % 10) as f32 * 0.1).collect();
         let dtm = Arc::new(Pyramid::from_level(Level { cols: 10, rows: 10, origin: [0.0, 10.0], pixel: 1.0, data }));
         let src = Sources { dtm: Some(dtm), ..Sources::default() };
@@ -397,7 +334,6 @@ mod tests {
         assert_eq!(&s[..4], &slope_colour(0.1f64.atan().to_degrees()));
     }
 
-    /// Height: clear below 0.5 m, the ramp's ends at 0.5 and 25 m.
     #[test]
     fn height_ramp() {
         assert_eq!(height_colour(0.2), None);
@@ -406,8 +342,6 @@ mod tests {
         assert_eq!(height_colour(40.0), Some([253, 231, 37, 220]));
     }
 
-    /// The PNG's deflate stream inflates back to the rows (with the
-    /// importer's inflater), and a clear tile is small.
     #[test]
     fn pngs_inflate_back() {
         let mut rgba = vec![0u8; TILE * TILE * 4];
@@ -416,7 +350,6 @@ mod tests {
         }
         let png = png_rgba(TILE, TILE, &rgba);
         assert_eq!(&png[1..4], b"PNG");
-        // The IDAT chunk follows the 8-byte signature and the 25-byte IHDR.
         let len = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
         let raw = apex_track_import::inflate::zlib(&png[41..41 + len], TILE * (4 * TILE + 1)).unwrap();
         let rows: Vec<u8> = raw.chunks(4 * TILE + 1).flat_map(|r| r[1..].to_vec()).collect();

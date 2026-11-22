@@ -38,47 +38,37 @@ def arg(name, default):
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 OUT = os.path.abspath(arg("--out", os.path.join(REPO, "out", "blender")))
 VIEW = arg("--view", "front34")
-SCENE = arg("--scene", "track")  # track (HDRI) or studio
+SCENE = arg("--scene", "track")
 EXPOSURE = float(arg("--exposure", "0.0"))
-SUN_DEG = float(arg("--sun", "75"))  # sun azimuth from the camera's, track scene
+SUN_DEG = float(arg("--sun", "75"))
 
-# Start empty: no default cube, light or camera.
 for ob in list(bpy.data.objects):
     bpy.data.objects.remove(ob)
 
-# --------------------------------------------------------------- dimensions
-
 WHEELBASE = 2.45
 WEIGHT_FRONT = 0.40
-AXLE_X = [WHEELBASE * (1.0 - WEIGHT_FRONT), -WHEELBASE * WEIGHT_FRONT]  # 1.47, -0.98
+AXLE_X = [WHEELBASE * (1.0 - WEIGHT_FRONT), -WHEELBASE * WEIGHT_FRONT]
 TRACK = [1.52, 1.50]
 INCH = 0.0254
-# Tires: unloaded radius, tread width, section width; loaded radius a little less.
 TIRE = [
     dict(radius=21.0 * INCH / 2, tread=6.0 * INCH, section=6.0 * INCH * 1.09),
     dict(radius=22.0 * INCH / 2, tread=7.0 * INCH, section=7.0 * INCH * 1.09),
 ]
 LOADED = [TIRE[0]["radius"] - 0.006, TIRE[1]["radius"] - 0.007]
-RIM_R = 13.0 * INCH / 2  # bead seat
+RIM_R = 13.0 * INCH / 2
 RIM_HALF_W = 5.5 * INCH / 2
 CAMBER = [math.radians(-1.5), math.radians(-1.0)]
-STEER = math.radians(9.0)  # front wheels turned left, for the picture
-
-# ---------------------------------------------------------------- helpers
+STEER = math.radians(9.0)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import kit  # noqa: E402
-from kit import *  # noqa: E402,F401,F403  (loft, tube, material, decal, ...)
+import kit
+from kit import *
 
-
-# -------------------------------------------------------------- materials
 
 
 BLUE = (0.016, 0.075, 0.30)
 WHITE = (0.80, 0.80, 0.78)
 
-# Body paint: solid blue under clearcoat, white stripe along the top,
-# panel seams cut into it, a touch of orange peel in the clear.
 PAINT = material("paint", BLUE, rough=0.32, coat=1.0, coat_rough=0.025)
 
 
@@ -92,17 +82,14 @@ def paint_nodes(m):
     nsep = g.add("ShaderNodeSeparateXYZ")
     g.l.new(geo.outputs["Normal"], nsep.inputs[0])
     x, y, z = sep.outputs
-    # Stripe: |y| < 0.065 on surfaces facing up, nose tip to engine cover.
     ay = g.math("ABSOLUTE", y)
     inside = g.math("LESS_THAN", ay, 0.065)
     up = g.math("GREATER_THAN", nsep.outputs[2], 0.35)
     stripe = g.math("MULTIPLY", inside, up)
-    # Thin blue pinline 8 mm inside the stripe's edge.
     pin = g.math("MULTIPLY", g.math("GREATER_THAN", ay, 0.046), g.math("LESS_THAN", ay, 0.052))
     stripe = g.math("SUBTRACT", stripe, g.math("MULTIPLY", pin, up), clamp=True)
     mix = g.add("ShaderNodeMix", _data_type="RGBA", A=(*BLUE, 1), B=(*WHITE, 1))
     g.l.new(stripe, mix.inputs["Factor"])
-    # Panel seams: nose/tub join and engine cover front, 1.2 mm grooves.
     seam = 0.0
     for sx in (0.47, -0.635):
         d = g.math("ABSOLUTE", g.math("SUBTRACT", x, sx))
@@ -112,7 +99,6 @@ def paint_nodes(m):
     g.l.new(mix.outputs["Result"], dark.inputs["A"])
     g.l.new(seam, dark.inputs["Factor"])
     g.l.new(dark.outputs["Result"], p.inputs["Base Color"])
-    # Orange peel in the clearcoat, seams in the base normal.
     nz = g.add("ShaderNodeTexNoise", Scale=900.0, Detail=2.0)
     g.l.new(tc.outputs["Object"], nz.inputs["Vector"])
     peel = g.add("ShaderNodeBump", Strength=0.035, Distance=0.0003)
@@ -210,8 +196,6 @@ carbon_nodes(CARBON)
 DISPLAY = material("display", (0.0, 0.0, 0.0), rough=0.1, Emission_Color=(0.2, 0.55, 0.9, 1), Emission_Strength=0.8)
 BELT = material("belt", (0.45, 0.02, 0.02), rough=0.8, Sheen_Weight=0.5)
 
-# Rubber: sidewall smooth, tread scrubbed lighter and rough, grooves cut by
-# a bump from the UV (u round the tire, v across it, both in metres).
 def rubber(name, tread_half):
     m = material(name, (0.022, 0.022, 0.024), rough=0.72)
     g = Nodes(m)
@@ -223,13 +207,10 @@ def rubber(name, tread_half):
     av = g.math("ABSOLUTE", v)
     attr = g.add("ShaderNodeAttribute", _attribute_name="tread")
     tread = attr.outputs["Fac"]
-    # Two circumferential grooves at +-0.32 of the tread half width.
     cg = g.math("LESS_THAN", g.math("ABSOLUTE", g.math("SUBTRACT", av, 0.32 * tread_half)), 0.0035)
-    # Slanted lateral grooves outside them, chevrons pointing forward.
     s = g.math("ADD", u, g.math("MULTIPLY", av, 0.55))
     f = g.math("FRACT", g.math("DIVIDE", s, 0.055))
     lg = g.math("MULTIPLY", g.math("LESS_THAN", f, 0.09), g.math("GREATER_THAN", av, 0.32 * tread_half + 0.004))
-    # Short sipes in the centre rib.
     f2 = g.math("FRACT", g.math("DIVIDE", g.math("SUBTRACT", u, g.math("MULTIPLY", av, 0.3)), 0.0275))
     sp = g.math("MULTIPLY", g.math("LESS_THAN", f2, 0.06), g.math("LESS_THAN", av, 0.32 * tread_half - 0.006))
     groove = g.math("MULTIPLY", g.math("MAXIMUM", g.math("MAXIMUM", cg, lg), g.math("MULTIPLY", sp, 0.5)), tread)
@@ -242,7 +223,6 @@ def rubber(name, tread_half):
     g.l.new(nz.outputs["Fac"], b2.inputs["Height"])
     g.l.new(b2.outputs["Normal"], b.inputs["Normal"])
     g.l.new(b.outputs["Normal"], p.inputs["Normal"])
-    # Colour and roughness: scrubbed tread lighter, grooves darker.
     col = g.add("ShaderNodeMix", _data_type="RGBA", A=(0.022, 0.022, 0.024, 1), B=(0.045, 0.044, 0.044, 1))
     g.l.new(tread, col.inputs["Factor"])
     col2 = g.add("ShaderNodeMix", _data_type="RGBA", B=(0.01, 0.01, 0.011, 1))
@@ -257,18 +237,13 @@ def rubber(name, tread_half):
 
 RUBBER = [rubber("rubber_front", TIRE[0]["tread"] / 2), rubber("rubber_rear", TIRE[1]["tread"] / 2)]
 for m in RUBBER:
-    # Dust on the sidewalls, rubber pick-up (dull, darker) on the tread.
     weather(m, (0.06, 0.056, 0.05), 0.2, 14.0, rough_to=0.88)
     weather(m, (0.012, 0.012, 0.012), 0.6, 60.0, rough_to=0.95, lo=0.5, hi=0.75)
 
-# Brake dust on the wheels, heavier toward the hub.
 weather(ALLOY, (0.11, 0.09, 0.07), 0.55, 25.0, rough_to=0.55)
 weather(CAST, (0.10, 0.09, 0.075), 0.5, 12.0, rough_to=0.8)
 weather(PLATED, (0.10, 0.09, 0.075), 0.35, 30.0, rough_to=0.6)
 
-# ---------------------------------------------------------------- bodywork
-
-# (x, half width, bottom, top, superellipse exponent): nose tip to tail.
 BODY = [
     (2.185, 0.010, 0.130, 0.148, 2.0),
     (2.170, 0.040, 0.110, 0.170, 2.4),
@@ -292,12 +267,10 @@ BODY = [
 ]
 body, BODY_DENSE = loft("body", list(reversed(BODY)), PAINT, around=128, step=0.012, angle=50, n_bottom=7.0)
 
-# Cockpit opening: a rounded pocket down to the floor, lined in black.
 COCKPIT = dict(cx=-0.165, ax=0.455, ay=0.226, n=3.2)
 boolean(body, prism_z("cockpit_cut", COCKPIT["cx"], 0.0, COCKPIT["ax"], COCKPIT["ay"], COCKPIT["n"], 0.10, 1.2, INTERIOR, count=96))
 smooth_by_angle(body.data, 50)
 
-# Padded rim round the opening.
 rim_pts = []
 for k in range(97):
     px, py = superellipse(COCKPIT["ax"] + 0.004, COCKPIT["ay"] + 0.004, COCKPIT["n"], k, 96)
@@ -305,10 +278,8 @@ for k in range(97):
     rim_pts.append((x, y, loft_top(BODY_DENSE, x, y) + 0.004))
 tube("cockpit_rim", rim_pts, 0.017, SUEDE, smooth=False, res=3)
 
-# Headrest pad behind the opening.
 box("headrest", (-0.655, 0.0, 0.60), (0.10, 0.30, 0.13), SUEDE, bevel=0.035)
 
-# Sidepods, (x, half width, bottom, top, exponent, y centre), one each side.
 SIDEPOD = [
     (0.140, 0.105, 0.075, 0.290, 4.0, 0.400),
     (0.080, 0.125, 0.050, 0.330, 5.0, 0.402),
@@ -321,19 +292,14 @@ sidepods = []
 for side in (1, -1):
     secs = [(x, hw, b, t, n, side * yc) for x, hw, b, t, n, yc in reversed(SIDEPOD)]
     pod, dense = loft(f"sidepod_{'L' if side > 0 else 'R'}", secs, PAINT, around=96, step=0.012, angle=50, n_bottom=7.0)
-    # Radiator inlet: a pocket in the front, the core at its back.
     boolean(pod, prism_x("inlet_cut", -0.03, 0.30, side * 0.405, 0.188, 0.097, 0.098, 5.0, RADIATOR))
     smooth_by_angle(pod.data, 50)
     sidepods.append((pod, dense))
 
-# ---------------------------------------------------------- cockpit details
-
-# Seat (carbon) and harness.
 loft("seat", [(-0.615, 0.20, 0.10, 0.56, 3.0), (-0.52, 0.21, 0.10, 0.50, 3.0), (-0.40, 0.20, 0.10, 0.26, 3.0), (-0.20, 0.17, 0.10, 0.22, 3.0)], CARBON, around=48)
 for side in (1, -1):
     tube(f"belt_{side}", [(-0.60, side * 0.085, 0.60), (-0.50, side * 0.075, 0.48), (-0.30, side * 0.03, 0.30), (-0.22, 0.0, 0.25)], 0.012, BELT, smooth=True)
 
-# Steering wheel: suede rim, three spokes, quick-release boss on a column.
 SW_C = Vector((0.155, 0.0, 0.585))
 SW_ROT = Euler((0.0, math.radians(-68.0), 0.0))
 bpy.ops.mesh.primitive_torus_add(major_radius=0.125, minor_radius=0.015, major_segments=72, minor_segments=16, location=SW_C, rotation=SW_ROT)
@@ -349,7 +315,6 @@ tube("column", [SW_C + SW_ROT.to_matrix() @ Vector((0, 0, -0.01)), (0.42, 0.0, 0
 box("dash", (0.36, 0.0, 0.52), (0.04, 0.40, 0.14), CARBON, bevel=0.01)
 box("display", (0.34, 0.0, 0.565), (0.005, 0.11, 0.05), DISPLAY, rot=(0, math.radians(-20), 0))
 
-# Wind deflector: a smoked screen on the scuttle.
 SCREEN = material("screen", (0.55, 0.56, 0.58), rough=0.0, Transmission_Weight=1.0, IOR=1.49)
 bm = bmesh.new()
 cols = []
@@ -364,7 +329,6 @@ sol = scr.modifiers.new("solid", "SOLIDIFY")
 sol.thickness = 0.003
 bake(scr)
 
-# Roll hoop: one bent tube over the driver's head, two stays back.
 hoop = []
 for k in range(25):
     t = k / 24
@@ -375,11 +339,8 @@ for k in range(25):
 tube("roll_hoop", hoop, 0.019, SATIN_BLACK, smooth=False)
 for side in (1, -1):
     tube(f"hoop_stay_{side}", [(-0.715, side * 0.14, 0.98), (-1.12, side * 0.13, 0.52)], 0.014, SATIN_BLACK)
-    # Rear frame: from the stays down to the gearbox, and the damper mounts'
-    # cross tube back to its end plate.
     tube(f"rear_frame_{side}", [(-1.12, side * 0.13, 0.52), (-1.11, side * 0.11, 0.43), (-1.47, side * 0.075, 0.34)], 0.011, SATIN_BLACK)
 tube("rear_cross", [(-1.11, 0.11, 0.43), (-1.11, -0.11, 0.43)], 0.011, SATIN_BLACK)
-# Tow eye (red) under the gearbox's tail.
 TOW = material("tow_red", (0.55, 0.02, 0.02), rough=0.35, coat=0.6)
 bpy.ops.mesh.primitive_torus_add(major_radius=0.035, minor_radius=0.007, major_segments=36, minor_segments=10,
                                  location=(-1.585, 0.0, 0.165), rotation=(math.radians(90), 0, 0))
@@ -388,17 +349,12 @@ tow.name = "tow_eye"
 tow.data.materials.append(TOW)
 tow.data.shade_smooth()
 
-# Mirrors: pods on stalks off the cockpit sides.
 for side in (1, -1):
     tube(f"mirror_stalk_{side}", [(0.16, side * 0.29, 0.585), (0.19, side * 0.40, 0.60), (0.20, side * 0.445, 0.615)], 0.008, PAINT, smooth=True)
     pod = ellipsoid(f"mirror_{side}", (0.205, side * 0.45, 0.62), (0.045, 0.065, 0.032), PAINT)
     glass = box(f"mirror_glass_{side}", (0.166, side * 0.45, 0.62), (0.003, 0.11, 0.05), MIRROR, rot=(0, 0, side * math.radians(4)))
 
-# ----------------------------------------------------------- running gear
-
-# Gearbox (cast) behind the engine, the bellhousing ahead of it.
 loft("gearbox", [(-1.555, 0.075, 0.15, 0.29, 3.0), (-1.53, 0.092, 0.125, 0.325, 4.5), (-1.25, 0.098, 0.115, 0.335, 4.5), (-1.12, 0.125, 0.11, 0.345, 3.5), (-1.00, 0.16, 0.12, 0.36, 2.8)], CAST, around=64)
-# Casting ribs and the end plate with its bolts.
 for rx in (-1.46, -1.38, -1.30):
     loft(f"rib_{rx}", [(rx + 0.008, 0.102, 0.111, 0.339, 4.5), (rx - 0.008, 0.102, 0.111, 0.339, 4.5)], CAST, around=64)
 box("end_plate", (-1.535, 0.0, 0.225), (0.016, 0.20, 0.22), CAST, bevel=0.006)
@@ -410,21 +366,16 @@ for by in (-0.08, 0.08):
 diff = cylinder_y("diff_housing", 0.075, -0.16, 0.16, CAST)
 diff.location = (AXLE_X[1], 0.0, LOADED[1])
 
-# Exhaust: down the right of the engine bay and out under the tail.
 tube("exhaust", [(-0.75, -0.21, 0.30), (-0.95, -0.22, 0.25), (-1.25, -0.20, 0.22), (-1.52, -0.17, 0.26), (-1.66, -0.16, 0.29)], 0.026, EXHAUST, smooth=True)
 cylinder_y("exhaust_tip_shape", 0.034, 0.0, 0.10, EXHAUST)
 tip = bpy.data.objects["exhaust_tip_shape"]
 tip.location = (-1.60, -0.16, 0.285)
 tip.rotation_euler = (0, 0, math.radians(90))
 
-# Rain light on a post above the gearbox.
 tube("rain_post", [(-1.52, 0.0, 0.34), (-1.60, 0.0, 0.50)], 0.012, SATIN_BLACK)
 box("rain_light", (-1.615, 0.0, 0.52), (0.035, 0.10, 0.06), LENS, bevel=0.008)
 
-# Floor tray under the tub.
 box("floor", (-0.30, 0.0, 0.028), (1.50, 0.56, 0.012), SATIN_BLACK)
-
-# ------------------------------------------------------------------ wheels
 
 
 def tire_profile(t):
@@ -434,11 +385,9 @@ def tire_profile(t):
     rmid = rb + 0.42 * (R - rb)
     a_up, b_up = Ws / 2, R - rmid
     pts = []
-    # Lower inboard sidewall: bead out to the widest point.
     for k in range(7):
         q = k / 6 * math.pi / 2
         pts.append((rmid - (rmid - rb) * math.cos(q), -(RIM_HALF_W + 0.004 + (Ws / 2 - RIM_HALF_W - 0.004) * math.sin(q))))
-    # Over the top: superellipse from widest point inboard to outboard.
     n = 4.5
     for k in range(1, 48):
         q = math.pi * k / 48
@@ -471,7 +420,6 @@ def wheel(axle, side):
         tread.data[i].value = min(max((r - (t["radius"] - 0.016)) / 0.010, 0.0), 1.0)
     parent(tire, root)
 
-    # Rim barrel: an open shell, flanges to bead seats to the drop centre.
     hw = RIM_HALF_W
     barrel = [(RIM_R + 0.020, -hw - 0.006), (RIM_R + 0.012, -hw - 0.008), (RIM_R + 0.002, -hw + 0.002), (RIM_R, -hw + 0.022),
               (RIM_R - 0.012, -hw + 0.036), (RIM_R - 0.012, hw - 0.040), (RIM_R, hw - 0.026), (RIM_R, hw - 0.004),
@@ -483,7 +431,6 @@ def wheel(axle, side):
     bake(b)
     parent(b, root)
 
-    # Wheel face: a dished disc with six windows, hub boss and four nuts.
     face_front = [(0.0, 0.050), (0.030, 0.050), (0.034, 0.046), (0.070, 0.044), (0.090, 0.036), (0.150, 0.026), (RIM_R - 0.006, 0.020)]
     face_back = [(RIM_R - 0.006, 0.010), (0.150, 0.016), (0.090, 0.026), (0.070, 0.032), (0.0, 0.032)]
     face = lathe(f"face_{tag}", face_front + face_back, ALLOY, segs=96, closed=True, angle=40)
@@ -505,7 +452,6 @@ def wheel(axle, side):
     cap = lathe(f"hubcap_{tag}", [(0.0, 0.075), (0.012, 0.073), (0.024, 0.064), (0.026, 0.048), (0.0, 0.048)], ANODISED, segs=48, closed=True, angle=30)
     parent(cap, root)
 
-    # Brake disc, caliper on the trailing side, upright inboard.
     disc = cylinder_y(f"disc_{tag}", 0.115, -0.045, -0.031, IRON, segs=96)
     parent(disc, root)
     cal = box(f"caliper_{tag}", (-0.085 if side > 0 else 0.085, -0.038, 0.06), (0.05, 0.05, 0.11), CALIPER, bevel=0.01,
@@ -520,20 +466,17 @@ for axle in (0, 1):
     for side in (1, -1):
         wheel(axle, side)
 
-# ------------------------------------------------------------- suspension
-
 
 def corner(axle, side):
     """Wishbones from the chassis to the upright (world frame)."""
     x, y = AXLE_X[axle], side * TRACK[axle] / 2
-    inb = side * 0.075  # ball joints this far inboard of the wheel centre
+    inb = side * 0.075
     if axle == 0:
         lo_bj = (x, y - inb, 0.13)
         up_bj = (x - 0.01, y - inb - side * 0.01, 0.37)
         tube(f"lower_wb_{side}", [(x + 0.20, side * 0.19, 0.10), lo_bj, (x - 0.16, side * 0.19, 0.10)], 0.0115, PLATED)
         tube(f"upper_wb_{side}", [(x + 0.16, side * 0.19, 0.33), up_bj, (x - 0.14, side * 0.19, 0.33)], 0.0115, PLATED)
         tube(f"track_rod_{side}", [(x - 0.10, y - inb - side * 0.005, 0.20), (x - 0.10, side * 0.17, 0.205)], 0.009, PLATED)
-        # Pushrod to the rocker under the nose top.
         tube(f"pushrod_{side}", [(x + 0.005, y - inb - side * 0.02, 0.15), (x - 0.02, side * 0.20, 0.36)], 0.008, PLATED)
     else:
         lo_bj = (x, y - inb, 0.11)
@@ -543,7 +486,6 @@ def corner(axle, side):
         tube(f"radius_rod_{side}", [(x + 0.02, y - inb, 0.16), (x + 0.62, side * 0.36, 0.20)], 0.0115, PLATED)
         tube(f"radius_rod_top_{side}", [(x + 0.02, y - inb, 0.34), (x + 0.62, side * 0.33, 0.33)], 0.0115, PLATED)
         tube(f"driveshaft_{side}", [(x, side * 0.16, LOADED[1]), (x, y - side * 0.10, LOADED[1])], 0.017, ANODISED)
-        # Coil-over from the upright up to the gearbox.
         top, bot = Vector((x - 0.13, side * 0.29, 0.50)), Vector((x - 0.06, side * 0.55, 0.115))
         tube(f"damper_{side}", [bot, top], 0.017, ANODISED)
         tube(f"damper_rod_{side}", [bot + (top - bot) * 0.45, top], 0.009, CHROME)
@@ -569,12 +511,9 @@ for side in (1, -1):
     tube(f"brake_hose_{side}", [(x - 0.07, y - side * 0.10, 0.34), (x - 0.10, y - side * 0.24, 0.39), (x - 0.13, side * 0.36, 0.36), (x - 0.15, side * 0.20, 0.32)],
          0.004, HOSE, smooth=True)
 
-# ------------------------------------------------------------------ livery
-
 
 NUMBER = "7"
 SPONSOR = "APEX SIM"
-# Nose: roundel and number read from in front of the car.
 nose_m = Matrix.Translation((1.00, 0.0, 0.6)) @ Matrix.Rotation(math.radians(90), 4, "Z")
 decal("nose_roundel", disc_mesh(0.105), DECAL_WHITE, nose_m, body, 0.0008)
 decal("nose_number", decal_mesh_from_text(NUMBER, 0.16, 0.004), DECAL_BLACK, nose_m, body, 0.0016)
@@ -586,13 +525,12 @@ for (pod, _), side in zip(sidepods, (1, -1)):
     m2 = Matrix.Translation((0.02, side * 0.6, 0.47)) @ rot
     decal(f"sponsor_{side}", decal_mesh_from_text(SPONSOR, 0.06, 0.0015), DECAL_WHITE, m2, body, 0.0008)
 
-# Quarter-turn fasteners along the nose/tub seam.
 FASTENER = material("fastener", (0.70, 0.70, 0.72), rough=0.3, metal=1.0)
 seam = [d for d in BODY_DENSE if abs(d[0] - 0.47) < 0.02][0]
 _, hw, bot, top, n = seam[:5]
 for k in range(-4, 5):
     if k == 0:
-        continue  # the stripe
+        continue
     th = math.radians(90 + 21 * k)
     c, s_ = math.cos(th), math.sin(th)
     y = hw * math.copysign(abs(c) ** (2 / n), c)
@@ -602,8 +540,6 @@ for k in range(-4, 5):
     m3 = Matrix.Translation(Vector((0.455, y, z)) + nrm * 0.05) @ rot
     decal(f"fastener_{k}", disc_mesh(0.0085, rings=3, segs=24), FASTENER, m3, body, 0.0009)
 
-# Tire sidewalls: maker's name and size, raised lettering round the
-# outboard wall (invented maker).
 LETTERING = material("tire_lettering", (0.42, 0.42, 0.40), rough=0.65)
 
 
@@ -619,14 +555,11 @@ for axle in (0, 1):
             m = Matrix.Translation((0, t["section"] / 2 + 0.01, 0)) @ SIDEWALL
             decal(f"tire_text_{tag}_{k}", ring_text(txt, r, sz, at), LETTERING, m, tire, 0.0004, par=root)
 
-# ------------------------------------------------------------- the scene
-
 VIEWS = {
     "front34": dict(loc=(5.2, 3.85, 1.05), target=(0.35, 0.05, 0.33), lens=62),
     "rear34": dict(loc=(-4.6, 3.9, 1.35), target=(0.2, 0.0, 0.35), lens=62),
     "side": dict(loc=(0.25, 7.5, 0.55), target=(0.25, 0.0, 0.40), lens=50),
     "top": dict(loc=(3.2, 2.4, 3.6), target=(0.25, 0.0, 0.25), lens=55),
 }
-# Focus on the near sidepod, so the whole car stays nearly sharp at f/4.
 kit.stage("ff1600", VIEWS, VIEW, SCENE, repo=REPO, out_dir=OUT, quick=QUICK, exposure=EXPOSURE,
           sun_deg=SUN_DEG, tag=arg("--tag", ""), focus=(0.2, 0.5, 0.35), fstop=4.0)

@@ -1,6 +1,3 @@
-// Inspect tab: the track build's summary, the station under the cursor (or
-// the one clicked), and the map's legend.
-
 import { h, fill, num, signed, C } from '../dom.js';
 import { frameToGrid, radiusText } from '../geometry.js';
 

@@ -1,101 +1,9 @@
-//! Hand edits on top of a recipe's measurements (APE-413): what the track
-//! editor (`track-editor`) or an agent fixes by hand where the measurement
-//! is wrong, kept beside the recipe so every rebuild applies them again.
-//!
-//! The file is `data/tracks/edits/<recipe stem>.edits.toml` (see
-//! [`path_for`]); a build without one is unchanged. Every position is on
-//! the recipe's source grid (easting, northing [m]: RD New for Zandvoort,
-//! the National Grid in England, UTM elsewhere), not in the track frame:
-//! the track frame's origin is the start line, which moves when the
-//! centreline or the start moves, while the grid stays put. Stretches of
-//! the lap are given by two grid points (`from`, `to`) in driving order
-//! (`to` before `from` runs across the start line), each taken to the leg
-//! of the built lap it lies beside on the edit's side, the two ends a
-//! plausible stretch apart (`apply::stretch_s`: in a hairpin the nearest
-//! centreline may be the other leg's).
-//!
-//! Every edit has an `id` (unique in the file, short: notes and reports name
-//! it), an optional `note` (why), and `enabled` (default true; false keeps
-//! it in the file but leaves it out of the build, to compare).
-//!
-//! ```toml
-//! [start]                       # the start/finish line: the station nearest this
-//! at = [97408.9, 489403.0]
-//!
-//! [[centreline]]                # replaces the outline between the points nearest
-//! id = "c1"                     # its first and last points with this polyline
-//! points = [[97500.0, 489600.0], [97520.0, 489640.0], [97530.0, 489700.0]]
-//!
-//! [[edge]]                      # the asphalt edge on `side` runs along this polyline:
-//! id = "e1"                     # it replaces what the photo or grass gave at every
-//! side = "left"                 # station whose cross-section meets it
-//! points = [[97410.0, 489420.0], [97425.0, 489455.0]]
-//! note = "the photo search stops at the grass behind the wall (APE-411)"
-//!
-//! [[kerb]]                      # set: replaces the kerbs on `side` that overlap the
-//! id = "k1"                     # stretch with this one; delete: removes them
-//! action = "set"
-//! side = "right"
-//! from = [97500.0, 489600.0]    # just beyond the edge on `side`: each end goes to
-//! to = [97520.0, 489640.0]      # the leg of the lap it is beside (apply::stretch_s)
-//! width = 1.4                   # set only (default: the track's kerb_width)
-//! kind = "raised"               # set only: raised | flat
-//! replace = "whole"             # overlapping (default): what overlaps is trimmed
-//!                               # 1 m clear; whole: removed entirely
-//!
-//! [[runoff]]                    # as kerbs; set needs surface and depth
-//! id = "r1"
-//! action = "set"
-//! side = "left"
-//! from = [97500.0, 489600.0]
-//! to = [97520.0, 489640.0]
-//! surface = "gravel"            # gravel | asphalt
-//! depth = 25.0
-//!
-//! [[barrier]]                   # add: a barrier along `points`; delete: every
-//! id = "b1"                     # barrier passing within 2 m of `points[0]`
-//! action = "add"
-//! kind = "tyre_wall"            # guard_rail | tyre_wall | wall | pit_wall | catch_fence | fence
-//! points = [[97500.0, 489600.0], [97520.0, 489640.0]]
-//!
-//! [[stand]]                     # as the recipe's [[stand]] (stands::Def)
-//! id = "s1"
-//! name = "Tarzan, outside"
-//! kind = "open"                 # open | block
-//! height = 8.0
-//! corners = [[97500.0, 489600.0], [97520.0, 489600.0], [97520.0, 489620.0], [97500.0, 489620.0]]
-//!
-//! [pit_lane]                    # the pit lane's width, and/or its centreline in
-//! width = 11.5                  # place of OpenStreetMap's (entry to exit)
-//! points = [[97500.0, 489600.0], [97520.0, 489640.0]]
-//!
-//! [[corner]]                    # a corner's name over a stretch (from, to on or by
-//! name = "Tarzanbocht"          # the centreline, in driving order): the editor's
-//! from = [97500.0, 489600.0]    # names ahead of OpenStreetMap's; no effect on the
-//! to = [97520.0, 489640.0]      # build but its report. No id.
-//!
-//! [[elevation]]                 # the road's height or bank along the lap (APE-424,
-//! id = "z1"                     # crate::elevation): points [E, N, value] on the
-//! what = "height"               # centreline in driving order; height [m] or bank
-//! mode = "set"                  # [deg, left edge up +]; set: the value there (a
-//! blend = 30.0                  # height in the terrain's own datum), shift: added
-//! verge = 25.0                  # to the measured; blend: the fade beyond the end
-//! source = "circuit plan"       # points [m]; verge (default 25): how far beyond the
-//! points = [                    # banked verge the ground follows [m]; source:
-//!     [97500.0, 489600.0, 12.400],  # where the numbers came from
-//!     [97620.0, 489700.0, 14.100],
-//! ]
-//! ```
-
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-/// A point on the source grid: easting, northing [m].
 pub type GridPoint = [f64; 2];
 
-/// The edits file for a recipe: `data/tracks/edits/<stem>.edits.toml`,
-/// where the recipe is `data/tracks/import/<stem>.toml`.
 pub fn path_for(recipe_path: &Path) -> PathBuf {
     let stem = recipe_path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
     let import_dir = recipe_path.parent().unwrap_or(Path::new("."));
@@ -103,7 +11,6 @@ pub fn path_for(recipe_path: &Path) -> PathBuf {
     tracks_dir.join("edits").join(format!("{stem}.edits.toml"))
 }
 
-/// All the edits for one recipe.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edits {
@@ -133,7 +40,6 @@ fn yes() -> bool {
     true
 }
 
-/// Which side of the lap, in the direction of travel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
@@ -152,7 +58,6 @@ impl Side {
     }
 }
 
-/// Set (replace what overlaps with this) or delete (remove what overlaps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -160,15 +65,11 @@ pub enum Action {
     Delete,
 }
 
-/// What a kerb or run-off edit does to the kerbs or zones on its side that
-/// overlap its stretch (before a set puts its own in).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Replace {
-    /// Trimmed to 1 m clear of the stretch; what is left either side stays.
     #[default]
     Overlapping,
-    /// Removed entirely, however far they reach beyond the stretch.
     Whole,
 }
 
@@ -181,7 +82,6 @@ impl Replace {
     }
 }
 
-/// Add a barrier, or delete the ones near a point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BarrierAction {
@@ -189,7 +89,6 @@ pub enum BarrierAction {
     Delete,
 }
 
-/// The start/finish line: the station nearest `at`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartEdit {
@@ -198,7 +97,6 @@ pub struct StartEdit {
     pub note: Option<String>,
 }
 
-/// A stretch of centreline drawn by hand, in driving order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LineEdit {
@@ -210,7 +108,6 @@ pub struct LineEdit {
     pub points: Vec<GridPoint>,
 }
 
-/// An asphalt edge drawn by hand on one side (left or right).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeEdit {
@@ -223,7 +120,6 @@ pub struct EdgeEdit {
     pub points: Vec<GridPoint>,
 }
 
-/// A kerb set or deleted over a stretch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KerbEdit {
@@ -236,18 +132,14 @@ pub struct KerbEdit {
     pub side: Side,
     pub from: GridPoint,
     pub to: GridPoint,
-    /// Beyond the asphalt edge [m] (set; default the track's kerb_width).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>,
-    /// `raised` or `flat` (set; default raised).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// What becomes of the kerbs it overlaps (default: trimmed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace: Option<Replace>,
 }
 
-/// A run-off zone set or deleted over a stretch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunoffEdit {
@@ -260,18 +152,14 @@ pub struct RunoffEdit {
     pub side: Side,
     pub from: GridPoint,
     pub to: GridPoint,
-    /// `gravel` or `asphalt` (set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<String>,
-    /// Beyond the kerb's outer edge [m] (set), 1 .. 200.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth: Option<f64>,
-    /// What becomes of the zones it overlaps (default: trimmed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace: Option<Replace>,
 }
 
-/// A barrier added along a polyline, or the barriers near a point deleted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BarrierEdit {
@@ -281,13 +169,11 @@ pub struct BarrierEdit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub action: BarrierAction,
-    /// `apex_track::scenery::BarrierKind` in snake_case (add).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     pub points: Vec<GridPoint>,
 }
 
-/// A grandstand or building traced by hand (as the recipe's `[[stand]]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StandEdit {
@@ -297,7 +183,6 @@ pub struct StandEdit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub name: String,
-    /// `open` (seats) or `block` (a building); default open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -307,10 +192,6 @@ pub struct StandEdit {
     pub corners: Vec<GridPoint>,
 }
 
-/// A corner's name over a stretch of the lap: `from` and `to` go to the
-/// lap as a kerb's do (on or beside the centreline, in driving order).
-/// Read by the track editor (ahead of OpenStreetMap's names) and listed in
-/// the build's report; the track itself is not changed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CornerName {
@@ -321,7 +202,6 @@ pub struct CornerName {
     pub to: GridPoint,
 }
 
-/// Height or bank (`crate::elevation::What`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ElevationWhat {
@@ -329,8 +209,6 @@ pub enum ElevationWhat {
     Bank,
 }
 
-/// The value is the profile's there, or added to the measured
-/// (`crate::elevation::Mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ElevationMode {
@@ -342,8 +220,6 @@ fn default_blend() -> f64 {
     crate::elevation::DEFAULT_BLEND
 }
 
-/// The road's height or bank set or shifted at points along the lap,
-/// blended into the measured profile beyond them (see `crate::elevation`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ElevationEdit {
@@ -354,22 +230,15 @@ pub struct ElevationEdit {
     pub note: Option<String>,
     pub what: ElevationWhat,
     pub mode: ElevationMode,
-    /// The fade beyond the first and last point [m].
     #[serde(default = "default_blend")]
     pub blend: f64,
-    /// How far beyond the banked verge the ground follows [m] (default
-    /// `crate::elevation::DEFAULT_VERGE`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verge: Option<f64>,
-    /// Where the numbers came from (a circuit plan, a survey, a chart).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// [E, N, value] in driving order: a height [m] or bank [deg] (set),
-    /// or what is added to it (shift).
     pub points: Vec<[f64; 3]>,
 }
 
-/// The pit lane's width and/or centreline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PitEdit {
@@ -382,7 +251,6 @@ pub struct PitEdit {
 }
 
 impl Edits {
-    /// Read an edits file; a missing file is no edits.
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
@@ -391,19 +259,16 @@ impl Edits {
         }
     }
 
-    /// Parse and check (ids unique and present, enough points, known kinds).
     pub fn parse(text: &str) -> Result<Self, String> {
         let edits: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         edits.check()?;
         Ok(edits)
     }
 
-    /// No edits at all.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 
-    /// Every id, in file order.
     pub fn ids(&self) -> Vec<&str> {
         let mut ids: Vec<&str> = Vec::new();
         ids.extend(self.centrelines.iter().map(|e| e.id.as_str()));
@@ -416,13 +281,11 @@ impl Edits {
         ids
     }
 
-    /// A new id with this prefix not yet used (`e1`, `e2`, ...).
     pub fn next_id(&self, prefix: &str) -> String {
         let ids = self.ids();
         (1..).map(|k| format!("{prefix}{k}")).find(|id| !ids.contains(&id.as_str())).unwrap_or_default()
     }
 
-    /// The checks [`Edits::parse`] makes.
     pub fn check(&self) -> Result<(), String> {
         let ids = self.ids();
         for (k, id) in ids.iter().enumerate() {
@@ -524,8 +387,6 @@ impl Edits {
         Ok(())
     }
 
-    /// The file's text: a fixed layout (one point a line, centimetres), so
-    /// the editor's saves diff cleanly and read back equal.
     pub fn to_toml(&self) -> String {
         let mut t = String::new();
         let _ = writeln!(t, "# Hand edits on top of the recipe's measurements (every build applies them,");
@@ -664,9 +525,6 @@ impl Edits {
 }
 
 impl ElevationEdit {
-    /// The checks [`Edits::check`] makes: points there and numbers, values
-    /// in range, blend and verge in range. Where the points fall on the lap
-    /// (in driving order, apart) the build checks.
     pub fn check(&self) -> Result<(), String> {
         use crate::elevation::{BANK_LIMIT, BLEND_RANGE, HEIGHT_RANGE, SHIFT_LIMIT, VERGE_RANGE};
         let id = &self.id;
@@ -697,7 +555,6 @@ impl ElevationEdit {
     }
 }
 
-/// A TOML basic string.
 fn quote(s: &str) -> String {
     let mut q = String::with_capacity(s.len() + 2);
     q.push('"');
@@ -787,7 +644,6 @@ mod tests {
         }
     }
 
-    /// The editor's file reads back as it was written.
     #[test]
     fn edits_round_trip_through_their_file() {
         let e = sample();
@@ -797,13 +653,11 @@ mod tests {
         assert!(Edits::default().is_empty() && !e.is_empty());
         assert_eq!(e.next_id("e"), "e2");
         assert_eq!(e.next_id("z"), "z3");
-        // The blend has a default; an elevation edit alone reads.
         let one = Edits::parse("[[elevation]]\nid = \"z1\"\nwhat = \"bank\"\nmode = \"set\"\npoints = [[1.0, 2.0, 8.0]]\n").unwrap();
         assert_eq!(one.elevations[0].blend, crate::elevation::DEFAULT_BLEND);
         assert_eq!(one.elevations[0].verge, None);
     }
 
-    /// Bad edits are refused with the edit's id.
     #[test]
     fn bad_edits_are_refused() {
         let mut e = sample();
@@ -834,7 +688,6 @@ mod tests {
         }
     }
 
-    /// The edits file sits in data/tracks/edits/, named after the recipe.
     #[test]
     fn the_edits_file_is_beside_the_recipes() {
         let p = path_for(Path::new("data/tracks/import/zandvoort.toml"));

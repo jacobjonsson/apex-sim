@@ -1,31 +1,20 @@
-// Map tiles from the server: a cache of decoded bitmaps (LRU), a queue
-// nearest the view centre first with a few loads at once, stale loads
-// aborted when the view leaves them, and the coarser (or finer) level
-// drawn where a tile has not come yet.
-
 import { tileLevel, tileSize, tilesFor } from './geometry.js';
 
 const MAX_TILES = 700;
 const MAX_LOADS = 4;
 
 export class Tiles {
-  /**
-   * `urlOf(layer, z, x, y)` gives a tile's URL; `onChange()` asks for a
-   * redraw; `onLayerError(layer, message, missing)` reports a layer the
-   * server cannot draw.
-   */
   constructor(urlOf, onChange, onLayerError) {
     this.urlOf = urlOf;
     this.onChange = onChange;
     this.onLayerError = onLayerError;
-    this.cache = new Map(); // url -> {state, img, ctrl, used, z}
+    this.cache = new Map();
     this.queue = [];
     this.loading = 0;
     this.tick = 0;
     this.failedLayers = new Map();
   }
 
-  /** Forget everything (new track or build). */
   reset() {
     for (const e of this.cache.values()) {
       if (e.ctrl) e.ctrl.abort();
@@ -37,18 +26,11 @@ export class Tiles {
     this.failedLayers.clear();
   }
 
-  /**
-   * Draws one layer for a view: `view` has the frame rectangle (x0, y0,
-   * x1, y1) on screen, the device pixels a metre (`dppm`) and `toScreen`
-   * mapping a frame point to device pixels.
-   */
-  /** Starts a frame: tiles its draws do not ask for may be dropped at endFrame. */
   beginFrame() {
     this.tick++;
     this.wanted = new Set();
   }
 
-  /** Ends a frame: drops what it did not want, starts loads. */
   endFrame(view) {
     this.prune(this.wanted || new Set(), tileLevel(view.dppm));
     this.pump();
@@ -81,8 +63,6 @@ export class Tiles {
         }
       }
     }
-    // Fallbacks under the missing tiles: a loaded parent (up to 4 levels
-    // coarser), else the four children one level finer.
     for (const t of missing) {
       let drawn = false;
       for (let k = 1; k <= 4 && !drawn; k++) {
@@ -94,7 +74,6 @@ export class Tiles {
           p.used = this.tick;
           const sub = 256 / 2 ** k;
           const sx = (t.x - px * 2 ** k) * sub;
-          // Rows run from the north: the child's row offset from the parent's top.
           const sy = (2 ** k - 1 - (t.y - py * 2 ** k)) * sub;
           this.blit(ctx, p.img, z, t.x, t.y, sx, sy, sub, view);
           drawn = true;
@@ -110,12 +89,10 @@ export class Tiles {
     ctx.globalAlpha = 1;
   }
 
-  /** Draws the source rect (sx, sy, side s px) of a tile image over tile (z, x, y). */
   blit(ctx, img, z, x, y, sx, sy, s, view) {
     const size = tileSize(z);
     const [ax, ay] = view.toScreen(x * size, (y + 1) * size);
     const [bx, by] = view.toScreen((x + 1) * size, y * size);
-    // Round outwards to whole device pixels so neighbours meet without seams.
     const l = Math.floor(ax), t = Math.floor(ay), r = Math.ceil(bx), b = Math.ceil(by);
     ctx.drawImage(img, sx, sy, s, s, l, t, r - l, b - t);
   }
@@ -126,7 +103,6 @@ export class Tiles {
     this.queue.push(e);
   }
 
-  /** Drops queued tiles the view no longer wants; aborts loads of other levels. */
   prune(wanted, z) {
     this.queue = this.queue.filter((e) => {
       if (wanted.has(e.url)) return true;
@@ -162,13 +138,11 @@ export class Tiles {
     try {
       const res = await fetch(e.url, { signal: e.ctrl.signal });
       if (res.status === 204) {
-        // No data there (outside the raster): nothing to draw, nothing to ask again.
         e.state = 'empty';
       } else if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         const msg = body.error || `${res.status}`;
         e.state = 'error';
-        // A layer the server does not have (or cannot draw for this track).
         if (res.status === 400 || res.status === 404) {
           if (!this.failedLayers.has(e.layer)) {
             this.failedLayers.set(e.layer, msg);
@@ -181,7 +155,6 @@ export class Tiles {
         e.state = 'ok';
       }
     } catch (err) {
-      // Aborted: forget it so it is asked again when wanted.
       if (err.name === 'AbortError') this.cache.delete(e.url);
       else e.state = 'error';
     } finally {
@@ -192,7 +165,6 @@ export class Tiles {
     }
   }
 
-  /** Whether any tile is on its way (for the status line). */
   busy() {
     return this.loading + this.queue.length;
   }

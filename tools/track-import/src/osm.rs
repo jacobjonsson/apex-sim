@@ -1,13 +1,9 @@
-//! OpenStreetMap ways from an Overpass API answer (`out geom;`, JSON).
-
 use crate::json::Json;
 
 #[derive(Debug, Clone)]
 pub struct Way {
     pub id: u64,
-    /// Node ids, in order.
     pub nodes: Vec<u64>,
-    /// (lat, lon) [deg] of each node.
     pub points: Vec<(f64, f64)>,
     pub tags: Vec<(String, String)>,
 }
@@ -18,7 +14,6 @@ impl Way {
     }
 }
 
-/// Every way with geometry in an Overpass JSON answer.
 pub fn parse(text: &str) -> Result<Vec<Way>, String> {
     let root = Json::parse(text)?;
     let elements = root.get("elements").and_then(Json::as_array).ok_or("Overpass JSON: no elements (is this an error page?)")?;
@@ -50,13 +45,10 @@ fn tags_of(e: &Json) -> Vec<(String, String)> {
     }
 }
 
-/// A relation (a multipolygon) with its way members' geometry.
 #[derive(Debug, Clone)]
 pub struct Relation {
     pub id: u64,
     pub tags: Vec<(String, String)>,
-    /// Each way member's (lat, lon) points, outer and inner alike, as
-    /// mapped (not joined into rings).
     pub members: Vec<Vec<(f64, f64)>>,
 }
 
@@ -66,8 +58,6 @@ impl Relation {
     }
 }
 
-/// Every relation in an Overpass JSON answer (`out geom;`), with the
-/// geometry of its way members (members without geometry are skipped).
 pub fn parse_relations(text: &str) -> Result<Vec<Relation>, String> {
     let root = Json::parse(text)?;
     let elements = root.get("elements").and_then(Json::as_array).ok_or("Overpass JSON: no elements (is this an error page?)")?;
@@ -93,9 +83,6 @@ pub fn parse_relations(text: &str) -> Result<Vec<Relation>, String> {
     Ok(out)
 }
 
-/// The closed loop through `ids` in order: each way must start at the node
-/// the previous one ends at, and the last must end where the first starts.
-/// Returns (lat, lon) without repeating the closing point.
 pub fn chain(ways: &[Way], ids: &[u64]) -> Result<Vec<(f64, f64)>, String> {
     let find = |id: u64| ways.iter().find(|w| w.id == id).ok_or(format!("way {id} is not in the outline file"));
     let mut out: Vec<(f64, f64)> = Vec::new();

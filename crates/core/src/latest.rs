@@ -1,48 +1,24 @@
-//! A latest-value buffer between two threads (docs/ARCHITECTURE.md, rule
-//! 6): one thread publishes its newest value, the other takes the newest
-//! whenever it wants one. Neither ever waits for the other, and a reader
-//! always gets the latest value published before it reads (none is
-//! dropped because the other side was busy).
-//!
-//! The physics thread hands the renderer its snapshot and the audio
-//! thread its sound frame through one each (`tools/drive`); a new
-//! consumer thread uses one too.
-//!
-//! A triple buffer (the `triple_buffer` crate): three copies of the
-//! value, swapped by one atomic index. The writer fills its own copy and
-//! swaps it in; the reader swaps out the newest. Each side owns its half
-//! (`&mut` to use it), so a half lives on its thread, not behind a shared
-//! reference.
-
-// Run every step, frame or audio buffer: no Arc, Mutex, RefCell or HashMap.
 #![deny(clippy::disallowed_types)]
 
 use std::fmt;
 
-/// A latest-value buffer holding `initial`: its writer half (one thread
-/// publishes) and its reader half (another reads).
 pub fn latest<T: Clone + Send>(initial: &T) -> (LatestWriter<T>, LatestReader<T>) {
     let (input, output) = triple_buffer::triple_buffer(initial);
     (LatestWriter(input), LatestReader(output))
 }
 
-/// The publishing half of a [`latest`] buffer.
 pub struct LatestWriter<T: Send>(triple_buffer::Input<T>);
 
 impl<T: Clone + Send> LatestWriter<T> {
-    /// Publish `value`: the reader's next read sees it. Never waits.
     pub fn publish(&mut self, value: &T) {
         self.0.input_buffer_mut().clone_from(value);
         self.0.publish();
     }
 }
 
-/// The reading half of a [`latest`] buffer.
 pub struct LatestReader<T: Send>(triple_buffer::Output<T>);
 
 impl<T: Send> LatestReader<T> {
-    /// The latest value published (the initial one before any). Never
-    /// waits.
     pub fn read(&mut self) -> &T {
         self.0.read()
     }
@@ -66,8 +42,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
 
-    /// About the render snapshot's size: 128 words, each the publish's
-    /// number, so a value mixed from two publishes shows.
     type Frame = [u64; 128];
 
     #[test]
@@ -83,12 +57,6 @@ mod tests {
         assert_eq!(*r.read(), 4);
     }
 
-    /// Both sides hammer the buffer at once: every read is one whole
-    /// publish (never torn), never older than the last read, and once
-    /// the writer is done the reader has its last value. The writer goes
-    /// on past its 200,000 publishes until the reader has seen a few
-    /// while they were being made: on a busy machine the reader's thread
-    /// may not run at all during the first 200,000.
     #[test]
     fn hammered_from_both_sides_nothing_is_torn_or_goes_back() {
         const PUBLISHES: u64 = 200_000;

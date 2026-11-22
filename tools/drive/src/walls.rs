@@ -1,19 +1,3 @@
-//! The track's barriers as walls a car can hit (APE-29): every solid
-//! barrier of the scenery (`apex_track::Scenery`: mapped from OpenStreetMap
-//! and measured in the LiDAR where the track has a scenery file, APE-357,
-//! and the guard rails, tyre walls, pit wall and catch fences placed from
-//! the track itself) cut into
-//! `apex_vehicle::contact::Wall`s, one per segment of its polyline, as
-//! thick, tall, hard and damped as what it is made of.
-//!
-//! Stiffness is per metre of overlap for one capsule against the slab, so
-//! these set how far a hit goes in and how hard it peaks: into concrete
-//! at 20 m/s, ~0.3 m and ~100 g; into tyres, about twice as deep at
-//! two-thirds of the peak (`contact.rs`' tests). Against concrete the
-//! overlap is the car crumpling and little comes back (it unloads at
-//! 5 %); a rail, tyres and a fence give themselves and spring back more
-//! (APE-191).
-
 use apex_core::math::Vec3;
 use apex_track::scenery::BarrierKind;
 use apex_track::{Scenery, Track};
@@ -22,12 +6,8 @@ use apex_vehicle::{Car, CarDefinition};
 use std::path::Path;
 use std::sync::Arc;
 
-/// The contact steering kick's cap at the rim [N m] (APE-30).
 pub const MAX_KICK: f64 = 8.0;
 
-/// (half thickness [m], stiffness [N/m], damping [N s/m], friction,
-/// unload): concrete's give is the car's crush and stays crushed; a rail,
-/// tyres and a fence give themselves and spring back (APE-191).
 fn answer(kind: BarrierKind) -> (f64, f64, f64, f64, f64) {
     match kind {
         BarrierKind::GuardRail => (0.15, 1.0e6, 4.0e3, 0.35, RAIL_UNLOAD),
@@ -38,9 +18,6 @@ fn answer(kind: BarrierKind) -> (f64, f64, f64, f64, f64) {
     }
 }
 
-/// What a wall cut from a barrier is made of, from its numbers (for the
-/// event trace, `trace.rs`): "guard_rail", "tyre_wall", "wall",
-/// "pit_wall", "fence"; "barrier" if none matches.
 pub fn kind_of(w: &Wall) -> &'static str {
     const KINDS: [(BarrierKind, &str); 5] = [
         (BarrierKind::GuardRail, "guard_rail"),
@@ -58,21 +35,13 @@ pub fn kind_of(w: &Wall) -> &'static str {
         .map_or("barrier", |(_, name)| name)
 }
 
-/// Concrete: the car's crush, as car against car. A rail, tyres and a
-/// fence give back enough that a car is off them in 0.1-0.4 s, coming
-/// back at 0.03-0.22 of its speed (`contact.rs` scratch sweep, APE-191;
-/// the car used to sit in them up to 3 s); a rail less than its share,
-/// as a hard hit bends it for good.
 const CONCRETE_UNLOAD: f64 = 0.05;
 const RAIL_UNLOAD: f64 = 0.15;
 const TYRES_UNLOAD: f64 = 0.25;
 const FENCE_UNLOAD: f64 = 0.2;
 
-/// The walls of `scenery`'s barriers.
 pub fn of_scenery(scenery: &Scenery) -> WallMap {
     let mut walls = Vec::new();
-    // Only what a car can reach (APE-357): a fence behind a rail, or one
-    // out in the dunes, is drawn but not hit.
     for b in scenery.barriers.iter().filter(|b| b.solid) {
         let (half_thickness, stiffness, damping, friction, unload) = answer(b.kind);
         for w in b.points.windows(2) {
@@ -80,8 +49,6 @@ pub fn of_scenery(scenery: &Scenery) -> WallMap {
             walls.push(Wall {
                 a: [p.x, p.y],
                 b: [q.x, q.y],
-                // From below the ground (a car's capsule can dip a little
-                // into a dip) to the barrier's top.
                 bottom: p.z.min(q.z) - 0.5,
                 top: p.z.max(q.z) + b.kind.height(),
                 half_thickness,
@@ -95,38 +62,27 @@ pub fn of_scenery(scenery: &Scenery) -> WallMap {
     WallMap::new(walls)
 }
 
-/// The walls of the track `track_file` (relative to `data`), from its
-/// scenery file if it has one and what is placed from the track itself.
 pub fn of_track(data: &Path, track_file: &str, track: &Track) -> Result<WallMap, apex_track::TrackError> {
     let file = Scenery::load_file(data, track_file)?;
     Ok(of_scenery(&Scenery::build(track, &file)))
 }
 
-/// The car against the track's barriers (APE-29): before each step their
-/// contacts on it, its force and the kick on its steering (APE-30).
 #[derive(Debug)]
 pub struct Barriers {
     shape: ContactShape,
     params: ContactParams,
     walls: Option<Arc<WallMap>>,
-    /// The contacts on it for the step just taken.
     pub contacts: Vec<Contact>,
     ids: Vec<u32>,
 }
 
 impl Barriers {
-    /// For the car `def` describes against `walls` (None: nothing to hit).
     pub fn new(def: &CarDefinition, walls: Option<Arc<WallMap>>, params: ContactParams) -> Self {
         let shape = ContactShape::new(def);
-        // Sized for a hit (each capsule against a few walls), so the first
-        // one does not grow them step by step (APE-397).
         let (contacts, ids) = (Vec::with_capacity(4 * shape.capsules.len()), Vec::with_capacity(64));
         Self { shape, params, walls, contacts, ids }
     }
 
-    /// Before its next step: the barriers' contacts on it, applied for the
-    /// step (their force, and bent toe with damage on, APE-31), and their
-    /// kick on the steering, in the step with the tires' (APE-277).
     pub fn before_step(&mut self, car: &mut Car) {
         let _phase = apex_core::phase::enter(apex_core::phase::Phase::Barriers);
         self.contacts.clear();
@@ -141,12 +97,6 @@ impl Barriers {
         car.set_kingpin_kick(self.kingpin_kick(car), MAX_KICK);
     }
 
-    /// The moments the contacts put about the front uprights [N m, FL and
-    /// FR, ISO: positive turns the wheel left] (APE-30): each force on a
-    /// front wheel about the body's vertical through the wheel's centre.
-    /// Taken in the pose the contacts were found in (APE-277), before the
-    /// step; [`Car::set_kingpin_kick`] takes them through the steering,
-    /// its rim torque capped at [`MAX_KICK`].
     pub fn kingpin_kick(&self, car: &Car) -> [f64; 2] {
         let up = car.state.orientation.rotate(Vec3::Z);
         let mut moments = [0.0; 2];
@@ -159,8 +109,6 @@ impl Barriers {
         moments
     }
 
-    /// The impulse of the last contacts [N s] (normal force times the
-    /// step) and their friction power [W], for the sound.
     pub fn impulse_and_scrape(&self, car: &Car, dt: f64) -> (f64, f64) {
         let _phase = apex_core::phase::enter(apex_core::phase::Phase::Barriers);
         let speed = car.state.velocity.length();
@@ -172,15 +120,12 @@ impl Barriers {
     }
 }
 
-/// The barriers' contacts on `car` before its step (none off a track).
 pub fn before_step(barriers: &mut Option<Barriers>, car: &mut Car) {
     if let Some(b) = barriers {
         b.before_step(car);
     }
 }
 
-/// Their impulse [N s] and friction power [W] in the step just taken,
-/// for the sound (`SoundTap::touch`).
 pub fn impulse_and_scrape(barriers: &Option<Barriers>, car: &Car, dt: f64) -> (f64, f64) {
     barriers.as_ref().map_or((0.0, 0.0), |b| b.impulse_and_scrape(car, dt))
 }
@@ -195,9 +140,6 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
     }
 
-    /// Every library track has barriers round it, none of them on the
-    /// racing surface: a car on the centreline touches no wall anywhere
-    /// round the lap.
     #[test]
     fn every_track_has_barriers_clear_of_the_track() {
         let lib = TrackLibrary::load(&data()).unwrap();
@@ -220,11 +162,6 @@ mod tests {
         }
     }
 
-    /// The grid and the distance test drop only walls that cannot touch
-    /// (APE-398): a car at and through Zandvoort's barriers, at any yaw,
-    /// pitched and rolled, gets the same contacts, in the same order, as
-    /// from every wall within 10 m tested capsule by capsule (a car
-    /// reaches ~2.5 m).
     #[test]
     fn the_wall_map_finds_every_touch() {
         let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
@@ -246,8 +183,6 @@ mod tests {
             let len = dx.hypot(dy).max(1e-9);
             let n = (-dy / len, dx / len);
             for _ in 0..6 {
-                // Anywhere along the wall and a little past its ends, from
-                // through it to clear of it either side.
                 let t = -0.3 + 1.6 * rand();
                 let off = (rand() - 0.5) * 2.0 * (shape.reach + 1.5);
                 let (x, y) = (w.a[0] + dx * t + n.0 * off, w.a[1] + dy * t + n.1 * off);
@@ -279,9 +214,6 @@ mod tests {
         assert!(touched > cases / 10, "only {touched} of {cases} cases touched a wall");
     }
 
-    /// Only what a car can reach is hit (APE-357): Zandvoort's fences out
-    /// in the dunes and behind its rails are drawn, not walls; its
-    /// measured tyre walls, rails and concrete are.
     #[test]
     fn only_solid_barriers_are_walls() {
         let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
@@ -297,23 +229,6 @@ mod tests {
         assert!(!sc.barriers.iter().any(|b| b.kind == BarrierKind::Fence && b.solid), "plain fences are all out of reach");
     }
 
-    /// The whole chain as the physics loop runs it (APE-29, APE-30): a
-    /// car aimed at 25 m/s at the barrier nearest Zandvoort's tightest bend
-    /// (the Hans Ernst chicane), 20 deg off square from 15 m out, through
-    /// [`Barriers`], stops; the hit kicks the steering (within its cap)
-    /// and its impulse crunches in the car's sound. (Run straight on from
-    /// the bend, the car crossed tens of metres of gravel and grass first
-    /// and reached the barrier slowly, nose or tail first by chance: the
-    /// cross-section profile's few centimetres, APE-358, turned it round.)
-    /// The driver brakes once it touches: coasting on, it drifted off the
-    /// wall at 2-6 m/s for seconds, and whether it was under 3 m/s at the
-    /// end hung on centimetres of the track nearby (APE-366).
-    ///
-    /// The kick goes into the step with the tires' kingpin moments
-    /// (APE-275, APE-277): the FF1600's rim gets the rack's torque, kick
-    /// included, and its steering yields to it. With power steering the
-    /// torque for the force feedback is never more than the rack's (what
-    /// the rim would carry unassisted, kick included) nor against it.
     #[test]
     fn a_barrier_hit_shows_in_the_steering_and_the_sound() {
         barrier_hit("cars/ff1600_placeholder.toml");
@@ -327,7 +242,6 @@ mod tests {
         let assisted = def.params.steering.assist.is_some();
         let st = track.stations();
         let k = (0..st.len()).max_by(|&a, &b| st[a].curvature.abs().total_cmp(&st[b].curvature.abs())).unwrap();
-        // The nearest point of a wall to the bend's centre, and the way to it.
         let apex = st[k].centre;
         let near = |w: &apex_vehicle::contact::Wall| {
             let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
@@ -344,23 +258,18 @@ mod tests {
         car.place(start.x, start.y, yaw);
         car.state.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
         let (mut kick, mut impulse, mut frames) = (0.0f64, 0.0, Vec::new());
-        // The biggest kick's step: the rack's torque and the rim's.
         let mut at_kick = (0.0f64, 0.0f64);
         let mut stats = (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut frame = apex_audio::AudioFrame { stalled: true, ..Default::default() };
-        // The driver stands on the brake once the car touches the wall.
         let mut controls = Controls::default();
         for step in 0..5000 {
             contact.before_step(&mut car);
             let out = car.step(&controls, 1e-3);
             let k = out.kick_torque;
             if assisted {
-                // Never more than unassisted, never reversed: the safety
-                // of a direct-drive wheel.
                 assert!(out.steering_torque.abs() <= out.rack_torque.abs() && out.steering_torque * out.rack_torque >= 0.0, "{car_file}: rim {} against rack {}", out.steering_torque, out.rack_torque);
                 assert_eq!(out.steering_torque, out.rack_torque - out.assist_torque);
             } else {
-                // Unassisted: the rim gets the rack's torque, kick included.
                 assert_eq!(out.steering_torque, out.rack_torque);
             }
             if k != 0.0 {
@@ -397,10 +306,8 @@ mod tests {
         assert!(impulse > 2000.0, "impulse {impulse:.0} N s");
         assert!(kick > 0.5 && kick <= MAX_KICK + 1e-9, "steering kick {kick:.2} N m");
         if assisted {
-            // The motor takes its share of the hit.
             assert!(at_kick.1.abs() < at_kick.0.abs(), "{car_file}: rim {:.2} against rack {:.2}", at_kick.1, at_kick.0);
         }
-        // The hit is the loudest moment of the run's sound.
         let mut synth = apex_audio::Synth::new(48_000.0);
         let mut blocks = Vec::new();
         let mut buf = vec![0.0f32; 960];
@@ -419,8 +326,6 @@ mod tests {
         );
     }
 
-    /// A car leaving Zandvoort at speed where it bends ends against a
-    /// barrier, stopped, upright, not through it.
     #[test]
     fn a_car_off_the_track_is_stopped_by_a_barrier() {
         let data = data();
@@ -429,7 +334,6 @@ mod tests {
         let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
         let shape = ContactShape::new(&def);
         let params = ContactParams::default();
-        // The tightest bend: straight on at 25 m/s from its entry.
         let st = track.stations();
         let k = (0..st.len()).max_by(|&a, &b| st[a].curvature.abs().total_cmp(&st[b].curvature.abs())).unwrap();
         let entry = st[(k + st.len() - 15) % st.len()];

@@ -1,17 +1,3 @@
-// Profiles along the lap under the map: elevation, width, bank, curvature
-// (and the preview's width minus the current's when there is a preview),
-// with kerb and run-off bands, a shared s cursor and its own s zoom.
-// Each pixel column draws the min-max of its stations, so the whole lap is
-// a few thousand line segments.
-//
-// Elevation edits (APE-424): on the current build the Elevation and Bank
-// rows show the profile with the edits applied as they stand (before any
-// build) over the measured one (dashed); with a preview and no edits to
-// apply, the other build's dashed. The edits' points are handles on those
-// rows: drag one up or down for its value or sideways along the lap (the
-// first few pixels choose which), right-click removes it; with the
-// Elevation tool a click on a row adds one.
-
 import { stationAtS, widthDifference, radiusText, sOfGrid } from './geometry.js';
 import { C, num, signed } from './dom.js';
 import * as E from './edits.js';
@@ -29,12 +15,12 @@ export class Profiles {
     this.app = app;
     this.s0 = 0; this.s1 = 1;
     this.full = true;
-    this.cache = null; // per track: derived series
+    this.cache = null;
     this.pending = false;
     this.drag = null;
-    this.rowGeom = {}; // row key -> {top, bottom, lo, hi} as last drawn
-    this.frozen = null; // row ranges held while a handle is dragged
-    this.handles = []; // [{id, index, row, x, y}] as last drawn
+    this.rowGeom = {};
+    this.frozen = null;
+    this.handles = [];
     this.readout = document.getElementById('profile-readout');
     new ResizeObserver(() => this.resize()).observe(canvas);
     this.bind();
@@ -50,7 +36,6 @@ export class Profiles {
     this.requestRender();
   }
 
-  /** Whole lap. */
   reset() {
     const t = this.app.primary;
     this.s0 = 0; this.s1 = t ? t.length : 1;
@@ -58,7 +43,6 @@ export class Profiles {
     this.requestRender();
   }
 
-  /** Recompute the series (new geometry or preview). */
   invalidate() {
     this.cache = null;
     const t = this.app.primary;
@@ -75,8 +59,6 @@ export class Profiles {
     if (this.cache && this.cache.key === key && this.cache.t === t && this.cache.findings === this.app.findingsBand) return this.cache;
     const width = new Float64Array(t.n), curv = new Float64Array(t.n);
     for (let i = 0; i < t.n; i++) { width[i] = 2 * t.half_width[i]; curv[i] = t.curvature[i] * 1000; }
-    // Height and bank: edited live over the measured, or against the
-    // other build (each at the shown build's s).
     const other = !live && cur && prev ? (t === cur ? prev : cur) : null;
     const at = (o, col) => {
       const out = new Float64Array(t.n);
@@ -100,7 +82,6 @@ export class Profiles {
       { key: 'curv', label: 'Curvature', unit: '1/km', data: curv, d: 1, zero: true },
     ];
     if (cur && prev) {
-      // Per station of the shown build: the other build at the same s.
       const diff = t === prev ? widthDifference(prev, cur).map((v) => -v) : widthDifference(cur, prev);
       rows.push({ key: 'dw', label: 'Width, preview − current', unit: 'm', data: diff, d: 2, zero: true, diverging: true });
     }
@@ -110,7 +91,6 @@ export class Profiles {
       { label: 'Run-off left', codes: t.runoff_left, colours: [null, C.gravel, C.paved] },
       { label: 'Run-off right', codes: t.runoff_right, colours: [null, C.gravel, C.paved] },
     ];
-    // The findings over the lap, worst severity per station (APE-412).
     const fb = this.app.findingsBand;
     if (fb && fb.length === t.n) bands.push({ label: 'Findings', codes: fb, colours: [null, '#7f9fc4', '#d9aa3c', '#e06a5f'] });
     this.cache = { key, t, rows, bands, findings: fb };
@@ -154,7 +134,6 @@ export class Profiles {
     const cursorS = this.app.cursor ? this.app.cursor.s : null;
     const ci = cursorS == null ? -1 : stationAtS(t, cursorS);
 
-    // Selected edit's stretch, sectors.
     const sel = this.app.selectedRange();
     ctx.fillStyle = 'rgba(127, 159, 196, 0.16)';
     if (sel) {
@@ -184,18 +163,15 @@ export class Profiles {
       if (!(hi > lo)) { hi = lo + 1; lo -= 0; }
       let pad = (hi - lo) * 0.08;
       lo -= pad; hi += pad;
-      // While a handle is dragged its row's scale holds still.
       if (this.frozen && this.frozen[row.key]) ({ lo, hi, pad } = this.frozen[row.key]);
       this.rowGeom[row.key] = { top, bottom, lo, hi, pad };
       const Y = (v) => bottom - ((v - lo) / (hi - lo)) * (bottom - top);
-      // Frame and zero line.
       ctx.strokeStyle = line;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(GUTTER_L, Math.round(bottom + 2) + 0.5); ctx.lineTo(plotR, Math.round(bottom + 2) + 0.5);
       if (row.zero) { const y0 = Math.round(Y(0)) + 0.5; ctx.moveTo(GUTTER_L, y0); ctx.lineTo(plotR, y0); }
       ctx.stroke();
-      // The series: min-max per pixel column (the base dashed under it).
       ctx.save();
       ctx.beginPath();
       ctx.rect(GUTTER_L, top - 1, plotR - GUTTER_L, bottom - top + 2);
@@ -241,7 +217,6 @@ export class Profiles {
       if (row.what) this.drawHandles(ctx, t, row, Y, plotR);
       ctx.restore();
       if (differs) {
-        // What the dashed line is: in the plot's top right corner.
         ctx.font = `10px ${sans}`;
         const text = `dashed: ${row.baseLabel}`;
         const w = ctx.measureText(text).width;
@@ -253,8 +228,6 @@ export class Profiles {
         ctx.textAlign = 'right'; ctx.textBaseline = 'top';
         ctx.fillText(text, plotR - 5, top + 1);
       }
-      // Labels: name, value at the cursor, range.
-      // Two lines when the row is tall enough, else the value beside the name.
       const twoLines = L.rowH >= 34;
       const shortLabel = row.key === 'dw' && !twoLines ? 'Δ width' : row.label;
       ctx.font = `12px ${sans}`;
@@ -270,7 +243,6 @@ export class Profiles {
         let text = `${value} ${row.unit}`;
         if (twoLines) ctx.fillText(text, 8, top + 15);
         else {
-          // Beside the name: the unit goes first if they would touch.
           if (8 + labelW + 6 > GUTTER_L - 6 - ctx.measureText(text).width) text = value;
           ctx.textAlign = 'right'; ctx.fillText(text, GUTTER_L - 6, top + 1);
         }
@@ -283,7 +255,6 @@ export class Profiles {
       ctx.fillText(num(lo + pad, row.d), plotR + 4, bottom + 2);
     });
 
-    // Kerb and run-off bands.
     ctx.font = `9px ${sans}`;
     ctx.textBaseline = 'middle';
     bands.forEach((b, k) => {
@@ -307,7 +278,6 @@ export class Profiles {
       }
     });
 
-    // s axis.
     ctx.fillStyle = fg3;
     ctx.font = `10px ${mono}`;
     ctx.textAlign = 'center'; ctx.textBaseline = 'top';
@@ -324,7 +294,6 @@ export class Profiles {
     ctx.textAlign = 'right';
     ctx.fillText('s [m]', GUTTER_L - 6, L.axisTop + 3);
 
-    // The cursor.
     if (cursorS != null && cursorS >= this.s0 && cursorS <= this.s1) {
       const x = Math.round(this.sToX(cursorS)) + 0.5;
       ctx.strokeStyle = this.app.cursor.src === 'profile' ? fg : C.accent;
@@ -341,7 +310,6 @@ export class Profiles {
     } else this.readout.textContent = '';
   }
 
-  /** The elevation edits' points on their row (height or bank), as handles. */
   drawHandles(ctx, t, row, Y, plotR) {
     const app = this.app;
     for (const e of app.edits.elevation || []) {
@@ -367,13 +335,11 @@ export class Profiles {
     }
   }
 
-  /** Where a point sits on its row (the row's units: frame height or bank). */
   handleValue(t, e, p, s, row) {
     if (e.mode === 'set') return e.what === 'bank' ? p[2] : p[2] - (t.origin[2] || 0);
     return Ev.valueAt(t, row.data, s);
   }
 
-  /** The handle under a CSS px point, or null. */
   handleAt(x, y) {
     let best = null, bd = 7;
     for (const hd of this.handles) {
@@ -383,7 +349,6 @@ export class Profiles {
     return best;
   }
 
-  /** The row (key) a CSS px point is in, and its value there, or null. */
   rowAt(y) {
     for (const [key, g] of Object.entries(this.rowGeom)) {
       if (y >= g.top - 2 && y <= g.bottom + 2) return { key, value: g.lo + ((g.bottom - y) / (g.bottom - g.top)) * (g.hi - g.lo) };
@@ -391,15 +356,12 @@ export class Profiles {
     return null;
   }
 
-  /** A row value (frame height or bank) as an edit point's value at s. */
   pointValue(t, e, s, v) {
     if (e.mode === 'set') return Ev.roundValue(e.what, e.what === 'bank' ? v : v + (t.origin[2] || 0));
-    // A shift: what the row shows less the measured profile there.
     const measured = e.what === 'bank' ? Ev.valueAt(t, t.bank_deg, s) : Ev.valueAt(t, t.z, s);
     return Ev.roundValue(e.what, v - measured);
   }
 
-  /** Drags a handle to (x, y): its value (vertical) or place on the lap (sideways). */
   dragHandle(x, y) {
     const d = this.drag, app = this.app, t = app.primary;
     const f = E.find(app.edits, d.id);
@@ -416,8 +378,6 @@ export class Profiles {
       const v = g.lo + ((g.bottom - y) / (g.bottom - g.top)) * (g.hi - g.lo);
       p[2] = this.pointValue(t, e, sOfGrid(t, p), v);
     } else {
-      // Along the lap; not past its neighbours (the points stay in
-      // driving order, apart).
       const L = t.length;
       const s = ((this.xToS(x) % L) + L) % L;
       const ss = e.points.map((q) => sOfGrid(t, q));
@@ -445,7 +405,6 @@ export class Profiles {
       if (ev.button !== 0) return;
       const hd = this.app.editsAvailable ? this.handleAt(x, y) : null;
       if (hd) {
-        // A handle: drag it (its row's scale held still meanwhile).
         this.frozen = Object.fromEntries(Object.entries(this.rowGeom).map(([k, g]) => [k, { lo: g.lo, hi: g.hi, pad: g.pad }]));
         this.drag = { handle: true, id: hd.id, index: hd.index, row: hd.row, x0: x, y0: y, axis: null, pointer: ev.pointerId };
         if (this.app.selected !== hd.id) this.app.select(hd.id);
@@ -498,8 +457,6 @@ export class Profiles {
       if (d && d.moved <= 3) {
         const { x, s } = sAt(ev);
         if (x < GUTTER_L || x > this.w - GUTTER_R) return;
-        // The Elevation tool: a click on the Elevation or Bank row adds a
-        // point there, at the value clicked.
         const row = this.app.tools.tool === 'elevation' && this.app.editsAvailable ? this.rowAt(yAt(ev)) : null;
         const t = this.app.primary;
         if (row && (row.key === 'z' || row.key === 'bank') && t) {
@@ -523,7 +480,6 @@ export class Profiles {
     }, { passive: false });
   }
 
-  /** Sets the s window, kept inside the lap and at least 20 m. */
   window(a, b) {
     const t = this.app.primary;
     if (!t) return;
@@ -534,7 +490,6 @@ export class Profiles {
     this.requestRender();
   }
 
-  /** Brings an s into view (keeping the zoom). */
   reveal(s) {
     if (s >= this.s0 && s <= this.s1) return;
     const w = this.s1 - this.s0;

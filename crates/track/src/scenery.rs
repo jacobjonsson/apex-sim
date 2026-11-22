@@ -1,56 +1,21 @@
-//! Scenery around a track: what stands beside it, for the renderer (and
-//! later for collisions, APE-29). Barriers, buildings, grandstands, trees,
-//! the pits, the start gantry, marshal posts and braking boards.
-//!
-//! Two sources, combined by [`Scenery::build`]:
-//!
-//! - **Measured**, from `<track>.scenery.toml` next to the track file
-//!   ([`SceneryFile`], written by the importer for imported tracks):
-//!   barriers and building footprints from OpenStreetMap, building heights
-//!   and trees from LiDAR (the surface model minus the ground).
-//! - **Placed** from the track's own geometry, so every track has them:
-//!   guard rails a little beyond the verges (a single barrier halfway where
-//!   two parts of the lap run side by side; none where something mapped is
-//!   already there), tyre walls in front of them on the outside of tight
-//!   corners, the pit wall and garages along the track's pit lane (or,
-//!   on a track without one, a pit lane of the scenery's own beside the
-//!   start straight) and a grandstand along the start straight, the start
-//!   gantry over the line, marshal
-//!   posts behind the barriers on the outside of corners, braking boards
-//!   (three, two and one bars at 300, 200 and 100 m) before the big stops,
-//!   and procedural woods where the file brings no trees.
-//!
-//! Positions are in the track's frame (x east, y north, z up, metres) and
-//! stand on the ground: the track's terrain, or its mesh where they are on
-//! the verge. Nothing is placed on another part of the lap's mesh, and no
-//! tree or building stands on the track mesh at all.
-
 use crate::{GripLimits, RacingLine, Track, TrackError};
 use apex_core::math::Vec3;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// What a barrier is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BarrierKind {
-    /// Double steel guard rail (Armco) on posts, ~0.8 m.
     GuardRail,
-    /// Tyres stacked four high, two rows, in front of a guard rail.
     TyreWall,
-    /// Concrete wall, ~1.1 m.
     Wall,
-    /// The pit wall: concrete with a debris fence on top.
     PitWall,
-    /// Debris (catch) fence on posts, ~3.5 m.
     CatchFence,
-    /// A plain fence (field, car park, paddock), ~1.6 m.
     Fence,
 }
 
 impl BarrierKind {
-    /// Height above the ground [m].
     pub fn height(self) -> f64 {
         match self {
             Self::GuardRail => 0.8,
@@ -63,19 +28,14 @@ impl BarrierKind {
     }
 }
 
-/// What a mapped building is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuildingKind {
-    /// A building: walls and a roof over its footprint.
     #[default]
     Block,
-    /// A grandstand: drawn as stepped seating under a roof, facing the
-    /// track.
     Grandstand,
 }
 
-/// Which side of the track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
@@ -84,7 +44,6 @@ pub enum Side {
 }
 
 impl Side {
-    /// +1 left, -1 right (along the station's `left`).
     pub fn sign(self) -> f64 {
         match self {
             Self::Left => 1.0,
@@ -107,12 +66,9 @@ impl Side {
     }
 }
 
-/// `<track>.scenery.toml`. Every part is optional.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SceneryFile {
-    /// Trees: [x, y, height, crown radius] [m]; height from the ground to
-    /// the top, the crown's radius seen from above.
     #[serde(default)]
     pub trees: Vec<[f64; 4]>,
     #[serde(default)]
@@ -121,46 +77,32 @@ pub struct SceneryFile {
     pub barrier: Vec<BarrierDef>,
     #[serde(default)]
     pub building: Vec<BuildingDef>,
-    /// The measured far land round the track (APE-130), drawn beyond its
-    /// ground in place of the made-up one.
     #[serde(default)]
     pub far: Option<crate::far::FarRef>,
-    /// The ground's cover measured in the aerial photo (APE-359), drawn on
-    /// the track's own terrain.
     #[serde(default)]
     pub ground: Option<GroundRef>,
 }
 
-/// A scenery file's `[ground]`: the cover file beside it and its grid.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroundRef {
     pub file: String,
-    /// Texel (0, 0)'s centre, in the track frame [m].
     pub origin: [f64; 2],
     pub cell: f64,
     pub cols: usize,
     pub rows: usize,
 }
 
-/// What covers the ground (APE-359), per texel of a grid in the track
-/// frame: the share of bare sand, marram grass, scrub and paving (mown
-/// lawn the rest), from the aerial photo.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroundCover {
     pub origin: [f64; 2],
     pub cell: f64,
     pub cols: usize,
     pub rows: usize,
-    /// Row by row from the south-west: [sand, marram, scrub, paved], each
-    /// 0 .. 1.
     pub texels: Vec<[f32; 4]>,
 }
 
 impl GroundCover {
-    /// From the file's bytes: two a texel, sand and marram in the first's
-    /// low and high nibble, scrub and paving in the second's, each in
-    /// fifteenths.
     pub fn from_bytes(r: &GroundRef, bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() != 2 * r.cols * r.rows || r.cell.is_nan() || r.cell <= 0.0 {
             return Err(format!("ground cover {}: {} bytes for {} x {} texels (need {})", r.file, bytes.len(), r.cols, r.rows, 2 * r.cols * r.rows));
@@ -170,8 +112,6 @@ impl GroundCover {
         Ok(Self { origin: r.origin, cell: r.cell, cols: r.cols, rows: r.rows, texels })
     }
 
-    /// The cover at (x, y), bilinear between texel centres; none (lawn)
-    /// outside the grid.
     pub fn at(&self, x: f64, y: f64) -> [f32; 4] {
         let (fx, fy) = ((x - self.origin[0]) / self.cell, (y - self.origin[1]) / self.cell);
         if self.cols < 2 || self.rows < 2 || fx < 0.0 || fy < 0.0 || fx > (self.cols - 1) as f64 || fy > (self.rows - 1) as f64 {
@@ -185,33 +125,18 @@ impl GroundCover {
     }
 }
 
-/// How the placed scenery is laid out.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TracksideSettings {
-    /// Side of the start straight the pits are on (default: the side with
-    /// more mapped buildings, else the inside of the lap). A track with a
-    /// pit lane has them beside it, whatever this says.
     pub pit_side: Option<Side>,
-    /// Pit lane, pit wall and garages (garages only where no mapped
-    /// building stands).
     #[serde(default = "yes")]
     pub pits: bool,
-    /// A grandstand opposite the pits (unless the file maps grandstands).
     #[serde(default = "yes")]
     pub grandstand: bool,
-    /// Guard rails along the verges where nothing is mapped, the pit wall
-    /// and the rest of the placed barriers.
     #[serde(default = "yes")]
     pub barriers: bool,
-    /// The guard rails, tyre walls and catch fences placed along the
-    /// verges (with `barriers`). Off where the file's barriers are measured
-    /// round the whole lap (APE-357): a rail placed at the verge would
-    /// stand in the run-off, in front of the real one. The pit wall is
-    /// still placed where none is mapped.
     #[serde(default = "yes")]
     pub rails: bool,
-    /// Procedural woods when the file has no trees.
     #[serde(default = "yes")]
     pub woods: bool,
 }
@@ -226,90 +151,56 @@ impl Default for TracksideSettings {
     }
 }
 
-/// A mapped barrier: a polyline on the ground.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BarrierDef {
     pub kind: BarrierKind,
-    /// [x, y] [m].
     pub points: Vec<[f64; 2]>,
-    /// A car can hit it (default). Not where it stands behind another
-    /// barrier or out of reach of the track: drawn, not hit (APE-357).
     #[serde(default = "yes")]
     pub solid: bool,
 }
 
-/// A mapped building.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildingDef {
     #[serde(default)]
     pub kind: BuildingKind,
-    /// Roof height above the ground [m] (an open grandstand's: the top of
-    /// its back).
     pub height: f64,
-    /// Outline [x, y] [m], either way round, not closed (the last point is
-    /// not the first).
     pub footprint: Vec<[f64; 2]>,
-    /// A grandstand's seats are under a roof (default); false: open, as
-    /// the stands put up for a race are (APE-359).
     #[serde(default = "yes")]
     pub roof: bool,
-    /// Its colour from above in the aerial photo [sRGB]: an open
-    /// grandstand's seats, a building's roof (APE-359).
     pub colour: Option<[u8; 3]>,
 }
 
-/// A barrier as placed: a polyline standing on the ground.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Barrier {
     pub kind: BarrierKind,
     pub points: Vec<Vec3>,
-    /// A car can hit it ([`BarrierDef::solid`]; placed barriers always).
     pub solid: bool,
 }
 
-/// A building as placed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Building {
-    /// Outline, counter-clockwise seen from above.
     pub footprint: Vec<[f64; 2]>,
-    /// Lowest ground under the outline [m] (the walls start there).
     pub base: f64,
-    /// The roof [m].
     pub top: f64,
-    /// The outline's edges (edge k runs from point k to the next) that face
-    /// the pit lane across its far edge: a pit building's garage fronts
-    /// (APE-359). Empty for other buildings.
     pub garages: Vec<usize>,
-    /// Its roof's colour in the aerial photo [sRGB], if measured.
     pub colour: Option<[u8; 3]>,
 }
 
-/// A box on the ground with a front: grandstands and the pit garages.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Block {
-    /// Middle of the front edge, on the ground (the lowest ground under
-    /// the block).
     pub front: Vec3,
-    /// Unit horizontal vector along the front.
     pub along: Vec3,
-    /// Unit horizontal vector from the front to the back (away from the
-    /// track).
     pub back: Vec3,
     pub length: f64,
     pub depth: f64,
-    /// Height above `front.z` [m].
     pub height: f64,
-    /// A roof over it (a grandstand's seats; garages always).
     pub roof: bool,
-    /// An open grandstand's seats' colour [sRGB], if measured.
     pub colour: Option<[u8; 3]>,
 }
 
 impl Block {
-    /// The four corners on the ground plane at `front.z`: front left, front
-    /// right, back right, back left (seen from the front).
     pub fn corners(&self) -> [Vec3; 4] {
         let h = self.along * (0.5 * self.length);
         let d = self.back * self.depth;
@@ -317,70 +208,44 @@ impl Block {
     }
 }
 
-/// A tree.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tree {
-    /// Where the trunk meets the ground.
     pub base: Vec3,
-    /// Ground to top [m].
     pub height: f64,
-    /// Crown radius seen from above [m].
     pub crown: f64,
-    /// A conifer (narrow, pointed) rather than a broadleaf.
     pub conifer: bool,
-    /// Varies shape and colour from tree to tree.
     pub seed: u32,
 }
 
-/// Something standing beside the track facing a way: marshal posts,
-/// braking boards.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placement {
     pub position: Vec3,
-    /// Unit horizontal vector the front faces.
     pub facing: Vec3,
 }
 
-/// A braking board.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BrakeBoard {
     pub at: Placement,
-    /// Bars on it: 3 at 300 m to the corner, 2 at 200 m, 1 at 100 m.
     pub bars: u8,
 }
 
-/// The pits: the pit lane and the garages behind it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pits {
-    /// Cross-sections along the lane, every ~2 m: [track side, far side],
-    /// on the ground.
     pub lane: Vec<[Vec3; 2]>,
-    /// The garages behind the lane (None where mapped buildings stand).
     pub garages: Option<Block>,
     pub side: Side,
-    /// The lane is the track's pit lane, drawn and driven on as part of
-    /// the track mesh ([`Track::pit_lane`]); otherwise it is the scenery's
-    /// own (beside the start straight, for the eye only), for the renderer
-    /// to draw.
     pub in_track: bool,
 }
 
-/// The start gantry over the line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gantry {
-    /// Centre of the track at the line, on the asphalt.
     pub centre: Vec3,
-    /// Direction of travel (the lights face the other way, at the grid).
     pub forward: Vec3,
-    /// Unit horizontal vector to the left.
     pub left: Vec3,
-    /// The posts stand this far either side of the centre [m].
     pub half_span: f64,
-    /// Underside of the beam above the centre [m].
     pub clearance: f64,
 }
 
-/// Everything around a track.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Scenery {
     pub barriers: Vec<Barrier>,
@@ -391,62 +256,38 @@ pub struct Scenery {
     pub gantry: Option<Gantry>,
     pub marshal_posts: Vec<Placement>,
     pub brake_boards: Vec<BrakeBoard>,
-    /// Where the trees came from: measured (the scenery file) or placed.
     pub measured_trees: bool,
-    /// The measured far land, if the scenery file names one ([`Scenery::load`]).
     pub far: Option<std::sync::Arc<crate::far::FarLand>>,
-    /// The ground's cover, if the scenery file names one ([`Scenery::load`]).
     pub ground: Option<std::sync::Arc<GroundCover>>,
 }
 
-/// Placed barriers are sampled this often along the lap [m].
 const BARRIER_STEP: f64 = 2.0;
-/// A placed guard rail stands this far beyond the end of the verge [m].
 const BARRIER_GAP: f64 = 1.5;
-/// Placed barriers give way to mapped ones within this distance [m].
 const MAPPED_CLEARANCE: f64 = 4.0;
-/// Tyre walls go on the outside of bends tighter than this radius [m],
-/// and this far beyond them along the lap [m].
 const TYRE_WALL_RADIUS: f64 = 90.0;
 const TYRE_WALL_EXTEND: f64 = 20.0;
-/// Depth of a tyre wall (two rows of tyres) in front of its guard rail [m].
 const TYRE_WALL_DEPTH: f64 = 1.25;
-/// Marshal posts: about this far apart [m], this far behind the barrier.
 const MARSHAL_SPACING: f64 = 280.0;
 const MARSHAL_BEHIND: f64 = 2.5;
-/// Half the pit wall's thickness [m] (as drawn and hit: tools/drive).
 const PIT_WALL_HALF: f64 = 0.15;
-/// Pit lane: straight to within this curvature [1/m]; at most this far
-/// before and after the line, at least this long [m].
 const PIT_STRAIGHT: f64 = 1.0 / 400.0;
 const PIT_BEFORE: f64 = 220.0;
 const PIT_AFTER: f64 = 160.0;
 const PIT_MIN_LENGTH: f64 = 90.0;
-/// Pit lane width [m]; garages' depth and height [m].
 const PIT_LANE_WIDTH: f64 = 11.0;
 const GARAGE_DEPTH: f64 = 14.0;
 const GARAGE_HEIGHT: f64 = 5.0;
-/// A mapped building's wall faces the pit lane when the lane's asphalt is
-/// within this of it [m] (beyond the lane's grass skirt), and it is the pit
-/// building when such walls run this long in all [m].
 const GARAGE_REACH: f64 = 4.0;
 const GARAGE_MIN: f64 = 30.0;
-/// Placed grandstand: length, depth, height [m].
 const STAND_LENGTH: f64 = 55.0;
 const STAND_DEPTH: f64 = 11.0;
 const STAND_HEIGHT: f64 = 8.5;
-/// Gantry: the beam's underside above the track [m].
 const GANTRY_CLEARANCE: f64 = 5.5;
-/// Procedural woods: grid spacing [m], nearest to the track [m], and
-/// farthest from it [m].
 const WOODS_CELL: f64 = 7.0;
 const WOODS_NEAR: f64 = 18.0;
 const WOODS_FAR: f64 = 420.0;
 
 impl Scenery {
-    /// The scenery file for a track file (relative to `data_dir`):
-    /// `<stem>.scenery.toml` beside it. Empty (everything placed) if there
-    /// is none.
     pub fn load_file(data_dir: &Path, track_file: &str) -> Result<SceneryFile, TrackError> {
         let path = data_dir.join(scenery_path(track_file));
         match std::fs::read_to_string(&path) {
@@ -456,14 +297,11 @@ impl Scenery {
         }
     }
 
-    /// Load a track's scenery file and place everything around `track`.
     pub fn load(data_dir: &Path, track_file: &str, track: &Track) -> Result<Self, TrackError> {
         let file = Self::load_file(data_dir, track_file)?;
         Self::build(track, &file).with_far(data_dir, track_file, &file)?.with_ground(data_dir, track_file, &file)
     }
 
-    /// With the measured far land `file` (the track file's scenery file,
-    /// loaded) names, if any (APE-130).
     pub fn with_far(mut self, data_dir: &Path, track_file: &str, file: &SceneryFile) -> Result<Self, TrackError> {
         if let Some(far) = &file.far {
             let path = data_dir.join(scenery_path(track_file));
@@ -473,13 +311,11 @@ impl Scenery {
         Ok(self)
     }
 
-    /// With the ground's cover `file` names, if any (APE-359).
     pub fn with_ground(mut self, data_dir: &Path, track_file: &str, file: &SceneryFile) -> Result<Self, TrackError> {
         self.ground = Self::load_ground(data_dir, track_file, file)?.map(std::sync::Arc::new);
         Ok(self)
     }
 
-    /// The ground's cover a track's scenery file names, if any (APE-359).
     pub fn load_ground(data_dir: &Path, track_file: &str, file: &SceneryFile) -> Result<Option<GroundCover>, TrackError> {
         let Some(g) = &file.ground else { return Ok(None) };
         let path = data_dir.join(scenery_path(track_file));
@@ -487,16 +323,12 @@ impl Scenery {
         GroundCover::from_bytes(g, &bytes).map(Some).map_err(TrackError::Invalid)
     }
 
-    /// Place the scenery around `track` from `file` (see the module docs).
     pub fn build(track: &Track, file: &SceneryFile) -> Self {
         let near = NearTrack::new(track);
         let settings = &file.trackside;
         let ground = |x: f64, y: f64| ground_height(track, x, y);
         let mut sc = Scenery::default();
 
-        // Mapped barriers, dropped where they would cross the asphalt or a
-        // kerb (on the verge's grass, or a run-off's, they stand: the verge
-        // runs on behind them).
         let beside_track = |p: &Vec3| {
             matches!(track.material_at(Vec3::new(p.x, p.y, 1e6)), crate::Material::Grass | crate::Material::Gravel | crate::Material::RunoffAsphalt) && near.clearance(p.x, p.y, 1.0) >= 0.0
         };
@@ -512,7 +344,6 @@ impl Scenery {
             }
         }
 
-        // Mapped buildings and grandstands.
         let mut footprints: Vec<Vec<[f64; 2]>> = Vec::new();
         for def in &file.building {
             if def.footprint.len() < 3 || def.height.is_nan() || def.height <= 0.5 {
@@ -539,15 +370,11 @@ impl Scenery {
             footprints.push(fp);
         }
 
-        // The mapped building along the pit lane's far side is the pit
-        // building: its garages open onto the lane.
         if let Some(lane) = track.pit_lane() {
             let near_lane = lane.stations().iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |r, p| {
                 let w = p.half_width + GARAGE_REACH;
                 [r[0].min(p.centre.x - w), r[1].min(p.centre.y - w), r[2].max(p.centre.x + w), r[3].max(p.centre.y + w)]
             });
-            // The one with the longest fronts (a hospitality building may
-            // stand by the lane's ends too).
             let mut best: Option<(usize, Vec<usize>, f64)> = None;
             for (k, b) in sc.buildings.iter().enumerate() {
                 if b.footprint.iter().any(|&[x, y]| x >= near_lane[0] && y >= near_lane[1] && x <= near_lane[2] && y <= near_lane[3]) {
@@ -564,8 +391,6 @@ impl Scenery {
             }
         }
 
-        // The pits and the grandstand opposite: beside the track's pit
-        // lane, or a lane of our own beside the start straight.
         let straight = start_straight(track);
         let lane_side = track.pit_lane().map(|p| if p.side() > 0.0 { Side::Left } else { Side::Right });
         let pit_side = lane_side.or(settings.pit_side).unwrap_or_else(|| default_pit_side(track, &footprints));
@@ -583,15 +408,9 @@ impl Scenery {
             sc.grandstands.push(stand);
         }
 
-        // Placed barriers: guard rails (or the pit wall), tyre walls on the
-        // outside of tight corners, catch fences along the straight.
         if settings.barriers {
             let mapped: Vec<&Barrier> = sc.barriers.iter().filter(|b| b.kind != BarrierKind::Fence).collect();
             let mapped_grid = PointGrid::new(mapped.iter().flat_map(|b| b.points.iter().copied()), MAPPED_CLEARANCE);
-            // The pit wall: between the verge and the track's pit lane, or
-            // without one, along the straight on the pit side, also where
-            // only a mapped pit building stands (the scenery's own lane
-            // does not fit beyond the verge).
             let pit_wall = match lane_side {
                 Some(side) => settings.pits.then_some(PitWall::Lane(side)),
                 None => straight.filter(|_| settings.pits).map(|r| PitWall::Straight(pit_side, r)),
@@ -604,7 +423,6 @@ impl Scenery {
         sc.marshal_posts = place_marshal_posts(track, &near, &sc);
         sc.brake_boards = place_brake_boards(track, &near);
 
-        // Trees: measured, or procedural woods.
         let blocked = Blocked::new(&sc);
         if !file.trees.is_empty() {
             sc.measured_trees = true;
@@ -621,14 +439,11 @@ impl Scenery {
         sc
     }
 
-    /// Whether anything stands at (x, y) within `margin` [m]: buildings,
-    /// grandstands, garages (for tests and placement).
     pub fn occupied(&self, x: f64, y: f64, margin: f64) -> bool {
         Blocked::new(self).hits(x, y, margin)
     }
 }
 
-/// `tracks/foo.toml` -> `tracks/foo.scenery.toml`.
 pub fn scenery_path(track_file: &str) -> String {
     match track_file.strip_suffix(".toml") {
         Some(stem) => format!("{stem}.scenery.toml"),
@@ -636,13 +451,10 @@ pub fn scenery_path(track_file: &str) -> String {
     }
 }
 
-/// The ground at (x, y): the track mesh where there is one (the verge),
-/// else the terrain.
 pub fn ground_height(track: &Track, x: f64, y: f64) -> f64 {
     track.render_surface(Vec3::new(x, y, 1e6)).map_or_else(|| track.terrain().height(x, y), |(z, _)| z)
 }
 
-/// Stations bucketed on a grid, for "nearest part of the lap" queries.
 struct NearTrack<'a> {
     track: &'a Track,
     cell: f64,
@@ -659,8 +471,6 @@ impl<'a> NearTrack<'a> {
         Self { track, cell, buckets }
     }
 
-    /// Nearest station to (x, y) within `reach` [m] and its horizontal
-    /// distance, or None.
     fn nearest(&self, x: f64, y: f64, reach: f64) -> Option<(usize, f64)> {
         let r = (reach / self.cell).ceil() as i64;
         let (kx, ky) = ((x / self.cell).floor() as i64, (y / self.cell).floor() as i64);
@@ -679,8 +489,6 @@ impl<'a> NearTrack<'a> {
         best
     }
 
-    /// Distance from (x, y) to the nearest track edge (the asphalt plus
-    /// its kerbs), negative on it; `reach` if nothing is that close.
     fn clearance(&self, x: f64, y: f64, reach: f64) -> f64 {
         match self.nearest(x, y, reach + 20.0) {
             Some((i, d)) => {
@@ -692,7 +500,6 @@ impl<'a> NearTrack<'a> {
     }
 }
 
-/// Points bucketed on a grid, for "anything within r" queries.
 struct PointGrid {
     cell: f64,
     buckets: HashMap<(i64, i64), Vec<Vec3>>,
@@ -716,7 +523,6 @@ impl PointGrid {
     }
 }
 
-/// Footprints that trees and posts keep out of.
 struct Blocked {
     polygons: Vec<(Vec<[f64; 2]>, [f64; 4])>,
 }
@@ -749,13 +555,11 @@ impl Blocked {
     }
 }
 
-/// Signed area of a polygon [m^2], positive counter-clockwise.
 pub fn polygon_area(p: &[[f64; 2]]) -> f64 {
     let n = p.len();
     0.5 * (0..n).map(|i| p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1]).sum::<f64>()
 }
 
-/// Whether (x, y) is inside the polygon (even-odd).
 pub fn point_in_polygon(p: &[[f64; 2]], x: f64, y: f64) -> bool {
     let n = p.len();
     let mut inside = false;
@@ -782,15 +586,11 @@ fn distance_to_polygon(p: &[[f64; 2]], x: f64, y: f64) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// The smallest-area rectangle holding the points (rotating calipers over
-/// the convex hull): (centre, unit axis of the first side, half extents
-/// along it and across).
 pub fn min_area_rect(points: &[[f64; 2]]) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
     let hull = convex_hull(points);
     if hull.len() < 3 {
         return None;
     }
-    // (area, centre, axis, half extents)
     type Candidate = (f64, [f64; 2], [f64; 2], [f64; 2]);
     let mut best: Option<Candidate> = None;
     for i in 0..hull.len() {
@@ -816,7 +616,6 @@ pub fn min_area_rect(points: &[[f64; 2]]) -> Option<([f64; 2], [f64; 2], [f64; 2
     best.map(|(_, c, u, h)| (c, u, h))
 }
 
-/// Convex hull, counter-clockwise (monotone chain).
 pub fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
     let mut p: Vec<[f64; 2]> = points.to_vec();
     p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
@@ -840,10 +639,6 @@ pub fn convex_hull(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
     hull
 }
 
-/// The edges of a counter-clockwise outline that face the pit lane: their
-/// middle within [`GARAGE_REACH`] of the lane's asphalt, straight out from
-/// the wall, and at least [`GARAGE_MIN`] of them in all (else none: a
-/// building beside the lane's end or its entry is no pit building).
 fn garage_fronts(lane: &crate::PitLane, fp: &[[f64; 2]]) -> Vec<usize> {
     let st = lane.stations();
     let on_lane = |x: f64, y: f64| {
@@ -862,7 +657,6 @@ fn garage_fronts(lane: &crate::PitLane, fp: &[[f64; 2]]) -> Vec<usize> {
         if len < 3.0 {
             continue;
         }
-        // Outward (the outline is counter-clockwise): to the right.
         let out = [dy / len, -dx / len];
         let faces = [0.25, 0.5, 0.75].iter().filter(|&&t| {
             let (x, y) = (a[0] + dx * t, a[1] + dy * t);
@@ -876,15 +670,12 @@ fn garage_fronts(lane: &crate::PitLane, fp: &[[f64; 2]]) -> Vec<usize> {
     if length >= GARAGE_MIN { fronts } else { Vec::new() }
 }
 
-/// A mapped grandstand as a block facing the nearest part of the track.
 fn grandstand_from_footprint(fp: &[[f64; 2]], near: &NearTrack, base: f64, height: f64) -> Option<Block> {
     let (c, u, h) = min_area_rect(fp)?;
-    // The long side is the front.
     let (u, h) = if h[0] >= h[1] { (u, h) } else { ([-u[1], u[0]], [h[1], h[0]]) };
     let v = [-u[1], u[0]];
     let (i, _) = near.nearest(c[0], c[1], 400.0)?;
     let st = near.track.stations()[i];
-    // Back points away from the track.
     let to_track = [st.centre.x - c[0], st.centre.y - c[1]];
     let back = if v[0] * to_track[0] + v[1] * to_track[1] > 0.0 { [-v[0], -v[1]] } else { v };
     let front = [c[0] - back[0] * h[1], c[1] - back[1] * h[1]];
@@ -900,7 +691,6 @@ fn grandstand_from_footprint(fp: &[[f64; 2]], near: &NearTrack, base: f64, heigh
     })
 }
 
-/// Splits a polyline into runs of consecutive points that pass `keep`.
 fn split_runs(points: &[Vec3], keep: impl Fn(&Vec3) -> bool) -> Vec<Vec<Vec3>> {
     let mut runs = vec![Vec::new()];
     for p in points {
@@ -914,7 +704,6 @@ fn split_runs(points: &[Vec3], keep: impl Fn(&Vec3) -> bool) -> Vec<Vec<Vec3>> {
     runs
 }
 
-/// Points at most `step` apart along a polyline, each on the ground.
 fn densify(track: &Track, points: &[Vec3], step: f64) -> Vec<Vec3> {
     let mut out = vec![Vec3::new(points[0].x, points[0].y, ground_height(track, points[0].x, points[0].y))];
     for w in points.windows(2) {
@@ -929,11 +718,6 @@ fn densify(track: &Track, points: &[Vec3], step: f64) -> Vec<Vec3> {
     out
 }
 
-/// The start straight: (first, last) distance from the line [m] (negative:
-/// before it) of the longest run within [`PIT_BEFORE`] before and
-/// [`PIT_AFTER`] after the line over which the lap bends less than
-/// [`PIT_STRAIGHT`] (curvature averaged over 20 m), or None if shorter than
-/// [`PIT_MIN_LENGTH`].
 fn start_straight(track: &Track) -> Option<(f64, f64)> {
     let st = track.stations();
     let ds = track.length() / st.len() as f64;
@@ -968,8 +752,6 @@ fn start_straight(track: &Track) -> Option<(f64, f64)> {
     best.filter(|(a, b)| b - a >= PIT_MIN_LENGTH)
 }
 
-/// The side of the start straight with more mapped building area within
-/// 100 m; with none, the inside of the lap (towards its middle).
 fn default_pit_side(track: &Track, footprints: &[Vec<[f64; 2]>]) -> Side {
     let st0 = track.stations()[0];
     let mut area = [0.0; 2];
@@ -990,10 +772,6 @@ fn default_pit_side(track: &Track, footprints: &[Vec<[f64; 2]>]) -> Side {
     if (mid - st0.centre).dot(st0.left) > 0.0 { Side::Left } else { Side::Right }
 }
 
-/// Where the guard rail stands at station `i` on `side`: its offset from
-/// the centreline [m], or None where it cannot (folded inside a tight
-/// bend). Where the verge meets another part's, the barrier is the one
-/// between them (shared, halfway).
 fn barrier_offset(track: &Track, i: usize, side: Side) -> Option<f64> {
     let st = track.stations()[i];
     let k = side.index();
@@ -1006,14 +784,9 @@ fn barrier_offset(track: &Track, i: usize, side: Side) -> Option<f64> {
     Some(offset)
 }
 
-/// Where the pit wall goes.
 #[derive(Debug, Clone, Copy)]
 enum PitWall {
-    /// Between the verge and the track's pit lane, on this side
-    /// ([`Track::pit_wall_offset`]).
     Lane(Side),
-    /// Where the guard rail would be, along this stretch of the lap (from,
-    /// to [m], negative before the line) on this side.
     Straight(Side, (f64, f64)),
 }
 
@@ -1031,8 +804,6 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
     };
     for side in [Side::Right, Side::Left] {
         let k = side.index();
-        // Offsets, smoothed along the lap where the verge is free (a rail
-        // does not follow every metre of a measured width).
         let raw: Vec<Option<f64>> = samples.iter().map(|&i| barrier_offset(track, i, side)).collect();
         let shared: Vec<bool> = samples.iter().map(|&i| track.verge_meets_neighbour(i)[k]).collect();
         let smooth: Vec<Option<f64>> = (0..m)
@@ -1050,15 +821,12 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
             _ => None,
         };
         let lane_wall = matches!(pit_wall, Some(PitWall::Lane(s)) if s == side);
-        // Each sample: its point and kind, or None.
         let points: Vec<Option<(Vec3, BarrierKind)>> = (0..m)
             .map(|j| {
                 let i = samples[j];
                 let s = st[i];
                 if let Some(o) = track.pit_wall_offset(i)[k].filter(|_| lane_wall) {
                     let (x, y) = (s.centre.x + s.left.x * side.sign() * o, s.centre.y + s.left.y * side.sign() * o);
-                    // On grass, its faces (0.3 m thick) too: off the asphalt
-                    // of the lap and the lane.
                     let on_grass = [-PIT_WALL_HALF, 0.0, PIT_WALL_HALF].iter().all(|&d| track.material_at(Vec3::new(x + s.left.x * d, y + s.left.y * d, 1e6)) == crate::Material::Grass);
                     if mapped.any_within(x, y, MAPPED_CLEARANCE) || !on_grass {
                         return None;
@@ -1068,8 +836,6 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
                 let offset = smooth[j]?;
                 let (x, y) = (s.centre.x + s.left.x * side.sign() * offset, s.centre.y + s.left.y * side.sign() * offset);
                 if shared[j] {
-                    // Shared with the part beside: placed once, from the
-                    // part earlier in the lap.
                     let (_, other) = nearest_other_part(track, near, i, x, y)?;
                     if other < i {
                         return None;
@@ -1090,7 +856,6 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
                 Some((Vec3::new(x, y, ground_height(track, x, y)), kind))
             })
             .collect();
-        // Runs of one kind (wrapping round the lap).
         let start = (0..m).find(|&j| points[j].is_none() || points[(j + m - 1) % m].map(|p| p.1) != points[j].map(|p| p.1)).unwrap_or(0);
         let mut run: Vec<Vec3> = Vec::new();
         let mut kind = None;
@@ -1115,7 +880,6 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
                     run.push(q);
                 }
                 Some((q, kd)) => {
-                    // A change of kind: the new run starts where the old ended.
                     let joint = run.last().copied();
                     flush(&mut run, kind, &mut out);
                     run.extend(joint);
@@ -1128,7 +892,6 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
                 }
             }
         }
-        // Tyre walls in front of the rail on the outside of tight bends.
         let tight: Vec<bool> = samples.iter().map(|&i| st[i].curvature.abs() > 1.0 / TYRE_WALL_RADIUS && (st[i].curvature > 0.0) != (side == Side::Left)).collect();
         let reach = (TYRE_WALL_EXTEND / (step as f64 * length / n as f64)).ceil() as isize;
         let tyres: Vec<Option<Vec3>> = (0..m)
@@ -1149,8 +912,6 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
                 out.push(Barrier { kind: BarrierKind::TyreWall, points: r, solid: true });
             }
         }
-        // Catch fences behind the rail along the start straight (the
-        // grandstand side; the pit wall carries its own).
         if let Some(range) = straight.filter(|_| pit_range.is_none() && !lane_wall) {
             let fence: Vec<Option<Vec3>> = (0..m)
                 .map(|j| {
@@ -1174,8 +935,6 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
     out
 }
 
-/// The station of another part of the lap (not the stretch round `i`)
-/// nearest (x, y), within 60 m: (distance, index).
 fn nearest_other_part(track: &Track, near: &NearTrack, i: usize, x: f64, y: f64) -> Option<(f64, usize)> {
     let st = track.stations();
     let length = track.length();
@@ -1200,7 +959,6 @@ fn nearest_other_part(track: &Track, near: &NearTrack, i: usize, x: f64, y: f64)
     best
 }
 
-/// Splits a sequence of optional points into runs (not wrapping).
 fn split_runs_opt(points: &[Option<Vec3>]) -> Vec<Vec<Vec3>> {
     let mut runs = vec![Vec::new()];
     for p in points {
@@ -1214,10 +972,7 @@ fn split_runs_opt(points: &[Option<Vec3>]) -> Vec<Vec<Vec3>> {
     runs
 }
 
-/// A footprint quad (four corners) clear of the track mesh and of mapped
-/// buildings.
 fn clear_of(track: &Track, footprints: &[Vec<[f64; 2]>], corners: &[Vec3]) -> bool {
-    // Sample the edges and the middle, not just the corners.
     let mut pts: Vec<Vec3> = Vec::new();
     for k in 0..corners.len() {
         let (a, b) = (corners[k], corners[(k + 1) % corners.len()]);
@@ -1235,7 +990,6 @@ fn clear_of(track: &Track, footprints: &[Vec<[f64; 2]>], corners: &[Vec3]) -> bo
 fn place_pits(track: &Track, from: f64, to: f64, side: Side, footprints: &[Vec<[f64; 2]>]) -> Option<Pits> {
     let st = track.stations();
     let k = side.index();
-    // The lane runs from the pit wall (where the guard rail would be) out.
     let wall = |s: f64| {
         let i = track.station_index(s);
         barrier_offset(track, i, side).filter(|_| !track.verge_meets_neighbour(i)[k])
@@ -1248,8 +1002,6 @@ fn place_pits(track: &Track, from: f64, to: f64, side: Side, footprints: &[Vec<[
         };
         [p(offset + 0.4), p(offset + 0.4 + width)]
     };
-    // A section is clear when nothing across it is on the track mesh or
-    // inside a mapped building (checked every metre).
     let ok = |s: f64, width: f64| {
         wall(s).is_some_and(|o| {
             let [a, b] = section(s, o, width);
@@ -1259,9 +1011,6 @@ fn place_pits(track: &Track, from: f64, to: f64, side: Side, footprints: &[Vec<[
             })
         })
     };
-    // From the middle of the straight, as wide as fits there (a mapped
-    // pit building may stand closer than a full lane's width), then grown
-    // both ways while it stays clear.
     let step = 2.0;
     let mid = (0.5 * (from + to) / step).round() * step;
     let width = [PIT_LANE_WIDTH, 9.0, 7.5, 6.0].into_iter().find(|&w| ok(mid, w))?;
@@ -1275,12 +1024,10 @@ fn place_pits(track: &Track, from: f64, to: f64, side: Side, footprints: &[Vec<[
     if b - a < PIT_MIN_LENGTH {
         return None;
     }
-    // One offset for the whole lane (the median), so it runs straight.
     let mut offsets: Vec<f64> = (0..=((b - a) / step) as usize).filter_map(|j| wall(a + j as f64 * step)).collect();
     offsets.sort_by(f64::total_cmp);
     let offset = offsets[offsets.len() / 2];
     let lane: Vec<[Vec3; 2]> = (0..=((b - a) / step) as usize).map(|j| section(a + j as f64 * step, offset, width)).collect();
-    // Garages behind the lane, short of its ends (the entry and exit).
     let ends = 25.0;
     let garages = (b - a - 2.0 * ends >= 40.0)
         .then(|| {
@@ -1298,14 +1045,9 @@ fn place_pits(track: &Track, from: f64, to: f64, side: Side, footprints: &[Vec<[
     Some(Pits { lane, garages, side, in_track: false })
 }
 
-/// The pits beside the track's pit lane: its cross-sections (every other
-/// station, ~2 m), and garages behind it along the stretch where it runs
-/// beside the lap behind the pit wall, unless something mapped stands
-/// there.
 fn pits_beside_lane(track: &Track, lane: &crate::PitLane, side: Side, footprints: &[Vec<[f64; 2]>]) -> Pits {
     let st = lane.stations();
     let sign = side.sign();
-    // The lap is on the lane's right when the lane is on the lap's left.
     let edge = |k: usize, towards_lap: bool| {
         let p = &st[k];
         let o = if towards_lap { -sign } else { sign } * p.half_width;
@@ -1317,9 +1059,6 @@ fn pits_beside_lane(track: &Track, lane: &crate::PitLane, side: Side, footprints
         ks.push(st.len() - 1);
     }
     let lane_sections: Vec<[Vec3; 2]> = ks.iter().map(|&k| [edge(k, true), edge(k, false)]).collect();
-    // The longest straight run of stations with a pit wall beside them
-    // (bending less than PIT_STRAIGHT over 10 m either side), less the
-    // ends.
     let ds = lane.length() / (st.len() - 1).max(1) as f64;
     let span = ((10.0 / ds).round() as usize).max(1);
     let walled: Vec<bool> = (0..st.len())
@@ -1350,10 +1089,8 @@ fn pits_beside_lane(track: &Track, lane: &crate::PitLane, side: Side, footprints
             let along = Vec3::new(q.x - p.x, q.y - p.y, 0.0);
             let length = along.length();
             let along = along.try_normalize()?;
-            // Away from the lap: the lane's own outward side.
             let back = Vec3::new(-along.y, along.x, 0.0) * sign;
             let mid = Vec3::new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y), 0.0);
-            // Beyond the far edge and its grass skirt wherever the lane bends.
             let reach = (a..=b).map(|k| (edge(k, false) - mid).with_z(0.0).dot(back)).fold(f64::MIN, f64::max);
             let mut block = Block { front: mid + back * (reach + crate::PIT_SKIRT + 0.2), along, back, length, depth: GARAGE_DEPTH, height: GARAGE_HEIGHT, roof: true, colour: None };
             block.front.z = block.corners().iter().map(|c| track.terrain().height(c.x, c.y)).fold(f64::INFINITY, f64::min);
@@ -1366,7 +1103,6 @@ fn pits_beside_lane(track: &Track, lane: &crate::PitLane, side: Side, footprints
 
 fn place_grandstand(track: &Track, from: f64, to: f64, side: Side, footprints: &[Vec<[f64; 2]>]) -> Option<Block> {
     let st = track.stations();
-    // Centred a little past the line (the finish), within the straight.
     let mid = (0.5 * STAND_LENGTH + 5.0).min(0.5 * (from + to).max(0.0) + 30.0).clamp(from + 0.5 * STAND_LENGTH, (to - 0.5 * STAND_LENGTH).max(from + 0.5 * STAND_LENGTH));
     let i = track.station_index(mid);
     if track.verge_meets_neighbour(i)[side.index()] {
@@ -1391,9 +1127,7 @@ fn place_grandstand(track: &Track, from: f64, to: f64, side: Side, footprints: &
 
 fn place_gantry(track: &Track) -> Option<Gantry> {
     let st = track.stations()[0];
-    // A post on the pit wall where the pit lane runs closer.
     let half_span = track.pit_wall_offset(0).iter().flatten().fold(st.half_width + track.kerb_strip(0)[0].max(track.kerb_strip(0)[1]) + 1.2, |a, &o| a.min(o));
-    // Both posts on this part of the lap's own ground.
     let ok = |side: f64| {
         let p = st.centre + st.left * (side * half_span);
         let k = usize::from(side > 0.0);
@@ -1409,8 +1143,6 @@ fn place_gantry(track: &Track) -> Option<Gantry> {
     })
 }
 
-/// Marshal posts every [`MARSHAL_SPACING`] or so, behind the barrier on
-/// the outside of what comes next.
 fn place_marshal_posts(track: &Track, near: &NearTrack, sc: &Scenery) -> Vec<Placement> {
     let st = track.stations();
     let length = track.length();
@@ -1419,7 +1151,6 @@ fn place_marshal_posts(track: &Track, near: &NearTrack, sc: &Scenery) -> Vec<Pla
     let mut out = Vec::new();
     for k in 0..count {
         let s = (k as f64 + 0.5) * length / count as f64;
-        // The outside of the bends over the next 120 m.
         let turn: f64 = (0..60).map(|j| st[track.station_index(s + 2.0 * j as f64)].curvature).sum();
         let preferred = if turn > 0.0 { Side::Right } else { Side::Left };
         for side in [preferred, preferred.other()] {
@@ -1440,10 +1171,6 @@ fn place_marshal_posts(track: &Track, near: &NearTrack, sc: &Scenery) -> Vec<Pla
     out
 }
 
-/// Braking boards before every stop of 12 m/s or more whose braking zone
-/// (on the centreline, at about an FF1600's grip) is 45 m or longer: 300,
-/// 200 and 100 m before it ends, as far as the straight before it reaches,
-/// on the outside of the bend after it.
 fn place_brake_boards(track: &Track, near: &NearTrack) -> Vec<BrakeBoard> {
     let st = track.stations();
     let n = st.len();
@@ -1453,7 +1180,6 @@ fn place_brake_boards(track: &Track, near: &NearTrack) -> Vec<BrakeBoard> {
     let ds = track.length() / n as f64;
     let braking: Vec<bool> = profile.accel.iter().map(|&a| a < -3.0).collect();
     let mut out = Vec::new();
-    // Zone ends: braking at i, not at i + 1.
     for e in 0..n {
         if !braking[e] || braking[(e + 1) % n] {
             continue;
@@ -1468,13 +1194,10 @@ fn place_brake_boards(track: &Track, near: &NearTrack) -> Vec<BrakeBoard> {
         if len < 45.0 || drop < 12.0 {
             continue;
         }
-        // How far back the approach runs straight (bends gentler than
-        // 150 m radius): no board stands round a corner from its stop.
         let mut approach = len;
         while approach < 320.0 && st[(e + n - ((approach / ds) as usize % n)) % n].curvature.abs() < 1.0 / 150.0 {
             approach += ds;
         }
-        // The bend after the zone: boards on its outside.
         let turn: f64 = (0..40).map(|j| st[(e + j) % n].curvature).sum();
         let side = if turn > 0.0 { Side::Right } else { Side::Left };
         for (bars, d) in [(3u8, 300.0), (2, 200.0), (1, 100.0)] {
@@ -1494,7 +1217,7 @@ fn place_brake_boards(track: &Track, near: &NearTrack) -> Vec<BrakeBoard> {
                 let along = (st[j].s - t.s).abs().min(track.length() - (st[j].s - t.s).abs());
                 along > 40.0
             }) {
-                continue; // nearer another part of the lap
+                continue;
             }
             out.push(BrakeBoard {
                 at: Placement { position: Vec3::new(x, y, ground_height(track, x, y)), facing: (-t.tangent).with_z(0.0).normalized() },
@@ -1505,9 +1228,6 @@ fn place_brake_boards(track: &Track, near: &NearTrack) -> Vec<BrakeBoard> {
     out
 }
 
-/// Procedural woods: trees on a jittered grid where a smooth noise field
-/// is high (stands of trees and copses), plus a few single trees in the
-/// open, kept clear of the track and of everything placed.
 fn place_woods(track: &Track, near: &NearTrack, blocked: &Blocked) -> Vec<Tree> {
     let st = track.stations();
     let (lo, hi) = st.iter().fold(((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)), |(lo, hi), s| {
@@ -1555,7 +1275,6 @@ pub(crate) fn unit(h: u64) -> f64 {
     (h & 0xFFFFF) as f64 / f64::from(0x100000)
 }
 
-/// Smooth value noise, 0..1.
 pub(crate) fn value_noise(x: f64, y: f64) -> f64 {
     let (ix, iy) = (x.floor(), y.floor());
     let (fx, fy) = (x - ix, y - iy);
@@ -1604,7 +1323,6 @@ mod tests {
         let square = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0], [1.0, 0.5]];
         assert_eq!(convex_hull(&square).len(), 4);
         assert!((polygon_area(&convex_hull(&square)) - 2.0).abs() < 1e-12, "counter-clockwise");
-        // A rotated 4 x 1 rectangle comes back as one.
         let (s, c) = 0.6f64.sin_cos();
         let pts: Vec<[f64; 2]> = [[-2.0, -0.5], [2.0, -0.5], [2.0, 0.5], [-2.0, 0.5]].iter().map(|p| [10.0 + c * p[0] - s * p[1], 5.0 + s * p[0] + c * p[1]]).collect();
         let (centre, u, h) = min_area_rect(&pts).unwrap();
@@ -1615,8 +1333,6 @@ mod tests {
         assert!(point_in_polygon(&pts, 10.0, 5.0) && !point_in_polygon(&pts, 13.0, 5.0));
     }
 
-    /// A track without a scenery file (Zandvoort with nothing mapped):
-    /// everything is placed, and nothing stands on the track.
     #[test]
     fn zandvoort_gets_placed_scenery() {
         let track = zandvoort();
@@ -1638,16 +1354,11 @@ mod tests {
         check_clear_of_track(&track, &sc);
     }
 
-    /// On a track with a pit lane the pits follow it: the pit wall stands
-    /// between the lap's verge and the lane all along the stretch where
-    /// they run side by side, the garages behind the lane, and the lane is
-    /// the track's own (drawn with its surface).
     #[test]
     fn pits_follow_the_track_pit_lane() {
         let track = zandvoort();
         let sc = Scenery::build(&track, &SceneryFile::default());
         let pits = sc.pits.as_ref().expect("pits");
-        // Zandvoort's lane is on the start straight's right.
         assert!(pits.in_track && pits.side == Side::Right);
         let side = pits.side.index();
         let lane = track.pit_lane().unwrap();
@@ -1663,21 +1374,14 @@ mod tests {
                 assert!(o > track.verge_outer(i)[side] - 0.3 && grass, "wall at {o:.2} m, verge {:.2}, at {p:?}", track.verge_outer(i)[side]);
             }
         }
-        // Along the straight and round the inside of Tarzan.
         assert!(wall > 250.0, "{wall:.0} m of pit wall");
         let g = pits.garages.expect("garages behind the lane");
         assert!(g.length > 100.0, "{:.0} m of garages", g.length);
-        // Just behind the lane's far edge and its grass skirt, there.
         let ps = lane.stations().iter().min_by(|a, b| (a.centre - g.front).with_z(0.0).length().total_cmp(&(b.centre - g.front).with_z(0.0).length())).unwrap();
         let behind = (g.front - ps.centre).with_z(0.0).dot(g.back) - ps.half_width;
         assert!(behind > crate::PIT_SKIRT && behind < crate::PIT_SKIRT + 1.0, "garages {behind:.1} m behind the lane");
     }
 
-    /// Zandvoort's trackside (APE-359): the main grandstand mapped and
-    /// the stands traced on the photo, open, with their seats' colour, all
-    /// placed facing the track; the pit building's garage fronts on the
-    /// pit lane, along the garages' length, and no other building's; the
-    /// ground's cover loaded over the heightmap.
     #[test]
     fn zandvoort_has_its_stands_pit_building_and_dunes() {
         let track = zandvoort();
@@ -1687,7 +1391,6 @@ mod tests {
         assert!(open.iter().all(|g| g.colour.is_some() && g.height > 8.0 && g.height < 25.0 && g.depth > 10.0));
         let near = NearTrack::new(&track);
         for g in &sc.grandstands {
-            // The front nearer the track than the back.
             let back = g.front + g.back * g.depth;
             let (_, df) = near.nearest(g.front.x, g.front.y, 600.0).unwrap();
             let (_, db) = near.nearest(back.x, back.y, 600.0).unwrap();
@@ -1705,7 +1408,6 @@ mod tests {
         let (cols, rows, origin, cell) = track.terrain().grid();
         assert_eq!((ground.cols, ground.rows), (cols, rows), "a texel a node");
         assert!((ground.origin[0] - origin.0).abs() < 1e-6 && (ground.origin[1] - origin.1).abs() < 1e-6 && (ground.cell - cell).abs() < 1e-9);
-        // The dunes north of the circuit: mostly marram grass, some sand.
         let n = ground.texels.len() as f32;
         let mean = |q: usize| ground.texels.iter().map(|t| t[q]).sum::<f32>() / n;
         assert!(mean(1) > 0.3 && mean(0) > 0.05 && mean(0) < 0.4, "sand {:.2}, marram {:.2}", mean(0), mean(1));
@@ -1714,7 +1416,6 @@ mod tests {
     #[test]
     fn ground_cover_unpacks_and_blends() {
         let r = GroundRef { file: "x".into(), origin: [10.0, 20.0], cell: 2.0, cols: 2, rows: 2 };
-        // Sand full at (0, 0), marram full at (1, 0), scrub at (0, 1), paving at (1, 1).
         let bytes = [0x0F, 0x00, 0xF0, 0x00, 0x00, 0x0F, 0x00, 0xF0];
         let g = GroundCover::from_bytes(&r, &bytes).unwrap();
         assert_eq!(g.at(10.0, 20.0), [1.0, 0.0, 0.0, 0.0]);
@@ -1728,15 +1429,11 @@ mod tests {
         p.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum()
     }
 
-    /// Nothing placed on the asphalt or kerbs; trees and buildings off the
-    /// mesh entirely; things on the ground; the gantry clears the track.
     pub(crate) fn check_clear_of_track(track: &Track, sc: &Scenery) {
         let near = NearTrack::new(track);
         let on_asphalt = |p: Vec3| near.clearance(p.x, p.y, 50.0) < 0.0;
         for b in &sc.barriers {
             assert!(b.points.len() >= 2);
-            // The pit wall may stand within the lap's kerb strip's width
-            // (the strip narrows beside the pit lane), on grass.
             let on_asphalt = |p: Vec3| if b.kind == BarrierKind::PitWall { track.material_at(Vec3::new(p.x, p.y, 1e6)) != crate::Material::Grass } else { on_asphalt(p) };
             for p in &b.points {
                 assert!(!on_asphalt(*p), "{:?} barrier on the track at {p:?}", b.kind);
@@ -1761,12 +1458,9 @@ mod tests {
             for c in g.corners() {
                 assert!(!track.on_mesh(c.x, c.y), "block corner on the track mesh at {c:?}");
             }
-            // The back is away from the track.
             let (i, _) = near.nearest(g.front.x, g.front.y, 500.0).unwrap();
             assert!((g.front - track.stations()[i].centre).with_z(0.0).dot(g.back) > 0.0);
         }
-        // The scenery's own lane stays off the lap (a track's own pit lane
-        // joins it).
         if let Some(p) = sc.pits.as_ref().filter(|p| !p.in_track) {
             for [a, b] in &p.lane {
                 assert!(!on_asphalt(*a) && !on_asphalt(*b));
@@ -1774,9 +1468,6 @@ mod tests {
         }
         if let Some(g) = &sc.gantry {
             let st = track.stations()[0];
-            // Clear of the kerbs, or on a pit wall, which may stand inside
-            // the kerb's width (the verge narrows to a strip beside the
-            // lane, as on Spa's start straight); off the asphalt either way.
             let on_pit_wall = track.pit_wall_offset(0).iter().flatten().any(|&o| (o - g.half_span).abs() < 1e-9);
             assert!(g.half_span > st.half_width + track.kerb_strip(0)[0].max(track.kerb_strip(0)[1]) || (on_pit_wall && g.half_span > st.half_width + 0.5), "gantry posts {:.2} m out", g.half_span);
             assert!(g.clearance >= 5.0);
@@ -1787,21 +1478,15 @@ mod tests {
         }
     }
 
-    /// Mapped data comes through: barriers off the track survive (and are
-    /// cut where they cross it), a building stands where mapped, a mapped
-    /// grandstand faces the track, measured trees replace the woods, and
-    /// placed guard rails give way next to a mapped one.
     #[test]
     fn mapped_scenery_is_placed_and_kept_off_the_track() {
         let track = zandvoort();
         let st = track.stations();
-        // On the back straight, on level ground either side.
         let i0 = 3300;
         let s = st[i0];
         let out = |o: f64| s.centre + s.left * o;
         let p = |v: Vec3| [v.x, v.y];
         let across = [p(out(-40.0)), p(out(40.0))];
-        // A mapped rail where a placed one would stand, beyond the verge.
         let rail = |i: usize| st[i].centre + st[i].left * (track.verge_outer(i)[1] + BARRIER_GAP);
         let beside: Vec<[f64; 2]> = (0..20).map(|k| p(rail(i0 - 10 + k))).collect();
         let house = [p(out(60.0)), p(out(60.0) + s.tangent * 10.0), p(out(70.0) + s.tangent * 10.0), p(out(70.0))];
@@ -1831,7 +1516,6 @@ mod tests {
         let g = sc.grandstands[0];
         assert!((g.length - 60.0).abs() < 0.1 && (g.depth - 10.0).abs() < 0.1, "{g:?}");
         assert!(sc.measured_trees && sc.trees.len() == 1, "the tree on the track is dropped");
-        // No placed rail next to the mapped one.
         let mapped_mid = rail(i0);
         assert!(sc.barriers.iter().any(|b| b.kind == BarrierKind::GuardRail && b.points.len() == 20), "the mapped rail is kept");
         let placed_near = sc
@@ -1843,16 +1527,11 @@ mod tests {
         assert!(!placed_near);
     }
 
-    /// Measured barriers (APE-357): a mapped rail on the verge's grass
-    /// stands (the verge runs on behind it), one that is not solid stays
-    /// so, and with `rails = false` the sim places no guard rails, tyre
-    /// walls or catch fences of its own, only the pit wall.
     #[test]
     fn measured_barriers_stand_on_the_verge_and_replace_the_placed_rails() {
         let track = zandvoort();
         let st = track.stations();
         let i0 = 3300;
-        // On the verge's grass, 2 m beyond the kerb strip, on the left.
         let at = |i: usize, o: f64| {
             let s = st[i];
             let d = s.half_width + track.kerb_strip(i)[1] + o;
@@ -1877,14 +1556,10 @@ mod tests {
         assert!(sc.barriers.iter().filter(|b| b.kind == BarrierKind::CatchFence).all(|b| !b.solid), "the fence stays loose, none placed");
         assert!(!sc.barriers.iter().any(|b| matches!(b.kind, BarrierKind::GuardRail | BarrierKind::TyreWall)), "no placed rails");
         assert!(sc.barriers.iter().any(|b| b.kind == BarrierKind::PitWall && b.solid), "the pit wall still");
-        // The default places them.
         let sc = Scenery::build(&track, &SceneryFile::default());
         assert!(sc.barriers.iter().any(|b| b.kind == BarrierKind::GuardRail) && sc.barriers.iter().all(|b| b.solid));
     }
 
-    /// Every library track's scenery loads and places with nothing on the
-    /// track (see `check_clear_of_track`); imported tracks bring measured
-    /// trees and buildings; every track gets barriers and a gantry.
     #[test]
     fn every_library_track_has_sound_scenery() {
         let lib = crate::TrackLibrary::load(&data()).expect("library");
@@ -1896,9 +1571,6 @@ mod tests {
             assert!(sc.barriers.len() >= 4, "{}", t.id);
             assert!(sc.gantry.is_some(), "{}: no start gantry", t.id);
             assert!(!sc.trees.is_empty(), "{}", t.id);
-            // Imported from a source with a surface model: measured. (A
-            // terrain without one gives no scenery file: all placed,
-            // APE-174.)
             if t.country != "--" && data().join(scenery_path(&t.file)).exists() {
                 assert!(sc.measured_trees && !file.trees.is_empty(), "{}: imported, but no measured trees (rebuild it: track-editor build ID --apply)", t.id);
                 assert!(!sc.buildings.is_empty(), "{}", t.id);
@@ -1917,8 +1589,6 @@ mod tests {
         }
     }
 
-    /// Where two parts of the lap run side by side, one barrier stands
-    /// between them, not two.
     #[test]
     fn one_barrier_between_parts_side_by_side() {
         let track = zandvoort();

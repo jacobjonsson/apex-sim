@@ -1,43 +1,12 @@
-//! The ground's cover measured in the aerial photo (APE-359): where the
-//! dunes' bare sand, their marram grass and their low scrub lie, and where
-//! the ground is paved (the paddock, car parks, service roads), so the sim
-//! draws them instead of one lawn round the whole circuit.
-//!
-//! Each pixel is sorted by its colour ([`class`]): sand is pale, warm and
-//! fairly unsaturated (paler than dry grass, warmer than concrete and
-//! white roofs); vegetation is green or olive, and of it scrub is dark,
-//! lawn lush green (more saturated, greener than red by a margin), and the
-//! rest marram grass (grey-green, straw); paved is grey like the track
-//! (the run-off measurement's rule); the rest (shade, water, roofs, cars,
-//! paint) is left out. A texel of the cover grid ([`CELL`], on the
-//! heightmap's nodes) holds the share of each class among its sorted
-//! pixels, in sixteenths. Texels with too few sorted pixels, and the
-//! track's own mown strip ([`MOWN`] beyond the kerbs), are lawn.
-//!
-//! The file (`<track>.ground`, named in the scenery file's `[ground]`
-//! table): two bytes a texel, row by row from the south-west, sand and
-//! marram grass in the first byte's low and high nibble, scrub and paving
-//! in the second's.
-//!
-//! Diagnostics: `cover.png`, the photo and the classes side by side
-//! (sand yellow, marram grass pale olive, scrub dark green, lawn green,
-//! paved grey, not sorted black), and the classes' median colours in the
-//! report (the renderer's tones are set from them).
-
 use crate::geotiff::Photo;
 use apex_track::Track;
 use apex_track::far::{FarLand, LandUse};
 use std::fmt::Write as _;
 
-/// The cover grid's texel [m] (the heightmap's own: one texel a node).
 pub const CELL: f64 = 2.0;
-/// Within this of the kerbs' outer edge the ground is the track's mown
-/// verge, whatever the photo shows (paint, kerbs, tyre marks) [m].
 const MOWN: f64 = 3.0;
-/// A texel needs this share of its pixels sorted.
 const MIN_SORTED: f64 = 0.25;
 
-/// What a pixel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Sand = 0,
@@ -51,78 +20,52 @@ pub enum Class {
 const CLASSES: [Class; 5] = [Class::Sand, Class::Marram, Class::Scrub, Class::Paved, Class::Lawn];
 const NAMES: [&str; 5] = ["sand", "marram grass", "scrub", "paved", "lawn"];
 
-/// Sorts a pixel (sRGB) by its colour (see the module docs). The 2024
-/// photo is hazy and pale: its lawn reads about (101, 122, 81), marram
-/// grass (121, 125, 105), a blow-out's sand (210, 200, 185).
 pub fn class([r, g, b]: [u8; 3]) -> Class {
     let (ri, gi, bi) = (i32::from(r), i32::from(g), i32::from(b));
     let hi = ri.max(gi).max(bi);
     let lo = ri.min(gi).min(bi);
     let sat = f64::from(hi - lo) / f64::from(hi.max(1));
     let y = crate::kerbs::luma([r, g, b]);
-    // Shade on anything and open water (dark, blue over red), white roofs
-    // and paint.
     if y < 40.0 || (y < 80.0 && bi >= ri + 2) || (y > 235.0 && sat < 0.06) {
         return Class::Other;
     }
-    // Grey like the track or concrete.
     if sat < 0.055 && (55.0..=210.0).contains(&y) {
         return Class::Paved;
     }
-    // Sand: pale, warm, its blue not far under its red (dry grass and
-    // straw are yellower: less blue).
     if y >= 165.0 && gi <= ri + 2 && f64::from(bi) >= 0.78 * f64::from(ri) && ri - bi >= 8 {
         return Class::Sand;
     }
-    // Low scrub: dark, green or olive.
     if y < 85.0 && gi >= ri - 5 && gi >= bi {
         return Class::Scrub;
     }
-    // Lawn: green well over red and blue.
     if gi - ri >= 10 && gi - bi >= 30 {
         return Class::Lawn;
     }
-    // The rest of the natural colours: the dunes' grassland, marram grass
-    // and straw, grey-green to pale olive.
     if (70.0..=200.0).contains(&y) && sat < 0.4 && gi >= bi {
         return Class::Marram;
     }
     Class::Other
 }
 
-/// The cover grid: on the heightmap's nodes, in the track frame.
 pub struct Cover {
     pub origin: (f64, f64),
     pub cols: usize,
     pub rows: usize,
-    /// Per texel, fifteenths of [sand, marram, scrub, paved] (lawn the
-    /// rest).
     pub texels: Vec<[u8; 4]>,
     pub report: Vec<String>,
-    /// `cover.png`.
     pub image: (usize, usize, Vec<u8>),
 }
 
-/// Where a texel's cover comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum From {
     Photo,
-    /// In the photo, but too little of it sorted (shade, roofs): filled
-    /// from its neighbours.
     Unsorted,
-    /// Beyond the photo: the far land's land use.
     FarLand,
     MownVerge,
 }
 
-/// Passes of the fill under shade and roofs (a texel each).
 const FILL_PASSES: usize = 12;
 
-/// Measures the cover over the heightmap's nodes (`origin`, `cell`,
-/// `cols` x `rows` in the track frame): from the photo where it reaches
-/// (`frame`: the track frame's origin on the photo's grid), else from the
-/// far land's land use (APE-361: its sand, dune grassland and heath, scrub
-/// and built land), if there is one.
 pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&FarLand>, map: ((f64, f64), f64, usize, usize)) -> Cover {
     let ((mx, my), mcell, mcols, mrows) = map;
     let step = (CELL / mcell).round().max(1.0) as usize;
@@ -136,7 +79,6 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
     let mut colour_sums = [[0u64; 3]; 5];
     let mut texel_class = vec![Class::Other; cols * rows];
     let strip = mown_strip(track, origin, cols, rows);
-    // Per far land use: the photo's shares summed, and the texels.
     let mut by_use = [([0.0f64; 4], 0usize); 16];
     for r in 0..rows {
         for c in 0..cols {
@@ -164,7 +106,6 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
                 }
             }
             if seen < n * n {
-                // Beyond the photo: the far land's, below.
                 continue;
             }
             for (t, v) in totals.iter_mut().zip(counts) {
@@ -178,7 +119,6 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
             from[k] = From::Photo;
             texel_class[k] = CLASSES[(0..5).max_by_key(|&j| counts[j]).unwrap_or(4)];
             texels[k] = std::array::from_fn(|j| (counts[j] as f64 / sorted as f64 * 15.0).round() as u8);
-            // What the photo shows on each of the far land's land uses.
             if let Some(u) = far.and_then(|f| land_at(f, x, y)) {
                 let m = &mut by_use[u as usize];
                 for q in 0..4 {
@@ -188,11 +128,6 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
             }
         }
     }
-    // Beyond the photo: on the dunes' land uses (sand, grassland and
-    // heath, scrub), the cover the photo shows on average on that land use
-    // (APE-361: OpenStreetMap maps the dunes as scrub, heath and grassland,
-    // the photo shows each a mix); on the rest, what the land use stands
-    // for (`default_cover`).
     let mean_cover = |u: LandUse| {
         let (sum, m) = by_use[u as usize];
         (matches!(u, LandUse::Dune | LandUse::Scrub | LandUse::Sand) && m >= MIN_USE_TEXELS).then(|| sum.map(|v| (v / m as f64 * 15.0).round() as u8))
@@ -202,8 +137,6 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
             let k = r * cols + c;
             if from[k] == From::FarLand {
                 let (x, y) = (origin.0 + c as f64 * CELL, origin.1 + r as f64 * CELL);
-                // Bilinear between the far land's samples round it, so
-                // its areas' edges are soft, not 20 m steps.
                 texels[k] = far.map_or([0; 4], |f| {
                     let cover_at = |i: usize, j: usize| {
                         let u = f.land_use(i, j).0;
@@ -221,8 +154,6 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
             }
         }
     }
-    // Texels under shade or roofs: their measured neighbours' mean, grown
-    // in from all round.
     let mut known: Vec<bool> = from.iter().map(|&f| f != From::Unsorted).collect();
     for _ in 0..FILL_PASSES {
         let mut next = known.clone();
@@ -317,34 +248,24 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
     Cover { origin, cols, rows, texels, report, image }
 }
 
-/// The far land's land use at (x, y), the nearest sample's.
 fn land_at(far: &FarLand, x: f64, y: f64) -> Option<LandUse> {
     let (i, j) = (((x - far.origin[0]) / far.cell).round(), ((y - far.origin[1]) / far.cell).round());
     (i >= 0.0 && j >= 0.0 && (i as usize) < far.cols && (j as usize) < far.rows).then(|| far.land_use(i as usize, j as usize).0)
 }
 
-/// A land use needs this many texels in the photo for its mean there to
-/// stand for it beyond.
 const MIN_USE_TEXELS: usize = 500;
 
-/// The cover a land use stands for where the photo shows too little of
-/// it: its sand, dune grassland and heath (marram grass), scrub, and its
-/// built land half paved.
 fn default_cover(u: LandUse) -> [u8; 4] {
     match u {
-        // Mapped sand in the dunes: blow-outs, a third of them grown over.
         LandUse::Sand => [10, 5, 0, 0],
         LandUse::Dune => [0, 15, 0, 0],
         LandUse::Scrub => [0, 0, 15, 0],
         LandUse::Built => [0, 0, 0, 8],
-        // A wood's floor: dark, as under the scrub.
         LandUse::Wood => [0, 5, 10, 0],
         _ => [0; 4],
     }
 }
 
-/// The texels within [`MOWN`] of the lap's kerb strips (or on them):
-/// each station's cross-section stepped across every half texel.
 fn mown_strip(track: &Track, origin: (f64, f64), cols: usize, rows: usize) -> Vec<bool> {
     let mut on = vec![false; cols * rows];
     for (i, st) in track.stations().iter().enumerate() {
@@ -365,12 +286,10 @@ fn mown_strip(track: &Track, origin: (f64, f64), cols: usize, rows: usize) -> Ve
     on
 }
 
-/// The file's bytes (see the module docs).
 pub fn bytes(c: &Cover) -> Vec<u8> {
     c.texels.iter().flat_map(|t| [t[0] | (t[1] << 4), t[2] | (t[3] << 4)]).collect()
 }
 
-/// The scenery file's `[ground]` table.
 pub fn table(c: &Cover, file: &str) -> String {
     let mut t = String::new();
     let _ = writeln!(t, "\n# The ground's cover measured in the 2024 aerial photo (APE-359): the dunes' sand, marram");
@@ -379,8 +298,6 @@ pub fn table(c: &Cover, file: &str) -> String {
     t
 }
 
-/// `cover.png`: the photo (left) and the texels' main class (right),
-/// 1 px a texel, north up.
 fn picture(photo: &Photo, frame: (f64, f64), origin: (f64, f64), cols: usize, rows: usize, class: &[Class]) -> (usize, usize, Vec<u8>) {
     let w = 2 * cols + 4;
     let mut img = vec![0u8; 3 * w * rows];
@@ -410,7 +327,6 @@ fn picture(photo: &Photo, frame: (f64, f64), origin: (f64, f64), cols: usize, ro
 mod tests {
     use super::*;
 
-    /// Colours as the 2024 photo shows them at Zandvoort.
     #[test]
     fn sorts_the_dunes_colours() {
         assert_eq!(class([226, 218, 196]), Class::Sand, "a blow-out's pale sand");

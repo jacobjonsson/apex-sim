@@ -1,45 +1,3 @@
-//! Car sound synthesised from physics state.
-//!
-//! The physics thread fills an [`AudioFrame`] (engine, gearbox, tires,
-//! surface, speed) every step; the audio thread renders blocks of stereo
-//! samples with a [`Synth`], interpolating between the frames it sees. The
-//! sound is procedural, not sampled: every part follows the physics directly.
-//!
-//! - **Engine**: a four-cylinder four-stroke fires twice per revolution.
-//!   Each firing is a pressure pulse, strong under load and weak on the
-//!   overrun, that rings a fixed bank of exhaust resonances, so the pitch
-//!   follows rpm while the timbre stays put. Cylinders differ by a few
-//!   percent (the half-order rumble), the limiter cuts firings, the
-//!   overrun pops now and then, and the starter whines while cranking.
-//!   A dead engine (cranked, dragged) puffs at each compression's top dead
-//!   centre as the physics' crank angle passes it, so the cranking sound
-//!   is as lumpy as the crank's speed, the starter labouring (louder) on
-//!   each compression. Intake roar rises with throttle and rpm.
-//! - **Gearbox**: straight-cut gear whine at the input shaft's mesh
-//!   frequency, louder under driveline torque; a clunk when a gear's dogs
-//!   go in, a rasp while they grind, and a bright metallic clack-clack when
-//!   they bounce out or ratchet over each other instead.
-//! - **Tires**: squeal from each tire's contact-patch friction power,
-//!   pitched up with slip; rolling noise with speed; kerb rumble at the
-//!   ridge-passing frequency; a swish on grass; a crunch of stones in a
-//!   gravel trap, faster with speed; a thump on sharp load
-//!   spikes. Left tires pan left, right tires right.
-//! - **Wind**: filtered noise, quadratic in speed (open cockpit).
-//! - **Contact** (APE-30): a hit on a barrier is a crunch, a low thump
-//!   with a burst of noise, as loud as the impulse it took; a car sliding
-//!   along a barrier scrapes, a band of noise rising with the friction
-//!   power.
-//! - **Plank** (APE-236): the skids under the floor scraping the road, as
-//!   loud as their friction power: a gritty hiss whose brightness follows
-//!   the sliding speed (the road's stones passing under the skid), the
-//!   floor's panels ringing, and a thud through the tub as it touches down.
-//!
-//! Everything is deterministic: the same frames give the same samples.
-//! Events shorter than an audio block (a gear going in, a load spike) reach
-//! the audio thread as running totals in the frame, so none is lost
-//! between blocks.
-
-// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
 #![deny(clippy::disallowed_types)]
 
 mod dsp;
@@ -47,87 +5,50 @@ pub mod wav;
 
 use dsp::{Bandpass, DcBlock, Decay, Noise, OnePole, Phase, pan, smoothstep};
 
-/// What the ground under a tire is, for its sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Ground {
     #[default]
     Asphalt,
-    /// Painted line: asphalt for sound.
     Line,
-    /// Rumble strip: ridges every [`Synth::KERB_RIDGE_LENGTH`].
     Kerb,
     Grass,
-    /// A gravel trap's stones: they crunch under the tread and rattle off.
     Gravel,
 }
 
-/// One tire's state, for sound.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TireFrame {
-    /// Contact-patch friction power [W].
     pub slip_power: f64,
-    /// Vertical load [N].
     pub load: f64,
     pub ground: Ground,
-    /// Running total of load spikes (see [`TireFrame::add_bump`]) [-].
     pub bumps: f64,
 }
 
 impl TireFrame {
-    /// Add a load spike of `size` (load change over static load, already
-    /// past any threshold) to the running total.
     pub fn add_bump(&mut self, size: f64) {
         self.bumps += size.max(0.0);
     }
 }
 
-/// Everything the sound needs from one physics step.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AudioFrame {
-    /// Engine speed [rpm].
     pub rpm: f64,
-    /// Engine torque over its peak [-]: ~1 at full throttle, negative on
-    /// the overrun.
     pub load: f64,
-    /// Throttle pedal 0..1.
     pub throttle: f64,
-    /// Rev limiter cutting.
     pub limiter: bool,
-    /// Starter engaged.
     pub cranking: bool,
-    /// Engine dead (no combustion).
     pub stalled: bool,
-    /// Gearbox input shaft speed [rpm].
     pub input_rpm: f64,
-    /// Driveline torque over its full-throttle first-gear value [-].
     pub shaft_load: f64,
-    /// Running total of |dog impulse| of the gears that went in [N m s].
     pub dog_impulses: f64,
-    /// Running total of |dog impulse| of the engagements that bounced out
-    /// or ratcheted instead [N m s].
     pub dog_knocks: f64,
-    /// Crank angle [rad, 0..4 pi], 0 at cylinder 1's compression top dead
-    /// centre: a dead engine's compressions are heard from it.
     pub crank_angle: f64,
-    /// The cylinders' gas torque on a dead engine [N m]: negative while
-    /// compressing (the starter labours).
     pub compression: f64,
-    /// Dogs grinding (H-pattern, gear refused).
     pub grinding: bool,
-    /// Car speed [m/s].
     pub speed: f64,
-    /// FL, FR, RL, RR.
     pub tires: [TireFrame; 4],
-    /// Running total of contact impulse (barriers) [N s].
     pub impacts: f64,
-    /// Friction power of contacts sliding now [W].
     pub scrape: f64,
-    /// Running total of the plank's friction energy [J] (APE-236): a
-    /// touchdown lasts a few steps, so the synth takes the power from the
-    /// energy over each block and none is lost between them.
     pub plank_energy: f64,
-    /// How fast the skids slide over the road [m/s], as of their last
-    /// contact.
     pub plank_slide: f64,
 }
 
@@ -143,7 +64,6 @@ impl AudioFrame {
         f.speed = l(self.speed, other.speed);
         f.scrape = l(self.scrape, other.scrape);
         f.compression = l(self.compression, other.compression);
-        // The crank turns on through the wrap at 4 pi: the short way round.
         let turn = (other.crank_angle - self.crank_angle).rem_euclid(CYCLE);
         let turn = if turn > 0.5 * CYCLE { turn - CYCLE } else { turn };
         f.crank_angle = (self.crank_angle + turn * t).rem_euclid(CYCLE);
@@ -155,7 +75,6 @@ impl AudioFrame {
     }
 }
 
-/// Mix levels, all linear gains (1 = as designed).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mix {
     pub master: f32,
@@ -172,31 +91,15 @@ impl Default for Mix {
     }
 }
 
-/// One four-stroke cycle of the crank [rad].
 const CYCLE: f64 = 4.0 * std::f64::consts::PI;
 
-/// Firing strength by cylinder in firing order: small differences make the
-/// half-order rumble of a real four.
 const CYLINDER_TRIM: [f32; 4] = [1.0, 0.92, 1.07, 0.96];
-/// Exhaust resonances [Hz, Q, gain]: fixed, so the timbre does not slide
-/// with rpm.
 const EXHAUST_FORMANTS: [(f32, f32, f32); 4] = [(130.0, 1.6, 1.0), (390.0, 2.5, 0.75), (1050.0, 3.0, 0.32), (2500.0, 3.0, 0.12)];
-/// Gearbox mesh teeth on the input shaft (straight-cut).
 const MESH_TEETH: f32 = 23.0;
-/// Starter-to-crank gear ratio (pinion on the ring gear).
 const STARTER_RATIO: f32 = 11.0;
-/// The plank scrape is heard from / is full at this friction power [W]
-/// (its amplitude by the square root between): a light
-/// touch at 60 m/s with 0.4 friction is ~1 kW per 40 N, the AV-21 landing
-/// on its floor over Cadwell's Mountain ~50 kW.
 const PLANK_START: f32 = 500.0;
 const PLANK_FULL: f32 = 30_000.0;
-/// Spacing of the road's stones under a skid [m] [est: 6-14 mm surfacing
-/// aggregate]: the scrape's brightness is the sliding speed over it.
 const PLANK_STONES: f32 = 0.010;
-/// Squeal starts / is full at this friction power per tire [W]. The robot
-/// at the limit (1.1 g) runs 3.4 kW at p99 of steps; a real slide runs
-/// 15-55 kW (`drive audio` prints the spread).
 const SQUEAL_START: f32 = 3_000.0;
 const SQUEAL_FULL: f32 = 15_000.0;
 
@@ -205,7 +108,6 @@ struct TireVoice {
     squeal: [Bandpass; 2],
     road: OnePole,
     grass: OnePole,
-    /// Gravel: each stone's tick (its envelope, a band of bright noise).
     stone: Decay,
     stone_tone: Bandpass,
     kerb_phase: Phase,
@@ -234,7 +136,6 @@ impl TireVoice {
     }
 }
 
-/// Renders car sound from [`AudioFrame`]s.
 #[derive(Debug, Clone)]
 pub struct Synth {
     sample_rate: f32,
@@ -242,7 +143,6 @@ pub struct Synth {
     prev: AudioFrame,
     first: bool,
     noise: Noise,
-    // Engine.
     firing: Phase,
     cylinder: usize,
     pulse: Decay,
@@ -253,10 +153,7 @@ pub struct Synth {
     intake: Bandpass,
     starter: Phase,
     starter_lp: OnePole,
-    /// The compression top dead centre (half revolutions) the crank was
-    /// last past, for a dead engine's puffs.
     crank_tdc: f64,
-    // Gearbox.
     mesh: Phase,
     clunk: Decay,
     clunk_tone: Phase,
@@ -268,17 +165,13 @@ pub struct Synth {
     clack_taps: Phase,
     clack_ring: Bandpass,
     clack_tone: Phase,
-    // Contact.
     impacts_seen: f64,
     crash: Decay,
     crash_lp: OnePole,
     crash_body: Bandpass,
     scrape: Bandpass,
-    // Plank (APE-236): its own noise, so the rest of the car's is the
-    // same with or without it.
     plank_noise: Noise,
     plank_seen: f64,
-    /// This block's scrape level (0 .. 1) and the level now, eased to it.
     plank_target: f32,
     plank_level: OnePole,
     plank_hiss: Bandpass,
@@ -286,7 +179,6 @@ pub struct Synth {
     plank_grit: OnePole,
     plank_thud: Decay,
     plank_body: Bandpass,
-    // Tires and wind.
     tires: [TireVoice; 4],
     wind: OnePole,
     wind_hp: DcBlock,
@@ -294,7 +186,6 @@ pub struct Synth {
 }
 
 impl Synth {
-    /// Rumble-strip ridge wavelength [m] (matches apex-track's kerbs).
     pub const KERB_RIDGE_LENGTH: f64 = 0.5;
 
     pub fn new(sample_rate: f32) -> Self {
@@ -352,8 +243,6 @@ impl Synth {
         self.sample_rate
     }
 
-    /// Render `out.len() / 2` interleaved stereo frames, moving from the
-    /// previous frame's state to `frame` across the block.
     pub fn render(&mut self, frame: &AudioFrame, out: &mut [f32]) {
         if self.first {
             self.prev = *frame;
@@ -379,15 +268,11 @@ impl Synth {
         self.prev = *frame;
     }
 
-    /// Discrete events since the last block (running totals in the frame).
     fn events(&mut self, f: &AudioFrame, frames: usize) {
         let sr = self.sample_rate;
-        // The plank's power over this block; a touchdown thuds once.
         let energy = f.plank_energy - self.plank_seen;
         self.plank_seen = f.plank_energy;
         let power = if frames > 0 { (energy.max(0.0) * f64::from(sr) / frames as f64) as f32 } else { 0.0 };
-        // The sound's power a share of the friction power: its amplitude
-        // by the square root, faded in over the lightest touches.
         let level = (power / PLANK_FULL).sqrt().min(1.0) * smoothstep(0.5 * PLANK_START, PLANK_START, power);
         if self.plank_target < 0.02 && level > 0.05 {
             self.plank_thud.trigger(level.sqrt(), 0.06, sr);
@@ -396,7 +281,6 @@ impl Synth {
         let dogs = f.dog_impulses - self.dogs_seen;
         self.dogs_seen = f.dog_impulses;
         if dogs > 0.0 {
-            // ~2 N m s is a firm shift; clamp so a money shift is loud, not painful.
             let level = (dogs / 2.0).sqrt().clamp(0.15, 1.0) as f32;
             self.clunk.trigger(level, 0.035, sr);
             self.clunk_tone.0 = 0.0;
@@ -404,8 +288,6 @@ impl Synth {
         let knocks = f.dog_knocks - self.knocks_seen;
         self.knocks_seen = f.dog_knocks;
         if knocks > 0.0 {
-            // The dogs skating off each other: a few sharp taps, brighter
-            // than a gear going in.
             let level = (knocks / 1.0).sqrt().clamp(0.3, 1.0) as f32;
             self.clack.trigger(level, 0.05, sr);
             self.clack_taps.0 = 0.0;
@@ -413,7 +295,6 @@ impl Synth {
         let hit = f.impacts - self.impacts_seen;
         self.impacts_seen = f.impacts;
         if hit > 0.5 {
-            // ~2 kN s (a firm knock) is half scale; a crash is full.
             self.crash.trigger((hit / 8000.0).sqrt().clamp(0.08, 1.0) as f32, 0.09, sr);
         }
         for (v, t) in self.tires.iter_mut().zip(&f.tires) {
@@ -430,7 +311,6 @@ impl Synth {
         let gearbox = self.gearbox(f) * self.mix.gearbox;
         let wind = self.wind(f) * self.mix.wind;
         let contact = (self.contact(f) + self.plank(f)) * self.mix.road;
-        // The engine sits behind the driver: centred. Gearbox likewise.
         let mut l = engine + gearbox + wind + contact;
         let mut r = engine + gearbox + wind + contact;
         let speed = f.speed as f32;
@@ -442,7 +322,6 @@ impl Synth {
         let m = self.mix.master;
         let l = self.dc[0].process(l * m);
         let r = self.dc[1].process(r * m);
-        // Soft clip: never past full scale, gentle below it.
         (l.tanh(), r.tanh())
     }
 
@@ -451,10 +330,7 @@ impl Synth {
         let rpm = f.rpm.max(0.0) as f32;
         let load = f.load as f32;
         let running = !f.stalled;
-        // Four-stroke four: two firings per revolution.
         let firing_rate = rpm / 60.0 * 2.0;
-        // Running, the firings follow the rpm; dead, each compression's top
-        // dead centre as the crank passes it (every half turn on a four).
         let tdc = (f.crank_angle / std::f64::consts::PI).floor();
         let past_tdc = tdc != self.crank_tdc;
         self.crank_tdc = tdc;
@@ -466,18 +342,15 @@ impl Synth {
             let mut strength = if running {
                 if load >= 0.0 { 0.28 + 0.72 * load.min(1.2) } else { 0.16 }
             } else {
-                // Compression only (cranking or dragged dead).
                 0.10
             };
             if running && f.limiter {
-                // Ignition cut in bursts (fire 4, cut 4): the limiter's stutter.
                 self.cut = self.cut.wrapping_add(1);
                 if (self.cut / 4) % 2 == 1 {
                     strength = 0.04;
                 }
             }
             if running && load < -0.02 && rpm > 3500.0 && self.noise.unit() < 0.035 {
-                // Unburnt mixture lighting in the hot exhaust.
                 self.pop.trigger(0.9, 0.012, sr);
             }
             self.pulse.trigger(strength * trim, (0.22 * period).clamp(0.0012, 0.008), sr);
@@ -495,16 +368,13 @@ impl Synth {
         let pop = self.pop.next();
         y += pop * self.noise.sample() * 0.8;
 
-        // Intake roar with throttle.
         self.intake.set(500.0 + rpm * 0.12, 1.4, sr);
         let roar = self.intake.process(self.noise.sample()) * (f.throttle as f32) * (rpm / 7000.0).min(1.2) * 0.35;
 
-        // Starter whine while cranking.
         let mut starter = 0.0;
         if f.cranking {
             self.starter.advance(rpm.max(150.0) / 60.0 * STARTER_RATIO, sr);
             self.starter_lp.set_cutoff(900.0, sr);
-            // Labouring (louder) against each compression.
             let labour = (-f.compression as f32 / 80.0).clamp(0.0, 1.0);
             starter = self.starter_lp.process(self.starter.saw()) * 0.25 * (0.7 + 0.6 * labour);
         }
@@ -529,7 +399,6 @@ impl Synth {
         let k = self.clack.next();
         let mut clack = 0.0;
         if k > 0.0 {
-            // Taps ~25 ms apart, each a sharp ring of the casing.
             self.clack_taps.advance(40.0, sr);
             self.clack_tone.advance(420.0, sr);
             let tap = (1.0 - self.clack_taps.0).powi(12);
@@ -559,7 +428,6 @@ impl Synth {
                 let p = t.slip_power as f32;
                 let amount = smoothstep(SQUEAL_START, SQUEAL_FULL, p) * rolling;
                 if amount > 0.0 {
-                    // Pitch rises as the tire slides harder; a slow wobble keeps it alive.
                     v.wobble.advance(5.5 + i as f32 * 0.7, sr);
                     let pitch = 850.0 + 500.0 * smoothstep(SQUEAL_START, 3.0 * SQUEAL_FULL, p) + 25.0 * v.wobble.sin();
                     v.squeal[0].set(pitch, 14.0, sr);
@@ -584,11 +452,6 @@ impl Synth {
                 surface = v.grass.process(n2) * (speed / 25.0).min(1.3) * 0.35;
             }
             Ground::Gravel => {
-                // Stones struck by the tread: ticks of bright noise at
-                // random, more of them the faster it rolls (a tread ~0.2 m
-                // long over ~1.5 cm stones: some hundreds a second at
-                // speed), each a few milliseconds; under them the duller
-                // rush of the bed shifting.
                 let rate = 30.0 + 18.0 * speed;
                 if self.noise.unit() < rate / sr {
                     let strike = 0.4 + 0.6 * self.noise.unit();
@@ -605,19 +468,15 @@ impl Synth {
         v.thump_lp.set_cutoff(140.0, sr);
         let thump = v.thump_lp.process(thump_env * (0.7 + 0.3 * n1)) * 1.2;
         let mono = squeal * self.mix.tires + (surface + thump) * self.mix.road;
-        // Left tires (FL, RL) left, right tires right; not hard-panned.
         let (gl, gr) = pan(if i.is_multiple_of(2) { -0.6 } else { 0.6 });
         (mono * gl, mono * gr)
     }
 
-    /// Crunch and scrape.
     fn contact(&mut self, f: &AudioFrame) -> f32 {
         let sr = self.sample_rate;
         let env = self.crash.next();
         let mut y = 0.0;
         if env > 0.0 {
-            // Noise only while something sounds: the rest of the car's
-            // noise stays as it was without contact.
             let n = self.noise.sample();
             self.crash_lp.set_cutoff(900.0, sr);
             y += (self.crash_lp.process(n) * 1.4 + self.crash_body.process(n) * 3.0) * env;
@@ -631,14 +490,8 @@ impl Synth {
         y
     }
 
-    /// The plank scraping (APE-236): a gritty hiss, brighter the faster
-    /// the skids slide (the road's stones passing under them at
-    /// [`PLANK_STONES`] apart), the floor's panels ringing, and the thud
-    /// of the touchdown through the tub. Silent, and no noise drawn,
-    /// without contact.
     fn plank(&mut self, f: &AudioFrame) -> f32 {
         let sr = self.sample_rate;
-        // ~5 ms to reach the block's level: a touchdown starts sharp.
         self.plank_level.set_cutoff(30.0, sr);
         let level = self.plank_level.process(self.plank_target);
         let thud = self.plank_thud.next();
@@ -648,14 +501,11 @@ impl Synth {
         let n = self.plank_noise.sample();
         let slide = (f.plank_slide as f32).max(0.0);
         self.plank_hiss.set((slide / PLANK_STONES).clamp(900.0, 6500.0), 1.2, sr);
-        // Grit: the hiss comes in bursts as the bigger stones strike.
         self.plank_grit.set_cutoff(60.0 + 3.0 * slide, sr);
         let g = self.plank_grit.process(self.plank_noise.sample()) * 3.0;
         let grit = 0.35 + g * g;
         let scrape = self.plank_hiss.process(n) * grit * 0.9 + self.plank_ring.process(n) * 1.2;
         let body = self.plank_body.process(n) * thud * 4.0;
-        // Right under the seat, through the tub: as loud as a barrier
-        // scrape at its fullest.
         scrape * level + body
     }
 
@@ -701,7 +551,6 @@ mod tests {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
     }
 
-    /// Goertzel power of `freq` in the left channel.
     fn tone(x: &[f32], freq: f32) -> f32 {
         let w = std::f32::consts::TAU * freq / SR;
         let c = 2.0 * w.cos();
@@ -734,8 +583,6 @@ mod tests {
 
     #[test]
     fn engine_pitch_follows_rpm() {
-        // At 3000 rpm a four fires at 100 Hz: that line stands well above
-        // its neighbours between harmonics.
         let x = hold(AudioFrame { rpm: 3000.0, load: 0.8, throttle: 0.8, ..Default::default() }, 1.0);
         let fire = tone(&x, 100.0);
         assert!(fire > 3.0 * tone(&x, 75.0) && fire > 3.0 * tone(&x, 125.0), "{fire} vs {} {}", tone(&x, 75.0), tone(&x, 125.0));
@@ -756,8 +603,6 @@ mod tests {
     fn limiter_cuts_firings() {
         let on = AudioFrame { rpm: 7000.0, load: 1.0, throttle: 1.0, ..Default::default() };
         let cut = AudioFrame { limiter: true, ..on };
-        // The cut makes the level stutter: short-window loudness varies
-        // far more than with every cylinder firing.
         let stutter = |x: &[f32]| {
             let w: Vec<f32> = x.chunks(2 * 240).map(rms).collect();
             let mean = w.iter().sum::<f32>() / w.len() as f32;
@@ -777,7 +622,6 @@ mod tests {
         let (g, s) = (hold(gentle, 0.5), hold(sliding, 0.5));
         let band = |x: &[f32]| (900..1400).step_by(50).map(|f| tone(x, f as f32)).sum::<f32>();
         assert!(band(&s) > 5.0 * band(&g), "{} vs {}", band(&s), band(&g));
-        // Front left squeals left.
         let l: f32 = s.chunks(2).map(|c| c[0] * c[0]).sum();
         let r: f32 = s.chunks(2).map(|c| c[1] * c[1]).sum();
         assert!(l > 1.5 * r);
@@ -788,12 +632,9 @@ mod tests {
         let mut f = AudioFrame { stalled: true, speed: 25.0, ..Default::default() };
         f.tires[0].ground = Ground::Kerb;
         let x = hold(f, 1.0);
-        // 25 m/s over 0.5 m ridges: 50 Hz.
         assert!(tone(&x, 50.0) > 3.0 * tone(&x, 35.0));
     }
 
-    /// Gravel crunches: louder than grass at the same speed, brighter, and
-    /// it grows with speed.
     #[test]
     fn gravel_crunches_louder_and_brighter_than_grass() {
         let on = |ground: Ground, speed: f32| {
@@ -812,7 +653,6 @@ mod tests {
     fn gear_clunk_fires_once_per_event() {
         let a = AudioFrame { stalled: true, ..Default::default() };
         let b = AudioFrame { dog_impulses: 1.5, ..a };
-        // Event in the 3rd block, then nothing new.
         let x = render(&[a, a, b, b, b, b, b, b, b, b], 480);
         let block = |k: usize| rms(&x[k * 960..(k + 1) * 960]);
         assert!(block(1) < 1e-4);
@@ -820,28 +660,19 @@ mod tests {
         assert!(block(9) < 0.2 * block(2));
     }
 
-    /// A dead engine puffs as the crank passes each compression's top dead
-    /// centre (every pi on a four), not on the rpm: no puff while the
-    /// crank angle stands still, one in the block that crosses a TDC.
     #[test]
     fn dead_engine_puffs_at_each_compression() {
         let dead = AudioFrame { stalled: true, rpm: 300.0, crank_angle: 0.5, ..Default::default() };
         assert!(rms(&hold(dead, 0.3)) < 1e-4, "puffs with the crank still");
-        // The crank moves on by pi / 4 a block: a TDC in every fourth.
         let frames: Vec<AudioFrame> =
             (0..24).map(|k| AudioFrame { crank_angle: (0.5 + 0.25 * std::f64::consts::PI * k as f64) % CYCLE, ..dead }).collect();
         let x = render(&frames, 480);
         let block = |k: usize| rms(&x[k * 960..(k + 1) * 960]);
-        // Block k moves the crank from frame k - 1's angle to frame k's:
-        // 0.5 + k pi / 4 passes pi in block 4, 2 pi in block 8, ...
         for k in [4, 8, 12, 16, 20] {
             assert!(block(k) > 3.0 * block(k - 1).max(1e-5), "block {k}: {} vs {}", block(k), block(k - 1));
         }
-        // (Block 16 passes the wrap at 4 pi.)
     }
 
-    /// A bounce-out or ratchet clacks, brighter than a gear going in with
-    /// the same impulse, once.
     #[test]
     fn bounce_out_clacks() {
         let a = AudioFrame { stalled: true, ..Default::default() };
@@ -854,8 +685,6 @@ mod tests {
         assert!(rms(&later[30 * 960..]) < 1e-3, "clacks on: {}", rms(&later[30 * 960..]));
     }
 
-    /// A hit crunches, as loud as the impulse, once; a slide along a
-    /// barrier scrapes while it lasts.
     #[test]
     fn contact_crunches_and_scrapes() {
         let quiet = AudioFrame { stalled: true, ..Default::default() };
@@ -876,15 +705,10 @@ mod tests {
         assert!(rms(&hold(quiet, 0.3)) < 1e-4);
     }
 
-    /// The plank scrapes as loud as its friction power, from the energy
-    /// over each block (a touchdown between two blocks is heard), brighter
-    /// the faster it slides; silent without contact, and the car's other
-    /// noise is the same with or without one.
     #[test]
     fn the_plank_scrapes_by_its_power_and_speed() {
         let quiet = AudioFrame { stalled: true, ..Default::default() };
         assert!(rms(&hold(quiet, 0.3)) < 1e-4);
-        // `power` [W] for 30 blocks of 10 ms at `slide` [m/s].
         let scrape = |power: f64, slide: f64| {
             let mut frames = vec![quiet, quiet];
             let mut e = 0.0;
@@ -896,17 +720,14 @@ mod tests {
         };
         let (light, hard) = (rms(&scrape(2_000.0, 50.0)), rms(&scrape(40_000.0, 50.0)));
         assert!(light > 1e-3 && hard > 3.0 * light, "light {light} hard {hard}");
-        // Brighter at speed: more of it in 4-6 kHz.
         let bright = |x: &[f32]| (4000..6000).step_by(250).map(|f| tone(x, f as f32)).sum::<f32>() / rms(x);
         let (slow, fast) = (scrape(40_000.0, 12.0), scrape(40_000.0, 60.0));
         assert!(bright(&fast) > 2.0 * bright(&slow), "slow {} fast {}", bright(&slow), bright(&fast));
-        // A touchdown inside one block (8 ms of it, then nothing) is heard.
         let mut frames = vec![quiet, quiet, AudioFrame { plank_energy: 400.0, plank_slide: 50.0, ..quiet }];
         frames.extend(std::iter::repeat_n(AudioFrame { plank_energy: 400.0, plank_slide: 50.0, ..quiet }, 30));
         let x = render(&frames, 480);
         assert!(rms(&x[2 * 960..4 * 960]) > 0.01, "touchdown {}", rms(&x[2 * 960..4 * 960]));
         assert!(rms(&x[30 * 960..]) < 1e-3, "rings on {}", rms(&x[30 * 960..]));
-        // The engine's sound is untouched by a scrape before it.
         let engine = AudioFrame { rpm: 5000.0, load: 0.8, throttle: 0.8, speed: 30.0, ..Default::default() };
         let mut a = vec![engine; 40];
         let b = a.clone();
@@ -921,14 +742,11 @@ mod tests {
         let (xa, xb) = (render(&a, 480), render(&b, 480));
         let late = 30 * 960;
         let diff: f32 = xa[late..].iter().zip(&xb[late..]).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
-        // (But for the output's DC blocker, slowly forgetting the scrape:
-        // drawn from the car's own noise, the two would differ by ~0.1.)
         assert!(diff < 5e-3, "{diff}");
     }
 
     #[test]
     fn block_size_does_not_change_the_sound_much() {
-        // Same frames per second, different block sizes: same level.
         let f = AudioFrame { rpm: 5000.0, load: 0.9, throttle: 0.9, speed: 30.0, ..Default::default() };
         let a = rms(&render(&vec![f; 100], 480));
         let b = rms(&render(&vec![f; 400], 120));

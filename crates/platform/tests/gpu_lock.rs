@@ -1,11 +1,3 @@
-//! The GPU lock across threads and processes: a second taker waits for
-//! the first, a holder killed while holding it does not block the next,
-//! a timeout names the holder, and `drive`'s mark is seen by a holder.
-//!
-//! Each test uses its own lock names (never the machine's), so these run
-//! beside real previews and benches without waiting on them. The child
-//! processes are this test binary run again on `child`, told what to do
-//! by environment variables.
 #![cfg(windows)]
 
 use std::io::{BufRead, BufReader};
@@ -29,10 +21,6 @@ fn names_from_env() -> Names {
     Names { gpu: format!("{base}-gpu"), live: format!("{base}-live") }
 }
 
-/// The child's side: `hold MS` takes the lock and lets go after MS ms
-/// (`hold forever`: until killed); `live` holds `drive`'s mark until
-/// killed. Prints `ready` once it holds what it was told to. Without the
-/// variable (a plain `cargo test`) it does nothing.
 #[test]
 fn child() {
     let Ok(what) = std::env::var(CHILD_ENV) else { return };
@@ -55,8 +43,6 @@ fn child() {
     }
 }
 
-/// Starts this binary's `child` test doing `what` on `names`, and returns
-/// once it says it is ready.
 fn spawn_child(names: &Names, what: &str) -> Child {
     let base = names.gpu.strip_suffix("-gpu").unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
@@ -120,11 +106,8 @@ fn a_second_process_waits_for_the_first() {
 fn a_killed_holder_does_not_block_the_next() {
     let names = names("killed");
     let mut child = spawn_child(&names, "hold forever");
-    // It is held: a short wait gives up, naming the holder.
     let err = acquire_with(&names, "parent", Some(Duration::from_millis(300))).unwrap_err();
     assert!(err.contains("gave up") && err.contains(&format!("PID {}", child.id())), "{err}");
-    // Killed while another waits on it: the waiter gets it at once and
-    // knows its holder died (the mutex is abandoned).
     let waiter = {
         let names = names.clone();
         thread::spawn(move || {
@@ -139,8 +122,6 @@ fn a_killed_holder_does_not_block_the_next() {
     let (got, abandoned) = waiter.join().unwrap();
     assert!(got.duration_since(killed) < Duration::from_secs(1), "{:?}", got.duration_since(killed));
     assert!(abandoned, "the waiter did not see its holder die");
-    // Killed with nobody waiting: the mutex goes with its last handle,
-    // and the next run makes a fresh one.
     let mut child = spawn_child(&names, "hold forever");
     child.kill().unwrap();
     child.wait().unwrap();
@@ -156,7 +137,6 @@ fn taking_it_again_on_the_same_thread_nests() {
     let outer = acquire_with(&names, "bench", None).unwrap();
     let inner = acquire_with(&names, "preview", Some(Duration::ZERO)).unwrap();
     drop(inner);
-    // Still held by the outer guard: another thread cannot take it.
     let other = names.clone();
     let refused = thread::spawn(move || acquire_with(&other, "other", Some(Duration::from_millis(200))).is_err()).join().unwrap();
     assert!(refused, "the inner guard let the lock go");
@@ -169,7 +149,6 @@ fn taking_it_again_on_the_same_thread_nests() {
 fn a_holder_sees_drive_running_beside_it() {
     let names = names("live");
     assert!(!drive_live_with(&names));
-    // `drive` already running when the run starts (a child process).
     let mut drive = spawn_child(&names, "live");
     assert!(drive_live_with(&names));
     let lock = acquire_with(&names, "preview", None).unwrap();
@@ -179,7 +158,6 @@ fn a_holder_sees_drive_running_beside_it() {
     drive.wait().unwrap();
     assert!(!drive_live_with(&names), "the mark outlived its process");
 
-    // `drive` starting while the run holds the lock (a thread).
     let lock = acquire_with(&names, "preview", None).unwrap();
     assert!(!lock.drive_seen());
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -200,6 +178,5 @@ fn a_holder_sees_drive_running_beside_it() {
     stop_tx.send(()).unwrap();
     drive.join().unwrap();
     assert!(!drive_live_with(&names));
-    // Once seen, the run stays marked.
     assert!(lock.summary().contains("timings unreliable"));
 }

@@ -1,35 +1,20 @@
-//! TV cameras for watching the car (APE-42): posts along the track, every
-//! [`SPACING`] or so, on alternate sides beyond the edge and up a little,
-//! as a broadcaster places them. The car in view is shown from the post it
-//! is coming up to, until it is [`LEAD`] past it, then from the next; each
-//! post turns to follow the car and zooms so the car fills about the same
-//! part of the picture near or far.
-
 use apex_core::math::{Quat, Vec3};
 use apex_render::Camera;
 use apex_track::Track;
 
-/// Posts about this far apart along the lap [m].
 pub const SPACING: f64 = 220.0;
-/// A post stands this far beyond the track's edge [m] and this high above
-/// the road [m].
 pub const OUT: f64 = 9.0;
 pub const HEIGHT: f64 = 4.0;
-/// The view moves to the next post once the car is this far past one [m].
 pub const LEAD: f64 = 30.0;
-/// The picture's height at the car [m] (the zoom), and the widest and
-/// narrowest field of view [rad].
 pub const FRAME: f64 = 9.0;
 pub const FOV: [f64; 2] = [0.05, 0.8];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Post {
-    /// Along the lap [m].
     pub s: f64,
     pub position: Vec3,
 }
 
-/// The track's TV posts, and the car's place on the lap.
 #[derive(Debug, Clone)]
 pub struct TvCameras {
     pub posts: Vec<Post>,
@@ -52,14 +37,11 @@ impl TvCameras {
         Self { posts, length, hint: None }
     }
 
-    /// The post that shows a car at `s` on the lap: the one it is coming
-    /// up to, or has passed by less than [`LEAD`].
     pub fn post_for(&self, s: f64) -> usize {
         let len = self.length;
         (0..self.posts.len()).min_by(|&a, &b| ((self.posts[a].s - s + LEAD).rem_euclid(len)).total_cmp(&(self.posts[b].s - s + LEAD).rem_euclid(len))).unwrap_or(0)
     }
 
-    /// The camera on the car at `target` on `track`.
     pub fn camera(&mut self, track: &Track, target: Vec3) -> Camera {
         let loc = track.locate(target, self.hint);
         self.hint = Some(loc.index);
@@ -68,7 +50,6 @@ impl TvCameras {
     }
 }
 
-/// A camera at `position` turned to `target`, zoomed to [`FRAME`].
 pub fn look_at(position: Vec3, target: Vec3) -> Camera {
     let look = target - position;
     let heading = look.y.atan2(look.x);
@@ -86,9 +67,6 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    /// Posts round the lap on alternate sides beyond the edge; a car is
-    /// shown from the post ahead of it until 30 m past, and each camera
-    /// looks straight at it, zoomed in further the further it is.
     #[test]
     fn the_post_ahead_looks_at_the_car() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");

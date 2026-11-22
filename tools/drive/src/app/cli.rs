@@ -1,8 +1,3 @@
-//! Command-line helpers: the usage text, the commands that take the
-//! common options, and the parsers for option values.
-
-/// The short usage `drive` prints with a command-line error or for
-/// `--help`; the full one is main.rs's header.
 pub(crate) const USAGE: &str = "usage: drive [COMMAND] [OPTIONS]
 
   (no command)               drive: wheel, pedals and force feedback
@@ -27,7 +22,6 @@ The command comes first, then the options (--track ID, --car FILE,
 --triple, --quality low|medium|high, ...): see the header of
 tools/drive/src/main.rs for all of them.";
 
-/// The commands that take the common options.
 pub(crate) const COMMANDS: [&str; 11] = [
     "calibrate",
     "calibrate-buttons",
@@ -42,8 +36,6 @@ pub(crate) const COMMANDS: [&str; 11] = [
     "menu-preview",
 ];
 
-/// The value after option `flag`. Missing, or another option, is an
-/// error: `--track --triple` must not look for a track "--triple".
 pub(crate) fn value<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str, what: &str) -> Result<&'a str, String> {
     match it.next() {
         Some(v) if !v.starts_with("--") => Ok(v),
@@ -52,12 +44,10 @@ pub(crate) fn value<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str, what:
     }
 }
 
-/// `v`, the value of `flag`, as a `T`.
 pub(crate) fn parsed<T: std::str::FromStr>(flag: &str, v: &str, what: &str) -> Result<T, String> {
     v.trim().parse().map_err(|_| format!("{flag} {v:?}: expected {what}"))
 }
 
-/// `v`, the value of `flag`, as a finite number that `ok` accepts.
 pub(crate) fn real(flag: &str, v: &str, what: &str, ok: impl Fn(f64) -> bool) -> Result<f64, String> {
     match v.trim().parse::<f64>() {
         Ok(x) if x.is_finite() && ok(x) => Ok(x),
@@ -65,7 +55,6 @@ pub(crate) fn real(flag: &str, v: &str, what: &str, ok: impl Fn(f64) -> bool) ->
     }
 }
 
-/// A command's SECONDS: a positive number.
 pub(crate) fn seconds(command: &str, v: &str) -> Result<f64, String> {
     real(&format!("drive {command}"), v, "a positive number of SECONDS", |s| s > 0.0)
 }

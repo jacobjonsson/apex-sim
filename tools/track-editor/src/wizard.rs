@@ -1,16 +1,3 @@
-//! The "new circuit" import wizard's server side (APE-417): find a circuit
-//! by name (Nominatim), its raceway ways from Overpass with a suggested
-//! lap (the importer's `lap` module), the terrain sources that cover it,
-//! a recipe written from what was chosen, then `track-editor fetch`'s plan
-//! (a dry run) and the fetch itself as a job. docs/TRACK_EDITOR.md, "Import
-//! a new circuit", has the contract.
-//!
-//! OpenStreetMap's services are called only when someone asks (a search,
-//! a map of raceways), through the system `curl` with the importer's
-//! generic User-Agent, Nominatim at most once a second. Every answer is
-//! kept in `out/track-editor/wizard/cache/`, so a view again does not
-//! fetch again (`refresh=1` does).
-
 use crate::api::Server;
 use crate::http::{Request, Response};
 use crate::jobs::{self, Kind, Spec};
@@ -27,16 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const NOMINATIM: &str = "https://nominatim.openstreetmap.org/search";
-/// Nominatim's usage policy: at most one request a second.
 const NOMINATIM_GAP: Duration = Duration::from_secs(1);
-/// When the last Nominatim request went out.
 static LAST_SEARCH: Mutex<Option<Instant>> = Mutex::new(None);
-/// The first line of every recipe the wizard writes: only such a recipe
-/// may be overwritten.
 pub const MARK: &str = "# Written by the track editor's import wizard";
-/// Most ways tried as a lap's first when no start/finish node is tagged.
 const MAX_TRIES: usize = 80;
-/// Most lap candidates answered.
 const MAX_CANDIDATES: usize = 12;
 
 type Answer = Result<Response, Response>;
@@ -45,7 +26,6 @@ fn bad(msg: impl std::fmt::Display) -> Response {
     Response::error(400, &msg.to_string())
 }
 
-/// `/api/wizard/...`, or None for any other path.
 pub fn route(server: &Arc<Server>, r: &Request) -> Option<Response> {
     let seg = r.segments();
     let ["api", "wizard", rest @ ..] = seg.as_slice() else { return None };
@@ -62,14 +42,10 @@ pub fn route(server: &Arc<Server>, r: &Request) -> Option<Response> {
     Some(answer.unwrap_or_else(|e| e))
 }
 
-// ------------------------------------------------------------ the network
-
-/// Where the answers are kept.
 fn cache_dir(ws: &Workspace) -> PathBuf {
     ws.out.join("track-editor").join("wizard").join("cache")
 }
 
-/// A failed step: the HTTP status the API answers with, and why.
 pub type Failure = (u16, String);
 
 fn failure(code: u16) -> impl Fn(String) -> Failure {
@@ -80,12 +56,10 @@ fn respond(answer: Result<Value, Failure>) -> Answer {
     answer.map(|v| Response::json(&v)).map_err(|(code, e)| Response::error(code, &e))
 }
 
-/// FNV-1a, for cache file names.
 fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// Percent-encoding of a query value.
 pub fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -95,16 +69,9 @@ pub fn encode(s: &str) -> String {
         .collect()
 }
 
-/// Tries of a busy service (HTTP 429/502-504, a network hiccup, an
-/// Overpass runtime error), as the importer's fetch does.
 const ATTEMPTS: u32 = 4;
-/// The first wait between them (then 2x, 4x): ~40 s in all.
 const FIRST_WAIT: Duration = Duration::from_secs(5);
 
-/// GET (or POST `data=query`) through the system curl, tried again with
-/// backoff while the service is busy (Overpass often is: "all query
-/// workers are busy"); the body, or why not. `check` sorts a 200's body
-/// (an Overpass runtime error comes back as a 200 with a `remark`).
 fn curl(url: &str, post: Option<&str>, check: impl Fn(&str) -> Attempt) -> Result<String, String> {
     let mut body = String::new();
     let mut last = String::new();
@@ -133,7 +100,6 @@ fn curl(url: &str, post: Option<&str>, check: impl Fn(&str) -> Attempt) -> Resul
     .map_err(|e| if last.is_empty() { format!("{url}: {e}") } else { format!("{last} ({e})") })
 }
 
-/// One curl run: the body of a 2xx, else how it failed (worth retrying or not) and why.
 fn curl_once(url: &str, post: Option<&str>) -> Result<String, (Attempt, String)> {
     let mut cmd = std::process::Command::new("curl");
     cmd.args(["--silent", "--show-error", "--location", "--connect-timeout", "20", "--max-time", "120", "--user-agent", apex_track_import::fetch::USER_AGENT]);
@@ -158,8 +124,6 @@ fn curl_once(url: &str, post: Option<&str>) -> Result<String, (Attempt, String)>
     }
 }
 
-/// Whether an Overpass answer is usable: JSON with `elements` (kept), a
-/// runtime error `remark` or an HTML page (busy: try again), else not.
 pub fn overpass_check(t: &str) -> Attempt {
     match serde_json::from_str::<Value>(t) {
         Ok(v) if v["remark"].as_str().is_some_and(|r| r.contains("error")) => Attempt::Retry(format!("Overpass: {}", v["remark"].as_str().unwrap_or(""))),
@@ -170,8 +134,6 @@ pub fn overpass_check(t: &str) -> Attempt {
     }
 }
 
-/// An answer from the cache, else fetched (and kept when `keep` says it is
-/// good). Returns the text and whether it came from the cache.
 fn cached(ws: &Workspace, file: &str, refresh: bool, fetch: impl FnOnce() -> Result<String, String>, keep: impl Fn(&str) -> bool) -> Result<(String, bool), String> {
     let path = cache_dir(ws).join(file);
     if !refresh && let Ok(t) = std::fs::read_to_string(&path) {
@@ -184,9 +146,6 @@ fn cached(ws: &Workspace, file: &str, refresh: bool, fetch: impl FnOnce() -> Res
     Ok((text, false))
 }
 
-// ---------------------------------------------------------------- search
-
-/// Why a Nominatim result is a motor-racing place, if it is.
 pub fn racing_reason(category: &str, kind: &str, name: &str, sport: Option<&str>) -> Option<String> {
     let lname = name.to_lowercase();
     let words = ["circuit", "raceway", "autodromo", "autódromo", "autodrom", "motorsport", "speedway", "racetrack", "race track"];
@@ -203,7 +162,6 @@ pub fn racing_reason(category: &str, kind: &str, name: &str, sport: Option<&str>
     {
         return Some(format!("{category}={kind}"));
     }
-    // A name alone, but not a town, a road or a boundary.
     if !matches!(category, "place" | "boundary" | "highway" | "railway" | "waterway" | "natural" | "shop" | "office")
         && (words.iter().any(|w| lname.contains(w)) || lname.split_whitespace().any(|w| w.len() > 5 && w.ends_with("ring")))
     {
@@ -217,8 +175,6 @@ fn as_f64(v: &Value) -> Option<f64> {
     v.as_f64().or_else(|| v.as_str()?.parse().ok())
 }
 
-/// Nominatim's `jsonv2` answer as places: `{results, others}`, the motor
-/// racing places and the rest (each with `why` it counts).
 pub fn parse_search(text: &str) -> Result<Value, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("Nominatim: {e}"))?;
     let list = v.as_array().ok_or("Nominatim: not a list")?;
@@ -234,7 +190,6 @@ pub fn parse_search(text: &str) -> Result<Value, String> {
         let display = p["display_name"].as_str().unwrap_or("");
         let name = p["name"].as_str().filter(|n| !n.is_empty()).unwrap_or_else(|| display.split(',').next().unwrap_or(""));
         let (Some(lat), Some(lon)) = (as_f64(&p["lat"]), as_f64(&p["lon"])) else { continue };
-        // Nominatim's boundingbox is [south, north, west, east].
         let bb: Vec<f64> = p["boundingbox"].as_array().map(|a| a.iter().filter_map(as_f64).collect()).unwrap_or_default();
         let bbox = if bb.len() == 4 { json!([bb[0], bb[2], bb[1], bb[3]]) } else { Value::Null };
         let sport = p["extratags"]["sport"].as_str();
@@ -258,12 +213,10 @@ pub fn parse_search(text: &str) -> Result<Value, String> {
     Ok(json!({ "results": results, "others": others }))
 }
 
-/// `GET /api/wizard/search?q=`.
 fn search(server: &Server, r: &Request) -> Answer {
     respond(search_places(&server.ws, r.param("q").unwrap_or(""), r.param("refresh") == Some("1")))
 }
 
-/// Places by name from Nominatim (cached): `{results, others, q, cached, source}`.
 pub fn search_places(ws: &Workspace, q: &str, refresh: bool) -> Result<Value, Failure> {
     let q = q.trim();
     if q.is_empty() {
@@ -297,9 +250,6 @@ pub fn search_places(ws: &Workspace, q: &str, refresh: bool) -> Result<Value, Fa
     Ok(v)
 }
 
-// -------------------------------------------------------------- raceways
-
-/// `s,w,n,e` in degrees, checked.
 pub fn parse_bbox(s: &str) -> Result<[f64; 4], String> {
     let v: Vec<f64> = s.split(',').map(|p| p.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| format!("bbox {s:?}: four numbers s,w,n,e"))?;
     let [s0, w, n, e] = <[f64; 4]>::try_from(v).map_err(|_| format!("bbox {s:?}: four numbers s,w,n,e"))?;
@@ -312,14 +262,11 @@ pub fn parse_bbox(s: &str) -> Result<[f64; 4], String> {
     Ok([s0, w, n, e])
 }
 
-/// The Overpass query: the raceway ways, raceway areas and raceway-tagged
-/// nodes (start/finish, timing) in the bbox, with geometry.
 pub fn raceways_query([s, w, n, e]: [f64; 4]) -> String {
     let b = format!("({s},{w},{n},{e})");
     format!("[out:json][timeout:60];(way[\"highway\"=\"raceway\"]{b};way[\"area:highway\"=\"raceway\"]{b};node[\"raceway\"]{b};);out geom;")
 }
 
-/// What part a way plays on the map.
 fn role(w: &Way) -> &'static str {
     let name = w.tag("name").unwrap_or("").to_lowercase();
     if w.tag("highway") != Some("raceway") {
@@ -331,7 +278,6 @@ fn role(w: &Way) -> &'static str {
     }
 }
 
-/// A tagged raceway node.
 #[derive(Debug, Clone)]
 pub struct Node {
     pub id: u64,
@@ -345,8 +291,6 @@ impl Node {
         self.tags.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
     }
 
-    /// 0 the start/finish line, 1 a finish line, 2 a start line, None
-    /// anything else (timing, marshal posts).
     fn line_rank(&self) -> Option<u8> {
         match self.tag("raceway")? {
             "start-finish" | "start_finish" | "start/finish" => Some(0),
@@ -357,7 +301,6 @@ impl Node {
     }
 }
 
-/// The nodes in an Overpass answer.
 pub fn parse_nodes(text: &str) -> Result<Vec<Node>, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("Overpass: {e}"))?;
     let el = v["elements"].as_array().ok_or("Overpass JSON: no elements (is this an error page?)")?;
@@ -375,7 +318,6 @@ fn tags_json(tags: &[(String, String)]) -> Value {
     Value::Object(tags.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
 }
 
-/// A loop found by `lap::find` as JSON.
 fn candidate(l: &lap::Lap, start_node: u64, from: &str) -> Value {
     let mut names: Vec<&str> = Vec::new();
     for g in &l.legs {
@@ -392,7 +334,6 @@ fn candidate(l: &lap::Lap, start_node: u64, from: &str) -> Value {
     })
 }
 
-/// Adds a loop unless one of the same ways is there.
 fn add(found: &mut Vec<(Vec<u64>, Value)>, l: &lap::Lap, node: u64, from: &str) {
     let mut key: Vec<u64> = l.legs.iter().map(|g| g.id).collect();
     key.sort_unstable();
@@ -401,10 +342,6 @@ fn add(found: &mut Vec<(Vec<u64>, Value)>, l: &lap::Lap, node: u64, from: &str) 
     }
 }
 
-/// The suggestion: loops from the tagged start/finish node (the longest
-/// and the shortest, as `lap::find` picks them), else from every raceway
-/// way in turn (the longest loop through each); the pit-lane ways; the
-/// start/finish node.
 pub fn suggest(ways: &[Way], nodes: &[Node]) -> Value {
     let lap_ways: Vec<Way> = ways.iter().filter(|w| role(w) != "area").cloned().collect();
     let on_lap = |id: u64| lap_ways.iter().any(|w| role(w) == "raceway" && w.nodes.contains(&id));
@@ -436,7 +373,6 @@ pub fn suggest(ways: &[Way], nodes: &[Node]) -> Value {
                 }
             }
         }
-        // A lap that is one closed way.
         for w in lap_ways.iter().filter(|w| role(w) == "raceway" && w.nodes.len() > 3 && w.nodes.first() == w.nodes.last()) {
             if let Ok(l) = lap::find(&lap_ways, w.nodes[1], &Hint::default()) {
                 add(&mut found, &l, w.nodes[1], "closed_way");
@@ -458,7 +394,6 @@ pub fn suggest(ways: &[Way], nodes: &[Node]) -> Value {
     })
 }
 
-/// The raceways answer: ways with roles, nodes, the suggestion.
 pub fn raceways_json(text: &str) -> Result<Value, String> {
     let ways = osm::parse(text)?;
     let nodes = parse_nodes(text)?;
@@ -478,13 +413,11 @@ pub fn raceways_json(text: &str) -> Result<Value, String> {
     }))
 }
 
-/// `GET /api/wizard/raceways?bbox=s,w,n,e`.
 fn raceways(server: &Server, r: &Request) -> Answer {
     let bbox = parse_bbox(r.param("bbox").ok_or_else(|| bad("raceways needs ?bbox=s,w,n,e"))?).map_err(bad)?;
     respond(raceways_in(&server.ws, bbox, r.param("refresh") == Some("1")))
 }
 
-/// The raceway ways in a box from Overpass (cached), with the suggested lap.
 pub fn raceways_in(ws: &Workspace, bbox: [f64; 4], refresh: bool) -> Result<Value, Failure> {
     let key = format!("raceways-{:016x}.json", fnv(&format!("{:.5},{:.5},{:.5},{:.5}", bbox[0], bbox[1], bbox[2], bbox[3])));
     let query = raceways_query(bbox);
@@ -497,33 +430,25 @@ pub fn raceways_in(ws: &Workspace, bbox: [f64; 4], refresh: bool) -> Result<Valu
     Ok(v)
 }
 
-// --------------------------------------------------------------- sources
-
-/// A source's name in a recipe (`terrain = "..."`): its variant in snake
-/// case, as serde reads it.
 pub fn source_id(s: Source) -> String {
     s.name().to_string()
 }
 
-/// The source a recipe name means.
 pub fn source_by_id(id: &str) -> Option<Source> {
     terrain::ALL.iter().copied().find(|s| source_id(*s) == id)
 }
 
-/// The ground model's cell [m], read from its description ("... 0.5 m, ...").
 fn resolution(s: Source) -> Option<f64> {
     let what = s.dtm([0.0, 0.0, 1000.0, 1000.0]).what;
     let words: Vec<&str> = what.split([' ', '(', ',']).filter(|w| !w.is_empty()).collect();
     words.windows(2).find(|w| w[1] == "m" || w[1].starts_with("m)")).and_then(|w| w[0].parse().ok())
 }
 
-/// Whether a source's region holds a point.
 fn covers(s: Source, lat: f64, lon: f64) -> bool {
     let ([south, west, north, east], _) = s.region();
     (south..=north).contains(&lat) && (west..=east).contains(&lon)
 }
 
-/// What the recipe defaults to with this source.
 pub fn defaults(s: Source) -> Value {
     let dsm = s.dsm([0.0, 0.0, 1000.0, 1000.0]).is_some();
     let photo = s.has_photo();
@@ -538,7 +463,6 @@ pub fn defaults(s: Source) -> Value {
     })
 }
 
-/// One source, all a recipe needs to know of it.
 pub fn source_json(s: Source, lat: f64, lon: f64) -> Value {
     let g = [0.0, 0.0, 1000.0, 1000.0];
     let (region, region_name) = s.region();
@@ -565,7 +489,6 @@ pub fn source_json(s: Source, lat: f64, lon: f64) -> Value {
         "has_photo": s.has_photo(),
         "has_intensity": s.has_intensity(),
         "has_far": s.has_far(),
-        // The far land from Copernicus GLO-30 (no far grids of its own).
         "far_glo30": s.far_surface_only(),
         "datum": s.datum(),
         "time_zone": s.time_zone(),
@@ -579,14 +502,10 @@ pub fn source_json(s: Source, lat: f64, lon: f64) -> Value {
     })
 }
 
-/// The aerial photo's credit for the notes, if the source's region has one:
-/// the photo service's own, as the library's credits say it (APE-427: it
-/// was a placeholder outside the Netherlands, written into the track file).
 fn photo_credit(s: Source) -> Option<String> {
     s.photo().map(|p| p.credits().trim().trim_start_matches("Asphalt edges: ").to_string())
 }
 
-/// `GET /api/wizard/sources?lat=&lon=`.
 fn sources(r: &Request) -> Answer {
     let num = |k: &str| r.param(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).ok_or_else(|| bad(format!("sources needs ?lat=&lon= ({k})")));
     let (lat, lon) = (num("lat")?, num("lon")?);
@@ -594,8 +513,6 @@ fn sources(r: &Request) -> Answer {
 }
 
 pub fn sources_at(lat: f64, lon: f64) -> Value {
-    // The worldwide source placed where the point is (its UTM zone, and the
-    // national source there for a photo), listed after the national ones.
     let here = [lat, lon, lat, lon];
     let all: Vec<Source> = terrain::ALL.iter().map(|s| s.located(here)).collect();
     let (cover, other): (Vec<Source>, Vec<Source>) = all.iter().partition(|s| covers(**s, lat, lon));
@@ -619,9 +536,6 @@ pub fn sources_at(lat: f64, lon: f64) -> Value {
     })
 }
 
-// ---------------------------------------------------------------- recipe
-
-/// The layout hint, as the recipe's `layout = { ... }`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HintInput {
@@ -632,7 +546,6 @@ pub struct HintInput {
     pub pick: Option<String>,
 }
 
-/// The pit lane, as `[pit_lane]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PitInput {
@@ -642,57 +555,34 @@ pub struct PitInput {
     pub width: Option<f64>,
 }
 
-/// The far land, as `[far]` (APE-130, APE-418): a square on the source's
-/// grid round the circuit, its ground from the source's own grids scaled
-/// down (the Environment Agency's, AHN4) or Copernicus GLO-30 (anywhere
-/// else), OpenStreetMap's land use over it.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FarInput {
-    /// The square's side [km] (default [`FAR_KM`]).
     pub size_km: Option<f64>,
-    /// Its centre [lat, lon] (default: the start line placed by hand, else
-    /// the bbox's middle), rounded to 100 m on the grid.
     pub centre: Option<[f64; 2]>,
-    /// What OpenStreetMap leaves unmapped: the share of its fields under
-    /// crops, and their width [m] (defaults: `far::Unmapped`'s).
     pub arable: Option<f64>,
     pub field: Option<f64>,
-    /// The sea's level above the datum [m], where the square reaches the sea.
     pub sea: Option<f64>,
-    /// Replace a `[far]` the recipe already has (else it is kept as it is).
     #[serde(default)]
     pub replace: bool,
 }
 
-/// The far land's side by default [km] (Zandvoort's, Magny-Cours', the
-/// Nurburgring's and Paul Ricard's).
 pub const FAR_KM: f64 = 12.0;
 
-/// `POST /api/wizard/recipe`'s body.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeInput {
     pub id: String,
-    /// The track's name ("Brands Hatch GP").
     pub name: String,
-    /// The venue for the library (default: `name`).
     pub venue: Option<String>,
-    /// Which layout ("Grand Prix").
     pub layout: String,
-    /// ISO 3166-1 alpha-2.
     pub country: String,
     pub bbox: [f64; 4],
-    /// A terrain source's id (`environment_agency`, `ahn4`, ...).
     pub terrain: String,
-    /// The lap's way ids in driving order (each starts where the last ends).
     pub ways: Option<Vec<u64>>,
-    /// Or: from this node round the ways the hint allows.
     pub start_node: Option<u64>,
     pub hint: Option<HintInput>,
-    /// The start/finish line: the centreline point nearest [lat, lon].
     pub start: Option<[f64; 2]>,
-    /// Defaults by source (`defaults`).
     pub photo: Option<bool>,
     pub intensity: Option<bool>,
     pub kerbs: Option<String>,
@@ -703,22 +593,17 @@ pub struct RecipeInput {
     #[serde(default)]
     pub despike: bool,
     pub grid_offset: Option<f64>,
-    /// What was chosen and why, for the comments.
     pub notes: Option<String>,
-    /// The lap as chosen: its names and length [m], and the length expected [m].
     pub lap_names: Option<String>,
     pub lap_length: Option<f64>,
     pub expected_length: Option<f64>,
-    /// The far land (None: none written; a recipe's own `[far]` is kept).
     pub far: Option<FarInput>,
     #[serde(default)]
     pub overwrite: bool,
-    /// Only check and answer the text; write nothing.
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// A recipe id: lower case letters, digits and _, starting with a letter.
 pub fn check_id(id: &str) -> Result<(), String> {
     let ok = id.len() <= 40 && id.starts_with(|c: char| c.is_ascii_lowercase()) && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
     if ok { Ok(()) } else { Err(format!("id {id:?}: lower case letters, digits and _, starting with a letter (at most 40)")) }
@@ -736,7 +621,6 @@ fn strs(v: &[String]) -> String {
     v.iter().map(|s| q(s)).collect::<Vec<_>>().join(", ")
 }
 
-/// `# ` comment lines, wrapped at ~76 columns.
 fn comment(text: &str) -> String {
     let mut out = String::new();
     for para in text.lines() {
@@ -760,8 +644,6 @@ fn km(m: f64) -> String {
     format!("{:.3}", m / 1000.0)
 }
 
-/// The recipe's text: the choices with comments that say where each input
-/// comes from, under which licence, and why (as Zandvoort's).
 pub fn recipe_text(i: &RecipeInput, s: Source, today: &str) -> Result<String, String> {
     check_id(&i.id)?;
     let name = i.name.trim();
@@ -814,7 +696,6 @@ pub fn recipe_text(i: &RecipeInput, s: Source, today: &str) -> Result<String, St
     t.push_str("# Area to fetch: [south, west, north, east], WGS84 degrees: the lap's ways\n# with some 150 m round them.\n");
     t.push_str(&format!("bbox = [{bs:.4}, {bw:.4}, {bn:.4}, {be:.4}]\nraw = {}\n\n", q(&format!("raw/{id}"))));
 
-    // Terrain.
     t.push_str(&comment(&format!(
         "Ground{} from {} On {}; heights above {}. {}.",
         if has_dsm { " and surface" } else { " heights" },
@@ -836,7 +717,6 @@ pub fn recipe_text(i: &RecipeInput, s: Source, today: &str) -> Result<String, St
     }
     t.push('\n');
 
-    // The lap.
     let lap_desc = match (&i.lap_names, i.lap_length) {
         (Some(n), Some(l)) => format!(" Round: {n} ({} km in OpenStreetMap{}).", km(l), i.expected_length.map_or(String::new(), |e| format!("; {} km expected", km(e)))),
         (Some(n), None) => format!(" Round: {n}."),
@@ -885,7 +765,6 @@ pub fn recipe_text(i: &RecipeInput, s: Source, today: &str) -> Result<String, St
     }
     t.push('\n');
 
-    // Edges, kerbs, run-off, barriers.
     if photo {
         t.push_str(&comment("Asphalt edges measured in the aerial photo (its asphalt-ness band, tools/track-import/src/photo.rs); fetch downloads it over the raceway ways. Else from the mapped grass."));
         t.push_str("photo = true\n");
@@ -922,7 +801,6 @@ pub fn recipe_text(i: &RecipeInput, s: Source, today: &str) -> Result<String, St
     t.push_str("# The pole car's distance behind the start line [m] (check it on the photo).\n");
     t.push_str(&format!("grid_offset = {:.1}\nmargin = 300.0\ncell = 2.0\n\n", i.grid_offset.unwrap_or(5.0)));
 
-    // Notes (the track file's header).
     let mut notes: Vec<String> = vec![
         format!("{name}, {}{}, built from public data for apex-sim.", i.layout.trim(), i.lap_length.map_or(String::new(), |l| format!(" ({} km)", km(l)))),
         String::new(),
@@ -987,10 +865,6 @@ pub fn recipe_text(i: &RecipeInput, s: Source, today: &str) -> Result<String, St
     Ok(t)
 }
 
-/// The far land's `[far]` table with its comments (APE-429), as was written
-/// by hand for Magny-Cours, the Nurburgring and Paul Ricard (APE-418): a
-/// square on the source's grid centred on the start line (or the bbox),
-/// its corners on whole 100 m, at 10 m.
 pub fn far_box(i: &RecipeInput, s: Source, f: &FarInput) -> Result<[f64; 4], String> {
     let km = f.size_km.unwrap_or(FAR_KM);
     if !(4.0..=20.0).contains(&km) {
@@ -1003,8 +877,6 @@ pub fn far_box(i: &RecipeInput, s: Source, f: &FarInput) -> Result<[f64; 4], Str
     let half = (km * 500.0 / 100.0).round() * 100.0;
     let (e, n) = ((e / 100.0).round() * 100.0, (n / 100.0).round() * 100.0);
     let g = [e - half, n - half, e + half, n + half];
-    // The far grids' source must serve the square (GLO-30 anywhere; the
-    // national ones in their region).
     fetch::check_bbox(s.located(i.bbox).far_source(), fetch::grid_to_bbox(grid, g)).map_err(|e| format!("the far land's square: {e}"))?;
     Ok(g)
 }
@@ -1047,17 +919,14 @@ fn far_text(i: &RecipeInput, s: Source, f: &FarInput) -> Result<String, String> 
     Ok(t)
 }
 
-/// The path of a recipe by id.
 fn recipe_path(ws: &Workspace, id: &str) -> PathBuf {
     ws.data.join("tracks").join("import").join(format!("{id}.toml"))
 }
 
-/// Whether a recipe may be replaced: missing, or written by the wizard.
 fn replaceable(path: &Path) -> bool {
     std::fs::read_to_string(path).map_or(true, |t| t.starts_with(MARK))
 }
 
-/// Checks a recipe text with the importer's own loader (from a scratch file).
 pub fn check_text(dir: &Path, id: &str, text: &str) -> Result<(), String> {
     let path = dir.join(format!("check-{id}-{}.toml", std::process::id()));
     write_atomic(&path, text.as_bytes())?;
@@ -1066,18 +935,11 @@ pub fn check_text(dir: &Path, id: &str, text: &str) -> Result<(), String> {
     r
 }
 
-/// `POST /api/wizard/recipe`.
 fn post_recipe(server: &Server, r: &Request) -> Answer {
     let i: RecipeInput = serde_json::from_slice(&r.body).map_err(|e| bad(format!("recipe: {e}")))?;
     respond(write_recipe(&server.ws, &i))
 }
 
-/// Checks and writes a recipe from the wizard's choices (`dry_run`: only
-/// checks), as `POST /api/wizard/recipe` and `track-editor new recipe` do.
-/// Over a recipe the wizard wrote before (`overwrite`), the tables and keys
-/// its form does not edit are kept (APE-429; `recipe_merge`), its `[far]`
-/// too unless `far.replace`. The answer: `{id, path, written, replaced,
-/// exists, kept, far_kept, raw, track, text}`.
 pub fn write_recipe(ws: &Workspace, i: &RecipeInput) -> Result<Value, Failure> {
     check_id(&i.id).map_err(failure(400))?;
     let s = source_by_id(&i.terrain).ok_or_else(|| (400, format!("terrain {:?}: one of {}", i.terrain, terrain::ALL.iter().map(|s| source_id(*s)).collect::<Vec<_>>().join(", "))))?;
@@ -1094,7 +956,6 @@ pub fn write_recipe(ws: &Workspace, i: &RecipeInput) -> Result<Value, Failure> {
         return Err((409, format!("{} exists: send \"overwrite\": true to replace it", rel(ws, &path))));
     }
     let old = if exists { Some(std::fs::read_to_string(&path).map_err(|e| (500, format!("{}: {e}", path.display())))?.replace("\r\n", "\n")) } else { None };
-    // A [far] the recipe has already stays as it is, unless replaced.
     let old_far = old.as_deref().is_some_and(|t| toml::from_str::<toml::Table>(t).is_ok_and(|t| t.contains_key("far")));
     let far_kept = old_far && i.far.as_ref().is_none_or(|f| !f.replace);
     let mut form = i.clone();
@@ -1129,9 +990,6 @@ fn rel(ws: &Workspace, p: &Path) -> String {
     p.strip_prefix(ws.root()).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
-// ------------------------------------------------------------------ fetch
-
-/// "~85.3 MB" or "146 KB" [bytes].
 fn size_bytes(s: &str) -> Option<u64> {
     let s = s.trim().trim_start_matches('~');
     let (n, unit) = s.split_once(' ')?;
@@ -1146,9 +1004,6 @@ fn size_bytes(s: &str) -> Option<u64> {
     Some((n * f).round() as u64)
 }
 
-/// `track-editor fetch --dry-run`'s output as a plan: `{files: [{what,
-/// path, area, url, query, size, bytes, cap, action}], licences, total_bytes
-/// (the files to download), summary}`.
 pub fn parse_plan(out: &str) -> Value {
     let mut files: Vec<Value> = Vec::new();
     let (mut licences, mut summary) = (Value::Null, Value::Null);
@@ -1185,7 +1040,6 @@ pub fn parse_plan(out: &str) -> Value {
     json!({ "files": files, "download": files.iter().filter(todo).count(), "total_bytes": total, "licences": licences, "summary": summary })
 }
 
-/// The recipe a wizard id names, relative to the root, if it is there.
 fn recipe_arg(server: &Server, id: &str) -> Result<String, Response> {
     check_id(id).map_err(bad)?;
     let path = recipe_path(&server.ws, id);
@@ -1195,7 +1049,6 @@ fn recipe_arg(server: &Server, id: &str) -> Result<String, Response> {
     Ok(rel(&server.ws, &path))
 }
 
-/// `POST /api/wizard/{id}/fetch-plan`: the dry run, synchronously.
 fn fetch_plan(server: &Server, id: &str) -> Answer {
     let recipe = recipe_arg(server, id)?;
     let (program, args) = (jobs::editor_exe(), jobs::fetch_args(&recipe, true));
@@ -1221,7 +1074,6 @@ fn fetch_plan(server: &Server, id: &str) -> Answer {
     Ok(Response::json(&v))
 }
 
-/// `POST /api/wizard/{id}/fetch {confirm: true}`: the download, as a job.
 fn start_fetch(server: &Server, id: &str, r: &Request) -> Answer {
     let recipe = recipe_arg(server, id)?;
     let b: Value = if r.body.is_empty() { json!({}) } else { r.json()? };
@@ -1236,8 +1088,6 @@ fn start_fetch(server: &Server, id: &str, r: &Request) -> Answer {
     let spec = Spec { kind: Kind::Fetch, track: id.into(), target: "fetch".into(), program, args, cwd: server.ws.root(), summary: dir.join("fetch-summary.json") };
     server.jobs.start(spec, &server.hub).map(|j| Response::json(&j)).map_err(|e| Response::error(409, &e))
 }
-
-// ----------------------------------------------------------- command line
 
 pub const NEW_USAGE: &str = "usage: track-editor new STEP ... (a new circuit, the browser wizard's steps; docs/TRACK_EDITOR.md)
   new search QUERY [--refresh] [--json]      places by name (Nominatim): each with its box and the box to look
@@ -1260,13 +1110,11 @@ pub const NEW_USAGE: &str = "usage: track-editor new STEP ... (a new circuit, th
 Then: track-editor fetch ID --dry-run (the downloads; fetch them only with Jacob's OK), track-editor build ID
 (a preview), track-editor build ID --apply (with his OK), drive lap 3 --track ID (its robot_lap window).";
 
-/// The JS wizard's `metres`: the distance between two [lat, lon] [m].
 fn metres(a: [f64; 2], b: [f64; 2]) -> f64 {
     let lat = (0.5 * (a[0] + b[0])).to_radians();
     ((b[0] - a[0]) * 111_195.0).hypot((b[1] - a[1]) * 111_195.0 * lat.cos())
 }
 
-/// The JS wizard's `growBox`: a box grown by `margin` [m] each side.
 pub fn grow_box([s, w, n, e]: [f64; 4], margin: f64) -> [f64; 4] {
     let dlat = margin / 111_195.0;
     let dlon = margin / (111_195.0 * (0.5 * (s + n)).to_radians().cos());
@@ -1274,8 +1122,6 @@ pub fn grow_box([s, w, n, e]: [f64; 4], margin: f64) -> [f64; 4] {
     [r(s - dlat), r(w - dlon), r(n + dlat), r(e + dlon)]
 }
 
-/// The JS wizard's `bboxAround`: the recipe's box round a lap's points with
-/// `margin` [m] more each side, rounded out to 1e-4 degrees.
 pub fn bbox_around(points: impl Iterator<Item = [f64; 2]>, margin: f64) -> Option<[f64; 4]> {
     let (mut s, mut w, mut n, mut e) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for [lat, lon] in points {
@@ -1298,7 +1144,6 @@ fn from_failure((code, e): Failure) -> String {
     format!("{e} ({code})")
 }
 
-/// `track-editor new ...`.
 pub fn cli(ws: &Workspace, args: &[String]) -> Result<(), String> {
     use crate::cli::Args;
     let Some((step, rest)) = args.split_first() else { return Err(NEW_USAGE.into()) };
@@ -1371,7 +1216,6 @@ pub fn cli(ws: &Workspace, args: &[String]) -> Result<(), String> {
                 let ids: Vec<String> = c["ways"].as_array().into_iter().flatten().map(|w| w["id"].to_string()).collect();
                 let bb = bbox_around(c["ways"].as_array().into_iter().flatten().flat_map(|w| points(&w["id"])), 150.0);
                 outln!("lap {}: {:.1} m ({}): {}", k + 1, c["length"].as_f64().unwrap_or(0.0), c["from"].as_str().unwrap_or(""), c["names"].as_str().unwrap_or(""));
-                // The far land centred on the start line's node, as the browser's wizard does.
                 let centre = s["start_finish"].as_object().filter(|n| n["id"] == c["start_node"]).map_or(String::new(), |n| format!(" --far-centre {},{}", n["lat"], n["lon"]));
                 outln!("    --ways {} --start-node {}{}{centre}", ids.join(","), c["start_node"], bb.map_or(String::new(), |b| format!(" --bbox {},{},{},{}", b[0], b[1], b[2], b[3])));
             }
@@ -1446,7 +1290,6 @@ pub fn cli(ws: &Workspace, args: &[String]) -> Result<(), String> {
     }
 }
 
-/// The recipe's choices from `new recipe`'s flags.
 fn recipe_input(a: &crate::cli::Args) -> Result<RecipeInput, String> {
     a.only(&[
         "--name", "--layout", "--country", "--bbox", "--terrain", "--ways", "--start-node", "--via", "--avoid", "--pick", "--start", "--venue", "--edges", "--kerbs", "--runoff", "--barriers", "--width",
@@ -1505,7 +1348,6 @@ fn recipe_input(a: &crate::cli::Args) -> Result<RecipeInput, String> {
         start: pair("--start")?,
         photo,
         intensity,
-        // Without the photo, nothing is measured in it (as the browser's form).
         kerbs: a.get("--kerbs").map(str::to_string).or_else(|| (photo == Some(false)).then(|| "curvature".into())),
         runoff_zones: a.get("--runoff").map(str::to_string).or_else(|| (photo == Some(false)).then(|| "recipe".into())),
         barriers: a.get("--barriers").map(str::to_string),
@@ -1549,9 +1391,6 @@ mod tests {
         assert_eq!(resolution(Source::LombardiaDtm5), Some(5.0));
     }
 
-    /// Brands Hatch: the Environment Agency, then the worldwide source;
-    /// Zandvoort: AHN4 with its photo; Paul Ricard: IGN; the Circuit of
-    /// the Americas: only the worldwide source, and it says so.
     #[test]
     fn sources_at_points() {
         let ids = |v: &Value| v["sources"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
@@ -1570,8 +1409,6 @@ mod tests {
         assert!(c["missing"][0].as_str().unwrap().contains("Copernicus GLO-30"), "{c}");
     }
 
-    /// Overpass under load (APE-427): a runtime-error remark or an HTML
-    /// page is tried again (and not cached), JSON with elements is kept.
     #[test]
     fn overpass_answers_are_sorted_for_retry() {
         assert_eq!(overpass_check(r#"{"elements": []}"#), Attempt::Ok);
@@ -1580,7 +1417,6 @@ mod tests {
         assert!(matches!(overpass_check("<html><body>Too Many Requests</body></html>"), Attempt::Retry(_)));
         assert!(matches!(overpass_check(r#"{"version": 0.6}"#), Attempt::Fail(_)));
         assert!(matches!(overpass_check("not json"), Attempt::Fail(_)));
-        // A busy gateway (502, as overpass-api.de answers when its queue is full) is retried.
         assert!(matches!(fetch::classify(0, 502), Attempt::Retry(_)));
     }
 
@@ -1595,7 +1431,6 @@ mod tests {
         assert_eq!(b["country_code"], "GB");
         assert_eq!(b["osm_type"], "way");
         assert_eq!(b["osm_id"], 770_743_966);
-        // [south, west, north, east] from Nominatim's [south, north, west, east].
         assert_eq!(b["bbox"], json!([51.3518623, 0.2525099, 51.3631173, 0.269483]));
         assert!(b["why"].as_str().unwrap().contains("sport=motor"));
         let others: Vec<&str> = v["others"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
@@ -1605,9 +1440,6 @@ mod tests {
         assert!(racing_reason("leisure", "track", "Athletics track", Some("running")).is_none());
     }
 
-    /// The Overpass fixture: Brands Hatch in miniature with its start/finish
-    /// node: the GP (longest) and Indy (shortest) loops from the line, the
-    /// pit lane, an area left out of the lap.
     #[test]
     fn overpass_raceways_and_the_suggested_lap() {
         let v = raceways_json(&testdata("overpass_raceways.json")).unwrap();
@@ -1624,7 +1456,6 @@ mod tests {
         assert_eq!(s["lap"], c[0]);
         assert_eq!(c[0]["ways"][0]["id"], 25805012);
         assert_eq!(v["nodes"].as_array().unwrap().len(), 2);
-        // Without the tagged node: the loops are found from the ways.
         let text = testdata("overpass_raceways.json").replace("\"start-finish\"", "\"timing\"");
         let v = raceways_json(&text).unwrap();
         let c = v["suggestion"]["candidates"].as_array().unwrap();
@@ -1675,9 +1506,6 @@ mod tests {
         d
     }
 
-    /// A Brands Hatch-like recipe from the start node and a hint, and a
-    /// Zandvoort-like one from ways and a hand-placed start: both load with
-    /// the importer's own loader, with the source's defaults.
     #[test]
     fn recipes_parse_with_load_recipe() {
         let dir = scratch("recipe");
@@ -1700,7 +1528,6 @@ mod tests {
         assert!(text.contains("Open Government Licence v3.0"));
         assert!(text.replace("\n# ", " ").contains("3.908 km in OpenStreetMap; 3.916 km expected"), "{text}");
 
-        // Zandvoort-like: AHN4, ways and a start point, photo defaults.
         let mut z = brands();
         z.id = "zandvoort_test".into();
         z.name = "Circuit Zandvoort".into();
@@ -1727,8 +1554,6 @@ mod tests {
         assert!(text.contains("Beeldmateriaal Nederland") && text.contains("CC0 1.0"));
         assert_eq!(r.library.unwrap().note.as_deref(), Some("start line placed by hand"));
 
-        // Paul Ricard on IGN (APE-427): the photo's credit names the photo,
-        // not a placeholder.
         let mut f = z.clone();
         f.id = "paul_ricard_test".into();
         f.country = "FR".into();
@@ -1739,8 +1564,6 @@ mod tests {
         assert!(text.contains("\"Asphalt edges: aerial photo IGN BD ORTHO"), "{text}");
         assert!(!text.contains("licence line"), "{text}");
 
-        // Refusals: a bad id, a bad country, no lap, ways without a start,
-        // and a bbox outside the source's region (the loader's check).
         let mut b = brands();
         b.id = "Brands-Hatch".into();
         assert!(recipe_text(&b, Source::EnvironmentAgency, "d").unwrap_err().contains("lower case"));
@@ -1765,8 +1588,6 @@ mod tests {
         }
     }
 
-    /// A captured dry run (Zandvoort's, everything on disk) and one with
-    /// files to download.
     #[test]
     fn fetch_plans_are_parsed() {
         let v = parse_plan(&testdata("fetch_dry_run_zandvoort.txt"));
@@ -1798,7 +1619,6 @@ mod tests {
         assert_eq!(encode("Brands Hatch é"), "Brands%20Hatch%20%C3%A9");
     }
 
-    /// Paul Ricard as the wizard's form had it (APE-427), from its recipe.
     fn paul_ricard() -> RecipeInput {
         let r = apex_track_import::recipe::load_recipe("../../data/tracks/import/paul_ricard.toml").unwrap();
         RecipeInput {
@@ -1832,9 +1652,6 @@ mod tests {
         }
     }
 
-    /// A scratch repository holding Paul Ricard's recipe with hand-added
-    /// `[[stand]]`, `bridges` and `barrier_closeups` over its hand-added
-    /// `[far]` and library note.
     fn scratch_repo(tag: &str, extra: &str) -> (PathBuf, Workspace, String) {
         let dir = scratch(tag);
         let import = dir.join("data/tracks/import");
@@ -1847,9 +1664,6 @@ mod tests {
         (dir.clone(), Workspace::at(&dir), text)
     }
 
-    /// APE-429: writing Paul Ricard's recipe again from the form keeps its
-    /// own [far], [[stand]], `bridges`, `barrier_closeups` and library note
-    /// as they were (comments too), and takes the form's changes.
     #[test]
     fn rewriting_a_recipe_keeps_what_the_form_does_not_edit() {
         let (dir, ws, old) = scratch_repo("keep", "");
@@ -1867,17 +1681,13 @@ mod tests {
         assert_eq!(o["library"]["note"], n["library"]["note"]);
         assert!(text.contains("# The far land (APE-418), added by hand (APE-427)") && text.contains("# The main grandstand, traced by hand.\n[[stand]]"), "{text}");
         assert!(text.contains("# OpenStreetMap maps no pit lane here") && text.contains("# Decks over the roads (by hand).\nbridges = true"), "{text}");
-        // The [far] before the library entry, as written by hand.
         assert!(text.find("\n[far]").unwrap() < text.find("\n[library]").unwrap());
         let kept: Vec<&str> = v["kept"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert_eq!(kept, ["bridges", "barrier_closeups", "[far]", "library.note", "[[stand]]"]);
         apex_track_import::recipe::load_recipe(&dir.join("data/tracks/import/paul_ricard.toml").to_string_lossy()).unwrap();
-        // Again with nothing changed: the same text (only the date may move).
         let again = write_recipe(&ws, &i).unwrap();
         assert_eq!(again["text"], v["text"]);
 
-        // far.replace writes the form's [far]: the same square, centred on
-        // the start line placed by hand, from GLO-30; the old one goes.
         let mut r = paul_ricard();
         r.start = Some([43.25119, 5.79306]);
         r.far = Some(FarInput { replace: true, arable: Some(0.3), field: Some(150.0), ..FarInput::default() });
@@ -1889,28 +1699,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A key the merge cannot keep is not dropped quietly: the write is refused, naming it.
     #[test]
     fn a_key_that_would_be_lost_is_refused() {
         let (dir, ws, text) = scratch_repo("lost", "");
         let path = dir.join("data/tracks/import/paul_ricard.toml");
         let mut i = paul_ricard();
         i.far = Some(FarInput { replace: true, ..FarInput::default() });
-        // A key in [far] the form does not write is kept in the form's [far].
         std::fs::write(&path, text.replace("\n[far]\n", "\n[far]\nsea = 1.5\n")).unwrap();
         let v = write_recipe(&ws, &i).unwrap();
         let t: toml::Table = toml::from_str(v["text"].as_str().unwrap()).unwrap();
         assert_eq!(t["far"]["sea"].as_float(), Some(1.5), "{}", v["text"]);
-        // One written as a dotted key at the top cannot go into it: refused.
         std::fs::write(&path, text.replace("cell = 2.0\n", "cell = 2.0\nfar.sea = 1.5\n").replace("\n[far]\n", "\n[far_old]\n")).unwrap();
         let e = write_recipe(&ws, &i).unwrap_err();
         assert!(e.0 == 409 && e.1.contains("far.sea"), "{e:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The far land written for a new recipe: on the source's grid, 12 km,
-    /// centred on the start, at GLO-30's 10 m with its file name (IGN), or
-    /// the source's own grids (AHN4); it loads, and fetch can plan it.
     #[test]
     fn the_far_land_is_written_for_a_new_recipe() {
         let mut f = paul_ricard();
@@ -1925,7 +1729,6 @@ mod tests {
         assert_eq!(far["unmapped"]["arable"].as_float(), Some(0.5));
         let dir = scratch("far");
         check_text(&dir, "paul_ricard", &text).unwrap();
-        // Zandvoort on AHN4: its own grids, no file name of GLO-30's.
         let mut z = brands();
         z.id = "zandvoort_test".into();
         z.country = "NL".into();

@@ -14,6 +14,8 @@ simulator in Rust. Start with [README.md](README.md) for the crate layout.
   (layout by how data is read, parameters apart from state, no `dyn`,
   locks or allocation per step, frame or audio buffer). Follow them in
   all code that runs every step, frame or buffer.
+- [docs/adr/README.md](docs/adr/README.md): the decision records, the
+  reasons the code cannot show. Read the ones for the module you change.
 
 ## Tracking work in Linear
 
@@ -161,6 +163,16 @@ We track the project in Linear, team **APE**
     `data/tracks/edits/<id>.edits.toml`; never apply them to `data/`
     (the editor's Apply, `build --apply`) without Jacob's OK: it changes
     the FF1600 envelope's frozen track inputs
+- **No comments in code.** Not `//`, `///`, `//!`, `/* */`, nor `#` in
+  scripts and config (data files under `data/` keep theirs). Make the code
+  say it: names, types, small functions, tests. A decision the code cannot
+  show goes into an ADR in `docs/adr/` (the template is in its README); a
+  shortcut that needs fixing goes into an APE issue. The only exception is
+  `// SAFETY:` before `unsafe`. `cargo xtask comments check` (verify's
+  `comments` step) holds every file to its budget in
+  `data/verify/comment_budget.toml`, which only goes down: after deleting
+  comments run `cargo xtask comments ratchet`. The `/delete-comment`
+  skill sweeps the comments that are left.
 - **`unsafe` only in `crates/platform` and `crates/render`.** The workspace
   denies `unsafe_code`; only those two FFI crates opt back in. Keep their
   unsafe surface small. Put everything else in safe code.
@@ -211,7 +223,7 @@ run that file.
 cargo xtask verify
 ```
 
-Runs clippy (`-D warnings`), the tests, `drive lap 3` and `drive preview
+Runs the comment ban (`comments`), clippy (`-D warnings`), the tests, `drive lap 3` and `drive preview
 10 --shots out/verify/shots` in order, then prints a table. It exits 0
 on pass, 1 on a failure and 3 on needs review (a reference missing or
 changed: not a pass, say so). Use it (in the foreground, it returns when
@@ -244,7 +256,7 @@ preview|bench|lap --summary FILE` writes a single run's raw JSON.
   ~2 min) as a step, each run a check in the report. For changes to
   physics, the robot, contacts or the scenario world.
 - `--quick` (no tests; under a minute with the release build warm, about
-  two after a change to drive): clippy, `lap 1`, `preview 5`, for
+  two after a change to drive): comments, clippy, `lap 1`, `preview 5`, for
   iterating. Run the full verify before committing. `--only
   STEP[,STEP]`, `--track ID`.
 

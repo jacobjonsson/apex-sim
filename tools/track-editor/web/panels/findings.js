@@ -1,10 +1,3 @@
-// Findings tab (APE-412): the server's suspicious places on the shown
-// build (`/api/track/{id}/findings`), sorted by s and coloured by
-// severity, filtered by kind and severity; a click zooms the map to the
-// stretch and pins its middle station (the cross-section follows), "Make
-// a note" pins a note with the finding's text. Also the map's markers and
-// the profiles' band.
-
 import { h, fill, num } from '../dom.js';
 import { stationAtS, gridToFrame } from '../geometry.js';
 import { filterFindings, countFindings, severityBand, findingNote, stretchMiddle, SEVERITIES, inStretch } from '../inspect-logic.js';
@@ -35,7 +28,6 @@ export function findingsPanel(app, el) {
     draw();
   }
 
-  /** The list the map, the profiles and the band show (the filters applied). */
   function shown() {
     return data ? filterFindings(data.findings, { kinds: new Set((data.kinds || []).map((k) => k.kind).filter((k) => !hidden.has(k))), minSeverity }) : [];
   }
@@ -56,7 +48,6 @@ export function findingsPanel(app, el) {
     const t = app.primary;
     if (!t) return;
     app.selectedFinding = f.id;
-    // Zoom to the stretch's stations (and the marker), pin its middle.
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     const grow = (x, y) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); };
     for (let i = 0; i < t.n; i++) if (inStretch(t.s[i], f.s_from, f.s_to)) { grow(t.lex[i], t.ley[i]); grow(t.rex[i], t.rey[i]); }
@@ -140,7 +131,6 @@ export function findingsPanel(app, el) {
   };
 }
 
-/** Finding markers on the map (screen space): a diamond each, by severity. */
 export function drawFindings(ctx, map, list, origin, selected) {
   for (const f of list || []) {
     if (!f.at) continue;
@@ -157,7 +147,6 @@ export function drawFindings(ctx, map, list, origin, selected) {
   }
 }
 
-/** The finding marker under a CSS px point, or null. */
 export function findingAt(map, list, origin, sx, sy) {
   let best = null, bd = 9;
   for (const f of list || []) {

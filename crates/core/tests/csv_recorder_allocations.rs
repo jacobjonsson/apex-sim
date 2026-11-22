@@ -1,10 +1,3 @@
-//! A `CsvRecorder`'s `record` allocates nothing on the recording thread
-//! (APE-400), hand-offs of full chunks to the writer included: the empty
-//! chunks come from the pool, and the written ones go back to it.
-//!
-//! A test binary of its own, so the counting allocator is its global one;
-//! the counts are the test thread's alone.
-
 use apex_core::telemetry::{CHUNK_ROWS, Channel, CsvRecorder, Recorder};
 use apex_platform::alloc_count::{self, CountingAlloc};
 use std::thread;
@@ -21,8 +14,6 @@ fn recording_allocates_nothing_across_hand_offs() {
     let mut copy = Recorder::new(channels);
     let mut row = vec![0.0; 97];
     let mut allocations = 0;
-    // Four chunks, two at a time: the pool holds two, and the writer
-    // (polling every 100 ms) fills it again in between.
     for half in 0..2 {
         thread::sleep(Duration::from_millis(500));
         for i in half * 2 * CHUNK_ROWS..(half + 1) * 2 * CHUNK_ROWS {

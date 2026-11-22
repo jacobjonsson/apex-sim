@@ -1,62 +1,5 @@
-//! Project tasks, run as `cargo xtask TASK` (the alias is in
-//! .cargo/config.toml).
-//!
-//! `cargo xtask verify [--quick] [--perf] [--long] [--save-baseline] [--only
-//! STEP[,STEP]] [--track ID] [--repeats N]` checks a change in one
-//! command, in order, each step logged to `out/verify/<step>.log`:
-//!
-//! - `clippy`: `cargo clippy --workspace --all-targets -- -D warnings`
-//! - `test`: `cargo xtask test` (`cargo test --workspace` with the test
-//!   binaries side by side, run_tests.rs)
-//! - `build`: `cargo build --release -p apex-drive` (for the steps below)
-//! - `lap`: `drive lap 3`: every lap valid, lap 2 in the track's
-//!   `robot_lap` window
-//! - `preview`: `drive preview 10 --shots out/verify/shots`: renders, the
-//!   GPU within its budget
-//! - `refs`, always, last: the governed baselines and thresholds
-//!   (data/verify/references.toml) against their approved versions on
-//!   `main`; any change needs review (refs.rs, APE-332)
-//! - with `--perf`, `bench`: `drive bench 8 --skies june` (the three
-//!   quality presets on triple screens), and `perf`: `drive preview 12`
-//!   three times (`--repeats`), the medians of its FFB, physics, render
-//!   and audio timings; then the gate compares them with this machine's
-//!   baseline in data/perf/baseline.toml (see perf.rs)
-//! - with `--long`, `long`: `drive scenario long` (APE-335), the long-run
-//!   suite (many laps, rests, resets, barrier strikes, wet and dry; the
-//!   car's invariants every step, each run done twice and compared): a
-//!   few minutes; each run's check joins the report
-//!
-//! `--quick` (under a minute when the release build is warm, about two
-//! after a change to drive): clippy, `drive lap 1` and `drive preview 5`;
-//! no tests (the workspace's take about 45 s, more on a busy machine,
-//! and which crates a change touches says little: run the full verify
-//! before committing). `--only` runs just the steps
-//! named (any of the above, `bench` and `perf` too). `--save-baseline`
-//! (with the perf steps) stores this run's numbers as the machine's
-//! baseline. `--track ID` drives the lap, preview, bench and perf steps
-//! there.
-//!
-//! Writes `out/verify/summary.json`, a report in the shared verification
-//! schema (apex-evidence, APE-330): the overall status (pass, fail or
-//! needs_review), the provenance (commit, branch, uncommitted files,
-//! machine, compiler), and a check per step (and per failing test) with
-//! its metrics (units, thresholds and where each threshold comes from),
-//! evidence (logs, summaries, shots), failure excerpt and the command
-//! that reruns it. Each run is also bundled (APE-331) in
-//! `out/evidence/<id>/`: the manifest, copies of the logs, summaries,
-//! shots and replays with their SHA-256, and the uncommitted changes,
-//! enough to rebuild the tree and rerun every failed check
-//! (apex_evidence::bundle). `cargo xtask report` reads either. Prints a table and
-//! exits 0 on pass, 1 on a failure, 3 when something needs review.
-//! Never runs `drive` itself, `drive menu`, `calibrate` or `ffb-spike`:
-//! only the modes that touch no device.
-//!
-//! `cargo xtask ab BASE_REF [RUN ...]` runs the same commands on a base
-//! commit (built once in a shared cache) and on the working tree and
-//! prints before -> after tables, also as Markdown for a closing comment
-//! (ab/mod.rs; `cargo xtask ab --help`).
-
 mod ab;
+mod comments;
 mod dxc;
 mod envelope;
 mod perf;
@@ -73,16 +16,15 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 const OUT: &str = "out/verify";
-/// Where the evidence bundles go (one directory per run).
 const EVIDENCE: &str = "out/evidence";
 
 const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--long] [--envelope] [--save-baseline] [--only STEP[,STEP]] [--track ID] [--repeats N]
 
-  steps: clippy, test, build, lap, preview; with --perf also bench, perf;
+  steps: comments, clippy, test, build, lap, preview; with --perf also bench, perf;
          with --long the long-run scenarios; with --envelope the FF1600's
          reference envelope (`cargo xtask envelope`); always refs last
          (baselines and thresholds changed against main)
-  --quick           clippy, lap 1, preview 5 (no tests)
+  --quick           comments, clippy, lap 1, preview 5 (no tests)
   --perf            also the bench and the perf preview, gated against
                     this machine's baseline (data/perf/baseline.toml)
   --save-baseline   write this run's perf numbers as the machine's baseline
@@ -118,6 +60,10 @@ Exit 0 pass, 1 fail, 3 needs review.
   ranks the FF1600's parameters by how much each moves its lap time and
   validation targets (`cargo xtask sensitivity --help`).
 
+       cargo xtask comments count|check|ratchet|list|strip|same-code
+  the comment ban and its ratchet (data/verify/comment_budget.toml), and
+  the tools to sweep comments out (`cargo xtask comments --help`).
+
        cargo xtask dxc [fetch [--dry-run] [--force] [--yes]]
   the pinned DirectX Shader Compiler apex-render builds its shaders with:
   where it is looked for, and its download (`cargo xtask dxc --help`).";
@@ -137,6 +83,7 @@ fn main() -> ExitCode {
         Some("envelope") => envelope::main(&args[1..]),
         Some("sensitivity") => sensitivity::main(&args[1..]),
         Some("dxc") => dxc::main(&args[1..]),
+        Some("comments") => comments::main(&args[1..]),
         Some("report") => report(&args[1..]),
         Some("--help" | "-h" | "help") => {
             println!("{USAGE}");
@@ -149,10 +96,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// `verify`'s command line.
 #[derive(Debug, Default)]
 struct Options {
-    /// The arguments as given (for the rerun command).
     args: Vec<String>,
     quick: bool,
     perf: bool,
@@ -164,7 +109,7 @@ struct Options {
     repeats: usize,
 }
 
-const STEPS: [&str; 9] = ["clippy", "test", "build", "lap", "preview", "bench", "perf", "long", "envelope"];
+const STEPS: [&str; 10] = ["comments", "clippy", "test", "build", "lap", "preview", "bench", "perf", "long", "envelope"];
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
@@ -199,7 +144,6 @@ impl Options {
         Ok(o)
     }
 
-    /// The steps to run, in order.
     fn steps(&self) -> Vec<&'static str> {
         let wanted = |s: &str| match &self.only {
             Some(only) => only.iter().any(|o| o == s),
@@ -209,7 +153,6 @@ impl Options {
             None => !matches!(s, "bench" | "perf") || self.perf,
         };
         let mut steps: Vec<&'static str> = STEPS.into_iter().filter(|s| wanted(s)).collect();
-        // The drive steps need the release build.
         if steps.iter().any(|s| DRIVE_STEPS.contains(s)) && !steps.contains(&"build") {
             let at = steps.iter().position(|s| DRIVE_STEPS.contains(s)).unwrap_or(0);
             steps.insert(at, "build");
@@ -220,35 +163,25 @@ impl Options {
 
 const DRIVE_STEPS: [&str; 5] = ["lap", "preview", "bench", "perf", "long"];
 
-/// What a step did.
 #[derive(Debug, Default)]
 struct Outcome {
     name: &'static str,
     pass: bool,
     seconds: f64,
-    /// The step's key numbers.
     numbers: Value,
-    /// One line of them for the table.
     line: String,
     log: String,
     failure: Option<String>,
-    /// Its numbers with units and thresholds.
     metrics: Vec<Metric>,
     assertions: Vec<Assertion>,
-    /// Files that show it, besides the log.
     evidence: Vec<Artifact>,
-    /// Why it needs review (a reference missing or changed).
     review: Vec<String>,
-    /// The command that reruns just it.
     rerun: Option<String>,
-    /// What decides it besides the code (track, laps, seconds).
     inputs: Value,
-    /// Further checks it found (one per failing test).
     extra: Vec<Check>,
 }
 
 impl Outcome {
-    /// The step as checks in the shared schema: its own, then the extras.
     fn checks(&self) -> Vec<Check> {
         let mut c = Check::new(format!("verify.{}", self.name));
         c.summary = self.line.clone();
@@ -266,9 +199,6 @@ impl Outcome {
     }
 }
 
-/// The workspace root (this crate is tools/xtask). Not canonicalized:
-/// on Windows that gives a `\\?\` path, and cargo run from there sees
-/// another workspace path and rebuilds everything.
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
@@ -299,6 +229,7 @@ fn verify(o: &Options) -> ExitCode {
         let t0 = Instant::now();
         let log = format!("{OUT}/{name}.log");
         let mut out = match name {
+            "comments" => comments::step(&log, &approved),
             "clippy" => clippy(&log),
             "test" => test(&log),
             "build" => {
@@ -320,7 +251,6 @@ fn verify(o: &Options) -> ExitCode {
     if let Some(g) = &gate {
         outcomes.push(g.outcome(o));
     }
-    // Last, so it sees a baseline this run saved.
     let t0 = Instant::now();
     let mut governed = refs::check(&approved);
     governed.seconds = t0.elapsed().as_secs_f64();
@@ -331,9 +261,6 @@ fn verify(o: &Options) -> ExitCode {
     let command = shell_join(&["cargo", "xtask", "verify"].into_iter().map(String::from).chain(o.args.iter().cloned()).collect::<Vec<_>>());
     let mut report = Report::new("xtask verify", command, started_utc, round(started.elapsed().as_secs_f64(), 1), config, provenance, checks);
     report.provenance.machine.gpu = outcomes.iter().find_map(|s| s.numbers["adapter"].as_str().map(String::from));
-    // The evidence bundle (APE-331): copies of every file the checks
-    // name, hashed, with the uncommitted changes; summary.json gets the
-    // hashes and the bundle's id.
     let bundle = apex_evidence::bundle::write(&mut report, Path::new("."), Path::new(EVIDENCE), "verify", apex_evidence::bundle::keep());
     let path = format!("{OUT}/summary.json");
     if let Err(e) = fs::write(&path, report.to_json()) {
@@ -350,9 +277,6 @@ fn verify(o: &Options) -> ExitCode {
     finish(&report)
 }
 
-/// The `envelope` step: `cargo xtask envelope` as a child (it builds its
-/// own rigs), judged by its result: its failures fail the step, its
-/// reviews are the step's.
 fn envelope_step(log: &str) -> Outcome {
     let result = "out/envelope/result.json";
     let _ = fs::remove_file(result);
@@ -394,7 +318,6 @@ fn envelope_step(log: &str) -> Outcome {
     }
 }
 
-/// A step's status, as its check has it.
 fn step_status(s: &Outcome) -> Status {
     s.checks().first().map_or(Status::Fail, |c| c.status)
 }
@@ -407,8 +330,6 @@ fn print_table(outcomes: &[Outcome], report: &Report, path: &str) {
     println!("  {:<10} {:<12} {:>5.0} s  {path}", "total", report.status.word(), report.seconds);
 }
 
-/// The verdict line, then each check that did not pass (why, and how to
-/// rerun it); the exit code.
 fn finish(report: &Report) -> ExitCode {
     let not = |s: Status| report.checks.iter().filter(|c| c.status == s).map(|c| c.id.as_str()).collect::<Vec<_>>();
     let (failed, review) = (not(Status::Fail), not(Status::NeedsReview));
@@ -432,8 +353,6 @@ fn finish(report: &Report) -> ExitCode {
     ExitCode::from(report.status.exit_code())
 }
 
-/// `cargo xtask report [PATH]`: read a result in the shared schema and
-/// print it; exits with its status.
 fn report(args: &[String]) -> ExitCode {
     let _ = std::env::set_current_dir(root());
     let path = match args.first().map(String::as_str) {
@@ -454,7 +373,6 @@ fn report(args: &[String]) -> ExitCode {
     match Report::read(&path) {
         Ok((r, dir)) => {
             print!("{}", r.render());
-            // A bundle: check it against its manifest too.
             if dir.join("manifest.json").is_file() {
                 match apex_evidence::bundle::check(&dir) {
                     Ok(p) if p.is_empty() => println!("\nbundle {}: intact, every artifact matches its SHA-256", apex_evidence::slash(&dir)),
@@ -482,13 +400,10 @@ impl Outcome {
     }
 }
 
-/// Zero of a count, by policy.
 fn none_allowed(name: &str, n: usize, why: &str) -> Metric {
     Metric::judged(name, Some(n as f64), "count", Threshold::at_most(0.0, Source::new(SourceKind::Policy, why)))
 }
 
-/// Runs `cmd` with its output (both streams) into `log`; its exit status
-/// (false when it could not start, said in the log).
 fn run_logged(cmd: &mut Command, log: &str) -> bool {
     let file = match File::create(log) {
         Ok(f) => f,
@@ -515,13 +430,10 @@ fn read_log(log: &str) -> Vec<String> {
     File::open(log).map(|f| BufReader::new(f).lines().map_while(Result::ok).collect()).unwrap_or_default()
 }
 
-/// The last `n` lines of a log.
 fn tail(lines: &[String], n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-/// The compiler's diagnostics in a cargo log (each `error`/`warning`
-/// with the lines under it, up to `max` lines in all).
 fn diagnostics(lines: &[String], max: usize) -> String {
     let mut out = Vec::new();
     let mut inside = false;
@@ -570,15 +482,12 @@ fn clippy(log: &str) -> Outcome {
     }
 }
 
-/// The workspace's tests, `cargo xtask test` (this program, the test
-/// binaries side by side; its log reads as `cargo test --workspace`'s).
 fn test(log: &str) -> Outcome {
     let ok = match std::env::current_exe() {
         Ok(me) => run_logged(Command::new(me).arg("test"), log),
         Err(_) => run_logged(cargo().args(["test", "--workspace"]), log),
     };
     let lines = read_log(log);
-    // "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; ..."
     let (mut passed, mut failed, mut ignored) = (0u64, 0u64, 0u64);
     for l in lines.iter().filter_map(|l| l.strip_prefix("test result: ")) {
         for part in l.split(';') {
@@ -595,7 +504,6 @@ fn test(log: &str) -> Outcome {
     }
     let failing: Vec<String> = lines.iter().filter(|l| l.starts_with("test ") && l.ends_with("FAILED")).map(|l| l.trim_start_matches("test ").trim_end_matches(" ... FAILED").to_string()).collect();
     let failure = (!ok).then(|| {
-        // The failures' output, else the compiler's errors, else the end.
         let from = lines.iter().position(|l| l.trim() == "failures:");
         match from {
             Some(k) => lines[k..lines.len().min(k + 60)].join("\n"),
@@ -620,19 +528,13 @@ fn test(log: &str) -> Outcome {
     }
 }
 
-/// A check per failing test in a `cargo test` log, each with the command
-/// that reruns just it: the package from the test binary's name (cargo
-/// metadata maps targets to packages).
 fn failing_tests(lines: &[String], log: &str) -> Vec<Check> {
-    // The test binary running (its target's name, whether doc tests).
     type Target = Option<(String, bool)>;
     let mut target: Target = None;
-    // (its binary, the test, its output)
     let mut found: Vec<(Target, String, Option<String>)> = Vec::new();
     for (k, l) in lines.iter().enumerate() {
         let t = l.trim();
         if let Some(rest) = t.strip_prefix("Running ") {
-            // "Running unittests src\\lib.rs (target\\debug\\deps\\apex_core-1a2b.exe)"
             let exe = rest.rsplit(['\\', '/']).next().unwrap_or("").trim_end_matches(')');
             let stem = exe.trim_end_matches(".exe");
             let name = stem.rsplit_once('-').map_or(stem, |(n, _)| n);
@@ -640,7 +542,6 @@ fn failing_tests(lines: &[String], log: &str) -> Vec<Check> {
         } else if let Some(name) = t.strip_prefix("Doc-tests ") {
             target = Some((name.to_string(), true));
         } else if let Some(name) = l.strip_prefix("test ").and_then(|r| r.strip_suffix(" ... FAILED")) {
-            // Its output: the "---- name stdout ----" block.
             let head = format!("---- {name} stdout ----");
             let output = lines[k..].iter().position(|x| x.trim() == head).map(|p| {
                 let from = k + p + 1;
@@ -673,7 +574,6 @@ fn failing_tests(lines: &[String], log: &str) -> Vec<Check> {
         .collect()
 }
 
-/// Every target in the workspace and its package (`cargo metadata`).
 fn target_packages() -> Vec<(String, String)> {
     let out = cargo().args(["metadata", "--no-deps", "--format-version", "1"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
     let Some(v) = out.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) else { return Vec::new() };
@@ -689,8 +589,6 @@ fn target_packages() -> Vec<(String, String)> {
     all
 }
 
-/// `cargo build --release -p apex-drive`, and where the `drive`
-/// executable landed (wherever the target directory is).
 fn build(log: &str) -> (Outcome, Option<PathBuf>) {
     let out = cargo().args(["build", "--release", "-p", "apex-drive", "--message-format=json-render-diagnostics"]).stdin(Stdio::null()).stderr(Stdio::piped()).output();
     let out = match out {
@@ -717,7 +615,6 @@ fn build(log: &str) -> (Outcome, Option<PathBuf>) {
     (Outcome { name: "build", pass, numbers: json!({ "drive": exe }), line, log: log.into(), failure, rerun: Some("cargo build --release -p apex-drive".into()), ..Outcome::default() }, exe)
 }
 
-/// `drive ARGS --summary FILE` (and `--track`) as arguments.
 fn drive_args(args: &[&str], summary: &str, o: &Options) -> Vec<String> {
     let mut all: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     all.extend(["--summary".into(), summary.into()]);
@@ -727,15 +624,12 @@ fn drive_args(args: &[&str], summary: &str, o: &Options) -> Vec<String> {
     all
 }
 
-/// The command that reruns `drive ARGS` from the workspace root.
 fn drive_rerun(args: &[&str], summary: &str, o: &Options) -> String {
     let mut all: Vec<String> = ["cargo", "run", "--release", "-p", "apex-drive", "--"].iter().map(|s| s.to_string()).collect();
     all.extend(drive_args(args, summary, o));
     shell_join(&all)
 }
 
-/// Runs `drive ARGS --summary FILE` (and `--track`); its summary, or why
-/// there is none.
 fn run_drive(exe: &Path, args: &[&str], summary: &str, log: &str, o: &Options) -> (bool, Option<Value>) {
     let _ = fs::remove_file(summary);
     let mut cmd = Command::new(exe);
@@ -745,8 +639,6 @@ fn run_drive(exe: &Path, args: &[&str], summary: &str, log: &str, o: &Options) -
     (ok, doc)
 }
 
-/// A drive summary's files (`files`: replay, CSVs) as evidence, and the
-/// summary itself.
 fn drive_evidence(doc: Option<&Value>, summary: &str) -> Vec<Artifact> {
     let mut e = vec![Artifact::new("summary", summary)];
     if let Some(files) = doc.and_then(|d| d["files"].as_object()) {
@@ -759,7 +651,6 @@ fn drive_evidence(doc: Option<&Value>, summary: &str) -> Vec<Artifact> {
     e
 }
 
-/// The venue a drive summary ran at, and `extra`.
 fn drive_inputs(doc: Option<&Value>, extra: Value) -> Value {
     let mut v = json!({ "track": doc.map(|d| d["track"].clone()), "car": doc.map(|d| d["car"].clone()) });
     if let (Some(m), Value::Object(e)) = (v.as_object_mut(), extra) {
@@ -768,7 +659,6 @@ fn drive_inputs(doc: Option<&Value>, extra: Value) -> Value {
     v
 }
 
-/// The drive summary's failure, else the log's end.
 fn drive_failure(doc: Option<&Value>, log: &str) -> String {
     let lines = read_log(log);
     match doc.and_then(|d| d["failure"].as_str()) {
@@ -838,9 +728,6 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
             let args = ["bench", perf::BENCH_SECONDS, "--skies", "june"];
             let (ok, doc) = run_drive(exe, &args, &summary, log, o);
             let presets: Vec<Value> = doc.as_ref().and_then(|d| d["runs"].as_array()).map_or_else(Vec::new, |r| r.iter().map(preview_numbers).collect());
-            // The bench is here for the gate: a run that finished every
-            // preset passes, its own GPU budget (triple screens,
-            // over on a busy GPU) only reported; the gate judges change.
             let over_budget = doc.as_ref().and_then(|d| d["failure"].as_str()).is_some_and(|f| f.starts_with("GPU over budget"));
             let pass = presets.len() == 3 && (ok || over_budget);
             if let Some(d) = doc.as_ref().filter(|_| pass) {
@@ -857,7 +744,6 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
             if over_budget {
                 line += "; the budget is reported, not gated";
             }
-            // The budget is reported here, not gated: no status on them.
             let metrics = doc.as_ref().and_then(|d| d["runs"].as_array()).into_iter().flatten().flat_map(|r| {
                 let q = r["quality"].as_str().unwrap_or("?").to_string();
                 render_metrics(r).into_iter().map(move |mut m| {
@@ -888,8 +774,6 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
                 let summary = format!("{OUT}/perf-{}.json", k + 1);
                 let run_log = format!("{OUT}/perf-{}.log", k + 1);
                 let (ok, doc) = run_drive(exe, &["preview", perf::PERF_SECONDS, "--volume", "0"], &summary, &run_log, o);
-                // A perf preview over the GPU budget still times the
-                // chain; only a run that did not finish fails here.
                 let measured = doc.as_ref().is_some_and(|d| d["preview"].is_object());
                 if !ok && !measured {
                     pass = false;
@@ -926,8 +810,6 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
     }
 }
 
-/// The `long` step (APE-335): `drive scenario long`, its result's checks
-/// (one per run) joined to the report.
 fn long_suite(exe: &Path, log: &str) -> Outcome {
     let dir = format!("{OUT}/long");
     let result = format!("{dir}/result.json");
@@ -958,7 +840,6 @@ fn long_suite(exe: &Path, log: &str) -> Outcome {
     }
 }
 
-/// `cargo xtask verify --only STEPS` with this run's track and repeats.
 fn xtask_rerun(steps: &[&str], o: &Options) -> String {
     let mut a: Vec<String> = ["cargo", "xtask", "verify", "--only"].iter().map(|s| s.to_string()).collect();
     a.push(steps.join(","));
@@ -971,7 +852,6 @@ fn xtask_rerun(steps: &[&str], o: &Options) -> String {
     shell_join(&a)
 }
 
-/// A drive summary's own checks (`lap`'s laps driven, valid, in window).
 fn drive_assertions(doc: Option<&Value>) -> Vec<Assertion> {
     doc.and_then(|d| d["checks"].as_array())
         .into_iter()
@@ -980,10 +860,6 @@ fn drive_assertions(doc: Option<&Value>) -> Vec<Assertion> {
         .collect()
 }
 
-/// A lap run's numbers: each lap's time, and lap 2 against the track's
-/// robot lap window as approved on main (a regression reference from the
-/// robot's own laps; the branch's own window does not count, APE-332);
-/// why it needs review (no approved window).
 fn lap_metrics(n: &Value, approved: &refs::Approved) -> (Vec<Metric>, Vec<String>) {
     let mut m = Vec::new();
     let mut review = Vec::new();
@@ -1009,12 +885,8 @@ fn lap_metrics(n: &Value, approved: &refs::Approved) -> (Vec<Metric>, Vec<String
     (m, review)
 }
 
-/// The track library: the robot lap windows.
 const LIBRARY: &str = "data/tracks/library.toml";
 
-/// A rendered run's numbers: the GPU against its budget (gated), the
-/// latency chains against their targets (reported: the preview drives no
-/// wheel), and the rest.
 fn render_metrics(r: &Value) -> Vec<Metric> {
     let mut m = vec![Metric::info("fps", r["fps"].as_f64(), "fps")];
     for b in r["budget_ms"].as_array().into_iter().flatten() {
@@ -1035,7 +907,6 @@ fn render_metrics(r: &Value) -> Vec<Metric> {
     m
 }
 
-/// A preview run's key numbers (the preview, a bench run, a perf run).
 fn preview_numbers(r: &Value) -> Value {
     let lat = |k: &str| r["latency_ms"][k]["p99"].as_f64();
     json!({
@@ -1108,7 +979,6 @@ fn lap_line(n: &Value) -> String {
     )
 }
 
-/// HEAD and whether the tree has changes.
 fn git_state() -> Value {
     let git = |args: &[&str]| Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     json!({
@@ -1133,14 +1003,13 @@ mod tests {
 
     #[test]
     fn the_steps_follow_the_flags() {
-        assert_eq!(opts(&[]).unwrap().steps(), ["clippy", "test", "build", "lap", "preview"]);
-        assert_eq!(opts(&["--long"]).unwrap().steps(), ["clippy", "test", "build", "lap", "preview", "long"]);
+        assert_eq!(opts(&[]).unwrap().steps(), ["comments", "clippy", "test", "build", "lap", "preview"]);
+        assert_eq!(opts(&["--long"]).unwrap().steps(), ["comments", "clippy", "test", "build", "lap", "preview", "long"]);
         assert_eq!(opts(&["--only", "long"]).unwrap().steps(), ["build", "long"]);
-        assert_eq!(opts(&["--perf"]).unwrap().steps(), ["clippy", "test", "build", "lap", "preview", "bench", "perf"]);
-        // The drive steps bring the build with them.
+        assert_eq!(opts(&["--perf"]).unwrap().steps(), ["comments", "clippy", "test", "build", "lap", "preview", "bench", "perf"]);
         assert_eq!(opts(&["--only", "perf,clippy"]).unwrap().steps(), ["clippy", "build", "perf"]);
         assert!(opts(&["--only", "drive"]).is_err());
-        assert_eq!(opts(&["--quick"]).unwrap().steps(), ["clippy", "build", "lap", "preview"]);
+        assert_eq!(opts(&["--quick"]).unwrap().steps(), ["comments", "clippy", "build", "lap", "preview"]);
         assert!(opts(&["--quick", "--perf"]).is_err());
         assert!(opts(&["--save-baseline"]).is_err());
         assert!(opts(&["--only", "perf", "--save-baseline"]).is_ok());
@@ -1178,7 +1047,6 @@ mod tests {
     #[test]
     fn a_step_becomes_a_check_in_the_schema() {
         let numbers = json!({ "track": "zandvoort", "laps": [{ "lap": 1, "time_s": 125.0, "valid": true }, { "lap": 2, "time_s": 123.0, "valid": true }], "valid": 2, "robot_lap_window_s": [120.94, 121.94], "real_time_factor": 40.0 });
-        // No approved references: lap 2 is not judged, and needs review.
         let (metrics, review) = lap_metrics(&numbers, &refs::Approved::default());
         assert!(metrics.iter().all(|m| m.name != "lap_2_time" || m.status.is_none()));
         let out = Outcome { name: "lap", pass: true, metrics, review, log: "out/verify/lap.log".into(), ..Outcome::default() };
@@ -1186,7 +1054,6 @@ mod tests {
         assert_eq!((c.id.as_str(), c.status), ("verify.lap", Status::NeedsReview));
         assert!(c.review[0].contains("no approved references"));
         assert_eq!(c.evidence[0].path, "out/verify/lap.log");
-        // A failed step stays failed whatever needs review.
         let failed = Outcome { name: "lap", pass: false, review: vec!["x".into()], ..Outcome::default() };
         assert_eq!(failed.checks()[0].status, Status::Fail);
         let o = opts(&["--only", "perf", "--track", "zandvoort"]).unwrap();

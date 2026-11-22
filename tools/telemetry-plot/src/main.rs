@@ -1,31 +1,3 @@
-//! Live telemetry plot: strip charts of the channels a running sim streams
-//! (`drive`, `drive preview`; see `apex_core::telemetry::stream`).
-//!
-//!   telemetry-plot [CHANNEL ...] [options]
-//!
-//! With no channels: speed, steering_wheel, steering_torque, ffb_output,
-//! lat_accel, rpm. `--list` prints the stream's channels. Channels come from
-//! any lane of the stream: `drive` and `drive preview` also send the FFB
-//! thread's own output every tick (`ffb_final`, after the soft lock and
-//! column feel, and its parts `ffb_physics`, `ffb_soft_lock`, `ffb_column`;
-//! see `apex_platform::ffb::tap_channels`), e.g.
-//! `telemetry-plot ffb_output ffb_final ffb_soft_lock ffb_column`. The aero
-//! (APE-212): `telemetry-plot ride_height_front ride_height_rear
-//! downforce_front downforce_rear aero_balance drag`.
-//!
-//! Options: --port P        UDP port to listen on (default 47474)
-//!          --window S      seconds of history shown (default 10)
-//!          --size WxH      window size (default 1280x900)
-//!          --seconds S     quit after S seconds
-//!          --shot FILE     save a PNG of the last frame on quit
-//!          --headless S    no window: listen S seconds, print what came
-//!          --list          print the stream's channels and quit
-//!
-//! Keys: Space pauses the display (data keeps arriving), Esc quits.
-//!
-//! The plotter can start before or after the sim: the sim resends its
-//! channel list every second, and a restarted sim starts a fresh plot.
-
 mod plot;
 mod store;
 
@@ -90,9 +62,6 @@ fn parse(args: &[String]) -> AnyResult<Args> {
     Ok(a)
 }
 
-/// (lane, channel) of the wanted channels in the current stream; unknown
-/// names are reported once per stream (once lane 0 is known: other lanes
-/// may still be on their way).
 fn select(streams: &Streams, wanted: &[String], warned: &mut Option<u32>) -> Vec<(usize, usize)> {
     let (found, missing): (Vec<_>, Vec<_>) = wanted.iter().map(|n| (n, streams.find(n))).partition(|(_, i)| i.is_some());
     let session = streams.primary().session();
@@ -113,8 +82,6 @@ fn print_channels(streams: &Streams) {
     }
 }
 
-/// Interval between consecutive rows of a time channel [ms]: p50, p99, max
-/// and how many intervals (rows dropped in between are skipped).
 fn intervals_ms(store: &store::Store, channel: usize) -> Option<(f64, f64, f64, usize)> {
     let samples: Vec<(u64, f64)> = store.samples(channel).collect();
     let mut d: Vec<f64> = samples.windows(2).filter(|w| w[1].0 == w[0].0 + 1).map(|w| (w[1].1 - w[0].1) * 1e3).collect();
@@ -126,13 +93,11 @@ fn intervals_ms(store: &store::Store, channel: usize) -> Option<(f64, f64, f64, 
     Some((q(0.5), q(0.99), q(1.0), d.len()))
 }
 
-/// Listen without a window and report: a device-free check of the stream.
 fn headless(args: &Args, seconds: f64) -> AnyResult<()> {
     let mut rx = Receiver::bind(args.port)?;
     let mut streams = Streams::new(seconds.max(args.window));
     println!("listening on {} for {seconds} s", rx.local_addr()?);
     let start = Instant::now();
-    // Arrival times of the first and the latest row.
     let mut arrivals: Option<(Instant, Instant)> = None;
     while start.elapsed().as_secs_f64() < seconds {
         for m in rx.wait(Duration::from_millis(50)) {
@@ -143,7 +108,6 @@ fn headless(args: &Args, seconds: f64) -> AnyResult<()> {
                 arrivals = Some((arrivals.map_or(now, |a| a.0), now));
             }
         }
-        // Wait a little for the other lanes' schemas (sent together).
         if args.list && streams.primary().session().is_some() && start.elapsed().as_secs_f64() > 1.5 {
             print_channels(&streams);
             return Ok(());
@@ -216,12 +180,10 @@ fn windowed(args: &Args) -> AnyResult<()> {
     let (w, h) = window.client_size();
     let mut renderer = Renderer::new(window.hwnd(), w, h, &RenderOptions { msaa_samples: 1, shadows: false, ambient_occlusion: false, auto_exposure: false, ..RenderOptions::default() })?;
     let mut store = Streams::new(args.window);
-    // While paused the display shows this copy; the live store keeps up.
     let mut frozen: Option<Streams> = None;
     let mut overlay = Overlay::new();
     let mut warned = None;
     let start = Instant::now();
-    // The overlay covers the window; the 3D pass draws nothing visible.
     let camera = Camera { position: Vec3::new(0.0, 0.0, 1.0), orientation: Quat::IDENTITY, vertical_fov: 1.0 };
     println!("listening on {listening}; Space pauses, Esc quits");
     'frames: loop {
@@ -262,7 +224,6 @@ fn windowed(args: &Args) -> AnyResult<()> {
         renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })?;
     }
     if let Some(path) = &args.shot {
-        // One more frame, read back.
         renderer.request_screenshot();
         renderer.render(&Scene { camera, boxes: &[], meshes: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })?;
         let mut tries = 0;

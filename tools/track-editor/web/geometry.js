@@ -1,33 +1,21 @@
-// Pure maths for the track editor: no DOM, so `node --test` covers it.
-//
-// The track frame is the source grid shifted so the start line is the
-// origin (x east, y north, no rotation): grid = origin + (x, y).
-// Stations are ~1 m apart; `left` is the unit vector to the left of the
-// direction of travel, so the tangent is (left_y, -left_x).
-
-/** Grid point [E, N] of a frame point. */
 export function frameToGrid(origin, x, y) {
   return [origin[0] + x, origin[1] + y];
 }
 
-/** Frame point [x, y] of a grid point. */
 export function gridToFrame(origin, p) {
   return [p[0] - origin[0], p[1] - origin[1]];
 }
 
-/** Rounds to the centimetre (the edits file's precision). */
 export function cm(v) {
   return Math.round(v * 100) / 100;
 }
 
-/** s wrapped into [0, length). */
 export function wrapS(s, length) {
   if (!(length > 0)) return s;
   const w = s % length;
   return w < 0 ? w + length : w;
 }
 
-/** Signed distance from a to b along a closed lap, in (-length/2, length/2]. */
 export function deltaS(a, b, length) {
   let d = wrapS(b - a, length);
   if (d > length / 2) d -= length;
@@ -39,11 +27,6 @@ const COLS = [
   'kerb_strip_left', 'kerb_strip_right', 'runoff_left_depth', 'runoff_right_depth', 'verge_left', 'verge_right',
 ];
 
-/**
- * A built track ready to draw and query: the station columns as typed
- * arrays, the asphalt edges, the kerb and run-off outlines, a spatial
- * index over the centreline.
- */
 export function prepareTrack(g) {
   const st = g.stations || {};
   const n = (st.s || []).length;
@@ -55,8 +38,6 @@ export function prepareTrack(g) {
   t.runoff_right = Uint8Array.from(st.runoff_right || new Array(n).fill(0));
   t.origin = g.frame && g.frame.origin ? g.frame.origin : [0, 0, 0];
   t.hasFrame = !!(g.frame && g.frame.origin);
-  // Asphalt edges: the server's if it sends them, else half the width
-  // along the banked plane, projected.
   const e = g.edges;
   if (e && e.left_x && e.left_x.length === n) {
     t.lex = Float64Array.from(e.left_x);
@@ -72,7 +53,6 @@ export function prepareTrack(g) {
       t.rex[i] = t.x[i] - h * t.left_x[i]; t.rey[i] = t.y[i] - h * t.left_y[i];
     }
   }
-  // Outer edge of the kerb strip and of the run-off, each side.
   t.klx = new Float64Array(n); t.kly = new Float64Array(n);
   t.krx = new Float64Array(n); t.kry = new Float64Array(n);
   t.olx = new Float64Array(n); t.oly = new Float64Array(n);
@@ -91,7 +71,6 @@ export function prepareTrack(g) {
   return t;
 }
 
-/** [minx, miny, maxx, maxy] of points, grown by pad. */
 export function bboxOf(xs, ys, pad = 0) {
   let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
   for (let i = 0; i < xs.length; i++) {
@@ -104,7 +83,6 @@ export function bboxOf(xs, ys, pad = 0) {
   return [a - pad, b - pad, c + pad, d + pad];
 }
 
-/** A uniform grid of buckets over points, for nearest-point queries. */
 export class PointIndex {
   constructor(xs, ys, cell = 16) {
     this.xs = xs; this.ys = ys; this.cell = cell;
@@ -128,18 +106,11 @@ export class PointIndex {
   row(y) { return Math.min(this.rows - 1, Math.max(0, Math.floor((y - this.y0) / this.cell))); }
   key(c, r) { return r * this.cols + c; }
 
-  /** The nearest point: {i, d}, or {i: -1, d: Infinity} with no points. */
   nearest(x, y) {
     let best = -1, bd = Infinity;
     if (!this.xs.length) return { i: -1, d: Infinity };
-    // Rings of cells round the point's cell, clamped onto the grid (a point
-    // far outside starts at the nearest cell: cells k rings out are still
-    // at least (k - 1) cells away), until the best distance is inside the
-    // searched radius. At most the grid's size in rings, whatever the
-    // point's distance (a point a continent away once looped for ever).
     const c0 = this.col(x), r0 = this.row(y);
     const maxRing = Math.max(this.cols, this.rows);
-    // How far outside the grid the point is (0 inside): no cell is nearer.
     const ox = Math.max(this.x0 - x, 0, x - (this.x0 + this.cols * this.cell));
     const oy = Math.max(this.y0 - y, 0, y - (this.y0 + this.rows * this.cell));
     const out = Math.hypot(ox, oy);
@@ -157,17 +128,12 @@ export class PointIndex {
           }
         }
       }
-      // Everything not yet searched is at least `ring * cell` away.
       if (best >= 0 && Math.sqrt(bd) <= Math.max(ring * this.cell, out)) break;
     }
     return { i: best, d: Math.sqrt(bd) };
   }
 }
 
-/**
- * Where a frame point is on the lap: the nearest station `i`, `s` refined
- * along the tangent, `offset` from the centreline (left +), `dist` to it.
- */
 export function locate(t, x, y) {
   const { i, d } = t.index.nearest(x, y);
   if (i < 0) return null;
@@ -177,7 +143,6 @@ export function locate(t, x, y) {
   return { i, s: wrapS(t.s[i] + along, t.length), offset, dist: d };
 }
 
-/** The station nearest a distance along the lap. */
 export function stationAtS(t, s) {
   const n = t.n;
   if (!n) return -1;
@@ -192,7 +157,6 @@ export function stationAtS(t, s) {
   return s - a[lo] <= a[hi] - s ? lo : hi;
 }
 
-/** s of a grid point on a track (nearest station, refined), or null. */
 export function sOfGrid(t, p) {
   if (!t || !p) return null;
   const [x, y] = gridToFrame(t.origin, p);
@@ -200,7 +164,6 @@ export function sOfGrid(t, p) {
   return l ? l.s : null;
 }
 
-/** The station indices from one s to another in driving order (wrapping at the line). */
 export function stretch(t, sFrom, sTo) {
   const a = stationAtS(t, sFrom), b = stationAtS(t, sTo);
   const out = [];
@@ -214,7 +177,6 @@ export function stretch(t, sFrom, sTo) {
   return out;
 }
 
-/** Distance from a point to segment ab, and where along it (0..1). */
 export function segmentDistance(px, py, ax, ay, bx, by) {
   const vx = bx - ax, vy = by - ay;
   const len2 = vx * vx + vy * vy;
@@ -224,7 +186,6 @@ export function segmentDistance(px, py, ax, ay, bx, by) {
   return { d: Math.hypot(px - qx, py - qy), u, x: qx, y: qy };
 }
 
-/** Nearest place on a polyline of [x, y] points: {d, seg, u, x, y}. */
 export function polylineDistance(points, px, py, closed = false) {
   let best = { d: Infinity, seg: -1, u: 0, x: 0, y: 0 };
   if (points.length === 1) {
@@ -239,7 +200,6 @@ export function polylineDistance(points, px, py, closed = false) {
   return best;
 }
 
-/** Whether a point is inside a polygon of [x, y] points (even-odd). */
 export function pointInPolygon(points, px, py) {
   let inside = false;
   for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
@@ -249,10 +209,6 @@ export function pointInPolygon(points, px, py) {
   return inside;
 }
 
-/**
- * Douglas-Peucker: the indices of the points of a polyline to keep so no
- * dropped point is further than `tol` from the kept line. Iterative.
- */
 export function simplify(xs, ys, tol, from = 0, to = xs.length - 1) {
   const n = to - from + 1;
   if (n <= 2) return Uint32Array.from(n === 2 ? [from, to] : n === 1 ? [from] : []);
@@ -286,28 +242,21 @@ export function simplify(xs, ys, tol, from = 0, to = xs.length - 1) {
   return out;
 }
 
-/**
- * The level of detail for a scale: the simplification tolerance [m] as a
- * power of two near half a device pixel (0 = every point).
- */
 export function lodTolerance(metresPerDevicePx) {
   const tol = metresPerDevicePx * 0.5;
   if (tol < 0.04) return 0;
   return 2 ** Math.round(Math.log2(tol));
 }
 
-/** The tile level for device pixels a metre: level z draws 2^z px a metre. */
 export function tileLevel(devicePxPerMetre, minZ = -6, maxZ = 4) {
   const z = Math.ceil(Math.log2(Math.max(devicePxPerMetre, 1e-6)) - 0.35);
   return Math.max(minZ, Math.min(maxZ, z)) + 0;
 }
 
-/** Side of a tile [m] at level z. */
 export function tileSize(z) {
   return 256 * 2 ** -z;
 }
 
-/** The tiles covering a frame rectangle at level z: [{x, y}] (y up). */
 export function tilesFor(z, x0, y0, x1, y1) {
   const t = tileSize(z);
   const out = [];
@@ -317,10 +266,6 @@ export function tilesFor(z, x0, y0, x1, y1) {
   return out;
 }
 
-/**
- * Width of the preview minus the current per current station [m]: the
- * preview's station nearest the same s.
- */
 export function widthDifference(cur, prev) {
   const out = new Float64Array(cur.n);
   for (let i = 0; i < cur.n; i++) {
@@ -330,7 +275,6 @@ export function widthDifference(cur, prev) {
   return out;
 }
 
-/** Contiguous runs of equal non-zero codes: [{from, to, code}] (station indices, inclusive). */
 export function runs(codes) {
   const out = [];
   let k = 0;
@@ -345,7 +289,6 @@ export function runs(codes) {
   return out;
 }
 
-/** Radius from curvature, "straight" past 5 km. */
 export function radiusText(curvature) {
   const r = Math.abs(curvature) > 2e-4 ? 1 / Math.abs(curvature) : Infinity;
   return Number.isFinite(r) ? `${r.toFixed(0)} m ${curvature > 0 ? 'L' : 'R'}` : 'straight';

@@ -1,7 +1,3 @@
-//! The scenarios, each with its set-up, its checks and its numbers side by
-//! side. The one car is a robot, or scripted at first; the trace calls it
-//! c0.
-
 use super::Scenario;
 use super::world::Setup;
 use super::{Check, Param};
@@ -10,8 +6,6 @@ use apex_vehicle::Controls;
 
 pub static ALL: [Scenario; 2] = [BARRIER_HIT_25, SPIN_RECOVERY];
 
-/// A number in [-1, 1) from `seed` and `k`; 0 for seed 1 (the scenario as
-/// described).
 pub fn jitter(seed: u64, k: u64) -> f64 {
     if seed == 1 {
         return 0.0;
@@ -23,14 +17,8 @@ pub fn jitter(seed: u64, k: u64) -> f64 {
     2.0 * ((x >> 11) as f64 / (1u64 << 53) as f64) - 1.0
 }
 
-// ------------------------------------------------------------ barrier_hit_25
-
-/// Coasting after a hit, under this speed is stopped [m/s] (as
-/// `walls.rs`' barrier tests: the car rolls on slowly, no brakes).
 const STOPPED: f64 = 3.0;
 
-/// A car run straight on at a bend into the barrier, coasting: it must
-/// stop, not sit in the barrier, not go through.
 pub const BARRIER_HIT_25: Scenario = Scenario {
     name: "barrier_hit_25",
     about: "c0 alone, coasting at `speed` straight on from `run_up` m before one of Zandvoort's tight, flat bends into its barrier",
@@ -45,10 +33,6 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
     ],
     setup: |site, p, seed| {
         let mut s = Setup::new(site, true, p);
-        // The tight bends (radius under 50 m), not steeply banked: on such a one
-        // (Zandvoort's Hugenholtzbocht, 10 deg) the banking turns the car
-        // along before it reaches the barrier, a glancing blow that keeps
-        // most of its speed.
         let flat = |s: f64| site.track.stations()[site.track.station_index(s)].bank.abs() < 8f64.to_radians();
         let mut bends: Vec<(f64, f64)> = site.corners().into_iter().filter(|&(s, k)| k.abs() > 1.0 / 50.0 && flat(s)).collect();
         bends.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
@@ -105,10 +89,6 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
     spec: None,
 };
 
-// ------------------------------------------------------------- spin_recovery
-
-/// A robot sent sideways on a straight spins: it must turn round under
-/// its own power (APE-234) and race on.
 pub const SPIN_RECOVERY: Scenario = Scenario {
     name: "spin_recovery",
     about: "c0 sliding at `speed` along Zandvoort's main straight, `into` m along it, turned `yaw_deg` off it, ends up facing the wrong way",
@@ -131,13 +111,11 @@ pub const SPIN_RECOVERY: Scenario = Scenario {
         let sign = if jitter(seed, 2) < 0.0 { -1.0 } else { 1.0 };
         let yaw = sign * (p.get("yaw_deg") + 25.0 * jitter(seed, 1)).to_radians();
         s.place(at, line, yaw, p.get("speed"));
-        // Sliding: its velocity still along the lap.
         let st = site.track.stations()[site.track.station_index(at)];
         s.focus.state.velocity = st.tangent * p.get("speed");
         Ok(s)
     },
     watch: |w| {
-        // Driving forwards along the lap again.
         if w.t > 2.0 && !w.marked("racing again") && w.at().speed > 10.0 && w.focus.body_velocity().x > 10.0 && !w.pilot.self_help() {
             w.mark("racing again");
         }

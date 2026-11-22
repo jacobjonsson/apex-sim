@@ -1,28 +1,12 @@
-//! The track's entry in the track library (`data/tracks/library.toml`):
-//! written by every build whose recipe has a `[library]` table, so the
-//! library's length, credits and licence follow the data the track was
-//! actually built from.
-//!
-//! Only that track's `[[track]]` block changes: it is replaced in place, or
-//! appended when the id is new. The header comments and every other entry
-//! are left as they are. The block's `robot_lap` line is kept: only
-//! `drive lap` can measure it (a new entry gets none, and the per-track
-//! tests ask for one).
-
 use serde::Deserialize;
 
-/// The recipe's `[library]` table.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Info {
-    /// Display name of the venue, e.g. "Brands Hatch".
     pub name: String,
-    /// Which layout, e.g. "Indy".
     pub layout: String,
-    /// ISO 3166-1 alpha-2 code.
     #[serde(default = "default_country")]
     pub country: String,
-    /// Added to the credits, e.g. "start/finish line placed by hand".
     pub note: Option<String>,
 }
 
@@ -30,18 +14,13 @@ fn default_country() -> String {
     "GB".into()
 }
 
-/// What the build used, for the credits and licence.
 #[derive(Debug, Clone, Default)]
 pub struct Sources {
-    /// Who served the terrain.
     pub terrain: crate::terrain::Source,
-    /// Survey years of the LiDAR intensity tiles (empty: not used).
     pub intensity_years: Vec<String>,
-    /// The asphalt edges were measured in the aerial photo (APE-316).
     pub photo: bool,
 }
 
-/// One library entry, as the build knows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub id: String,
@@ -52,17 +31,12 @@ pub struct Entry {
     pub country: String,
     pub credits: String,
     pub licence: String,
-    /// Latitude and longitude of the start/finish line [deg].
     pub location: [f64; 2],
-    /// Bearing of true north in the track's frame [deg].
     pub true_north_deg: f64,
-    /// The local clocks' time zone (IANA name).
     pub time_zone: &'static str,
 }
 
 impl Entry {
-    /// `origin`: the track frame's origin (the start/finish line) on the
-    /// terrain source's grid [m].
     pub fn new(id: &str, file: &str, info: &Info, length_m: f64, sources: &Sources, origin: (f64, f64)) -> Self {
         let (location, true_north_deg) = sources.terrain.grid().place(origin.0, origin.1);
         let mut credits = sources.terrain.credits();
@@ -100,7 +74,6 @@ impl Entry {
         }
     }
 
-    /// The `[[track]]` block, with `extra` lines (a kept `robot_lap`) last.
     fn block(&self, extra: &[&str]) -> String {
         let mut b = format!(
             "[[track]]\nid = {}\nfile = {}\nname = {}\nlayout = {}\nlength_m = {}\ncountry = {}\nlocation = [{:.5}, {:.5}]\ntrue_north_deg = {:.2}\ntime_zone = {}\ncredits = {}\nlicence = {}\n",
@@ -125,7 +98,6 @@ impl Entry {
     }
 }
 
-/// Distinct years in order, joined.
 fn list(years: &[String], sep: &str) -> String {
     let mut v: Vec<&str> = years.iter().map(String::as_str).collect();
     v.sort_unstable();
@@ -133,7 +105,6 @@ fn list(years: &[String], sep: &str) -> String {
     v.join(sep)
 }
 
-/// A TOML basic string.
 fn quote(s: &str) -> String {
     let mut q = String::with_capacity(s.len() + 2);
     q.push('"');
@@ -149,7 +120,6 @@ fn quote(s: &str) -> String {
     q
 }
 
-/// What `upsert` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     Added,
@@ -157,10 +127,7 @@ pub enum Change {
     Unchanged,
 }
 
-/// The library text with `entry`'s block added or replaced; the result is
-/// checked by the track crate's own parser.
 pub fn upsert(text: &str, entry: &Entry) -> Result<(String, Change), String> {
-    // Header, then one chunk per `[[track]]` block (its lines up to the next).
     let lines: Vec<&str> = text.lines().collect();
     let starts: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.trim() == "[[track]]").map(|(i, _)| i).collect();
     let header = lines[..starts.first().copied().unwrap_or(lines.len())].join("\n");
@@ -206,7 +173,6 @@ mod tests {
 
     const LIB: &str = "# The track library.\n# (header comments)\n\n[[track]]\nid = \"club\"\nfile = \"tracks/club.toml\"\nname = \"Club\"\nlayout = \"Club\"\nlength_m = 1871\ncountry = \"--\"\ncredits = \"Original\"\nlicence = \"Ours\"\nrobot_lap = [57.71, 58.71] # measured 0:58.210\n\n[[track]]\nid = \"kent_indy\"\nfile = \"tracks/kent_indy.toml\"\nname = \"Brands Hatch\"\nlayout = \"Indy\"\nlength_m = 1900\ncountry = \"GB\"\ncredits = \"old\"\nlicence = \"old\"\nrobot_lap = [56.87, 57.87] # measured 0:57.373\n";
 
-    /// An English start/finish line on the National Grid (Brands Hatch's).
     const BRANDS: (f64, f64) = (557_450.4, 164_775.6);
 
     fn info(note: Option<&str>) -> Info {
@@ -224,7 +190,6 @@ mod tests {
         assert!(both.credits.contains("intensity, 1 m, surveyed 2018 and 2021 (c) Environment Agency copyright and/or database right 2018, 2021."), "{}", both.credits);
         assert!(both.credits.ends_with("not a survey; start/finish line placed by hand."), "{}", both.credits);
         assert!(both.licence.contains("Terrain and intensity data"));
-        // Where it is: Brands Hatch, true north 1.8 deg west of grid north.
         assert!((both.location[0] - 51.357).abs() < 0.01 && (both.location[1] - 0.262).abs() < 0.01, "{:?}", both.location);
         assert!((both.true_north_deg + 1.77).abs() < 0.05, "{}", both.true_north_deg);
         assert!(both.block(&[]).contains("\nlocation = [51.36023, 0.26009]\ntrue_north_deg = -1.77\ntime_zone = \"Europe/London\"\n"), "{}", both.block(&[]));
@@ -235,15 +200,12 @@ mod tests {
         let e = Entry::new("kent_indy", "tracks/kent_indy.toml", &info(None), 1931.0, &Sources { intensity_years: vec!["2018".into()], ..Sources::default() }, BRANDS);
         let (out, change) = upsert(LIB, &e).unwrap();
         assert_eq!(change, Change::Updated);
-        // Header and the other entry untouched; robot_lap and its comment kept.
         assert!(out.starts_with("# The track library.\n# (header comments)\n\n[[track]]\nid = \"club\""));
         assert!(out.contains("robot_lap = [57.71, 58.71] # measured 0:58.210\n\n[[track]]\nid = \"kent_indy\""));
         assert!(out.contains("length_m = 1931\n") && !out.contains("credits = \"old\""));
         assert!(out.ends_with("robot_lap = [56.87, 57.87] # measured 0:57.373\n"), "{out}");
-        // Again: nothing to change.
         let (again, change) = upsert(&out, &e).unwrap();
         assert_eq!((again.as_str(), change), (out.as_str(), Change::Unchanged));
-        // A new id is appended, without a robot_lap.
         let new = Entry::new("kent_gp", "tracks/kent_gp.toml", &Info { layout: "Grand Prix".into(), ..info(None) }, 3903.0, &Sources::default(), BRANDS);
         let (added, change) = upsert(&out, &new).unwrap();
         assert_eq!(change, Change::Added);
@@ -253,7 +215,6 @@ mod tests {
 
     #[test]
     fn upsert_refuses_a_broken_result() {
-        // The same file as another id: the library parser rejects it.
         let clash = Entry::new("other", "tracks/club.toml", &info(None), 100.0, &Sources::default(), BRANDS);
         assert!(upsert(LIB, &clash).unwrap_err().contains("would not load"));
         assert_eq!(quote("a \"b\" \\ c"), "\"a \\\"b\\\" \\\\ c\"");

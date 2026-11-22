@@ -1,12 +1,6 @@
-// The track drawn over the tiles, in the track frame. Polylines are
-// Path2D objects cached per level of detail (Douglas-Peucker at about
-// half a device pixel), so a frame is a few dozen stroke and fill calls
-// whatever the zoom; labels are placed in screen space.
-
 import { simplify, lodTolerance, runs, stationAtS, wrapS } from './geometry.js';
 import { C } from './dom.js';
 
-/** Overlays the user can toggle: key, label, legend colour, default. */
 export const OVERLAYS = [
   { key: 'runoff', label: 'Run-off (gravel, paved)', colour: [C.gravel, C.paved], on: true },
   { key: 'kerbs', label: 'Kerbs (raised, flat)', colour: [C.raised, C.flat], on: true },
@@ -25,7 +19,6 @@ export const OVERLAYS = [
   { key: 'findings', label: 'Findings (info, warn, fail)', colour: ['#7f9fc4', '#d9aa3c', '#e06a5f'], on: true },
 ];
 
-/** A Path2D cached on the track per name and tolerance. */
 function cached(t, name, tol, build) {
   if (!t._paths) t._paths = new Map();
   const key = `${name}@${tol}`;
@@ -37,7 +30,6 @@ function cached(t, name, tol, build) {
   return p;
 }
 
-/** A closed polyline (the lap) simplified at tol. */
 function loopPath(xs, ys, tol) {
   const p = new Path2D();
   const n = xs.length;
@@ -53,7 +45,6 @@ function loopPath(xs, ys, tol) {
   return p;
 }
 
-/** Polygons between an inner and outer line over the runs of a code (code -> Path2D). */
 function stripPaths(codes, ix, iy, ox, oy, tol) {
   const out = new Map();
   const step = Math.max(1, Math.floor(tol));
@@ -70,7 +61,6 @@ function stripPaths(codes, ix, iy, ox, oy, tol) {
   return out;
 }
 
-/** The middle lines of raised-kerb runs (for the red and white stripes), grouped by width. */
 function stripeLines(codes, ix, iy, ox, oy, strip) {
   const out = new Map();
   for (const r of runs(codes)) {
@@ -110,7 +100,6 @@ function polyPath(points, closed) {
   return p;
 }
 
-/** The track's lines, strips and scenery at the map's scale. */
 export function drawTrack(ctx, map, t, show, opts = {}) {
   const tol = lodTolerance(1 / (map.scale * map.dpr));
   const px = (v) => map.px(v);
@@ -142,7 +131,6 @@ export function drawTrack(ctx, map, t, show, opts = {}) {
       for (const [code, path] of m) {
         ctx.fillStyle = code === 1 ? C.raised : C.flat;
         ctx.fill(path);
-        // Thin strips stay visible when zoomed out.
         ctx.strokeStyle = ctx.fillStyle;
         ctx.lineWidth = px(1.2);
         ctx.stroke(path);
@@ -196,7 +184,6 @@ export function drawTrack(ctx, map, t, show, opts = {}) {
   }
 }
 
-/** Barriers, buildings and trees. */
 export function drawScenery(ctx, map, t, show) {
   const px = (v) => map.px(v);
   const g = t.raw;
@@ -245,14 +232,12 @@ export function drawScenery(ctx, map, t, show) {
   }
 }
 
-/** A line across the track at station i, from the right edge to the left one, stretched by ext metres. */
 function across(ctx, t, i, ext) {
   const lx = t.left_x[i], ly = t.left_y[i];
   ctx.moveTo(t.rex[i] - ext * lx, t.rey[i] - ext * ly);
   ctx.lineTo(t.lex[i] + ext * lx, t.ley[i] + ext * ly);
 }
 
-/** Start and sector lines (frame transform), then their labels, ticks and corner names (screen). */
 export function drawLines(ctx, map, t, show) {
   const px = (v) => map.px(v);
   if (show.lines) {
@@ -293,16 +278,11 @@ function halo(ctx, text, x, y, colour, align = 'center', size = 11, sans = false
   ctx.fillText(text, x, y);
 }
 
-/**
- * Labels in screen space: start, sectors, corner names, distance ticks, in
- * that order of rank; a label that would overlap one placed before it is
- * left out (zoomed out, the names win over the ticks).
- */
 export function drawLabels(ctx, map, t, show) {
   const S = (x, y) => map.toScreen(x, y);
   const b = map.bounds(40);
   const inView = (x, y) => x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1;
-  const labels = []; // [text, x, y, colour, size, sans]
+  const labels = [];
   if (show.lines) {
     const sectors = t.raw.sectors || [];
     sectors.forEach((s, k) => {
@@ -318,7 +298,6 @@ export function drawLabels(ctx, map, t, show) {
       const mid = wrapS(nm.from + len / 2, t.length);
       const i = stationAtS(t, mid);
       if (!inView(t.x[i], t.y[i])) continue;
-      // The outside of the corner: right of a left-hander.
       let k = 0;
       for (let d = 0; d <= len; d += 2) k += t.curvature[stationAtS(t, nm.from + d)];
       const out = k > 0 ? -1 : 1;
@@ -337,7 +316,6 @@ export function drawLabels(ctx, map, t, show) {
       const i = stationAtS(t, s);
       if (!inView(t.x[i], t.y[i])) continue;
       const [ax, ay] = S(t.rex[i], t.rey[i]);
-      // Outwards on the right: screen y is flipped.
       const dx = -t.left_x[i], dy = t.left_y[i];
       ctx.moveTo(ax, ay);
       ctx.lineTo(ax + dx * 7, ay + dy * 7);
@@ -356,7 +334,6 @@ export function drawLabels(ctx, map, t, show) {
   }
 }
 
-/** A marker across the track at a station (the shared s cursor). */
 export function drawCursor(ctx, map, t, i, colour = C.cursor) {
   if (i == null || i < 0 || i >= t.n) return;
   const [ax, ay] = map.toScreen(t.rex[i], t.rey[i]);
@@ -378,7 +355,6 @@ export function drawCursor(ctx, map, t, i, colour = C.cursor) {
   ctx.fill();
 }
 
-/** Note pins (screen space), coloured by status. */
 export function drawNotes(ctx, map, notes, origin, selected) {
   for (const n of notes) {
     if (!n.at) continue;
@@ -398,7 +374,6 @@ export function drawNotes(ctx, map, notes, origin, selected) {
   }
 }
 
-/** The note pin under a CSS px point, or null. */
 export function noteAt(map, notes, origin, sx, sy) {
   let best = null, bd = 12;
   for (const n of notes) {

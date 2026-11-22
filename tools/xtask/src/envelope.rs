@@ -1,39 +1,3 @@
-//! `cargo xtask envelope` (APE-372): the FF1600's reference envelope.
-//!
-//! Runs the frozen validation cases headless, flattens their numbers to
-//! named metrics and compares them with the versioned reference
-//! [`REFERENCE`] as approved on `main` (APE-332: never the branch's copy):
-//!
-//! - `chassis`: chassis-rig (validation table with its bands, kinematics,
-//!   skidpad, braking, acceleration, kerb strips, driveline, brake fade,
-//!   the provenance counts)
-//! - `tire_front`, `tire_rear`: tire-rig on each tire (MF peaks and slips,
-//!   aligning moment, relaxation, lock-up, launch, thermal)
-//! - `hands_off`, `parking`: ffb-replay's FFB rigs
-//! - `lap`: `drive lap 3` at Zandvoort in the frozen conditions (times,
-//!   sectors, the rim torque per lap (APE-371), tire and brake temperatures)
-//! - `lap_kerbs`: the same laps on a racing line that runs onto the
-//!   kerbs, the wheels up to [`KERB_ONTO`] past the asphalt's edge
-//!   (`drive lap --kerbs`, APE-377): the rim torque's kerb split from
-//!   Zandvoort's real kerbs (the default line keeps off them)
-//! - `scenarios`: the `ff1600_*` declarative scenarios (their metrics and
-//!   sourced bands)
-//!
-//! A metric outside the band its reference entry carries (a regulation,
-//! published or estimated target) fails; a metric missing fails. A value
-//! that moved from the reference (relative 1e-9: the cases are
-//! deterministic), a metric the reference lacks, a frozen input whose
-//! SHA-256 changed or conditions that changed need review: the reference
-//! is the V1 car, and moving it is a person's decision. `--twice` runs
-//! every case twice and fails unless both runs agree exactly. `--save`
-//! writes the working tree's reference from this run (needs review until
-//! approved on `main`, like `verify --save-baseline`).
-//!
-//! Results: `out/envelope/result.json` (apex-evidence schema),
-//! `out/envelope/envelope.md` (every metric against its reference),
-//! logs and summaries under `out/envelope/run-N/`, and an evidence bundle.
-//! Exit 0 pass, 1 fail, 3 needs review.
-
 use apex_evidence::{Artifact, Check, Metric, Provenance, Report, Source, SourceKind, Status, Threshold, shell_join};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,27 +10,21 @@ use std::time::Instant;
 use super::refs::Approved;
 use super::{cargo, root, round, run_logged, tail, read_log};
 
-/// The governed reference (data/verify/references.toml).
 pub(crate) const REFERENCE: &str = "data/reference/ff1600_v1.toml";
 const VERSION: &str = "ff1600 v1";
 const OUT: &str = "out/envelope";
 const EVIDENCE: &str = "out/evidence";
 
-/// The frozen set-up and conditions.
 pub(crate) const CAR: &str = "cars/ff1600_placeholder.toml";
 pub(crate) const TRACK: &str = "zandvoort";
 pub(crate) const LAPS: usize = 3;
 pub(crate) const AIR_C: f64 = 20.0;
 pub(crate) const ROAD_C: f64 = 25.0;
-/// `lap_kerbs`: the wheels on a kerb's side this far past the asphalt's
-/// edge [m] (`drive lap --kerbs`), as far as `ff1600_kerb` takes them.
 pub(crate) const KERB_ONTO: f64 = 0.4;
 const SCENARIOS: [&str; 4] = ["ff1600_launch", "ff1600_braking", "ff1600_skidpad", "ff1600_kerb"];
-/// Files whose content decides the numbers besides the code, by SHA-256.
 const TRACK_FILES: [&str; 4] = ["data/tracks/zandvoort.toml", "data/tracks/zandvoort.height", "data/tracks/zandvoort.ground", "data/tracks/zandvoort.scenery.toml"];
 const SCENARIO_TRACKS: [&str; 1] = ["data/scenarios/tracks/skidpad.toml"];
 
-/// Deterministic cases: values agree to this share of their size.
 const REL_TOL: f64 = 1e-9;
 
 const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--only CASE[,CASE]]
@@ -122,8 +80,6 @@ impl Options {
     }
 }
 
-/// One metric: its value, unit, the case it comes from, and the band it
-/// is judged against where it has one.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Entry {
@@ -135,7 +91,6 @@ pub(crate) struct Entry {
     pub(crate) min: Option<f64>,
     #[serde(default)]
     pub(crate) max: Option<f64>,
-    /// reg, pub, est (or a scenario source's kind).
     #[serde(default)]
     pub(crate) basis: Option<String>,
     #[serde(default)]
@@ -148,7 +103,6 @@ impl Entry {
     }
 }
 
-/// The reference file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reference {
@@ -193,7 +147,6 @@ fn conditions() -> Conditions {
     }
 }
 
-/// What each case runs, for the reference and the rerun line.
 fn case_commands() -> BTreeMap<String, String> {
     let s = |v: &[&str]| shell_join(v);
     let laps = LAPS.to_string();
@@ -257,8 +210,6 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
     let now = &measured[0];
 
     let mut checks = Vec::new();
-    // The reference: approved on main, else the working tree's (judged
-    // only as needing review).
     let approved_text = approved.text(REFERENCE);
     let tree_text = fs::read_to_string(REFERENCE).ok().map(|t| t.replace("\r\n", "\n"));
     let mut ref_check = Check::new("envelope.reference");
@@ -266,7 +217,6 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         (Some(a), _) => match toml::from_str::<Reference>(a) {
             Ok(r) => {
                 ref_check.summary = format!("{} saved {} at {}, approved at {}", r.version, r.saved, r.commit, approved.short());
-                // `git show` comes back with its trailing newline trimmed.
                 if tree_text.as_deref().map(str::trim_end) != Some(a.trim_end()) {
                     ref_check.review.push(format!("{REFERENCE} differs on this branch from main ({}): the approved one judges this run", approved.short()));
                 }
@@ -303,7 +253,6 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
     ref_check.settle(failed);
     checks.push(ref_check);
 
-    // Inputs and conditions.
     let inputs = input_digests();
     let mut input_check = Check::new("envelope.inputs");
     input_check.inputs = json!({ "car": CAR, "track": TRACK, "conditions": conditions() });
@@ -335,7 +284,6 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
     input_check.settle(false);
     checks.push(input_check);
 
-    // Determinism.
     if o.twice {
         let mut c = Check::new("envelope.determinism");
         let (a, b) = (&measured[0].metrics, &measured[1].metrics);
@@ -358,12 +306,10 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         checks.push(c);
     }
 
-    // Each case against the reference.
     for case in CASES.iter().filter(|c| o.wants(c)) {
         checks.push(judge_case(case, now, reference.as_ref(), &approved));
     }
 
-    // Saving: the working tree's reference from this run.
     if o.save {
         let mut c = Check::new("envelope.save");
         match save(now, &inputs, &provenance.short_commit()) {
@@ -423,7 +369,6 @@ fn same_bits(a: Option<f64>, b: Option<f64>) -> bool {
     }
 }
 
-/// Whether `now` is the reference's `then` within [`REL_TOL`].
 pub(crate) fn agrees(then: Option<f64>, now: Option<f64>) -> bool {
     match (then, now) {
         (Some(a), Some(b)) => (a - b).abs() <= REL_TOL * a.abs().max(b.abs()).max(1e-12),
@@ -432,7 +377,6 @@ pub(crate) fn agrees(then: Option<f64>, now: Option<f64>) -> bool {
     }
 }
 
-/// The executables the cases run.
 struct Exes {
     chassis: PathBuf,
     tire: PathBuf,
@@ -465,7 +409,6 @@ fn build(log: &str) -> Result<Exes, String> {
     }
 }
 
-/// One run of the cases: every metric by name, and how each case went.
 #[derive(Debug, Default)]
 struct Run {
     metrics: BTreeMap<String, Entry>,
@@ -526,7 +469,6 @@ fn run_cases(o: &Options, exes: &Exes, k: usize) -> Run {
     run
 }
 
-/// A case's summary as named metrics, `case.name`.
 pub(crate) fn flatten(case: &str, doc: &Value) -> BTreeMap<String, Entry> {
     let mut m = BTreeMap::new();
     let mut put = |name: String, value: Option<f64>, unit: &str| {
@@ -601,8 +543,6 @@ pub(crate) fn flatten(case: &str, doc: &Value) -> BTreeMap<String, Entry> {
         _ => {
             for x in doc["metrics"].as_array().into_iter().flatten() {
                 let t = &x["target"];
-                // `hands_off.settle` from the hands_off case is
-                // `hands_off.settle`, not `hands_off.hands_off.settle`.
                 let name = x["name"].as_str().unwrap_or("?");
                 let key = if name.starts_with(&format!("{case}.")) { name.to_string() } else { format!("{case}.{name}") };
                 m.insert(
@@ -621,7 +561,6 @@ pub(crate) fn flatten(case: &str, doc: &Value) -> BTreeMap<String, Entry> {
         }
     }
     if case == "lap_kerbs" {
-        // The case happened: a front wheel on a kerb on every lap.
         for (_, e) in m.iter_mut().filter(|(k, _)| k.ends_with(".steering_kerb.steps")) {
             e.min = Some(1.0);
             e.basis = Some("policy".into());
@@ -631,7 +570,6 @@ pub(crate) fn flatten(case: &str, doc: &Value) -> BTreeMap<String, Entry> {
     m
 }
 
-/// A scenario source's kind as a target's basis.
 fn basis_of_kind(kind: &str) -> String {
     match kind {
         "regulatory" => "reg",
@@ -655,7 +593,6 @@ fn source_kind(basis: Option<&str>) -> SourceKind {
     }
 }
 
-/// "0-100 km/h" -> "0_100_km_h".
 pub(crate) fn slug(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -668,9 +605,6 @@ pub(crate) fn slug(s: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
-/// A case's check: its run, every metric with a band judged against the
-/// reference's band, and why it needs review (values moved, metrics
-/// added).
 fn judge_case(case: &str, now: &Run, reference: Option<&Reference>, approved: &Approved) -> Check {
     let mut c = Check::new(format!("envelope.{case}"));
     let run = now.cases.get(case);
@@ -731,8 +665,6 @@ fn show(v: Option<f64>) -> String {
     v.map_or("none".into(), |v| format!("{v:.6}"))
 }
 
-/// SHA-256 of every frozen input: the car and the files it names, the
-/// provenance file, the track, the scenario specs and their tracks.
 fn input_digests() -> BTreeMap<String, String> {
     let mut files: Vec<String> = vec![format!("data/{CAR}"), "data/provenance/ff1600_placeholder.toml".into()];
     if let Ok(text) = fs::read_to_string(format!("data/{CAR}"))
@@ -752,14 +684,12 @@ fn input_digests() -> BTreeMap<String, String> {
     files
         .into_iter()
         .map(|f| {
-            // Line endings as committed, so a checkout's CRLF does not count.
             let hash = fs::read(&f).map_or_else(|e| format!("unreadable: {e}"), |b| apex_evidence::sha256::of_bytes(&normalized(b)));
             (f, hash)
         })
         .collect()
 }
 
-/// Text files with CRLF line endings as LF (binary files unchanged).
 fn normalized(bytes: Vec<u8>) -> Vec<u8> {
     if bytes.contains(&0) || !bytes.windows(2).any(|w| w == b"\r\n") {
         return bytes;
@@ -791,7 +721,6 @@ fn toml_num(v: f64) -> String {
     }
 }
 
-/// The reference file for `run`.
 pub(crate) fn reference_text(metrics: &BTreeMap<String, Entry>, inputs: &BTreeMap<String, String>, commit: &str, saved: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(
@@ -865,7 +794,6 @@ fn save(run: &Run, inputs: &BTreeMap<String, String>, commit: &str) -> Result<()
     fs::write(REFERENCE, text).map_err(|e| format!("writing {REFERENCE}: {e}"))
 }
 
-/// Every metric: now, the reference, its band; Markdown.
 fn markdown(now: &Run, reference: Option<&Reference>) -> String {
     let mut s = format!("# FF1600 reference envelope ({VERSION})\n\n");
     let _ = writeln!(s, "Car `{CAR}` at `{TRACK}`, air {AIR_C} degC, road {ROAD_C} degC, dry, no fuel, new pads, {LAPS} robot laps.\n");
@@ -926,7 +854,6 @@ mod tests {
         ] })
     }
 
-    /// A saved reference reads back with every value bit for bit.
     #[test]
     fn the_reference_round_trips() {
         let m = flatten("chassis", &rig_doc());
@@ -940,7 +867,6 @@ mod tests {
         assert_eq!(r.metrics["chassis.braking_30.first_lock"].value, None);
     }
 
-    /// Out of band fails, moved and added need review, missing fails.
     #[test]
     fn judging_a_case() {
         let then = flatten("chassis", &rig_doc());

@@ -1,29 +1,3 @@
-//! Screenshot tool for checking graphics work without Python: each command
-//! writes one PNG (small enough to read in one step) and prints its path
-//! and any numbers.
-//!
-//!   shots crop IN OUT --rect R [--zoom Z]
-//!       a detail of IN, enlarged with crisp (nearest-neighbour) pixels
-//!   shots side OUT IN1 IN2 [...] [--labels a,b,...] [--rect R] [--zoom Z] [--cols N]
-//!       images side by side (or a grid of N columns), each labelled (by
-//!       default with its file name); with --rect all cropped to the same
-//!       detail first: before / after of one spot
-//!   shots diff A B OUT [--rect R] [--threshold T] [--side]
-//!       a heat map of where B differs from A (over A, dimmed), the change's
-//!       bounding box outlined; prints the mean and largest difference, the
-//!       share of pixels changed by more than T (default 8 of 255) and the
-//!       bounding box (also as a fractional --rect, to crop it next).
-//!       --side: A | B | heat map side by side
-//!   shots sheet DIR OUT [--cols N] [--width W]
-//!       every PNG in DIR (by name), shrunk into a labelled contact sheet,
-//!       N columns (default 4), each thumbnail W px wide (default: what fits)
-//!
-//! R is x,y,w,h in pixels, or fractions of the image's size when any value
-//! has a decimal point (`--rect 0.4,0.3,0.2,0.2`). Output's longest side is
-//! held to 2,000 px, what an agent sees unshrunk (`--max N` changes it,
-//! `--max 0` lifts it); a zoom that would pass it is reduced, and the zoom
-//! used is printed.
-
 mod encode;
 mod font;
 mod image;
@@ -33,7 +7,6 @@ use std::process::ExitCode;
 
 use image::{DiffStats, Img, Rect, RectSpec, grid};
 
-/// The Read tool shows images up to 2,000 px on the long side unshrunk.
 const DEFAULT_MAX_SIDE: usize = 2000;
 
 fn main() -> ExitCode {
@@ -51,16 +24,37 @@ fn main() -> ExitCode {
     }
 }
 
+const USAGE: &str = "\
+Screenshot tool for checking graphics work without Python: each command
+writes one PNG (small enough to read in one step) and prints its path
+and any numbers.
+
+  shots crop IN OUT --rect R [--zoom Z]
+      a detail of IN, enlarged with crisp (nearest-neighbour) pixels
+  shots side OUT IN1 IN2 [...] [--labels a,b,...] [--rect R] [--zoom Z] [--cols N]
+      images side by side (or a grid of N columns), each labelled (by
+      default with its file name); with --rect all cropped to the same
+      detail first: before / after of one spot
+  shots diff A B OUT [--rect R] [--threshold T] [--side]
+      a heat map of where B differs from A (over A, dimmed), the change's
+      bounding box outlined; prints the mean and largest difference, the
+      share of pixels changed by more than T (default 8 of 255) and the
+      bounding box (also as a fractional --rect, to crop it next).
+      --side: A | B | heat map side by side
+  shots sheet DIR OUT [--cols N] [--width W]
+      every PNG in DIR (by name), shrunk into a labelled contact sheet,
+      N columns (default 4), each thumbnail W px wide (default: what fits)
+
+R is x,y,w,h in pixels, or fractions of the image's size when any value
+has a decimal point (`--rect 0.4,0.3,0.2,0.2`). Output's longest side is
+held to 2,000 px, what an agent sees unshrunk (`--max N` changes it,
+`--max 0` lifts it); a zoom that would pass it is reduced, and the zoom
+used is printed.";
+
 fn usage() -> String {
-    include_str!("main.rs")
-        .lines()
-        .take_while(|l| l.starts_with("//!"))
-        .map(|l| l.trim_start_matches("//!").strip_prefix(' ').unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
+    USAGE.to_string()
 }
 
-/// Positional arguments and options.
 #[derive(Debug, Default)]
 struct Args {
     paths: Vec<PathBuf>,
@@ -137,7 +131,6 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// The zoom actually used, and a note when the size cap reduced it.
 fn zoom_note(asked: f64, used: f64) -> String {
     if used + 1e-9 < asked { format!("zoom {used:.2} (asked {asked}, held to the size cap; --max to change)") } else { format!("zoom {used:.2}") }
 }
@@ -165,7 +158,6 @@ fn label_for(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Load `path`, cropped to `rect` if given (printing the pixels used).
 fn load_cropped(path: &Path, rect: Option<RectSpec>) -> Result<Img, String> {
     let img = Img::load(path)?;
     Ok(match rect {
@@ -193,7 +185,6 @@ fn side(out: &Path, inputs: &[PathBuf], a: &Args, max_side: usize) -> Result<(),
 
 fn diff(pa: &Path, pb: &Path, out: &Path, a: &Args, max_side: usize) -> Result<(), String> {
     let threshold = a.threshold.unwrap_or(8);
-    // Load whole first, so the bounding box can be given on the full image.
     let (ia, ib) = (Img::load(pa)?, Img::load(pb)?);
     let (full_w, full_h) = (ia.width, ia.height);
     let (ia, ib, offset) = match a.rect {
@@ -311,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_is_the_module_doc() {
+    fn usage_lists_every_command() {
         assert!(usage().starts_with("Screenshot tool"));
         assert!(usage().contains("shots sheet DIR OUT"));
     }

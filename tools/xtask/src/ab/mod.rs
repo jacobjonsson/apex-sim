@@ -1,9 +1,3 @@
-//! `cargo xtask ab BASE_REF [RUN ...]`: the same runs on a base commit and
-//! on the working tree, compared before -> after, as a Markdown table
-//! ready for an issue's closing comment (`out/ab/<id>/ab.md`) and JSON
-//! (`ab.json`). See [`USAGE`] for the command line, base.rs for the
-//! cached base builds and compare.rs for how metrics are judged.
-
 mod base;
 mod compare;
 
@@ -62,7 +56,6 @@ its own target/. Built once per commit and profile, then reused.
 
 Never runs drive's driving mode, menu, calibrate or ffb-spike.";
 
-/// What `ab` was asked for.
 #[derive(Debug, Default)]
 struct Options {
     base_ref: String,
@@ -74,8 +67,6 @@ struct Options {
     extra: Vec<String>,
 }
 
-/// Arguments that would drive the real wheel or open the front end:
-/// never passed on.
 const UNSAFE_ARGS: [&str; 4] = ["menu", "ffb-spike", "drive", "calibrate"];
 
 impl Options {
@@ -151,12 +142,10 @@ enum Kind {
 }
 
 impl Kind {
-    /// Timed: repeated with --repeats, alternating sides.
     fn timed(self) -> bool {
         matches!(self, Self::Preview | Self::Bench | Self::Perf)
     }
 
-    /// Writes `drive --summary` JSON.
     fn summary(self) -> bool {
         matches!(self, Self::Lap | Self::Preview | Self::Bench | Self::Perf)
     }
@@ -171,7 +160,6 @@ impl Kind {
     }
 }
 
-/// One RUN: what, and its parameter (`lap:5`).
 #[derive(Debug, Clone)]
 struct RunSpec {
     kind: Kind,
@@ -212,7 +200,6 @@ impl RunSpec {
         }
     }
 
-    /// As typed, normalised: `lap:3`, `perf`.
     fn name(&self) -> String {
         let base = match self.kind {
             Kind::Lap => "lap",
@@ -227,13 +214,10 @@ impl RunSpec {
         if self.param.is_empty() { base.into() } else { format!("{base}:{}", self.param) }
     }
 
-    /// Its directory under the A/B's: `lap-3`.
     fn dir_name(&self) -> String {
         self.name().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect()
     }
 
-    /// The command's arguments (after the binary) for one invocation;
-    /// `summary`: with `--summary FILE`.
     fn args(&self, files: &Files, summary: bool, extra: &[String]) -> Vec<String> {
         let s = |x: &str| x.to_string();
         let p = |x: &Path| x.display().to_string();
@@ -260,7 +244,6 @@ impl RunSpec {
     }
 }
 
-/// Where one invocation's files go.
 #[derive(Debug)]
 struct Files {
     log: PathBuf,
@@ -276,24 +259,18 @@ impl Files {
     }
 }
 
-/// One invocation on one side.
 #[derive(Debug)]
 struct Attempt {
     ok: bool,
     log: PathBuf,
-    /// `--summary`'s JSON (or scenario's summary.jsonl as text).
     doc: Option<Value>,
     jsonl: Option<String>,
-    /// Ran without `--summary`: the base predates it.
     no_summary: bool,
-    /// Why there is nothing to compare (could not start, rejected its
-    /// arguments).
     error: Option<String>,
     shots: Option<PathBuf>,
     seconds: f64,
 }
 
-/// Runs `exe ARGS` in `cwd`, both output streams into `log`.
 fn exec(exe: &Path, cwd: &Path, args: &[String], log: &Path) -> Result<bool, String> {
     let file = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = file.try_clone().map_err(|e| e.to_string())?;
@@ -301,8 +278,6 @@ fn exec(exe: &Path, cwd: &Path, args: &[String], log: &Path) -> Result<bool, Str
     Ok(status.success())
 }
 
-/// A command-line refusal in a log ("unknown option", "unknown command"):
-/// the binary is older than what was asked of it.
 fn refusal(log: &str) -> Option<String> {
     crate::read_log(log).into_iter().find(|l| {
         let l = l.to_lowercase();
@@ -310,7 +285,6 @@ fn refusal(log: &str) -> Option<String> {
     })
 }
 
-/// One side's binaries and where it runs.
 struct SideSetup<'a> {
     side: Side,
     cwd: &'a Path,
@@ -336,8 +310,6 @@ fn attempt(spec: &RunSpec, s: &SideSetup, dir: &Path, rep: usize, extra: &[Strin
     let mut no_summary = false;
     let log = files.log.to_string_lossy().to_string();
     if spec.kind.summary() && doc.is_none() && !ok && refusal(&log).is_some_and(|l| l.contains("--summary")) {
-        // Older than --summary: run it again without, and compare what
-        // it prints.
         no_summary = true;
         ok = run(false).unwrap_or(false);
         doc = None;
@@ -353,31 +325,23 @@ fn attempt(spec: &RunSpec, s: &SideSetup, dir: &Path, rep: usize, extra: &[Strin
     Attempt { ok, log: files.log, doc, jsonl, no_summary, error, shots, seconds: t0.elapsed().as_secs_f64() }
 }
 
-/// A shot pair compared.
 #[derive(Debug)]
 struct ShotDiff {
     name: String,
     mean: f64,
     max: f64,
     changed_pct: f64,
-    /// The same shot between two base runs (`--repeats` 2 or more): how
-    /// much it changes with no change to the code [% of pixels].
     noise_pct: Option<f64>,
     image: PathBuf,
     error: Option<String>,
 }
 
 impl ShotDiff {
-    /// Changed beyond what two runs of the base differ by (the preview
-    /// runs in real time: a moving car's shot lands a frame apart).
     fn beyond_noise(&self) -> bool {
         self.error.is_some() || self.changed_pct > self.noise_pct.map_or(0.0, |n| 2.0 * n + 0.01)
     }
 }
 
-/// Diffs each shot the two sides both took (`shots diff A B OUT --side`:
-/// base | now | heat map), most changed first; and the names only one
-/// side has.
 fn diff_shots(shots_exe: &Path, base: &Path, now: &Path, out: &Path) -> (Vec<ShotDiff>, Vec<String>) {
     let pngs = |d: &Path| -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".png")).collect();
@@ -401,7 +365,6 @@ fn diff_shots(shots_exe: &Path, base: &Path, now: &Path, out: &Path) -> (Vec<Sho
                     for l in text.lines() {
                         let (_, nums, _) = compare::split_numbers(l);
                         if l.starts_with("mean abs difference") && nums.len() >= 3 {
-                            // mean, "of 255", max
                             d.mean = nums[0];
                             d.max = nums[2];
                         } else if l.starts_with("changed") && nums.len() >= 4 {
@@ -419,13 +382,11 @@ fn diff_shots(shots_exe: &Path, base: &Path, now: &Path, out: &Path) -> (Vec<Sho
     (diffs, lonely)
 }
 
-/// A run, done on both sides and compared.
 #[derive(Debug)]
 struct Outcome {
     spec: RunSpec,
     command: String,
     repeats: usize,
-    /// "summary" (structured) or "text" (printed numbers).
     mode: &'static str,
     status: (String, String),
     rows: Vec<Row>,
@@ -469,7 +430,6 @@ fn run_one(spec: &RunSpec, o: &Options, sides: &[SideSetup; 2], dir: &Path, shot
     let _ = fs::create_dir_all(dir);
     let reps = o.repeats(spec);
     let mut tries: [Vec<Attempt>; 2] = [Vec::new(), Vec::new()];
-    // Alternate, base then now, so a busy machine weighs on both alike.
     'reps: for rep in 1..=reps {
         for (k, s) in sides.iter().enumerate() {
             print!("    {} {}/{reps} ... ", s.side.name(), rep);
@@ -549,7 +509,6 @@ fn run_one(spec: &RunSpec, o: &Options, sides: &[SideSetup; 2], dir: &Path, shot
     out.rows = sheet.rows();
     if let (Some(exe), Some(b), Some(n)) = (shots_exe, base.first().and_then(|a| a.shots.as_ref()), now.first().and_then(|a| a.shots.as_ref())) {
         let (mut diffs, lonely) = diff_shots(exe, b, n, &dir.join("shots"));
-        // Two base runs: the shots' run-to-run change.
         if let Some(b2) = base.get(1).and_then(|a| a.shots.as_ref()) {
             let (noise, _) = diff_shots(exe, b, b2, &dir.join("shots").join("base-vs-base"));
             for d in &mut diffs {
@@ -564,7 +523,6 @@ fn run_one(spec: &RunSpec, o: &Options, sides: &[SideSetup; 2], dir: &Path, shot
     out
 }
 
-/// The time now (UTC): `YYYY-MM-DD`, `HH:MM:SS`.
 fn utc_now() -> (String, String) {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) % 86_400;
     (crate::perf::today(), format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60))
@@ -622,7 +580,6 @@ fn ab(o: &Options, root: &Path, cache: &Path) -> Result<ExitCode, String> {
     let runs: Vec<String> = o.runs.iter().map(RunSpec::name).collect();
     println!("ab: {} ({}) -> working tree ({}{}); runs {}; profile {}", o.base_ref, short(&sha), git["head"].as_str().unwrap_or("?"), if git["dirty"] == true { ", uncommitted changes" } else { "" }, runs.join(", "), o.profile);
 
-    // The base's tree and binaries.
     let t0 = Instant::now();
     let tree = base::materialize(cache, &sha)?;
     let pruned = base::prune(cache, &base::dir_name(&sha));
@@ -639,7 +596,6 @@ fn ab(o: &Options, root: &Path, cache: &Path) -> Result<ExitCode, String> {
     println!("{} in {base_build_s:.0} s", if built_now { "built" } else { "cached" });
     let link = base::link_untracked(&tree.dir, root)?;
 
-    // The working tree's.
     let t1 = Instant::now();
     let mut now_bins = bins.clone();
     let wants_shots = o.runs.iter().any(|r| r.kind == Kind::Preview);
@@ -714,7 +670,6 @@ struct Header {
     extra: Vec<String>,
 }
 
-/// Rows the Markdown shows per run, at most.
 const MAX_ROWS: usize = 40;
 
 fn markdown(h: &Header, outcomes: &[Outcome], rel: &dyn Fn(&Path) -> String) -> String {

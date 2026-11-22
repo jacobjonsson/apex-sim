@@ -1,138 +1,3 @@
-//! Headless vehicle test scenarios, the standard handling tests run on a
-//! proving ground.
-//!
-//! Usage: chassis-rig [CAR_TOML relative to data/] [OUT_DIR] [--layout rwd|fwd|awd] [--validation-only]
-//!
-//! `--validation-only` runs just the validation table (no kinematics,
-//! rigs or CSVs): what `cargo xtask sensitivity` reruns per parameter
-//! (APE-436).
-//!
-//! `--layout` drives the car file's car through other wheels, built in code
-//! (APE-209, `validation::layout_variant`): `fwd` the fronts (its `[lsd]`
-//! on the front axle), `awd` all four through a clutch-pack centre
-//! differential, 40 % to the front (preload 50 N m, ramps 0.3 on power /
-//! 0.1 on the overrun), open axle differentials but the car's `[lsd]` at
-//! the rear, the front final drive matched to the tire sizes
-//! (`CarDefinition::matched_front_ratio`); the driven front on a
-//! transverse engine's unequal half-shafts (0.40 / 0.70 m) through CV
-//! joints (APE-218). Its CSVs go to `out/chassis-rig-fwd` (or `-awd`)
-//! unless OUT_DIR is given; the FF1600's variants have validation tables
-//! of their own (estimates, `validation::FWD_TARGETS`, `AWD_TARGETS`).
-//! A car file with targets of its own (`validation::car_targets`: the
-//! FF1600's) ends with its validation table and
-//! exits non-zero on a FAIL.
-//!
-//! Torque steer (APE-218), for a car driving its fronts through CV joints:
-//! the joints' angles at ride height and the steering-wheel torque holding
-//! the wheel straight at full throttle 0-100 km/h, on the car's
-//! half-shafts and on equal ones of their mean length.
-//!
-//! Prints the suspension kinematics (roll centres, camber gain, anti
-//! geometry, wheel-hop frequencies; a 3D linkage's hardpoints and each
-//! pivot axis' plan-view sweep; then per
-//! axle camber, roll centre, bump steer, anti-dive/-lift/-squat and the
-//! side-view IC, steering axis and bump-stop force against travel, and the
-//! roll centre in roll; the compliance steer and camber against lateral
-//! and braking force (APE-237); then each bump rubber's hysteresis loop, the
-//! energy one squash loses at 1 kHz and 360 Hz (with rate-dependent
-//! damping, also a squash four times faster); then the steering gear: a
-//! car steered through its rack (APE-223) gets each front wheel's angle,
-//! gear and the Ackermann % against steering-wheel angle, the bump
-//! steer at the lock, and with `[steering.stiffness]` (APE-252) the
-//! stiffness at the rim and the toe per kingpin moment), then checks the running
-//! car against
-//! them: lateral load transfer and its geometric/elastic split, camber
-//! (and the outside wheels' compliance toe and camber on the skidpad, and
-//! how far the steering yields there: the rack's shift, the road-wheel
-//! angle it takes off and the gear from rim to wheel against the rigid
-//! steering's),
-//! and the anti effects in braking and acceleration; and bump rubbers and
-//! droop limits in use (full braking, a kerb strip rolling and braking,
-//! each against the linear suspension); then the aero map: downforce and
-//! balance against heave, pitch, yaw and roll, and as the running car
-//! measures them.
-//!
-//! Writes into OUT_DIR (default `out/chassis-rig`):
-//!   skidpad.csv      20 m/s, constant 2 deg road-wheel steer, steady state
-//!   step_steer.csv   25 m/s, 3 deg road-wheel step: yaw response
-//!   ramp_steer.csv   20 m/s, slow steering ramp to the limit: understeer,
-//!                    and whether steering torque peaks before grip does
-//!   braking.csv      30 m/s, full brakes to a stop
-//!   acceleration.csv standing start, full throttle, upshifts 300 rpm short
-//!                    of the limiter (6500 rpm in the FF1600)
-//!   shunt.csv        tip-in in 2nd: part throttle -> 1 at 17 m/s (another
-//!                    car's gearing: 4000 rpm in 2nd), driveline
-//!                    torque ringing (shunt) and how fast the tires damp it,
-//!                    the engine on its mean torque (firing pulses off),
-//!                    against the rigid-wheel model on the driven axles'
-//!                    springs (all-wheel drive: both, `shunt_stiffness`)
-//!   brake_fade.csv   repeated hard stops (below), every 10 ms: front-left
-//!                    and rear-left disc and pad temperatures, friction,
-//!                    brake power and heat into the hub
-//!
-//! Tire temperatures: the ramp steer and full braking from 100 km/h with
-//! warm tires (as `Car::new`, what the validation uses) and with tires at
-//! 20 and 5 degC (a first lap), and a sustained skidpad that warms them up.
-//!
-//! Brakes (APE-188): line pressures and torques at full pedal, each pad's
-//! window and cold bite; then 20 hard stops (`validation::FadeTest`) from
-//! 80 % of the top speed, the pedal held at 1 g of brake torque, 5 s at
-//! speed between, from 20 degC: per stop the front disc's temperature as
-//! it began and at its hottest, the pad, the rear disc, the lowest
-//! friction, the distance and the mean deceleration; and the first stop
-//! again with warm brakes. A car with constant-friction brakes says so.
-//!
-//! Driveline (APE-75), after the shunt, launches, shifts and the stall
-//! restart: sequential shifts as the robot makes them (APE-230: through
-//! the barrel, flat, when the car has one), each upshift at full throttle
-//! and each downshift on the overrun with its dogs' energy, the time until
-//! the gear is in and the clutch locked, and the peak shaft torque;
-//! H-pattern downshifts with the clutch floored, the energy each
-//! dog engagement takes against `gearbox.dog_bounce_energy` and whether it
-//! goes in or bounces out, and a clutchless one blipped to the revs;
-//! cranking with the tank dry (how far the speed swings with the
-//! compressions) and then with fuel (when it catches, when it idles); the
-//! firing pulses (APE-230, on by default since APE-245; switched on for the test
-//! either way): the idle's speed swing and the ECU's mean, at full throttle the
-//! gas torque about the mean, the peak cylinder pressure (at 4500 rpm and
-//! peak torque) and the shaft torque's ripple by gear and speed; the
-//! driven axles on unequal half-shafts, built in code (0.40 / 0.70 m):
-//! the shunt (firing pulses off), each wheel's torque and twist after a
-//! tip-in, open and with a limited-slip differential.
-//!
-//! Understeer gradient off and on power: the ramp steer again with the
-//! speed held by a PI throttle, freely and against a pull of 0.25 g at the
-//! CG (a 25 % grade's worth: the driven wheels carry 0.25 g of drive at a
-//! steady speed, with an acceleration's load transfer). All-wheel drive
-//! also prints how the centre differential splits the torque.
-//!
-//! Driver aids (APE-264), for a car with `[brakes.abs]`,
-//! `[traction_control]` or `[stability_control]`: a full-pedal stop from
-//! 100 km/h with and without them (the ABS's cycles a second on the
-//! front-left wheel, its pressure range and the fronts' mean slip, and at
-//! 360 Hz), 0-100 km/h at full throttle with and without, a full stop on a
-//! split-friction road (1.0 left, 0.3 right) with the wheel held straight
-//! and with a driver steering against the yaw, and FMVSS 126's sine with
-//! dwell at 5 to 13 times the angle for 0.3 g, with and without ESC.
-//!
-//! The fuel tank (APE-220): the fuel's and the car's CG as the tank
-//! empties, the sloshing frequencies, the steady g at which the pickup
-//! sucks air at each level, and a steady circle on a low tank.
-//!
-//! Ends with the validation table (`apex_vehicle::validation`): each target,
-//! its band and basis (reg = class rules, pub = published, est = our
-//! estimate), the measured value and PASS/FAIL. Exits non-zero on a FAIL.
-//! The targets are the FF1600's: another car skips the table.
-//!
-//! `--summary FILE` (APE-372) also writes the key numbers by name as JSON
-//! (`apex_core::rig_summary`): the validation table with its bands, the
-//! kinematics, skidpad, braking, acceleration, kerb strips, driveline and
-//! brake fade; `cargo xtask envelope` reads it.
-//!
-//! First it prints where the car's numbers come from (its provenance file,
-//! APE-370: parameters per kind, the regulation, published and inferred
-//! ones with their sources); `chassis-rig provenance [CAR]` prints only that.
-
 use apex_core::clock::FixedStep;
 use apex_core::math::Vec3;
 use apex_core::rig_summary::{RigSummary, RigTarget};
@@ -146,7 +11,6 @@ use apex_vehicle::fuel::TankParams;
 use apex_vehicle::validation;
 use apex_vehicle::{Car, CarDefinition, CarOutput, CarParams, Controls, CornerOutput, DriveLayout, Drivetrain, GRAVITY, PerShaft};
 
-/// The heat-soak run's step [s].
 const RIG_DT: f64 = 1e-3;
 use std::error::Error;
 use std::fs::{self, File};
@@ -188,8 +52,6 @@ fn main() -> ExitCode {
             positional.push(a);
         }
     }
-    // `chassis-rig provenance [CAR]`: only where the car's numbers come
-    // from (APE-370), then exit.
     if positional.first().map(String::as_str) == Some("provenance") {
         let car_file = positional.get(1).cloned().unwrap_or_else(|| DEFAULT_CAR.into());
         return match provenance(&car_file) {
@@ -227,18 +89,14 @@ fn main() -> ExitCode {
     }
 }
 
-/// The numbers `--summary` writes, gathered as each section prints them
-/// (APE-372).
 static SUMMARY: Mutex<RigSummary> = Mutex::new(RigSummary { metrics: Vec::new() });
 
-/// One of `--summary`'s numbers: `group.name`.
 fn metric(name: impl Into<String>, unit: &str, value: f64) {
     if let Ok(mut s) = SUMMARY.lock() {
         s.add(name, unit, value);
     }
 }
 
-/// `ZeroTo100` -> `zero_to_100`.
 fn snake(name: &str) -> String {
     let mut out = String::new();
     let mut prev_lower = false;
@@ -316,9 +174,6 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path, validation_o
     validate(&def, car_file, targets, variant)
 }
 
-/// Prints the car's provenance summary (APE-370): its parameters per kind
-/// and the sourced ones. Ok(false) when the provenance file has problems
-/// (`cargo test` fails on them too); a car without one says so.
 fn provenance(car_file: &str) -> Result<bool, Box<dyn Error>> {
     use apex_vehicle::provenance::{self, Provenance};
     let data = Path::new("data");
@@ -336,8 +191,6 @@ fn provenance(car_file: &str) -> Result<bool, Box<dyn Error>> {
     Ok(audit.problems.is_empty())
 }
 
-/// Driver aids (APE-264): ABS, traction control and ESC, each against the
-/// car without them. Nothing for a car without the tables.
 fn driver_aids(def: &CarDefinition) {
     use apex_vehicle::DriverAids;
     let Some((fitted, _)) = Car::new(def.clone()).aids() else { return };
@@ -398,10 +251,6 @@ fn driver_aids(def: &CarDefinition) {
     }
 }
 
-/// Torque steer (APE-218): a car driving its fronts through CV joints,
-/// the joints' angles at ride height, then the steering-wheel torque
-/// holding the wheel straight at full throttle 0-100 km/h, on its own
-/// half-shafts and on equal ones of their mean length.
 fn torque_steer(def: &CarDefinition) {
     let p = &def.params;
     let Some(cv) = p.front.cv_joints.filter(|_| p.layout().drives(0)) else { return };
@@ -431,10 +280,6 @@ fn torque_steer(def: &CarDefinition) {
     );
 }
 
-/// Electric power steering (APE-265), for a car with `[steering.assist]`:
-/// how the rack's torque is shared with the driver, then the rim torque
-/// with and without the assist in the ramp steer, about the straight ahead
-/// and at a full-throttle launch.
 fn power_steering(def: &CarDefinition) {
     let Some(a) = &def.params.steering.assist else { return };
     let felt = def.params.steering.felt_column();
@@ -472,10 +317,6 @@ power steering (APE-265): motor up to {:.0} N m at the rim, {:.0} Hz; column as 
     }
 }
 
-/// The brakes (APE-188): the hardware's pressures and torques, then
-/// repeated hard stops from ambient (`validation::repeated_stops`): disc
-/// temperatures rising and settling, the stopping distance with the pads'
-/// friction (cold bite, the window, fade). Logged to brake_fade.csv.
 fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     let b = &def.params.brakes;
     println!("\nbrakes (APE-188):");
@@ -590,8 +431,6 @@ fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>>
     metric("brakes.fade.hottest_disc", "degC", stops.iter().map(|s| s.disc_peak).fold(f64::NEG_INFINITY, f64::max) - ZERO_CELSIUS);
     metric("brakes.fade.longest_stop", "m", stops.iter().map(|s| s.distance).fold(0.0, f64::max));
 
-    // APE-222: the same with fluid that has taken up water and pads worn
-    // to 2 mm: the calipers run hotter and the fluid boils sooner.
     if let Some(fluid) = b.fluid {
         let mut wet = def.clone();
         if let Some(f) = &mut wet.params.brakes.fluid {
@@ -615,9 +454,6 @@ fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>>
         for (n, s) in stops.iter().enumerate() {
             row(&format!("{}", n + 1), s);
         }
-        // APE-238: the same wet run on a pedal read as travel (a load-cell
-        // pedal's long pedal moved into force), pushed to the same pressure
-        // on a sound circuit: the vapour takes up the top of the pedal.
         let reserve = apex_vehicle::brakes::DEFAULT_PEDAL_RESERVE;
         let mut wet = def.clone();
         if let Some(f) = &mut wet.params.brakes.fluid {
@@ -636,7 +472,6 @@ fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>>
         for (n, s) in stops.iter().enumerate().skip(11) {
             row(&format!("{}", n + 1), s);
         }
-        // Heat soak: after the dry run's 20 stops, parked (no airflow).
         let mut parked = Car::new(def.clone());
         parked.set_brake_temperatures(Ambient::default().air);
         let (_, mut car) = validation::repeated_stops_car(parked, &test, |_, _, _, _| {});
@@ -660,8 +495,6 @@ fn brake_fade(def: &CarDefinition, out_dir: &Path) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-/// Grip limit, steering torque and braking with warm and cold tires, and a
-/// skidpad warming cold tires (estimated thermal model, `apex_tire::thermal`).
 fn tire_temperatures(def: &CarDefinition) {
     println!("\ntire temperatures (estimated model): ramp steer at 20 m/s and full braking from 100 km/h");
     println!("  {:<22} {:>7} {:>9} {:>9} {:>11} {:>9} {:>9}", "tires", "max g", "Nm@0.5g", "Nm@1.0g", "peak Nm @g", "100-0 m", "decel g");
@@ -688,7 +521,6 @@ fn tire_temperatures(def: &CarDefinition) {
         );
     }
 
-    // Skidpad: 3.5 deg road-wheel steer held at 20 m/s (~1 g), from 20 degC.
     let mut car = Car::new(def.clone());
     car.set_tire_temperatures(Ambient::default().air);
     const SPEED: f64 = 20.0;
@@ -718,7 +550,6 @@ fn tire_temperatures(def: &CarDefinition) {
     }
 }
 
-/// Prints the validation table; an error if any target fails.
 fn validate(def: &CarDefinition, car_file: &str, targets: &[validation::Target], variant: bool) -> Result<(), Box<dyn Error>> {
     let m = validation::measure(def);
     let layout = def.params.layout();
@@ -753,8 +584,6 @@ fn validate(def: &CarDefinition, car_file: &str, targets: &[validation::Target],
         ("step_steer_torque", "N m", s.torque),
         ("step_steer_yaw_rate", "deg/s", s.yaw_rate),
         ("braking_100_time", "s", m.braking.time),
-        // The full-pedal stop, unbanded since APE-375 (the targets judge
-        // the best constant pedal's: `threshold_braking_100`, `_decel`).
         ("braking_distance_100", "m", m.braking.distance),
         ("mean_braking_decel", "g", m.braking.mean_decel),
         ("threshold_pedal", "-", m.threshold_pedal),
@@ -826,7 +655,7 @@ fn record(rec: &mut Recorder, t: f64, car: &Car, c: &Controls, out: &CarOutput) 
         car.state.angular_velocity.z.to_degrees(),
         out.acceleration.y / GRAVITY,
         out.acceleration.x / GRAVITY,
-        v.y.atan2(v.x.abs().max(0.1)).to_degrees(), // sideslip beta
+        v.y.atan2(v.x.abs().max(0.1)).to_degrees(),
         out.steering_torque,
     ];
     row.extend([FL, FR, RL, RR].map(|i| out.corners[i].fz));
@@ -836,13 +665,11 @@ fn record(rec: &mut Recorder, t: f64, car: &Car, c: &Controls, out: &CarOutput) 
     rec.record(&row);
 }
 
-/// Simple speed-holding throttle/brake controller.
 fn hold_speed(car: &Car, target: f64) -> (f64, f64) {
     let err = target - car.body_velocity().x;
     ((0.5 * err).clamp(0.0, 1.0), (-0.5 * err).clamp(0.0, 1.0))
 }
 
-/// What the driven wheels are called in the printout.
 fn layout_name(layout: DriveLayout) -> &'static str {
     match layout {
         DriveLayout::Rear => "rear",
@@ -851,13 +678,10 @@ fn layout_name(layout: DriveLayout) -> &'static str {
     }
 }
 
-/// The driven axles' left wheels (RL for rear drive): what the slip ratios
-/// are read from.
 fn driven_left(def: &CarDefinition) -> Vec<usize> {
     def.params.layout().corners().iter().copied().filter(|&i| i % 2 == 0).collect()
 }
 
-/// Highest slip ratio among the driven axles' left wheels.
 fn driven_slip(def: &CarDefinition, out: &CarOutput) -> f64 {
     driven_left(def).into_iter().map(|i| out.corners[i].wheel.slip_ratio).fold(f64::NEG_INFINITY, f64::max)
 }
@@ -902,7 +726,7 @@ fn step_steer(mut car: Car) -> Recorder {
 
 fn ramp_steer(mut car: Car) -> Recorder {
     const SPEED: f64 = 20.0;
-    const RATE_DEG_PER_S: f64 = 8.0; // steering wheel
+    const RATE_DEG_PER_S: f64 = 8.0;
     const DURATION: f64 = 20.0;
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
     car.set_speed(SPEED);
@@ -914,7 +738,7 @@ fn ramp_steer(mut car: Car) -> Recorder {
         let out = car.step(&c, dt);
         record(&mut rec, t, &car, &c, &out);
         if car.body_velocity().y.abs() > 5.0 {
-            break; // spun
+            break;
         }
     }
 
@@ -924,10 +748,8 @@ fn ramp_steer(mut car: Car) -> Recorder {
     let argmax = |v: &[f64]| v.iter().enumerate().fold(0, |b, (i, x)| if *x > v[b] { i } else { b });
     let argmin = |v: &[f64]| v.iter().enumerate().fold(0, |b, (i, x)| if *x < v[b] { i } else { b });
     let ay_peak = argmax(&ay);
-    let tq_peak = argmin(&tq); // restoring torque is negative for a left turn
+    let tq_peak = argmin(&tq);
 
-    // Understeer gradient from the linear range (0.1..0.4 g): steering-wheel
-    // angle above the kinematic (neutral) angle per g, at the road wheels.
     let p = &car.definition().params;
     let kin = |a: f64| (p.geometry.wheelbase * a * GRAVITY / (SPEED * SPEED)).to_degrees();
     let pts: Vec<(f64, f64)> = sw
@@ -960,16 +782,11 @@ fn ramp_steer(mut car: Car) -> Recorder {
     rec
 }
 
-/// Understeer gradient off power (speed held) and on power (0.25 g of
-/// drive at a steady 20 m/s, against a pull at the CG).
 fn power_understeer(def: &CarDefinition) {
     let (off, on) = (validation::ramp_gradient(def, 0.0), validation::ramp_gradient(def, 0.25));
     println!("understeer gradient on power (ramp steer at 20 m/s, 0.1-0.4 g): {off:+.2} deg/g speed held, {on:+.2} deg/g driving 0.25 g (pulled at the CG)");
 }
 
-/// All-wheel drive: the share of the drive torque on the front axle and
-/// how often the centre's clutch holds, pulling away (full throttle, 2 s,
-/// no upshift) and cruising at 100 km/h.
 fn centre_split(def: &CarDefinition) {
     let p = &def.params;
     let Some(c) = &p.centre_diff else { return };
@@ -984,7 +801,6 @@ fn centre_split(def: &CarDefinition) {
                 n += 1.0;
             }
         }
-        // The front's share at the centre (its torque less its own ratio).
         let front = torque[0] / c.front_ratio;
         (100.0 * front / (front + torque[1]), 100.0 * held / n)
     };
@@ -1035,9 +851,6 @@ fn braking(mut car: Car) -> Recorder {
 }
 
 fn acceleration(mut car: Car) -> Recorder {
-    // Up a gear 300 rpm short of the limiter (6500 in the FF1600), once
-    // the driven wheels hook up (a spinning wheel's rpm is not the car's
-    // speed).
     let shift_rpm = car.definition().params.engine.rev_limit_rpm - 300.0;
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
     let layout = car.definition().params.layout();
@@ -1080,7 +893,6 @@ fn acceleration(mut car: Car) -> Recorder {
     metric("acceleration.top_speed_40s", "km/h", car.body_velocity().x * 3.6);
     rec
 }
-/// The car at rest after settling: the reference loads and spring forces.
 fn settled(def: &CarDefinition) -> CarOutput {
     let mut car = Car::new(def.clone());
     let mut out = CarOutput::default();
@@ -1090,7 +902,6 @@ fn settled(def: &CarDefinition) -> CarOutput {
     out
 }
 
-/// Front-view and side-view geometry per axle, from the car file.
 fn kinematics(def: &CarDefinition) {
     let p = &def.params;
     let (h, l, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias());
@@ -1139,8 +950,6 @@ fn kinematics(def: &CarDefinition) {
             g.camber_gain().to_degrees() * 0.01,
             axle.bump_steer_deg_per_m * 0.01,
         );
-        // Static toe (APE-381), + = in, and the left wheel's at rest (its
-        // ISO steer, negated: compliance and the rest travel on top).
         let at_rest = -rest.corners[if front { FL } else { RL }].steer_angle.to_degrees();
         metric(format!("kinematics.toe_at_rest_{}", if front { "front" } else { "rear" }), "deg", at_rest);
         println!(
@@ -1158,13 +967,10 @@ fn kinematics(def: &CarDefinition) {
     println!();
 }
 
-/// Compliance steer and camber (APE-237) against the lateral force
-/// pushing the tire inboard (and the braking force), left wheel.
 fn compliance_table(axle: &apex_vehicle::params::AxleParams) {
     let Some(k) = axle.compliance else { return };
     let at = |fx: f64, fy: f64| {
         let (steer, camber) = k.deflection(true, fx, fy);
-        // Left wheel: toe-out steers left (+), top outward is +.
         format!("{:+.3} / {:+.3}", steer.to_degrees(), camber.to_degrees())
     };
     println!(
@@ -1182,9 +988,6 @@ fn compliance_table(axle: &apex_vehicle::params::AxleParams) {
     );
 }
 
-/// A progressive rack (APE-274): the gear against steering-wheel angle,
-/// each wheel's angle and gear at the car's ride height, and the turns from
-/// lock to lock against a constant on-centre gear's.
 fn progressive_gear(car: &Car) {
     let s = &car.definition().params.steering;
     if s.progressive.is_none() {
@@ -1218,12 +1021,6 @@ fn progressive_gear(car: &Car) {
     }
 }
 
-/// The steering gear (APE-223). Through a rack: each front wheel's angle
-/// and gear (steering-wheel angle per road-wheel angle, at that angle)
-/// against the steering-wheel angle at ride height, the Ackermann % the
-/// pair gives (`apex_vehicle::steering::ackermann_fraction`: 100 % aims
-/// both at one point on the rear axle's line), and the bump steer at the
-/// lock; otherwise the file's ratio and Ackermann.
 fn steering_gear(def: &CarDefinition, car: &Car) {
     let s = &def.params.steering;
     progressive_gear(car);
@@ -1245,7 +1042,6 @@ fn steering_gear(def: &CarDefinition, car: &Car) {
     );
     println!("  wheel deg   inner deg  outer deg   gear inner  gear outer   Ackermann");
     for k in 0..=10 {
-        // The Ackermann on centre is the limit at a small angle.
         let sw = rack.lock * f64::from(k).max(0.02) / 10.0;
         let [(inner, gi), (outer, go)] = def.rack_steer(sw).expect("a rack");
         println!(
@@ -1258,7 +1054,6 @@ fn steering_gear(def: &CarDefinition, car: &Car) {
             100.0 * apex_vehicle::steering::ackermann_fraction(inner, outer, g.wheelbase, g.track_front)
         );
     }
-    // Bump steer at the lock: toe change of each wheel over +-20 mm.
     let x = rack.position(rack.lock);
     let toe = |c: usize, q: f64| {
         let k = car.corner_kinematics(c);
@@ -1273,7 +1068,6 @@ fn steering_gear(def: &CarDefinition, car: &Car) {
         car.corner_kinematics(FL).pose(-0.02).steer.to_degrees(),
         car.corner_kinematics(FL).pose(0.02).steer.to_degrees()
     );
-    // How the steering yields (APE-252), on centre.
     if let Some(k) = s.stiffness.filter(|k| !k.is_rigid()) {
         let (shared, rod) = k.compliance(rack.per_rad);
         let spr = car.corner_kinematics(FL).pose(0.0).steer_per_rack;
@@ -1291,10 +1085,6 @@ fn steering_gear(def: &CarDefinition, car: &Car) {
     }
 }
 
-/// How far the steering has yielded (APE-252) at steering-wheel angle
-/// `sw`, as the car output `c` reports it: the rack's shift at each front
-/// wheel, the road-wheel angle it takes off, and the gear from the rim to
-/// the mean front wheel against the rigid steering's.
 fn steering_yield(car: &Car, sw: f64, c: &[CornerOutput; 4]) {
     let Some(rack) = car.rack() else { return };
     if c[FL].rack_yield == 0.0 && c[FR].rack_yield == 0.0 {
@@ -1320,10 +1110,6 @@ fn steering_yield(car: &Car, sw: f64, c: &[CornerOutput; 4]) {
     );
 }
 
-/// The 3D hardpoints of an axle's left corner (given, or built from the
-/// linkage and the linear model), as a car file's `[*.hardpoints]` would
-/// give them: x ahead of the axle line, y left of the centreline, z above
-/// the ground [mm].
 fn hardpoints(def: &CarDefinition, front: bool) {
     let p = &def.params;
     let g = def.axle_geometry(front);
@@ -1336,8 +1122,6 @@ fn hardpoints(def: &CarDefinition, front: bool) {
         if given { "given" } else { "built from the linkage and the linear model" }
     );
     for (name, w) in [("lower", &h.lower), ("upper", &h.upper)] {
-        // Plan-view sweep of the pivot axis: positive = front pivot
-        // further inboard (APE-237).
         let d = w.front - w.rear;
         println!(
             "          {name} wishbone: pivots {} {}, ball joint {}; plan-view sweep {:+.1} deg",
@@ -1356,10 +1140,6 @@ fn hardpoints(def: &CarDefinition, front: bool) {
     );
 }
 
-/// Bump-rubber hysteresis loops: each axle's rubber squashed 10 and 20 mm
-/// past its gap and released, the travel following half a cosine each way
-/// over 0.2 s (a kerb strike's pace), stepped at 1 kHz and at 360 Hz: the
-/// work in and back and what one cycle loses.
 fn rubber_loops(def: &CarDefinition) {
     let p = &def.params;
     let mut lines = Vec::new();
@@ -1377,8 +1157,6 @@ fn rubber_loops(def: &CarDefinition) {
             for k in 1..=n {
                 let (q0, q) = (travel(k - 1), travel(k));
                 h = b.hysteresis_force(h, q, q - q0);
-                // As the car has it: the damping on the step's rate, the
-                // sum pushing only.
                 let f2 = (b.force(q) + h + b.damping_force(q, (q - q0) * hz)).max(0.0);
                 let w = 0.5 * (f + f2) * (q - q0);
                 if q > q0 { put += w } else { back -= w }
@@ -1404,8 +1182,6 @@ fn rubber_loops(def: &CarDefinition) {
             })
             .collect();
         if b.damping > 0.0 {
-            // Rate dependence (APE-237): the same 20 mm squash at a kerb
-            // strike's pace and four times faster (a hard landing).
             let lost = |period: f64| {
                 let (put, back) = cycle_over(0.02, 1000.0, period);
                 format!("{:.0} ms {:.1} J ({:.0} %)", period * 1e3, put - back, 100.0 * (put - back) / put)
@@ -1422,9 +1198,6 @@ fn rubber_loops(def: &CarDefinition) {
     }
 }
 
-/// Camber, roll centre, steering axis and stop force against travel for one
-/// axle (left wheel; both sides together in heave), then the roll centre
-/// as the axle rolls.
 fn curves(def: &CarDefinition, car: &Car, front: bool) {
     let p = &def.params;
     let (axle, track, l, r) =
@@ -1433,8 +1206,6 @@ fn curves(def: &CarDefinition, car: &Car, front: bool) {
     let radius = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
     let camber0 = axle.static_camber_deg.to_radians();
     let stop = |q: f64| axle.bump_stop.map_or(0.0, |b| b.force(q));
-    // Anti geometry at each travel (the side-view force line's slope):
-    // braking, and on power for a driven axle.
     let (cg, wb, bias) = (p.mass.cg_height, p.geometry.wheelbase, p.brakes.front_bias());
     let share = if front { bias } else { 1.0 - bias };
     let driven = p.layout().drives(usize::from(!front));
@@ -1484,8 +1255,6 @@ fn curves(def: &CarDefinition, car: &Car, front: bool) {
         } else {
             String::new()
         };
-        // Side-view IC from the design contact patch, height above the
-        // ground under the wheel (which is at the travel in the body).
         let ic = a.sv_instant_centre().map_or("-".to_string(), |(x, z)| format!("{:+.0}, {:.0}", x * 1e3, (z - q) * 1e3));
         let power = if driven {
             format!(" {:>9.1}", 100.0 * a.anti_squat(front, radius, cg, wb))
@@ -1506,15 +1275,12 @@ fn curves(def: &CarDefinition, car: &Car, front: bool) {
             if axle.droop_limit.is_some_and(|d| (q + d).abs() < 1e-9) { "  (droop limit)" } else { "" }
         );
     }
-    // Roll: one side up, the other down by the same travel (a left turn
-    // compresses the right). Roll centre relative to the ground plane
-    // through the two contact patches, along it from the centreline.
     let rolled: Vec<String> = [0.01, 0.02, 0.03]
         .iter()
         .filter_map(|&q| {
             let (a, b) = (kl.pose(-q), kr.pose(q));
             let (y, z) = apex_vehicle::suspension::roll_centre(track, &a, &b)?;
-            let tilt = (2.0 * q / track).atan(); // ground in the body frame
+            let tilt = (2.0 * q / track).atan();
             let (s, c) = tilt.sin_cos();
             Some(format!("{:.0} mm: {:+.0} / {:.0}", q * 1e3, (y * c - z * s) * 1e3, (y * s + z * c) * 1e3))
         })
@@ -1522,11 +1288,6 @@ fn curves(def: &CarDefinition, car: &Car, front: bool) {
     println!("        roll (travel each side): roll centre across / above the ground, mm: {}", rolled.join(", "));
 }
 
-/// Bump stops and droop limits in use: full braking on flat ground, then
-/// the left wheels on a kerb strip (Apex Park's profile: 30 mm up over
-/// 0.25 m, 6 mm rumble ridges every 0.5 m, 12 m long) at 25 m/s, rolling
-/// and under full braking. Each with the car file's suspension and with
-/// the linear one (no linkage, stops or droop limits).
 fn travel_limits(def: &CarDefinition) {
     let mut linear = def.clone();
     for axle in [&mut linear.params.front, &mut linear.params.rear] {
@@ -1605,9 +1366,6 @@ fn kerb_run(def: &CarDefinition, kerb: bool, brake: bool, speed: f64) -> KerbSta
     let mut s = KerbStats { fl: (0.0, 0.0), rl: (0.0, 0.0), rubber_time: 0.0, peak_stop: 0.0, peak_load: 0.0, rack_range: 0.0 };
     let (mut rack_min, mut rack_max) = (f64::MAX, f64::MIN);
     let mut t = 0.0;
-    // Kerb runs: from 2 m before the kerb to its end. Braking on flat
-    // ground: 2.5 s from the start of the brakes; on the kerb from 8 m
-    // before it (~20 m/s at the kerb).
     let brake_from = -2.0;
     while (kerb && car.state.position.x < 12.0) || (!kerb && t < 2.5) {
         let (throttle, _) = hold_speed(&car, speed);
@@ -1681,8 +1439,6 @@ fn skidpad(mut car: Car) -> Recorder {
     ] {
         let total = c[r].fz - c[l].fz;
         let elastic = c[r].suspension_force - c[l].suspension_force;
-        // Lateral force reaching the body: tire force less what accelerates
-        // the unsprung masses.
         let fy = c[l].wheel.forces.fy + c[r].wheel.forces.fy - 2.0 * axle.unsprung_mass * ay;
         println!(
             "  {name} transfer {:.0} N per wheel, {:.0}% through the links: roll centre {:.0} mm measured vs {:.0} mm (body roll moves it)",
@@ -1692,9 +1448,6 @@ fn skidpad(mut car: Car) -> Recorder {
             axle.roll_centre_height * 1e3
         );
     }
-    // Outer front camber relative to the ground: static + gain x travel +
-    // the camber from steering about the tilted kingpin, less body roll
-    // (ISO: positive leans the top to the left).
     let static_camber = -p.front.static_camber_deg.to_radians();
     let travel_camber = static_camber + car.corner_kinematics(FR).pose(c[FR].travel).camber;
     let steer_camber = car.kingpin(FR).map_or(0.0, |k| k.steer(k.solve(c[FR].steer_angle).0).camber - travel_camber);
@@ -1712,16 +1465,12 @@ fn skidpad(mut car: Car) -> Recorder {
     rec
 }
 
-/// Compliance steer and camber (APE-237) of the outside wheels at the
-/// tire forces in `c`, as the car applies them: toe-out (+) and camber,
-/// top outward (+), against the lateral force pushing the tire inboard.
 fn compliance_at(p: &CarParams, c: &[CornerOutput; 4]) {
     let mut parts = Vec::new();
     for (name, axle, i) in [("outer front", &p.front, FR), ("outer rear", &p.rear, RR)] {
         let Some(k) = axle.compliance else { continue };
         let f = &c[i].wheel.forces;
         let (steer, camber) = k.deflection(false, f.fx, f.fy);
-        // Right wheel: toe-out turns it right (-), top outward is -y (-).
         parts.push(format!(
             "{name} {:+.3} deg toe-out, {:+.3} deg camber at {:.2} kN inboard",
             -steer.to_degrees(),
@@ -1734,8 +1483,6 @@ fn compliance_at(p: &CarParams, c: &[CornerOutput; 4]) {
     }
 }
 
-/// Share of each axle's longitudinal load transfer carried by the links
-/// (1 - spring force change / load change), against the geometry.
 fn anti_pitch(def: &CarDefinition) {
     let p = &def.params;
     let rest = settled(def);
@@ -1750,14 +1497,12 @@ fn anti_pitch(def: &CarDefinition) {
     let front = p.front.geometry(p.geometry.track_front);
     let rear = p.rear.geometry(p.geometry.track_rear);
 
-    // Braking, clutch in: engine braking would act through the half-shafts.
     let mut car = Car::new(def.clone());
     car.set_speed(25.0);
     let mut out = CarOutput::default();
     for _ in 0..1000 {
         out = car.step(&Controls { brake: 0.5, clutch: Some(1.0), ..Default::default() }, 1e-3);
     }
-    // The geometry at ride height, and at the travel the car runs at.
     let at = |c: usize| car.corner_kinematics(c).pose(out.corners[c].travel);
     println!(
         "braking {:.2} g: anti-dive {:.0}% (geometry {:.0}%, {:.0}% at its travel), anti-lift {:.0}% (geometry {:.0}%, {:.0}% at its travel); travel front {:+.1} mm, rear {:+.1} mm",
@@ -1776,8 +1521,6 @@ fn anti_pitch(def: &CarDefinition) {
     for _ in 0..1500 {
         out = car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
     }
-    // Each driven axle's links carry its share of the drive's transfer
-    // (the geometry figure is for an axle taking all the drive).
     let [tf, tr] = out.drivetrain.axle_torques;
     let mut parts = Vec::new();
     let mut travel = Vec::new();
@@ -1807,9 +1550,6 @@ fn anti_pitch(def: &CarDefinition) {
     println!("  (geometry: the textbook figure, which leaves out the unsprung masses' own inertia)\n");
 }
 
-/// Tip-in from steady part throttle in `gear` at `speed`: the shaft torque
-/// rings at the shunt frequency. Returns the shaft-torque trace after the
-/// step and the dt.
 fn tip_in(def: &CarDefinition, gear: i32, speed: f64) -> (Vec<f64>, Vec<f64>, f64) {
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
     let mut car = Car::new(mean_torque(def));
@@ -1820,7 +1560,6 @@ fn tip_in(def: &CarDefinition, gear: i32, speed: f64) -> (Vec<f64>, Vec<f64>, f6
     let mut accel = Vec::new();
     let mut t = 0.0;
     while t < 4.0 {
-        // Hold the speed at part throttle, then floor it.
         let throttle = if t < 3.0 { hold_speed(&car, speed).0.min(0.3) } else { 1.0 };
         let out = car.step(&Controls { throttle, clutch: Some(0.0), ..Default::default() }, dt);
         if t >= 3.0 - 0.1 {
@@ -1832,9 +1571,6 @@ fn tip_in(def: &CarDefinition, gear: i32, speed: f64) -> (Vec<f64>, Vec<f64>, f6
     (shaft, accel, dt)
 }
 
-/// `def` with the engine giving its mean torque only (`firing_pulses`
-/// off): for the driveline's own response, which the firing pulses
-/// (APE-245) would ripple at the firing frequency.
 fn mean_torque(def: &CarDefinition) -> CarDefinition {
     let mut v = def.clone();
     if let Some(c) = &mut v.params.engine.compression {
@@ -1843,9 +1579,6 @@ fn mean_torque(def: &CarDefinition) -> CarDefinition {
     v
 }
 
-/// Ringing after a step: frequency from the first two peaks [Hz], overshoot
-/// of the first peak over the value 0.4-0.6 s after the step, and the time
-/// to settle within 5 % of that value [s].
 fn ringing(trace: &[f64], dt: f64) -> (f64, f64, f64) {
     let window = &trace[(0.4 / dt) as usize..(0.6 / dt) as usize];
     let settled = window.iter().sum::<f64>() / window.len() as f64;
@@ -1891,8 +1624,6 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
         Channel::new("shaft_torque", "N m"),
         Channel::new("long_accel", "g"),
     ]);
-    // The FF1600's test speeds where they put the car in that gear; else
-    // 4000 rpm in it (`set_speed` takes the highest gear at 3500 rpm or more).
     let speed_in = |gear: i32, ff: f64| {
         let mut car = Car::new(def.clone());
         car.set_speed(ff);
@@ -1910,7 +1641,6 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
         let (f, overshoot, settle) = ringing(&shaft[skip..], h);
         let (_, accel_overshoot, _) = ringing(&accel[skip..], h);
         let g = p.overall_ratio(gear);
-        // Both axles' springs on all-wheel drive (APE-249).
         let held = (p.shunt_stiffness() / ((p.engine.inertia + p.gearbox.input_inertia) * g * g + d.inertia)).sqrt() / std::f64::consts::TAU;
         metric(format!("driveline.tip_in_gear_{gear}.shunt"), "Hz", f);
         metric(format!("driveline.tip_in_gear_{gear}.shaft_overshoot"), "%", overshoot * 100.0);
@@ -1929,8 +1659,6 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
         }
     }
 
-    // Standing start on the clutch pedal (H-pattern): hold 4000 rpm, drop
-    // the pedal through the bite over 0.3 s, full throttle, no upshift.
     let mut car = Car::new(def.clone());
     car.set_lever(Some(1));
     let (mut t, mut peak_kappa, mut min_rpm, mut t50): (f64, f64, f64, Option<f64>) = (0.0, 0.0, f64::MAX, None);
@@ -1959,7 +1687,6 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
         t50.map_or("not reached".into(), |t| format!("{t:.2} s")),
     );
 
-    // Clutch dump at 6500 rpm: deep wheelspin, the force follows the true slip.
     let mut car = Car::new(def.clone());
     car.set_lever(Some(1));
     let mut t = 0.0;
@@ -1980,7 +1707,6 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
     }
     println!("  clutch dump at 6500 rpm: peak {driven} slip ratio {peak_kappa:.1}, {kmh_1s:.0} km/h after 1 s");
 
-    // Reverse: from rest, sequential down twice (1 -> N -> R), part throttle.
     let mut car = Car::new(def.clone());
     let mut t = 0.0;
     while t < 4.0 {
@@ -1992,7 +1718,6 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
     }
     println!("  reverse (gear {}): {:.1} km/h after 3.5 s at 30% throttle", car.drivetrain().gear(), car.body_velocity().x * 3.6);
 
-    // Losses at speed.
     let mut car = Car::new(def.clone());
     car.set_speed(50.0);
     let mut out = CarOutput::default();
@@ -2016,8 +1741,6 @@ driveline: {shafts}{spiders}, efficiency {:.0}%, {diffs}", d.efficiency * 100.0)
     rec
 }
 
-/// Peak |shaft torque| [N m] and the most extreme slip ratio of the driven
-/// axles' left wheels over `seconds` of steps from `step`.
 fn shock(car: &mut Car, seconds: f64, dt: f64, mut step: impl FnMut(&mut Car, f64) -> CarOutput) -> (f64, f64) {
     let (mut peak, mut kappa): (f64, f64) = (0.0, 0.0);
     let mut t = 0.0;
@@ -2036,12 +1759,8 @@ fn shock(car: &mut Car, seconds: f64, dt: f64, mut step: impl FnMut(&mut Car, f6
     (peak, kappa)
 }
 
-/// Gear changes through the dogs (input-shaft inertia) and a stall restart.
 fn shifts_and_restart(def: &CarDefinition, dt: f64) {
     let driven = layout_name(def.params.layout());
-    // Sequential upshifts at full throttle from a standing start at 6300 rpm
-    // (the robot's shift point), auto clutch: shaft torque just before vs
-    // the 0.3 s after.
     let mut car = Car::new(def.clone());
     let mut before = 0.0;
     for gear in [1, 2] {
@@ -2056,8 +1775,6 @@ fn shifts_and_restart(def: &CarDefinition, dt: f64) {
         );
     }
 
-    // H-pattern 3 -> 2 at 90 km/h on the overrun, clutch floored, no blip,
-    // pedal back out over 0.3 s.
     let mut car = Car::new(def.clone());
     car.set_speed(25.0);
     car.set_lever(Some(3));
@@ -2070,7 +1787,6 @@ fn shifts_and_restart(def: &CarDefinition, dt: f64) {
         car.step(&Controls { clutch: Some(1.0), ..Default::default() }, dt);
     }
     car.set_lever(Some(2));
-    // The dogs going in (clutch still floored), then the clutch taking up.
     let (dogs, _) = shock(&mut car, 0.1, dt, |c, _| c.step(&Controls { clutch: Some(1.0), ..Default::default() }, dt));
     let (peak, kappa) = shock(&mut car, 0.5, dt, |c, t| {
         let pedal = (1.0 - t / 0.3).clamp(0.0, 1.0);
@@ -2080,8 +1796,6 @@ fn shifts_and_restart(def: &CarDefinition, dt: f64) {
         "  H-pattern 3->2 at 90 km/h ({rpm:.0} rpm), clutch floored, no blip: shaft torque {steady:.0} N m before, peak {dogs:.0} N m as the dogs go in, {peak:.0} N m as the clutch takes up, {driven} slip ratio {kappa:+.3}"
     );
 
-    // Stall at rest in first (pedal let straight out), then the clutch
-    // pressed: time until the engine idles again (auto-start).
     let mut car = Car::new(def.clone());
     car.set_lever(Some(1));
     for _ in 0..2000 {
@@ -2097,17 +1811,10 @@ fn shifts_and_restart(def: &CarDefinition, dt: f64) {
     println!("  stalled in first ({stalled}), clutch pressed: idling ({:.0} rpm) after {:.2} s", car.drivetrain().rpm(), t);
 }
 
-/// Sequential shifts (APE-230), auto clutch as the robot drives: upshifts
-/// at full throttle 300 rpm short of the limiter from a standing start,
-/// then downshifts on the overrun (blipped) from the top gear at 85 % of
-/// the limiter. Per shift: the dogs' impact energy, how long until the gear
-/// is in and until the clutch is locked again (slip under 50 rpm), and the
-/// peak shaft torque over the 0.3 s after the request.
 fn sequential_shifts(def: &CarDefinition, dt: f64) {
     let p = def.params.drivetrain();
     let n = p.forward_gears();
     let limit = p.engine.rev_limit_rpm;
-    // Track one shift from its request: (energy, in, locked, peak, ratchets).
     let follow = |car: &mut Car, throttle: f64| {
         let (mut energy, mut t_in, mut t_lock, mut peak, mut ratchets): (f64, Option<f64>, Option<f64>, f64, u32) =
             (0.0, None, None, 0.0, 0);
@@ -2143,8 +1850,6 @@ fn sequential_shifts(def: &CarDefinition, dt: f64) {
         lines.push(format!("{gear}->{}: {}", gear + 1, follow(&mut car, 1.0)));
     }
     println!("  sequential upshifts, full throttle at {:.0} rpm: {}", limit - 300.0, lines.join("; "));
-    // Downshifts: each from its own steady speed on the overrun, where the
-    // lower gear lands at 85 % of the limiter.
     let front = p.layout() == DriveLayout::Front;
     let radius = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
     let mut lines = Vec::new();
@@ -2167,10 +1872,6 @@ fn sequential_shifts(def: &CarDefinition, dt: f64) {
     println!("  sequential downshifts, overrun: {}", lines.join("; "));
 }
 
-/// The dog faces' limit (APE-75): H-pattern downshifts with the clutch
-/// floored and no blip, the energy each engagement's impact takes, and
-/// whether it went in or bounced out; then a clutchless one with the revs
-/// matched.
 fn dog_limits(def: &CarDefinition, dt: f64) {
     let Some(limit) = def.params.gearbox.dog_bounce_energy else {
         println!("  dogs: no gearbox.dog_bounce_energy, every engagement goes in");
@@ -2201,8 +1902,6 @@ fn dog_limits(def: &CarDefinition, dt: f64) {
     }
     println!("  dogs (faces take {limit:.0} J), clutch floored, no blip: {}", lines.join("; "));
 
-    // Clutchless: 3 -> 2 at 90 km/h, pedal up, lever through neutral with
-    // a blip to second's revs.
     let mut car = Car::new(def.clone());
     car.set_speed(25.0);
     car.set_lever(Some(3));
@@ -2227,9 +1926,6 @@ fn dog_limits(def: &CarDefinition, dt: f64) {
     );
 }
 
-/// Cranking (APE-75): the dead engine on the starter, clutch pressed, the
-/// tank dry so it cannot fire: how far the speed swings with the
-/// compressions. Then with fuel: when a cylinder catches, and idle.
 fn cranking(def: &CarDefinition, dt: f64) {
     let Some(warm) = crank_at(def, None, dt) else {
         println!("  cranking: the car carries no fuel tank to run dry");
@@ -2237,7 +1933,6 @@ fn cranking(def: &CarDefinition, dt: f64) {
     };
     let pulses = if def.params.engine.compression.is_some() { "" } else { " (no [engine.compression])" };
     println!("  cranking{pulses}, clutch pressed, no fuel: {}", warm.line());
-    // Cold starts (APE-244): the oil's viscosity raises the friction.
     let oil = &def.params.engine.oil;
     println!("  cold starts, oil and coolant at (friction x warm): cranking with no fuel; with fuel");
     for c in [40.0, 20.0, 10.0, 0.0, -10.0, -20.0, -30.0] {
@@ -2249,9 +1944,6 @@ fn cranking(def: &CarDefinition, dt: f64) {
     engine_heat(def);
 }
 
-/// Warm-up and cool-down (APE-259), on the drivetrain alone in neutral in
-/// 20 degC air: idling from 20 degC to the thermostat, and switched off
-/// warm, the oil and coolant after 1, 2 and 4 hours.
 fn engine_heat(def: &CarDefinition) {
     let p = def.params.drivetrain();
     let (air, warm) = (20.0 + ZERO_CELSIUS, p.engine.oil.warm);
@@ -2275,7 +1967,6 @@ fn engine_heat(def: &CarDefinition) {
         warm - ZERO_CELSIUS,
         rpm_cold.unwrap_or(f64::NAN)
     );
-    // Switched off warm: dead and still, cooling in 20 degC air.
     d.set_auto_start(false);
     d.stop_engine(&p);
     let (h, mut t, mut text) = (0.01, 0.0, Vec::new());
@@ -2289,12 +1980,8 @@ fn engine_heat(def: &CarDefinition) {
     println!("  switched off warm in 20 degC air: {}", text.join(", "));
 }
 
-/// One crank test's results ([`crank_at`]).
 struct Crank {
-    /// Cranking speed, no fuel: lowest, highest, mean [rpm].
     speed: (f64, f64, f64),
-    /// With fuel: when it fired and at what speed [s, rpm]; when it settled
-    /// at its (fast) idle and at what speed [s, rpm].
     fired: Option<(f64, f64)>,
     idling: Option<(f64, f64)>,
 }
@@ -2308,13 +1995,6 @@ impl Crank {
     }
 }
 
-/// Crank the engine in neutral with the clutch pressed, the oil and
-/// coolant at `oil` [K] (None: warm): 2 s with the tank dry (the speed
-/// after the first second), then with fuel and the starter held until it
-/// fires (3 s at most), and how long until it idles steadily: running
-/// above half its warm idle with the ECU's mean speed staying within 2 %
-/// for 1 s (8 s at most; the proportional governor droops below a cold
-/// fast idle's target). None if the car has no tank to run dry.
 fn crank_at(def: &CarDefinition, oil: Option<f64>, dt: f64) -> Option<Crank> {
     let mut car = Car::new(def.clone());
     car.set_auto_start(false);
@@ -2335,7 +2015,6 @@ fn crank_at(def: &CarDefinition, oil: Option<f64>, dt: f64) -> Option<Crank> {
             (lo, hi, sum, n) = (lo.min(rpm), hi.max(rpm), sum + rpm, n + 1.0);
         }
     }
-    // Stopped again, then fuel and the starter held until it runs.
     car.set_starter(false);
     for _ in 0..(3.0 / dt) as usize {
         car.step(&pressed, dt);
@@ -2367,11 +2046,6 @@ fn crank_at(def: &CarDefinition, oil: Option<f64>, dt: f64) -> Option<Crank> {
     Some(Crank { speed: (lo, hi, sum / n), fired, idling })
 }
 
-/// Firing pulses (APE-230): idling in neutral, the engine speed's swing;
-/// then full throttle in fourth (or the top gear) through 4500 rpm (H-pattern, no pedal), the
-/// gas torque about the mean, the peak combustion pressure and the shaft
-/// torque's ripple, against the same with `firing_pulses` off (the mean).
-/// The pulses are switched on here whatever the car file says.
 fn firing(def: &CarDefinition, dt: f64) {
     let Some(c) = def.params.engine.compression.clone() else {
         println!("  firing pulses: no [engine.compression]");
@@ -2389,8 +2063,6 @@ fn firing(def: &CarDefinition, dt: f64) {
                 (ecu_lo, ecu_hi) = (ecu_lo.min(d.mean_rpm), ecu_hi.max(d.mean_rpm));
             }
         }
-        // The top gear (fourth at most) at full throttle from 3000 rpm,
-        // measured over 4400-4600 rpm.
         let p = def.params.drivetrain();
         let top = p.forward_gears().min(4);
         let front = p.layout() == DriveLayout::Front;
@@ -2422,8 +2094,6 @@ fn firing(def: &CarDefinition, dt: f64) {
     let (lo, hi, gas, shaft, mean, indicated, ecu) = run(&with(true));
     let (lo0, hi0, _, shaft0, mean0, _, _) = run(&with(false));
     let state = if c.firing_pulses { "on" } else { "off in the car file, on here" };
-    // Peak cylinder pressure at full throttle: at 4500 rpm (as measured
-    // above) and at the torque curve's peak, with its boost.
     let p = def.params.drivetrain();
     let curve = &def.params.engine.torque_curve;
     let peak = curve.iter().fold([0.0, 0.0], |b, q| if q[1] > b[1] { *q } else { b });
@@ -2449,13 +2119,9 @@ fn firing(def: &CarDefinition, dt: f64) {
         peak[0],
         c.intake(1.0, 1.0) / 1e5,
     );
-    // Shaft torque ripple (max - min within +-100 rpm) by gear and speed:
-    // full throttle, clutch pedal up, from 350 rpm below each mark, pulses
-    // on against off.
     let ripple = |def: &CarDefinition, gear: i32| {
         let front = p.layout() == DriveLayout::Front;
         let radius = if front { &def.front_tire } else { &def.rear_tire }.loaded_radius(def.static_load(front));
-        // (From above 3500 rpm, so `set_speed` puts it in this gear.)
         [4000.0, 5000.0, 6000.0].map(|mark| {
             let mut car = Car::new(def.clone());
             car.set_speed((mark - 350.0) * std::f64::consts::TAU / 60.0 * radius / p.overall_ratio(gear));
@@ -2481,11 +2147,6 @@ fn firing(def: &CarDefinition, dt: f64) {
     println!("    shaft torque ripple, full throttle at 4000/5000/6000 rpm, N m peak to peak, by gear: {}", rows.join("; "));
 }
 
-/// The fuel in its tank (APE-220), with a `[fuel.tank]` box: how its
-/// centre of mass sinks as it empties, the first sloshing mode's frequency
-/// across and fore-aft at a few levels, the steady lateral and braking g at
-/// which the pickup sucks air, and a steady circle on a low tank: when the
-/// engine cuts.
 fn fuel_tank(def: &CarDefinition, dt: f64) {
     let Some((f, t)) = def.params.fuel.and_then(|f| Some((f, f.tank?))) else {
         println!("\nfuel tank: none as a box ([fuel.tank]): no slosh or pickup");
@@ -2513,8 +2174,6 @@ fn fuel_tank(def: &CarDefinition, dt: f64) {
         );
     }
     println!("  collector {:.2} l, refilled at {:.2} l/s once covered", t.collector_l, t.refill_l_per_s);
-    // A steady circle at 16 m/s (~40 m radius) on a low tank: the fuel
-    // piled to the outside, when the engine first cuts.
     for litres in [0.5, 1.0, 2.0, 5.0] {
         let mut car = Car::new(def.clone());
         car.set_fuel(Some(litres * f.density_kg_per_l)).expect("a tank");
@@ -2535,14 +2194,6 @@ fn fuel_tank(def: &CarDefinition, dt: f64) {
     }
 }
 
-/// Unequal half-shafts (APE-75), built in code: the driven axles' shafts
-/// 0.40 m left and 0.70 m right (a transverse engine's), the car's total
-/// stiffness. Tip-in in second: the shunt, each wheel's torque at the
-/// first peak and settled, and the shafts' twists; with an open
-/// differential, then a limited-slip one (the car's, or 40 N m + 0.3 /
-/// 0.2). Open, the wheels get equal torques and the long shaft
-/// winds up further; held, the stiff shaft takes more of a sudden change
-/// until its tire has slipped the difference out.
 fn unequal_shafts(def: &CarDefinition, dt: f64) {
     let mut v = def.clone();
     let p = &mut v.params;
@@ -2571,7 +2222,6 @@ fn unequal_shafts(def: &CarDefinition, dt: f64) {
         let mut shaft = Vec::new();
         let mut t = 0.0;
         let mut out = CarOutput::default();
-        // Wheel torques at the shaft torque's first peak after the step.
         let mut first: Option<[f64; 2]> = None;
         let mut prev = (f64::MIN, [0.0; 2]);
         while t < 4.0 {
@@ -2617,9 +2267,6 @@ fn unequal_shafts(def: &CarDefinition, dt: f64) {
     );
 }
 
-/// The aero map (APE-187): downforce and balance against heave and pitch
-/// at the reference points, against yaw and roll, then what the running
-/// car measures: coasting at speed and full braking from 75 m/s.
 fn aero(def: &CarDefinition) {
     let a = &def.params.aero;
     let Some(map) = &a.map else {
@@ -2653,8 +2300,6 @@ fn aero(def: &CarDefinition) {
     let at = |hf: f64, hr: f64, yaw_deg: f64, roll_deg: f64| {
         a.coefficients(&AeroAttitude { ride_height: [hf, hr], yaw: yaw_deg.to_radians(), roll: roll_deg.to_radians() })
     };
-    // Heave moves both reference points; pitch (ISO, + nose down) turns the
-    // body about the point midway between them.
     let pitches = [-0.6, -0.3, 0.0, 0.3, 0.6];
     println!("  ClA total m^2 / balance % front, against heave (rows) and pitch (columns):");
     print!("    {:>10}", "heave mm");
@@ -2688,7 +2333,6 @@ fn aero(def: &CarDefinition) {
         println!("  {name} (ClA / balance / CdA): {}", cells.join(", "));
     }
 
-    // The running car: ride heights measured each step.
     println!("  running car: {:>16} {:>15} {:>9} {:>15}", "ride height mm", "ClA F / R m^2", "balance", "downforce N");
     let line = |name: &str, out: &CarOutput| {
         let (h, c) = (out.aero.attitude.ride_height, out.aero.coefficients);
@@ -2713,7 +2357,6 @@ fn aero(def: &CarDefinition) {
         }
         line(&format!("holding {speed:.0} m/s"), &out);
     }
-    // Full braking from 75 m/s: the moment the balance is furthest forward.
     let mut car = Car::new(def.clone());
     car.set_speed(75.0);
     let (mut worst, mut t_worst, mut t) = (CarOutput::default(), 0.0, 0.0);

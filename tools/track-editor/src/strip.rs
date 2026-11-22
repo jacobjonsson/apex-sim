@@ -1,31 +1,13 @@
-//! Pictures made from other pictures: the importer's straightened kerb and
-//! run-off strips (`kerbs.png`, `runoff.png`) cropped to a stretch of the
-//! lap (`track-editor kerbs --from --to`), and the preview's per-edit
-//! pictures laid on one contact sheet (`edits/all.png`).
-//!
-//! The straightened strips (`apex_track_import::kerbs::straightened`,
-//! `runoff::straightened`) lay the lap in rows of [`ROW_M`] metres,
-//! [`PX_ALONG`] metres a pixel along: lap distance s is on row
-//! `floor(s / 500)`, column `(s - 500 * row) / 0.5`. Each row is a band of
-//! the image's height over the row count: the left side above (outside at
-//! the top), the right below, ticks every 50 m at the band's foot.
-
 use crate::draw::{Canvas, Rgba};
 use std::path::Path;
 
-/// Metres of lap a row of a straightened strip holds.
 pub const ROW_M: f64 = 500.0;
-/// Metres along the lap a pixel of a straightened strip.
 pub const PX_ALONG: f64 = 0.5;
-/// Pixels between pieces of a crop.
 const GAP: usize = 6;
-/// The label strip over each piece [px, before zoom].
 const LABEL: usize = 12;
 const BACKGROUND: Rgba = [16, 16, 18, 255];
 const INK: Rgba = [235, 235, 235, 255];
 
-/// An 8-bit RGB or RGBA PNG (as `diagnostics::png` and `tiles::png_rgba`
-/// write them; any filter), as RGBA.
 pub fn read_png(bytes: &[u8]) -> Result<Canvas, String> {
     if bytes.len() < 8 || bytes[..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return Err("not a PNG".into());
@@ -92,9 +74,6 @@ pub fn read_png(bytes: &[u8]) -> Result<Canvas, String> {
     Ok(out)
 }
 
-/// The pieces of a straightened strip that hold lap distances `from` to
-/// `to` (`to` below `from`: across the start line) on a lap of `length`:
-/// (row, first column, columns, s at the first column) each.
 pub fn pieces(length: f64, from: f64, to: f64) -> Vec<(usize, usize, usize, f64)> {
     let per_row = (ROW_M / PX_ALONG).round() as usize;
     let (a, b) = (from.rem_euclid(length), to.rem_euclid(length));
@@ -114,11 +93,6 @@ pub fn pieces(length: f64, from: f64, to: f64) -> Vec<(usize, usize, usize, f64)
     out
 }
 
-/// A stretch of a straightened strip (`img`, of a lap of `length`): its
-/// pieces one under another, each with a label strip over it marking s
-/// every 50 m, zoomed (nearest pixel, 4x at most) to fit `max` px either
-/// way, or shrunk to fit. An error if the image is not laid out as a strip
-/// of this lap.
 pub fn crop(img: &Canvas, length: f64, from: f64, to: f64, max: usize) -> Result<Canvas, String> {
     let rows = (length / ROW_M).ceil() as usize;
     let per_row = (ROW_M / PX_ALONG).round() as usize;
@@ -135,7 +109,6 @@ pub fn crop(img: &Canvas, length: f64, from: f64, to: f64, max: usize) -> Result
     let mut c = Canvas::new(w, h, BACKGROUND);
     let mut y = GAP;
     for &(row, c0, n, s0) in &ps {
-        // s every 50 m over the piece, where the strip's ticks are.
         let first = (s0 / 50.0).ceil() * 50.0;
         let mut s = first;
         while s < s0 + n as f64 * PX_ALONG {
@@ -159,7 +132,6 @@ pub fn crop(img: &Canvas, length: f64, from: f64, to: f64, max: usize) -> Result
     Ok(if over > 1 { shrink(&c, over) } else { c })
 }
 
-/// A picture scaled down by a whole factor (box filter).
 pub fn shrink(img: &Canvas, factor: usize) -> Canvas {
     let f = factor.max(1);
     let (w, h) = (img.w / f, img.h / f);
@@ -184,8 +156,6 @@ pub fn shrink(img: &Canvas, factor: usize) -> Canvas {
     c
 }
 
-/// Pictures (with a label each) laid in a grid on one sheet of at most
-/// `max` px a side, each shrunk by the same whole factor so they fit.
 pub fn contact_sheet(tiles: &[(String, Canvas)], max: usize) -> Canvas {
     let n = tiles.len().max(1);
     let cols = (n as f64).sqrt().ceil() as usize;
@@ -221,8 +191,6 @@ pub fn write_png(path: &Path, c: &Canvas) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// What the PNG writers write reads back (RGB from the importer, RGBA
-    /// from the editor).
     #[test]
     fn pngs_read_back() {
         let rgb: Vec<u8> = (0..3 * 7 * 5).map(|k| (k * 13 % 251) as u8).collect();
@@ -235,15 +203,11 @@ mod tests {
         assert_eq!(back.rgba, a.rgba);
     }
 
-    /// A stretch maps to its rows and columns: 0.5 m a pixel, 500 m a row,
-    /// split at a row's end and across the start line.
     #[test]
     fn stretches_of_a_strip() {
         assert_eq!(pieces(4446.0, 1300.0, 1700.0), vec![(2, 600, 400, 1300.0), (3, 0, 400, 1500.0)]);
         assert_eq!(pieces(4446.0, 4400.0, 100.0), vec![(8, 800, 92, 4400.0), (0, 0, 200, 0.0)]);
         assert_eq!(pieces(4446.0, 10.2, 10.4), vec![(0, 20, 1, 10.0)]);
-        // A strip of a 1200 m lap (3 rows of 20 px): the crop's pixels are
-        // the strip's.
         let mut img = Canvas::new(1000, 60, [0, 0, 0, 255]);
         for y in 0..60 {
             for x in 0..1000 {
@@ -252,7 +216,6 @@ mod tests {
             }
         }
         let c = crop(&img, 1200.0, 1100.0, 1150.0, 1000).unwrap();
-        // 100 px zoomed 4x; the first strip row is row 2's (y 40).
         assert_eq!(c.w, 400);
         let at = |x: usize, y: usize| [c.rgba[4 * (y * c.w + x)], c.rgba[4 * (y * c.w + x) + 1]];
         assert_eq!(at(0, GAP + 4 * LABEL), [200, 40]);

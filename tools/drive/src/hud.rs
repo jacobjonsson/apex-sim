@@ -1,14 +1,3 @@
-//! On-screen HUD: speed, gear, rpm, driver inputs, force-feedback level and
-//! clipping, lap and sector times, lap validity; the brakes (APE-238:
-//! calipers, pads, pedal travel and a boiling warning); a road car's
-//! driver aids (APE-264: ABS, traction control and ESC lamps, over the
-//! brakes); a banner while paused. Laid out in pixels on the centre screen
-//! (laps top left, car and inputs bottom right, the brakes and the aids
-//! over them; `Layout`),
-//! scaled with its height (designed at 1080 px). Drawn like the front end
-//! (`menu::draw`): the vector font (`apex_render::font`), dark glass panels
-//! with soft corners, the menus' greys and accent.
-
 use crate::menu::draw::{ACCENT, INK, PANEL, PANEL_EDGE, RULE, SOFT};
 use crate::scene::shift_light_rpm;
 use apex_render::Overlay;
@@ -16,55 +5,37 @@ use apex_render::font::{self, TextStyle};
 use apex_vehicle::DriverAids;
 use std::fmt::Write;
 
-/// What the HUD shows, filled by the physics thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HudData {
     pub speed_kmh: f64,
-    /// 0 = neutral, negative = reverse.
     pub gear: i32,
     pub rpm: f64,
     pub rev_limit: f64,
     pub stalled: bool,
-    /// The starter motor is cranking.
     pub cranking: bool,
     pub grinding: bool,
-    /// H-pattern: the dogs bounced out and the lever is still in that
-    /// slot, the box in neutral (APE-230).
     pub knocked_out: bool,
-    /// Pedals, 0 released .. 1 pressed. No clutch = automatic clutch.
     pub throttle: f64,
     pub brake: f64,
     pub clutch: Option<f64>,
-    /// Steering wheel angle, + = left (ISO) [deg], and the car's lock [deg].
     pub steering_deg: f64,
     pub steering_lock_deg: f64,
-    /// None when no force feedback runs (preview without a config).
     pub ffb: Option<FfbMeter>,
     pub lap: LapInfo,
-    /// The session is paused (APE-42).
     pub paused: bool,
-    /// Fuel left [l] (APE-189); None when the car carries none.
     pub fuel_l: Option<f64>,
-    /// The brakes (APE-238); None for constant-friction brakes.
     pub brakes: Option<BrakeHud>,
-    /// The driver aids (APE-264); None for a car without them.
     pub aids: Option<AidsHud>,
 }
 
-/// A road car's driver aids as the HUD shows them (APE-264): a lamp for
-/// each the car has, grey while it waits, amber while it acts (as a dash's
-/// ESC lamp flashes), and marked OFF when the driver has switched it off.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AidsHud {
     pub fitted: DriverAids,
     pub on: DriverAids,
-    /// What acts this step: ABS on any wheel, traction control, ESC.
     pub acting: DriverAids,
 }
 
 impl AidsHud {
-    /// Each lamp the car has, left to right: its name, whether it is on and
-    /// whether it acts.
     pub fn lamps(&self) -> impl DoubleEndedIterator<Item = (&'static str, bool, bool)> {
         let (f, on, a) = (self.fitted, self.on, self.acting);
         [("ABS", f.abs, on.abs, a.abs), ("TC", f.tc, on.tc, a.tc), ("ESC", f.esc, on.esc, a.esc)]
@@ -74,38 +45,22 @@ impl AidsHud {
     }
 }
 
-/// The brakes as the HUD shows them (APE-238), front then rear: what a
-/// driver would want before the pedal goes long.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BrakeHud {
-    /// The hotter caliper of the axle [degC].
     pub caliper_c: [f64; 2],
-    /// The fluid's boiling point [degC]; None without the fluid modelled.
     pub boiling_c: Option<f64>,
-    /// Vapour in the axle's calipers [cm^3].
     pub vapour_cm3: [f64; 2],
-    /// The pedal's travel, share of the master cylinder's stroke: the
-    /// longer axle's (1: on the floor).
     pub pedal_travel: f64,
-    /// Friction material on the axle's thinner pad, and on a new one
-    /// [mm]; None without pad wear.
     pub pad_mm: Option<[f64; 2]>,
     pub pad_new_mm: [f64; 2],
 }
 
-/// How far under the boiling point a caliper shows amber [K].
 pub const CALIPER_WARNING_K: f64 = 25.0;
-/// Vapour that counts as boiling [cm^3]: well under what lengthens the
-/// pedal noticeably.
 pub const BOILING_CM3: f64 = 0.05;
-/// Pads at or under this share of new show amber, and red at
-/// [`PAD_GONE_MM`].
 pub const PAD_LOW: f64 = 0.25;
 pub const PAD_GONE_MM: f64 = 1.0;
 
 impl BrakeHud {
-    /// The warning to show, most urgent first: the pedal on the floor,
-    /// the fluid boiling, a caliper near boiling, pads nearly gone.
     pub fn warning(&self) -> Option<(&'static str, [f32; 4])> {
         let pads = self.pad_mm.unwrap_or([f64::INFINITY; 2]);
         if self.pedal_travel >= 0.999 {
@@ -123,51 +78,35 @@ impl BrakeHud {
         }
     }
 
-    /// Each axle's caliper within [`CALIPER_WARNING_K`] of boiling.
     fn caliper_hot(&self) -> [bool; 2] {
         self.caliper_c.map(|c| self.boiling_c.is_some_and(|b| c >= b - CALIPER_WARNING_K))
     }
 }
 
-/// Force-feedback command against the FFB thread's full scale (a command
-/// of 1, which the thread scales to `max_output`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FfbMeter {
-    /// |rack torque command| as a fraction of the FFB thread's full scale:
-    /// the policy sends `target.clamp(-1, 1) * max_output`, so the output
-    /// reaches the cap at 1 and above 1 is clipped.
     pub level: f64,
-    /// Clipped now or within the last `ClipMeter::HOLD` seconds.
     pub clipping: bool,
-    /// Share of the recent time spent clipped (10 s average), 0..1.
     pub clip_share: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LapInfo {
-    /// The lap being driven (1 = first timed lap); 0 before the first line
-    /// crossing.
     pub number: usize,
     pub current: Option<f64>,
     pub last: Option<f64>,
     pub best: Option<f64>,
-    /// The lap in progress is invalid (track limits).
     pub invalid: bool,
     pub sectors: [SectorInfo; 3],
 }
 
-/// One sector time on the lap panel.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SectorInfo {
     pub time: Option<f64>,
-    /// From the lap in progress (else the last lap's, shown dimmed).
     pub this_lap: bool,
-    /// Personal best (valid laps only).
     pub best: bool,
 }
 
-/// Tracks force-feedback clipping for the HUD: a short clip is held on
-/// screen long enough to see, and the share of time clipped is averaged.
 #[derive(Debug, Clone, Default)]
 pub struct ClipMeter {
     since_clip: Option<f64>,
@@ -175,19 +114,13 @@ pub struct ClipMeter {
 }
 
 impl ClipMeter {
-    /// How long a clip stays on screen [s].
     pub const HOLD: f64 = 0.5;
-    /// Averaging time of the clipped share [s].
     pub const AVERAGE: f64 = 10.0;
 
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Feed one physics step: the device command as sent to
-    /// `ForceFeedback::set_torque` (signed). The FFB thread scales it by
-    /// `max_output` after clamping it to -1..=1, so it clips above 1 whatever
-    /// the cap is.
     pub fn update(&mut self, command: f64, dt: f64) -> FfbMeter {
         let level = if command.is_finite() { command.abs() } else { 0.0 };
         let clipped = level > 1.0;
@@ -198,14 +131,12 @@ impl ClipMeter {
     }
 }
 
-/// Lap time as m:ss.mmm, or dashes when there is none.
 pub fn lap_text(t: Option<f64>) -> String {
     let mut s = String::new();
     write_lap_text(&mut s, t);
     s
 }
 
-/// The same, added to `out`.
 fn write_lap_text(out: &mut String, t: Option<f64>) {
     let _ = match t {
         Some(t) => {
@@ -216,14 +147,12 @@ fn write_lap_text(out: &mut String, t: Option<f64>) {
     };
 }
 
-/// Sector time as ss.mmm (m:ss.mmm from a minute), or dashes.
 pub fn sector_text(t: Option<f64>) -> String {
     let mut s = String::new();
     write_sector_text(&mut s, t);
     s
 }
 
-/// The same, added to `out`.
 fn write_sector_text(out: &mut String, t: Option<f64>) {
     let _ = match t {
         Some(t) if t < 59.9995 => write!(out, "{t:.3}"),
@@ -235,7 +164,6 @@ fn write_sector_text(out: &mut String, t: Option<f64>) {
     };
 }
 
-/// The gear as the HUD shows it, added to `out`.
 fn write_gear_text(out: &mut String, gear: i32) {
     let _ = match gear {
         0 => out.write_str("N"),
@@ -251,84 +179,52 @@ fn gear_text(gear: i32) -> String {
     s
 }
 
-/// `out` cleared and refilled by `fill`: a frame's text without a new
-/// `String` for each (APE-326).
 fn text(out: &mut String, fill: impl FnOnce(&mut String)) -> &str {
     out.clear();
     fill(out);
     out
 }
 
-/// `args` into `out`, cleared first.
 fn text_of<'a>(out: &'a mut String, args: std::fmt::Arguments) -> &'a str {
     text(out, |s| {
         let _ = s.write_fmt(args);
     })
 }
 
-/// Personal best (sector), the rev bar below the shift lights, throttle.
 pub const GREEN: [f32; 4] = [0.05, 0.65, 0.08, 1.0];
-/// The rev bar from the fourth shift light.
 pub const YELLOW: [f32; 4] = [0.9, 0.6, 0.0, 1.0];
-/// Invalid lap, stall, the rev bar at the limiter, brake, clipping.
 pub const RED: [f32; 4] = [0.85, 0.03, 0.02, 1.0];
 const BLUE: [f32; 4] = [0.08, 0.25, 0.9, 1.0];
-/// The force-feedback meter: kept apart from the red it turns when
-/// clipping.
 const AMBER: [f32; 4] = [0.8, 0.45, 0.03, 1.0];
-/// The empty part of a bar: darker than the panel, so a coloured fill
-/// stands out and an empty bar reads as empty; a faint edge shows its
-/// extent.
 const TRACK: [f32; 4] = [0.0, 0.0, 0.0, 0.6];
 const TRACK_EDGE: [f32; 4] = [1.0, 1.0, 1.0, 0.16];
 
-/// A bar's empty track, corner radius `r`.
 fn track(o: &mut Overlay, [x, y, w, h]: Rect, r: f32) {
     o.round_rect(x, y, w, h, r, TRACK);
     o.round_rect_outline(x, y, w, h, r, 1.0, TRACK_EDGE);
 }
 
-/// A box in window pixels: x, y, width, height.
 pub type Rect = [f32; 4];
 
-/// Where the HUD's parts go on its screen [px]: laps top left, the car
-/// and the inputs bottom right. Worked out on a 1080 px tall screen and
-/// scaled with the height (`k`), so it is the same on one screen and on
-/// the centre of three.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
-    /// Pixels per reference pixel.
     pub k: f32,
-    /// The lap panel (lap, time, last, best, then the sectors).
     pub lap: Rect,
-    /// The car panel.
     pub car: Rect,
-    /// The rev bar's track.
     pub rev: Rect,
-    /// The steering bar's track.
     pub steering: Rect,
-    /// The pedal bars' tracks (clutch, brake, throttle) and the force
-    /// feedback meter's.
     pub bars: [Rect; 4],
-    /// Where the gear and the speed are drawn (the box their capitals fill).
     pub gear: Rect,
     pub speed: Rect,
-    /// A banner top centre (the pause's goes under it).
     pub banner: Rect,
-    /// The brakes' panel (APE-238), over the car panel, and its pedal
-    /// travel bar.
     pub brakes: Rect,
     pub pedal_travel: Rect,
-    /// The aids' lamps (APE-264): over the brakes' panel, or over the car
-    /// panel for a car without one.
     pub aids: Rect,
     pub aids_alone: Rect,
 }
 
 
 impl Layout {
-    /// The HUD on the screen region starting at pixel column `x0`, `width`
-    /// x `height` pixels.
     pub fn new(x0: f32, width: f32, height: f32) -> Self {
         let k = (height / 1080.0).max(0.4);
         let at = |o: [f32; 2], r: Rect| -> Rect { [o[0] + r[0] * k, o[1] + r[1] * k, r[2] * k, r[3] * k] };
@@ -357,23 +253,16 @@ impl Layout {
     }
 }
 
-/// The brakes' panel's height [reference px] (as wide as the car panel),
-/// each axle's block's width, and where in it the caliper's and the
-/// pad's columns end.
 const BRAKES_HEIGHT: f32 = 114.0;
 const BRAKE_BLOCK: f32 = 255.0;
 const BRAKE_CALIPER: f32 = 172.0;
 const BRAKE_PAD: f32 = 245.0;
 
-/// The aids' panel's height [reference px] (as wide as the car panel).
 const AIDS_HEIGHT: f32 = 40.0;
 
-/// Capital heights of the gear and the speed [reference px].
 const GEAR_SIZE: f32 = 84.0;
 const SPEED_SIZE: f32 = 52.0;
 
-/// Text styles at scale `k`: small spaced capitals for labels (the
-/// menus' kicker), and numbers.
 fn label(k: f32) -> TextStyle {
     TextStyle::new(11.5 * k).weight(0.13).spaced(0.32)
 }
@@ -382,7 +271,6 @@ fn number(size: f32, k: f32) -> TextStyle {
     TextStyle::new(size * k).weight(0.12)
 }
 
-/// A bar filled `v` (0..1) of its track from the bottom up.
 fn vbar(o: &mut Overlay, [x, y, w, h]: Rect, v: f64, color: [f32; 4]) {
     let r = 0.25 * w;
     track(o, [x, y, w, h], r);
@@ -390,16 +278,11 @@ fn vbar(o: &mut Overlay, [x, y, w, h]: Rect, v: f64, color: [f32; 4]) {
     o.round_rect(x, y + h - f, w, f, r, color);
 }
 
-/// A panel as the menus draw them: dark glass, soft corners, a faint edge.
 fn panel(o: &mut Overlay, [x, y, w, h]: Rect, k: f32) {
     o.round_rect(x, y, w, h, 14.0 * k, PANEL);
     o.round_rect_outline(x, y, w, h, 14.0 * k, k.max(1.0), PANEL_EDGE);
 }
 
-/// Draw the HUD into the screen region starting at pixel column `x0`,
-/// `width` x `height` pixels (the centre screen on a triple setup), in the
-/// front end's vector font and panels. Its numbers are written into `t`,
-/// kept by the caller from frame to frame.
 pub fn build(o: &mut Overlay, t: &mut String, d: &HudData, x0: f32, width: f32, height: f32) {
     let l = Layout::new(x0, width, height);
     let k = l.k;
@@ -418,12 +301,9 @@ pub fn build(o: &mut Overlay, t: &mut String, d: &HudData, x0: f32, width: f32, 
         aids_panel(o, t, a, if d.brakes.is_some() { l.aids } else { l.aids_alone }, k);
     }
 
-    // The car panel, bottom right (clear of the car's own dash and nose).
     panel(o, l.car, k);
     let [x, y, w, _] = l.car;
 
-    // Rev bar across the top: green, yellow near the shift point, red at
-    // the limiter (the same bands as the dash lights).
     let [bx, by, bw, bh] = l.rev;
     track(o, l.rev, 0.5 * bh);
     let limit = d.rev_limit.max(1.0);
@@ -439,14 +319,12 @@ pub fn build(o: &mut Overlay, t: &mut String, d: &HudData, x0: f32, width: f32, 
     let rpm_style = number(15.0, k);
     let tw = font::draw_text(o, bx, y + 38.0 * k, rpm_style, text_of(t, format_args!("{:.0}", d.rpm)), INK);
     font::draw_text(o, bx + tw + 8.0 * k, y + 38.0 * k + (15.0 - 11.5) * k, label(k), "RPM", SOFT);
-    // Fuel left, mid-row: red once dry.
     if let Some(litres) = d.fuel_l {
         let fx = x + 190.0 * k;
         let fw = font::draw_text(o, fx, y + 38.0 * k, rpm_style, text_of(t, format_args!("{litres:.1}")), if litres > 0.0 { INK } else { RED });
         font::draw_text(o, fx + fw + 8.0 * k, y + 38.0 * k + (15.0 - 11.5) * k, label(k), "L FUEL", SOFT);
     }
 
-    // Gear (large) and speed.
     let gear_color = if d.stalled || d.grinding || d.knocked_out { RED } else { INK };
     let [gx, gy, gw, _] = l.gear;
     font::draw_text_centred(o, gx + 0.5 * gw, gy, TextStyle::new(GEAR_SIZE * k).weight(0.16), text(t, |s| write_gear_text(s, d.gear)), gear_color);
@@ -459,7 +337,6 @@ pub fn build(o: &mut Overlay, t: &mut String, d: &HudData, x0: f32, width: f32, 
     } else if d.stalled || d.grinding {
         Some((if d.stalled { "STALL" } else { "GRIND" }, RED))
     } else if d.knocked_out {
-        // The dogs bounced out: back through neutral to try again.
         Some(("OUT", RED))
     } else {
         None
@@ -468,20 +345,15 @@ pub fn build(o: &mut Overlay, t: &mut String, d: &HudData, x0: f32, width: f32, 
         font::draw_text_centred(o, gx + 0.5 * gw, y + 176.0 * k, label(k), text, color);
     }
 
-    // Steering: a bar from the centre towards the side the wheel is turned,
-    // full at the car's lock, and the centre marked in the accent.
     let [tx, ty, tw, th] = l.steering;
     track(o, l.steering, 0.5 * th);
     let lock = d.steering_lock_deg.max(1.0);
     let s = (d.steering_deg / lock).clamp(-1.0, 1.0) as f32 * 0.5 * tw;
     let centre = tx + 0.5 * tw;
-    // + is left: the bar grows to the left of centre.
     let (from, len) = if s > 0.0 { (centre - s, s) } else { (centre, -s) };
     o.round_rect(from, ty, len, th, 0.5 * th, INK);
     o.round_rect(centre - 1.5 * k, ty - 4.0 * k, 3.0 * k, th + 8.0 * k, 1.5 * k, ACCENT);
 
-    // Pedal bars: clutch (A: automatic), brake, throttle, then force
-    // feedback, each labelled under it.
     let label_y = y + 176.0 * k;
     let bar = |o: &mut Overlay, r: Rect, v: f64, color: [f32; 4], text: &str, text_color: [f32; 4]| {
         vbar(o, r, v, color);
@@ -507,12 +379,6 @@ pub fn build(o: &mut Overlay, t: &mut String, d: &HudData, x0: f32, width: f32, 
     }
 }
 
-/// The brakes (APE-238), over the car panel: the most urgent warning
-/// (else BRAKES) and the pedal's travel; each axle's hotter caliper [degC]
-/// (amber near the fluid's boiling point, red boiling) and thinner pad
-/// [mm] (amber low, red worn through); the travel as a bar (amber with
-/// vapour, red on the floor). Grey otherwise: nothing to look at until
-/// something is wrong.
 fn brake_panel(o: &mut Overlay, t: &mut String, b: &BrakeHud, l: &Layout) {
     let k = l.k;
     panel(o, l.brakes, k);
@@ -529,7 +395,6 @@ fn brake_panel(o: &mut Overlay, t: &mut String, b: &BrakeHud, l: &Layout) {
         let dx = BRAKE_BLOCK * axle as f32;
         font::draw_text_right(o, at(BRAKE_CALIPER + dx), y + 42.0 * k, label(k), "CAL", SOFT);
         font::draw_text_right(o, at(BRAKE_PAD + dx), y + 42.0 * k, label(k), "PAD", SOFT);
-        // The axle's name on the values' baseline.
         font::draw_text(o, at(20.0 + dx), y + (62.0 + 17.0 - 11.5) * k, label(k), name, SOFT);
         let cal_color = if b.vapour_cm3[axle] >= BOILING_CM3 {
             RED
@@ -560,8 +425,6 @@ fn brake_panel(o: &mut Overlay, t: &mut String, b: &BrakeHud, l: &Layout) {
     o.round_rect(tx, ty, fill, th, 0.5 * th, color);
 }
 
-/// The aids' lamps (APE-264): AIDS on the left, then each lamp from the
-/// right, grey waiting, amber acting, "OFF" when switched off.
 fn aids_panel(o: &mut Overlay, t: &mut String, a: &AidsHud, r: Rect, k: f32) {
     panel(o, r, k);
     let [x, y, w, h] = r;
@@ -576,8 +439,6 @@ fn aids_panel(o: &mut Overlay, t: &mut String, a: &AidsHud, r: Rect, k: f32) {
     }
 }
 
-/// Lap, its time, the last and best laps, then the sectors: this lap's so
-/// far (green when a personal best), the last lap's dimmed until replaced.
 fn lap_panel(o: &mut Overlay, t: &mut String, d: &HudData, l: &Layout) {
     let k = l.k;
     panel(o, l.lap, k);
@@ -609,10 +470,8 @@ fn lap_panel(o: &mut Overlay, t: &mut String, d: &HudData, l: &Layout) {
     }
 }
 
-/// Capital height of the sector times [reference px].
 const SECTOR_SIZE: f32 = 16.0;
 
-/// The pause banner's capital height [reference px].
 const BANNER_SIZE: f32 = 15.0;
 
 #[cfg(test)]
@@ -651,15 +510,12 @@ mod tests {
         }
     }
 
-    /// The HUD on one 1920 x 1080 screen.
     fn drawn(d: &HudData) -> (Overlay, Layout) {
         let mut o = Overlay::new();
         build(&mut o, &mut String::new(), d, 0.0, 1920.0, 1080.0);
         (o, Layout::new(0.0, 1920.0, 1080.0))
     }
 
-    /// The text buffer kept from frame to frame (APE-326) changes nothing
-    /// drawn: whatever it held, the HUD comes out as from a fresh one.
     #[test]
     fn a_reused_text_buffer_draws_the_same() {
         let mut d = sample();
@@ -675,8 +531,6 @@ mod tests {
         }
     }
 
-    /// A gear knocked out (APE-230): the gear and a status under it in
-    /// red, as a stall or a grind.
     #[test]
     fn knocked_out_shows_in_red() {
         let red = |d: &HudData| drawn(d).0.quads().iter().filter(|q| q.colors[0] == RED).count();
@@ -694,12 +548,10 @@ mod tests {
         p[0] >= x && p[0] <= x + w && p[1] >= y && p[1] <= y + h
     }
 
-    /// Quads of `color` centred in `r`.
     fn quads_in(o: &Overlay, color: [f32; 4], r: Rect) -> Vec<OverlayQuad> {
         o.quads().iter().filter(|q| q.colors[0] == color && within(centre(q), r)).copied().collect()
     }
 
-    /// A rounded box's height [px].
     fn box_height(q: &OverlayQuad) -> f32 {
         assert_eq!(q.kind, ShapeKind::RoundBox);
         2.0 * q.params[1]
@@ -712,7 +564,7 @@ mod tests {
     #[test]
     fn lap_times_format_as_minutes_seconds_millis() {
         assert_eq!(lap_text(Some(70.333)), "1:10.333");
-        assert_eq!(lap_text(Some(59.9996)), "1:00.000"); // rounds across the minute
+        assert_eq!(lap_text(Some(59.9996)), "1:00.000");
         assert_eq!(lap_text(Some(5.0)), "0:05.000");
         assert_eq!(lap_text(None), "-:--.---");
         assert_eq!(sector_text(Some(23.4567)), "23.457");
@@ -723,9 +575,6 @@ mod tests {
         assert_eq!(gear_text(4), "4");
     }
 
-    /// On the centre of three 1920 x 1080 screens, one 1600 x 900 screen
-    /// and a small window: everything inside its screen and in one of the
-    /// two panels, the same layout scaled, and few primitives.
     #[test]
     fn hud_stays_inside_its_screen_and_its_panels() {
         let mut d = sample();
@@ -750,7 +599,6 @@ mod tests {
             for r in o.rects() {
                 assert!(within([r.x, r.y], l.lap) && within([r.x + r.w, r.y + r.h], l.lap), "{r:?}");
             }
-            // The same layout at every size, scaled with the height.
             let one = Layout::new(0.0, 1920.0, 1080.0);
             let s = h / 1080.0;
             assert!((l.car[2] - one.car[2] * s).abs() < 1e-3 && (l.lap[0] - x0 - one.lap[0] * s).abs() < 1e-3);
@@ -758,9 +606,6 @@ mod tests {
         }
     }
 
-    /// The text fits its place at its widest: lap times past ten minutes,
-    /// sector times, the gear, three-figure speeds, the rpm against the clip
-    /// share; and the car panel's parts do not overlap.
     #[test]
     fn text_fits_its_place() {
         let l = Layout::new(0.0, 1920.0, 1080.0);
@@ -783,14 +628,10 @@ mod tests {
                 assert!(disjoint(*a, *b), "{a:?} {b:?}");
             }
         }
-        // The pedal labels under the bars, clear of the panel's edge.
         assert!(l.bars[0][1] + l.bars[0][3] + 6.0 < l.car[1] + 176.0 * k);
         assert!(l.car[1] + (176.0 + 11.5) * k < l.car[1] + l.car[3] - 6.0);
     }
 
-    /// The aids' lamps (APE-264): one per aid the car has, amber while it
-    /// acts, over the brakes (or over the car panel without them); a car
-    /// without aids has no panel; every lamp switched off fits.
     #[test]
     fn aid_lamps_light_while_acting() {
         let l = Layout::new(0.0, 1920.0, 1080.0);
@@ -828,11 +669,9 @@ mod tests {
         assert!((fill(&d, 1, RED) - 0.25 * full).abs() < 1e-3);
         d.clutch = Some(0.75);
         assert!((fill(&d, 0, BLUE) - 0.75 * full).abs() < 1e-3);
-        // The fill sits at the bottom of its track.
         let (o, l) = drawn(&d);
         let q = quads_in(&o, RED, l.bars[1])[0];
         assert!((centre(&q)[1] + 0.5 * box_height(&q) - (l.bars[1][1] + l.bars[1][3])).abs() < 1e-3);
-        // Steering: turned left (+), the bar grows left of the centre.
         let steer = |deg: f64| {
             let (o, l) = drawn(&HudData { steering_deg: deg, ..sample() });
             let q = quads_in(&o, INK, l.steering)[0];
@@ -872,22 +711,18 @@ mod tests {
         d.ffb = Some(FfbMeter { level: 1.3, clipping: true, clip_share: 0.02 });
         let (bar, panel) = red(&d);
         assert_eq!(bar, 1, "the meter, full");
-        // The bar, its "FFB" label and "CLIP 2.0%" all red.
         let text = |s: &str| {
             let mut o = Overlay::new();
             font::draw_text(&mut o, 0.0, 0.0, label(1.0), s, RED);
             o.quads().len()
         };
         assert!(panel >= 1 + text("FFB") + text("CLIP 2.0%"), "{panel}");
-        // Not clipping now, but earlier: the share stays, grey.
         d.ffb = Some(FfbMeter { level: 0.5, clipping: false, clip_share: 0.02 });
         assert_eq!(red(&d), (0, 0));
         let (o, l) = drawn(&d);
         assert!(quads_in(&o, SOFT, [l.car[0] + 0.5 * l.car[2], l.car[1], 0.5 * l.car[2], 62.0]).len() >= text("CLIP 2.0%"));
     }
 
-    /// An invalid lap shows INVALID and its time in red; a personal-best
-    /// sector is green, the last lap's sectors grey.
     #[test]
     fn lap_panel_shows_validity_and_sectors() {
         let count = |d: &HudData, color: [f32; 4]| {
@@ -911,10 +746,6 @@ mod tests {
         assert!(count(&d, SOFT) < soft, "this lap's sector 2 is no longer grey");
     }
 
-    /// GPU check: the HUD rendered over the sky and ground, the pedal bars
-    /// read on screen: at 60 % throttle the T bar is green up to 60 % of
-    /// its height and dark above, the B bar red to half, an empty bar dark.
-    /// Needs a Direct3D 12 device and a desktop; without them it passes.
     #[test]
     fn pedal_bars_show_their_fill_on_the_gpu() {
         let _gpu = apex_platform::gpu_lock::for_test();
@@ -953,7 +784,6 @@ mod tests {
             }
             renderer.render(&scene).unwrap();
         };
-        // The pixel at `up` (0 bottom .. 1 top) of bar `i`'s centre line.
         let at = |i: usize, up: f32| {
             let [x, y, bw, bh] = l.bars[i];
             let (px, py) = ((x + 0.5 * bw) as u32, (y + bh * (1.0 - up)) as u32);
@@ -970,15 +800,11 @@ mod tests {
         assert!(dark(at(0, 0.5)), "clutch released: {:?}", at(0, 0.5));
     }
 
-    /// The brakes' row: each label clear of the value after it, the
-    /// widest values in their places, inside the panel (APE-238).
     #[test]
     fn brake_labels_and_values_do_not_overlap() {
         let k = 1.0;
         let w = |t: &str, s: TextStyle| font::text_width(t, s);
         let (lab, val) = (label(k), number(17.0, k));
-        // Values: the axle's name clear of the caliper's, the caliper's of
-        // the pad's; headings likewise; the rear block inside the panel.
         assert!(20.0 + w("FRONT", lab) + 8.0 < BRAKE_CALIPER - w("888", val));
         assert!(BRAKE_CALIPER + 8.0 < BRAKE_PAD - w("88.8", val));
         assert!(BRAKE_CALIPER + 8.0 < BRAKE_PAD - w("PAD", lab));
@@ -990,7 +816,6 @@ mod tests {
     fn brakes_warn_most_urgent_first_and_stay_grey_when_well() {
         let ok = sample().brakes.unwrap();
         assert_eq!(ok.warning(), None);
-        // Red and amber shapes in the brakes' panel.
         let colours = |b: BrakeHud| {
             let (o, l) = drawn(&HudData { brakes: Some(b), ..sample() });
             (quads_in(&o, RED, l.brakes).len(), quads_in(&o, AMBER, l.brakes).len())
@@ -1007,7 +832,6 @@ mod tests {
         assert_eq!(BrakeHud { pad_mm: Some([2.9, 11.8]), ..ok }.warning(), Some(("PADS LOW", AMBER)));
         assert_eq!(BrakeHud { pad_mm: Some([0.4, 11.8]), ..ok }.warning(), Some(("PADS WORN THROUGH", RED)));
         assert_eq!(BrakeHud { boiling_c: None, caliper_c: [600.0; 2], pad_mm: None, ..ok }.warning(), None, "no fluid, no wear: nothing to warn of");
-        // No brakes modelled: no panel (nor aids, which would stand there).
         let (o, l) = drawn(&HudData { brakes: None, aids: None, ..sample() });
         assert!(o.quads().iter().all(|q| !within(centre(q), l.brakes)));
     }
@@ -1016,23 +840,18 @@ mod tests {
     fn clip_meter_holds_short_clips_and_averages_the_share() {
         let dt = 0.001;
         let mut m = ClipMeter::new();
-        // 0.9 of full scale is not clipped, whatever max_output is: the FFB
-        // thread scales by the cap after clamping to -1..=1.
         let f = m.update(0.9, dt);
         assert!(!f.clipping && (f.level - 0.9).abs() < 1e-12);
-        // One clipped step, then 0.4 s under full scale: still shown...
         let f = m.update(-1.125, dt);
         assert!(f.clipping && (f.level - 1.125).abs() < 1e-12);
         for _ in 0..400 {
             m.update(0.1, dt);
         }
         assert!(m.update(0.1, dt).clipping);
-        // ...but not after the hold.
         for _ in 0..100 {
             m.update(0.1, dt);
         }
         assert!(!m.update(0.1, dt).clipping);
-        // Clipping continuously for 10 s: the share reaches 1 - 1/e.
         let mut m = ClipMeter::new();
         let mut f = FfbMeter::default();
         for _ in 0..10_000 {

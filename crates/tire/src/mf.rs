@@ -1,23 +1,3 @@
-//! Pacejka Magic Formula (MF 5.2 subset): pure and combined slip forces and
-//! aligning moment.
-//!
-//! Equations follow Pacejka, *Tire and Vehicle Dynamics* (3rd ed.), ch. 4,
-//! with scaling factors (lambda) omitted and coefficient names matching the
-//! TNO `.tir` convention (lower-cased), so published coefficient sets can be
-//! dropped in. Overturning and rolling resistance moments come later.
-//!
-//! Conventions (ISO 8855 / Pacejka): slip angle `tan(alpha) = -v_y / |v_x|`
-//! so positive alpha produces positive (leftward) Fy; slip ratio
-//! `kappa = (omega * r_e - v_x) / |v_x|` so positive kappa is driving.
-//! Mz is about +z (up): for positive alpha the aligning moment is negative,
-//! i.e. it turns the wheel back toward its direction of travel.
-//!
-//! Simplifications vs. full MF 5.2, to revisit when fitting real data:
-//! - forward rolling only (no sign(v_x) handling);
-//! - the trail term multiplies the full Fy rather than Fy evaluated at zero
-//!   camber with the vertical shift removed.
-
-// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
 #![deny(clippy::disallowed_types)]
 
 use serde::Deserialize;
@@ -27,9 +7,7 @@ use std::fmt;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MagicFormula {
-    /// Fz0: load at which the coefficients are referenced [N].
     pub nominal_load: f64,
-    /// R0: unloaded tire radius [m]. Sets the scale of the aligning moment.
     pub unloaded_radius: f64,
     pub lateral: LateralCoeffs,
     pub longitudinal: LongitudinalCoeffs,
@@ -80,8 +58,6 @@ pub struct LongitudinalCoeffs {
     pub pvx2: f64,
 }
 
-/// Aligning moment: pneumatic trail (q?z1..5 for B, C, D, E, H) plus the
-/// residual moment (qbz9/10, qdz6..9).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AligningCoeffs {
@@ -124,27 +100,18 @@ pub struct CombinedCoeffs {
     pub rby3: f64,
     pub rcy1: f64,
     pub rhy1: f64,
-    /// Fx moment arm s = R0 (ssz1 + ssz2 Fy/Fz0 + (ssz3 + ssz4 dfz) gamma).
     pub ssz1: f64,
     pub ssz2: f64,
     pub ssz3: f64,
     pub ssz4: f64,
 }
 
-/// Contact-patch state the tire model needs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TireInput {
-    /// Vertical load [N]. Zero or negative means the tire is off the ground.
     pub fz: f64,
-    /// Slip angle alpha [rad].
     pub slip_angle: f64,
-    /// Longitudinal slip ratio kappa [-].
     pub slip_ratio: f64,
-    /// Inclination (camber) angle gamma [rad].
     pub camber: f64,
-    /// Surface friction relative to the reference surface (MF 5.2
-    /// lambda_mu_x = lambda_mu_y): scales the peak forces, not the
-    /// cornering/slip stiffness, so on low grip the peak comes at less slip.
     pub grip: f64,
 }
 
@@ -154,7 +121,6 @@ impl Default for TireInput {
     }
 }
 
-/// Forces [N] and aligning moment [N m] in the wheel (contact patch) frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TireForces {
     pub fx: f64,
@@ -179,17 +145,14 @@ impl fmt::Display for ParamError {
 
 impl std::error::Error for ParamError {}
 
-/// The core Magic Formula curve: y = D sin(C atan(Bx - E(Bx - atan(Bx)))).
 #[inline]
 fn magic(b: f64, c: f64, d: f64, e: f64, x: f64) -> f64 {
     let bx = b * x;
     d * (c * (bx - e * (bx - bx.atan())).atan()).sin()
 }
 
-/// Guards divisions where the denominator scales with load.
 const EPS: f64 = 1e-9;
 
-/// Pure lateral force plus the intermediate terms the aligning moment needs.
 #[derive(Debug, Clone, Copy)]
 struct LateralEval {
     fy: f64,
@@ -201,8 +164,6 @@ struct LateralEval {
 }
 
 impl MagicFormula {
-    /// Parse a file containing *only* Magic Formula sections. Full tire files
-    /// (with `[structure]`) go through [`crate::Tire::from_toml_str`].
     pub fn from_toml_str(s: &str) -> Result<Self, ParamError> {
         let mf: Self = toml::from_str(s).map_err(ParamError::Parse)?;
         mf.validate()?;
@@ -231,33 +192,28 @@ impl MagicFormula {
         Ok(())
     }
 
-    /// Normalised load increment dfz = (Fz - Fz0) / Fz0.
     #[inline]
     fn dfz(&self, fz: f64) -> f64 {
         (fz - self.nominal_load) / self.nominal_load
     }
 
-    /// Cornering stiffness Ky = dFy/dalpha at zero slip [N/rad].
     pub fn cornering_stiffness(&self, fz: f64, camber: f64) -> f64 {
         let p = &self.lateral;
         let fz0 = self.nominal_load;
         p.pky1 * fz0 * (2.0 * (fz / (p.pky2 * fz0)).atan()).sin() * (1.0 - p.pky3 * camber.abs())
     }
 
-    /// Longitudinal slip stiffness Kx = dFx/dkappa at zero slip [N].
     pub fn slip_stiffness(&self, fz: f64) -> f64 {
         let p = &self.longitudinal;
         let dfz = self.dfz(fz);
         fz * (p.pkx1 + p.pkx2 * dfz) * (p.pkx3 * dfz).exp()
     }
 
-    /// Peak (friction-limited) lateral force Dy [N], ignoring shifts.
     pub fn peak_lateral(&self, fz: f64, gamma: f64) -> f64 {
         let p = &self.lateral;
         ((p.pdy1 + p.pdy2 * self.dfz(fz)) * (1.0 - p.pdy3 * gamma * gamma) * fz).max(0.0)
     }
 
-    /// Peak (friction-limited) longitudinal force Dx [N], ignoring shifts.
     pub fn peak_longitudinal(&self, fz: f64, gamma: f64) -> f64 {
         let p = &self.longitudinal;
         ((p.pdx1 + p.pdx2 * self.dfz(fz)) * (1.0 - p.pdx3 * gamma * gamma) * fz).max(0.0)
@@ -281,7 +237,6 @@ impl MagicFormula {
         LateralEval { fy: magic(by, cy, dy, ey, alpha_y) + svy, by, cy, ky, shy, svy }
     }
 
-    /// Pure side-slip lateral force Fy0 [N].
     pub fn pure_lateral(&self, fz: f64, alpha: f64, gamma: f64) -> f64 {
         if fz <= 0.0 {
             return 0.0;
@@ -289,7 +244,6 @@ impl MagicFormula {
         self.lateral_eval(fz, alpha, gamma, 1.0).fy
     }
 
-    /// Pure longitudinal-slip force Fx0 [N].
     pub fn pure_longitudinal(&self, fz: f64, kappa: f64, gamma: f64) -> f64 {
         self.longitudinal_eval(fz, kappa, gamma, 1.0)
     }
@@ -314,14 +268,11 @@ impl MagicFormula {
         magic(bx, cx, dx, ex, kappa_x) + svx
     }
 
-    /// Horizontal shift of the trail curve, SHt.
     fn trail_shift(&self, dfz: f64, gamma: f64) -> f64 {
         let q = &self.aligning;
         q.qhz1 + q.qhz2 * dfz + (q.qhz3 + q.qhz4 * dfz) * gamma
     }
 
-    /// Pneumatic trail t at the (already shifted) slip angle `alpha_t` [m].
-    /// `cos_alpha` is cos of the *unshifted* slip angle, per MF 5.2.
     fn trail_at(&self, fz: f64, alpha_t: f64, cos_alpha: f64, gamma: f64) -> f64 {
         let q = &self.aligning;
         let dfz = self.dfz(fz);
@@ -338,8 +289,6 @@ impl MagicFormula {
         dt * (ct * (x - et * (x - x.atan())).atan()).cos() * cos_alpha
     }
 
-    /// Residual aligning moment Mzr at the shifted slip angle `alpha_r` [N m]
-    /// (conicity, camber moment: the part not explained by trail x Fy).
     fn residual_at(&self, fz: f64, alpha_r: f64, cos_alpha: f64, gamma: f64, lat: &LateralEval) -> f64 {
         let q = &self.aligning;
         let dfz = self.dfz(fz);
@@ -348,14 +297,10 @@ impl MagicFormula {
         dr * (br * alpha_r).atan().cos() * cos_alpha
     }
 
-    /// Residual-moment slip angle: alpha shifted so it is zero where Fy is.
     fn residual_alpha(alpha: f64, lat: &LateralEval) -> f64 {
         alpha + lat.shy + lat.svy / (lat.ky + EPS)
     }
 
-    /// Pneumatic trail under pure side slip [m]: how far behind the contact
-    /// centre the lateral force acts. Collapses toward zero near the grip
-    /// limit, which is why steering goes light before the front lets go.
     pub fn pneumatic_trail(&self, fz: f64, alpha: f64, gamma: f64) -> f64 {
         if fz <= 0.0 {
             return 0.0;
@@ -364,7 +309,6 @@ impl MagicFormula {
         self.trail_at(fz, alpha_t, alpha.cos(), gamma)
     }
 
-    /// Pure side-slip aligning moment Mz0 [N m].
     pub fn pure_aligning(&self, fz: f64, alpha: f64, gamma: f64) -> f64 {
         if fz <= 0.0 {
             return 0.0;
@@ -376,10 +320,6 @@ impl MagicFormula {
             + self.residual_at(fz, Self::residual_alpha(alpha, &lat), cos_a, gamma, &lat)
     }
 
-    /// Combined-slip forces and aligning moment. Forces are the pure forces
-    /// scaled by the MF 5.2 weighting functions G_xa (side slip reduces Fx)
-    /// and G_yk (longitudinal slip reduces Fy). Mz uses equivalent slip
-    /// angles that fold kappa into alpha, plus the Fx moment arm s.
     pub fn forces(&self, input: &TireInput) -> TireForces {
         apex_core::profile_scope!("tire mf forces");
         let TireInput { fz, slip_angle: alpha, slip_ratio: kappa, camber: gamma, grip } = *input;
@@ -401,8 +341,6 @@ impl MagicFormula {
         let fx = gxa * self.longitudinal_eval(fz, kappa, gamma, grip);
         let fy = gyk * lat.fy;
 
-        // Equivalent slip angles: longitudinal slip, scaled by the stiffness
-        // ratio, behaves like extra side slip as far as the trail is concerned.
         let k2 = (self.slip_stiffness(fz) / (lat.ky + EPS) * kappa).powi(2);
         let alpha_t = alpha + self.trail_shift(dfz, gamma);
         let alpha_r = Self::residual_alpha(alpha, &lat);
@@ -419,20 +357,6 @@ impl MagicFormula {
         TireForces { fx, fy, mz }
     }
 
-    /// The combined-slip force envelope at load `fz` (no camber, reference
-    /// grip), measured against the friction ellipse whose semi-axes are the
-    /// pure-slip peaks Dx(Fz) and Dy(Fz) at the same load.
-    ///
-    /// Each force on a grid of slip angle (0 to 30 deg) and slip ratio
-    /// (-1 to 1) is normalised to n = (Fx / Dx, Fy / Dy), so the ellipse is
-    /// the unit circle. Its direction phi = atan2(ny, nx) runs from 0 (pure
-    /// drive) through pi/2 (pure cornering) to pi (pure braking); the grid
-    /// is binned into `rays` equal sectors of phi, and each ray's ratio is
-    /// the largest |n| in its sector: the outer edge of every force the tire
-    /// can make in that direction, over the ellipse. 1 is on the ellipse.
-    /// Slip angles are taken positive only: with no shifts the model is
-    /// mirror-symmetric in alpha. Grid spacing is quadratic (finest at zero
-    /// slip, where the force direction turns fastest).
     pub fn combined_envelope(&self, fz: f64, rays: usize) -> CombinedEnvelope {
         const ALPHA_STEPS: usize = 300;
         const KAPPA_STEPS: usize = 400;
@@ -478,45 +402,29 @@ impl MagicFormula {
     }
 }
 
-/// The outer edge of the combined-slip forces, over the friction ellipse
-/// (see [`MagicFormula::combined_envelope`]).
 #[derive(Debug, Clone)]
 pub struct CombinedEnvelope {
-    /// Load [N].
     pub fz: f64,
-    /// The ellipse's semi-axes: pure-slip peak Fx and Fy at this load [N].
     pub dx: f64,
     pub dy: f64,
-    /// From pure drive (direction 0) through pure cornering to pure braking.
     pub rays: Vec<EnvelopeRay>,
-    /// Largest |(Fx / Dx, Fy / Dy)| anywhere on the grid.
     pub max_ratio: f64,
 }
 
-/// The outermost force in one sector of directions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnvelopeRay {
-    /// Centre of the sector, atan2(Fy / Dy, Fx / Dx) [rad].
     pub direction: f64,
-    /// Largest |(Fx / Dx, Fy / Dy)| in the sector; 1 is on the ellipse.
     pub ratio: f64,
-    /// That force, (Fx / Dx, Fy / Dy).
     pub force: (f64, f64),
-    /// Where it is reached: slip angle [rad] and slip ratio [-].
     pub slip_angle: f64,
     pub slip_ratio: f64,
 }
 
 impl CombinedEnvelope {
-    /// Smallest ray ratio: how far inside the ellipse the envelope dips.
     pub fn min_ratio(&self) -> f64 {
         self.rays.iter().map(|r| r.ratio).fold(f64::INFINITY, f64::min)
     }
 
-    /// Fy / Dy on the envelope where Fx / Dx is `fx_share` (negative:
-    /// braking), e.g. -0.7 for "braking at 0.7 Dx": the most side force
-    /// the tire gives while it brakes that hard. The ellipse allows
-    /// sqrt(1 - fx_share^2). Interpolated between neighbouring rays.
     pub fn lateral_share_at(&self, fx_share: f64) -> f64 {
         self.rays
             .windows(2)
@@ -547,7 +455,6 @@ mod tests {
         (0..=3000).map(|i| t.pure_lateral(fz, deg(i as f64 * 0.01), 0.0).abs() / fz).fold(0.0, f64::max)
     }
 
-    /// Slip angle [deg] in 0..30 where |f| peaks.
     fn argmax_deg(f: impl Fn(f64) -> f64) -> f64 {
         (0..=3000)
             .map(|i| i as f64 * 0.01)
@@ -571,11 +478,9 @@ mod tests {
         let peak = |grip: f64| (0..=3000).map(|i| at(deg(i as f64 * 0.01), grip).abs()).fold(0.0, f64::max);
         let ratio = peak(0.6) / peak(1.0);
         assert!((ratio - 0.6).abs() < 0.01, "peak ratio {ratio}");
-        // Same slope through zero slip.
         let a = deg(0.05);
         let stiffness = |grip: f64| at(a, grip) / a;
         assert!((stiffness(0.6) / stiffness(1.0) - 1.0).abs() < 0.01);
-        // Longitudinal too.
         let px = |grip: f64| {
             (0..=300).map(|i| t.forces(&TireInput { fz, slip_ratio: i as f64 * 0.001, grip, ..Default::default() }).fx).fold(0.0, f64::max)
         };
@@ -677,9 +582,6 @@ mod tests {
 
     #[test]
     fn envelope_measures_against_the_pure_slip_peaks() {
-        // With the weighting switched off (B = 0, so G = 1) each force keeps
-        // its pure value: both peaks at once reach sqrt(2) x the ellipse,
-        // halfway round, and the pure-slip ends sit on it.
         let mut t = tire();
         (t.combined.rbx1, t.combined.rby1) = (0.0, 0.0);
         let e = t.combined_envelope(t.nominal_load, 90);
@@ -687,15 +589,10 @@ mod tests {
         let (first, last) = (e.rays[0].ratio, e.rays[89].ratio);
         assert!((first - 1.0).abs() < 5e-3 && (last - 1.0).abs() < 5e-3, "{first} {last}");
         assert!((e.lateral_share_at(-0.7) - 1.0).abs() < 5e-3, "{}", e.lateral_share_at(-0.7));
-        // Pure cornering: the ray straight across is the lateral peak.
         let across = e.rays.iter().find(|r| (r.direction - std::f64::consts::FRAC_PI_2).abs() < 0.02).unwrap();
         assert!(across.ratio > 1.0, "{across:?}");
     }
 
-    /// The bundled tires' combined slip stays on the friction ellipse set by
-    /// their own pure-slip peaks (APE-204): within 3 % on every ray from
-    /// half to twice the nominal load. Before the refit the FF1600 front
-    /// reached 1.11x at the nominal load.
     #[test]
     fn bundled_tires_combine_within_the_friction_ellipse() {
         for (name, data) in [
@@ -711,8 +608,6 @@ mod tests {
                     e.min_ratio(),
                     e.max_ratio
                 );
-                // Braking at 0.7 Dx leaves about sqrt(1 - 0.7^2) = 0.71 Dy
-                // (0.86-0.95 before the refit).
                 let side = e.lateral_share_at(-0.7);
                 assert!((side - 0.714).abs() < 0.04, "{name} at {load} Fz0: {side:.3} Dy braking at 0.7 Dx");
             }
@@ -721,7 +616,6 @@ mod tests {
 
     #[test]
     fn combined_weights_stay_in_range_and_forces_fall_smoothly() {
-        // G in (0, 1], and Fy falls monotonically as braking slip grows.
         let t = tire();
         let fz = t.nominal_load;
         for a in [1.0, 3.0, 6.0, 10.0, 20.0] {

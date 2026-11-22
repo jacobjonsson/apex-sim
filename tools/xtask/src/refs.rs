@@ -1,28 +1,3 @@
-//! Reference governance (APE-332): what verification judges against is
-//! read as approved on `main`, never from the branch being verified, and
-//! a branch that changes it needs review.
-//!
-//! The governed references are listed in data/verify/references.toml:
-//! data files (perf baselines, robot lap windows) and the threshold items
-//! in code (the GPU budget, latency targets, the FF1600 validation
-//! targets, the perf gate's tolerances), each with the kind of truth it
-//! stands for. The approved version of each is the one at the merge base
-//! of HEAD and `main` (provenance's `reference_commit`): on a feature
-//! branch, `main` as the branch left it; on `main` itself (landing, a
-//! merge not yet committed), HEAD.
-//!
-//! The `refs` check compares every reference in the working tree with its
-//! approved version and lists each change, classified so a reviewer can
-//! tell an improvement from an accepted regression: `tightened` (a
-//! faster baseline, a narrower window), `loosened` (a slower baseline, a
-//! wider window: a regression accepted), `shifted`, `added`, `removed`,
-//! `changed` (code items), and per assertion of a declarative scenario
-//! (APE-333: `data/scenarios`, a narrower band tightened, a wider one
-//! loosened). Any change makes the check needs_review, never
-//! pass: a branch cannot bless its own numbers. It becomes the reference
-//! when Jacob approves it and it lands on `main`. A missing reference
-//! (no `main`, no registry) is needs_review too.
-
 use apex_evidence::provenance::git;
 use apex_evidence::{Artifact, SourceKind};
 use serde::Deserialize;
@@ -40,16 +15,12 @@ struct Registry {
     reference: Vec<Entry>,
 }
 
-/// One governed reference.
 #[derive(Debug, Clone, Deserialize)]
 struct Entry {
     id: String,
     path: String,
-    /// How to compare it: "perf_baseline", "robot_lap", "rust_items",
-    /// "file", "scenario_specs" (a directory of scenario specs).
     #[serde(default = "file")]
     format: String,
-    /// For rust_items: the items' first lines' starts (`pub const X`).
     #[serde(default)]
     items: Vec<String>,
     kind: SourceKind,
@@ -61,7 +32,6 @@ fn file() -> String {
     "file".into()
 }
 
-/// The approved references: the commit they are read at.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Approved {
     pub(crate) commit: Option<String>,
@@ -72,8 +42,6 @@ impl Approved {
         Self { commit: reference_commit.map(String::from) }
     }
 
-    /// `path` as approved, line endings normalized; None when there is no
-    /// approved commit or the file is not in it.
     pub(crate) fn text(&self, path: &str) -> Option<String> {
         let c = self.commit.as_deref()?;
         git(&["show", &format!("{c}:{path}")]).map(|t| t.replace("\r\n", "\n"))
@@ -84,7 +52,6 @@ impl Approved {
     }
 }
 
-/// How a reference changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     Tightened,
@@ -118,15 +85,11 @@ fn change(class: Class, what: String) -> Change {
     Change { class, what }
 }
 
-/// The `refs` step: every governed reference against its approved
-/// version.
 pub(crate) fn check(approved: &Approved) -> Outcome {
     let log = format!("{OUT}/refs.log");
     let current_registry = fs::read_to_string(REGISTRY).ok();
     let approved_registry = approved.text(REGISTRY);
     let parse = |t: &Option<String>| t.as_deref().and_then(|t| toml::from_str::<Registry>(t).ok()).unwrap_or_default();
-    // Both registries' entries: dropping one from the list does not hide
-    // a change to it.
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
     for e in parse(&approved_registry).reference.into_iter().chain(parse(&current_registry).reference) {
         entries.insert(e.id.clone(), e);
@@ -198,7 +161,6 @@ pub(crate) fn check(approved: &Approved) -> Outcome {
     Outcome { name: "refs", pass: true, numbers: details, line, log, review, evidence: vec![Artifact::new("registry", REGISTRY)], rerun: Some("cargo xtask verify --only refs".into()), inputs: json!({ "approved_at": approved.commit }), ..Outcome::default() }
 }
 
-/// What changed from `base` (approved) to `now` (working tree).
 fn compare(e: &Entry, base: Option<&str>, now: Option<&str>) -> Vec<Change> {
     match (base, now) {
         (None, None) => vec![change(Class::Removed, format!("{} is missing (not in the approved tree either)", e.path))],
@@ -208,14 +170,12 @@ fn compare(e: &Entry, base: Option<&str>, now: Option<&str>) -> Vec<Change> {
         (Some(b), Some(n)) => match e.format.as_str() {
             "perf_baseline" => perf_baseline(b, n),
             "robot_lap" => robot_lap(b, n),
-            "rust_items" => rust_items(&e.items, b, n),
+            "rust_items" => rust_items(&e.items, &super::comments::strip_unexempt(&e.path, b), &super::comments::strip_unexempt(&e.path, n)),
             _ => lines_changed(b, n),
         },
     }
 }
 
-/// A directory of scenario specs (APE-333): every file in it, approved
-/// against the working tree; a spec's assertions band by band.
 fn scenario_dir(e: &Entry, approved: &Approved) -> Vec<Change> {
     let dir = e.path.trim_end_matches('/');
     let mut files: Vec<String> = approved
@@ -249,7 +209,6 @@ fn scenario_dir(e: &Entry, approved: &Approved) -> Vec<Change> {
     out
 }
 
-/// Every file under `dir`, with slashes.
 fn files_under(dir: &std::path::Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(dir) else { return out };
@@ -264,7 +223,6 @@ fn files_under(dir: &std::path::Path) -> Vec<String> {
     out
 }
 
-/// A spec's assertions: name -> (min, max, source).
 type Bands = BTreeMap<String, (Option<f64>, Option<f64>, String)>;
 
 fn asserts(text: &str) -> Option<Bands> {
@@ -278,9 +236,6 @@ fn asserts(text: &str) -> Option<Bands> {
     Some(out)
 }
 
-/// One spec's changes: each assertion's band (narrower tightened, wider
-/// loosened, else shifted; a band given or dropped), its source, and
-/// anything else in the file (the scenario itself: changed).
 fn scenario_spec(name: &str, b: &str, n: &str) -> Vec<Change> {
     let (Some(ba), Some(na)) = (asserts(b), asserts(n)) else { return lines_changed(b, n) };
     let mut out = Vec::new();
@@ -291,7 +246,6 @@ fn scenario_spec(name: &str, b: &str, n: &str) -> Vec<Change> {
             continue;
         };
         if (olo, ohi) != (lo, hi) {
-            // Containment, an open end being infinitely wide.
             let within = |l: Option<f64>, h: Option<f64>, ol: Option<f64>, oh: Option<f64>| ol.is_none_or(|ol| l.is_some_and(|l| l >= ol)) && oh.is_none_or(|oh| h.is_some_and(|h| h <= oh));
             let class = if within(lo, hi, olo, ohi) {
                 Class::Tightened
@@ -309,7 +263,6 @@ fn scenario_spec(name: &str, b: &str, n: &str) -> Vec<Change> {
     for a in ba.keys().filter(|a| !na.contains_key(*a)) {
         out.push(change(Class::Removed, format!("{name}: assertion {a:?} (no longer checked)")));
     }
-    // The rest of the file: the scenario the bands are about.
     let strip = |t: &str| toml::from_str::<toml::Value>(t).ok().map(|mut v| {
         if let Some(t) = v.as_table_mut() {
             t.remove("assert");
@@ -321,13 +274,11 @@ fn scenario_spec(name: &str, b: &str, n: &str) -> Vec<Change> {
         out.push(change(Class::Changed, format!("{name}: the scenario itself (start, inputs, conditions, ...): {}", lines_changed(b, n).into_iter().next().map_or(String::new(), |c| c.what))));
     }
     if out.is_empty() {
-        // Comments or notes alone.
         out.extend(lines_changed(b, n).into_iter().map(|c| change(c.class, format!("{name}: {}", c.what))));
     }
     out
 }
 
-/// Lines only in one or the other (a short summary).
 fn lines_changed(b: &str, n: &str) -> Vec<Change> {
     let gone: Vec<&str> = b.lines().filter(|l| !n.lines().any(|x| x == *l)).collect();
     let new: Vec<&str> = n.lines().filter(|l| !b.lines().any(|x| x == *l)).collect();
@@ -338,8 +289,6 @@ fn lines_changed(b: &str, n: &str) -> Vec<Change> {
     vec![change(Class::Changed, format!("{} lines out, {} in: {} {}", gone.len(), new.len(), show(&gone, '-'), show(&new, '+')).trim().to_string())]
 }
 
-/// A perf baseline per machine, track and metric: a better number
-/// tightens the gate, a worse one loosens it.
 fn perf_baseline(b: &str, n: &str) -> Vec<Change> {
     let (Some(b), Some(n)) = (perf::parse_baselines(b), perf::parse_baselines(n)) else { return lines_changed(b, n) };
     let mut out = Vec::new();
@@ -372,7 +321,6 @@ fn perf_baseline(b: &str, n: &str) -> Vec<Change> {
     out
 }
 
-/// The robot lap windows per track: wider loosens, narrower tightens.
 fn robot_lap(b: &str, n: &str) -> Vec<Change> {
     let (Some(b), Some(n)) = (robot_lap_windows(b), robot_lap_windows(n)) else { return lines_changed(b, n) };
     let mut out = Vec::new();
@@ -399,7 +347,6 @@ fn robot_lap(b: &str, n: &str) -> Vec<Change> {
     out
 }
 
-/// Each track's `robot_lap` window in a track library.
 pub(crate) fn robot_lap_windows(text: &str) -> Option<BTreeMap<String, [f64; 2]>> {
     let v: toml::Value = toml::from_str(text).ok()?;
     let mut out = BTreeMap::new();
@@ -413,8 +360,6 @@ pub(crate) fn robot_lap_windows(text: &str) -> Option<BTreeMap<String, [f64; 2]>
     Some(out)
 }
 
-/// Named items of a Rust file: each item's text against its approved
-/// text.
 fn rust_items(items: &[String], b: &str, n: &str) -> Vec<Change> {
     let mut out = Vec::new();
     for item in items {
@@ -432,8 +377,6 @@ fn rust_items(items: &[String], b: &str, n: &str) -> Vec<Change> {
     out
 }
 
-/// The text of the item whose first line starts with `start` (after
-/// indentation): from that line until its brackets close at a `;` or `}`.
 pub(crate) fn rust_item(text: &str, start: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let from = lines.iter().position(|l| l.trim_start().starts_with(start))?;
@@ -508,12 +451,9 @@ mod tests {
         assert_eq!(class(&base.replace("max = 0\n", "max = 1\n")), [Class::Loosened]);
         assert_eq!(class(&base.replace("[[assert]]\nname = \"b\"\nmax = 0\nsource = \"policy\"\n", "")), [Class::Removed]);
         assert!(class(&base).is_empty());
-        // An open end is infinitely wide: dropping a max loosens.
         assert_eq!(class(&base.replace("max = 0\n", "")), [Class::Loosened]);
     }
 
-    /// The governed code items are cut out whole: they end where their
-    /// brackets close.
     #[test]
     fn governed_items_are_found_whole() {
         let props = include_str!("../../props/src/lib.rs").replace("

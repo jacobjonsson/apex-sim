@@ -1,14 +1,3 @@
-//! Audio output: a WASAPI shared-mode stream on its own thread.
-//!
-//! The caller hands over a render callback; the audio thread asks it for
-//! interleaved stereo `f32` samples whenever the device's buffer has room
-//! (event driven, ~10 ms periods). The stream format is always 48 kHz-ish
-//! stereo float as requested: Windows converts to the device's mix format.
-//!
-//! The callback runs on the audio thread at "Pro Audio" MMCSS priority. It
-//! must not block: take shared state from a latest-value buffer
-//! (`apex_core::latest`) or atomics.
-
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,9 +14,7 @@ use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInst
 use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject};
 use windows::core::{PCWSTR, w};
 
-/// `WAVE_FORMAT_IEEE_FLOAT`.
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-/// Requested device buffer [100 ns units]: 20 ms.
 const BUFFER_DURATION: i64 = 200_000;
 const CHANNELS: u16 = 2;
 
@@ -48,14 +35,10 @@ impl From<windows::core::Error> for AudioError {
     }
 }
 
-/// Counters from the audio thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AudioStats {
-    /// Callback invocations.
     pub blocks: u64,
-    /// Sample frames rendered.
     pub frames: u64,
-    /// Wake-ups that found the device buffer already empty (likely clicks).
     pub underruns: u64,
 }
 
@@ -66,7 +49,6 @@ struct Counters {
     underruns: AtomicU64,
 }
 
-/// A running output stream; stops and joins its thread when dropped.
 #[derive(Debug)]
 pub struct AudioOutput {
     stop: Arc<AtomicBool>,
@@ -77,8 +59,6 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
-    /// Open the default output device and start calling `render` with
-    /// interleaved stereo buffers at `sample_rate`.
     pub fn start(sample_rate: u32, render: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Self, AudioError> {
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(Counters::default());
@@ -107,7 +87,6 @@ impl AudioOutput {
         self.sample_rate
     }
 
-    /// Device buffer size [frames].
     pub fn buffer_frames(&self) -> u32 {
         self.buffer_frames
     }
@@ -130,7 +109,6 @@ impl Drop for AudioOutput {
     }
 }
 
-/// Owns the event handle and COM for the thread's lifetime.
 struct ThreadResources {
     event: HANDLE,
     com: bool,
@@ -186,7 +164,6 @@ fn run(
             client.SetEventHandle(res.event)?;
             let buffer_frames = client.GetBufferSize()?;
             let render_client: IAudioRenderClient = client.GetService()?;
-            // Pro-audio scheduling; best effort.
             let mut task = 0u32;
             let _ = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task);
             Ok((client, render_client, buffer_frames))
@@ -218,7 +195,6 @@ fn run(
         Ok(())
     };
 
-    // Prime the whole buffer, then start.
     // SAFETY: `client` is the initialised IAudioClient from above.
     let primed = fill(buffer_frames).and_then(|()| unsafe { client.Start() }.map_err(AudioError::from));
     if let Err(e) = primed {

@@ -1,7 +1,3 @@
-// Notes tab (APE-415): notes pinned on the map, their threads with
-// replies (an agent's shown apart, its edit ids as links that select the
-// edit), a reply box, resolve and reopen. Live through the server's events.
-
 import { h, fill, num } from '../dom.js';
 import * as E from '../edits.js';
 
@@ -11,7 +7,6 @@ export function notesPanel(app, el) {
 
   const render = () => draw();
 
-  /** A message's text with known edit ids as links. */
   function linked(text) {
     const known = new Set(E.ids(app.edits));
     const out = [];

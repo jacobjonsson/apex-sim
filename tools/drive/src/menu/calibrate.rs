@@ -1,41 +1,15 @@
-//! Calibrating the controls from the front end (APE-200): which device is
-//! the wheel, the pedals' axes and their travel, the wheel's buttons, an
-//! H-pattern shifter's slots and the menus' buttons. Each is a few steps
-//! that ask for a move and watch every connected device for it, then a
-//! review of what was found before it is saved.
-//!
-//! It sees only numbers: `DeviceSample`s (a poll of each device: its
-//! product name, axes, buttons and hat), the time, and the menu's inputs.
-//! So the tests drive it with made-up devices and `drive menu-preview
-//! --shots` with scripted ones; the front end feeds it the real devices,
-//! read shared (never force feedback). What it found goes into
-//! config/controls.toml in place (`write_into`), as the settings do: the
-//! rest of the file is left as it was.
-//!
-//! Buttons are taken on a press (released to pressed), so a button held
-//! when a step starts (the one that chose it) does not count until it is
-//! pressed again. While a step waits for a button the menu does not read
-//! the wheel's buttons itself (`listens_to_buttons`): any of them may be
-//! the one asked for.
-
 use super::input::Input;
 use super::settings::{ControlsInfo, remove_key, remove_table, set_value};
 use toml::Value;
 
-/// Axes a device reports (DirectInput's eight).
 pub const AXIS_COUNT: usize = 8;
 pub const AXIS_NAMES: [&str; AXIS_COUNT] = ["X", "Y", "Z", "Rx", "Ry", "Rz", "Slider 0", "Slider 1"];
 
-/// One poll of an input device.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceSample {
-    /// Its product name.
     pub name: String,
-    /// -1..=1; an axis the device lacks reads 0.
     pub axes: [f64; AXIS_COUNT],
-    /// Bit i set: button i (0-based) held.
     pub buttons: u128,
-    /// The first hat (DirectInput: hundredths of a degree, None centred).
     pub pov: Option<u32>,
 }
 
@@ -45,8 +19,6 @@ impl DeviceSample {
     }
 }
 
-/// The device a config names (part of its product name), as driving finds
-/// it: the first that matches.
 pub fn find<'a>(devices: &'a [DeviceSample], name: &str) -> Option<&'a DeviceSample> {
     if name.is_empty() {
         return None;
@@ -54,7 +26,6 @@ pub fn find<'a>(devices: &'a [DeviceSample], name: &str) -> Option<&'a DeviceSam
     devices.iter().find(|d| d.name.contains(name))
 }
 
-/// What can be calibrated: the Controls screen's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Wheel,
@@ -77,7 +48,6 @@ impl Kind {
         }
     }
 
-    /// What it does, for the help panel.
     pub fn help(self) -> &'static str {
         match self {
             Kind::Wheel => {
@@ -98,8 +68,6 @@ impl Kind {
         }
     }
 
-    /// The buttons it asks for, in order (none: it calibrates axes or gear
-    /// slots).
     pub fn slots(self) -> &'static [Slot] {
         match self {
             Kind::Buttons => &WHEEL_BUTTONS,
@@ -108,19 +76,16 @@ impl Kind {
         }
     }
 
-    /// It reads the wheel's buttons, so needs the wheel found first.
     pub fn needs_wheel(self) -> bool {
         matches!(self, Kind::Buttons | Kind::MenuButtons)
     }
 }
 
-/// A button the config maps: where it goes, and how it is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Slot {
     pub table: &'static str,
     pub key: &'static str,
     pub label: &'static str,
-    /// "the UPSHIFT paddle": what to press.
     pub ask: &'static str,
 }
 
@@ -147,7 +112,6 @@ pub const MENU_BUTTONS: [Slot; 8] = [
     slot("menu_buttons", "page_down", "Page down", "the button for page down in long lists (optional)"),
 ];
 
-/// The pedals, in the order they are asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pedal {
     Throttle,
@@ -166,7 +130,6 @@ impl Pedal {
         }
     }
 
-    /// Its table in the config.
     pub fn table(self) -> &'static str {
         match self {
             Pedal::Throttle => "throttle",
@@ -176,7 +139,6 @@ impl Pedal {
     }
 }
 
-/// A pedal's axis and its travel, as `[throttle]` and the others hold it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Axis {
     pub axis: usize,
@@ -185,7 +147,6 @@ pub struct Axis {
 }
 
 impl Axis {
-    /// 0 released .. 1 pressed, as driving reads it.
     pub fn read(&self, axes: &[f64; AXIS_COUNT]) -> f64 {
         let span = self.pressed - self.released;
         match axes.get(self.axis) {
@@ -195,100 +156,64 @@ impl Axis {
     }
 }
 
-/// Where a calibration is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// Feet off the pedals: their released values.
     Rest,
-    /// Turn the wheel: the device whose steering moves.
     Steer,
     Pedal(Pedal),
-    /// The kind's slot `k` (`Kind::slots`).
     Button(usize),
-    /// The lever in gear n (1..), or reverse (0).
     Gear(u32),
-    /// What was found, to save or drop.
     Review,
 }
 
-/// A pedal must move this far (of the axis's -1..=1) to be taken...
 const PEDAL_TRAVEL: f64 = 0.3;
-/// ...and the wheel this far (a quarter turn of 900 deg is 0.2).
 const STEER_TRAVEL: f64 = 0.1;
-/// A step waiting for a button skips after this long [s] (keeping what is
-/// set), so it can be got through on the wheel alone.
 pub const BUTTON_WAIT: f64 = 15.0;
-/// Feet-off values: each poll moves them this share towards the reading.
 const REST_SMOOTHING: f64 = 0.2;
 
-/// What a calibration found.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Found {
-    /// The wheel's product name.
     pub wheel: Option<String>,
-    /// The pedals' product name, and each pedal's axis (by `Pedal::ALL`).
     pub pedal_device: Option<String>,
     pub pedals: [Option<Axis>; 3],
-    /// For each of the kind's slots: the button pressed (None: kept).
     pub buttons: Vec<Option<u32>>,
-    /// The shifter's product name, each forward gear's button (1st
-    /// first), reverse's.
     pub shifter: Option<String>,
     pub gears: Vec<u32>,
     pub reverse: Option<u32>,
 }
 
-/// One device as a step watches it.
 #[derive(Debug, Clone)]
 struct Watch {
     name: String,
-    /// Buttons at the last poll.
     prev: u128,
-    /// Feet-off values (from `Step::Rest`).
     rest: [f64; AXIS_COUNT],
-    /// What a move is measured from in this step: `rest` for a pedal, the
-    /// values at the step's start for the wheel.
     from: [f64; AXIS_COUNT],
-    /// Each axis's value furthest from `from` in this step.
     reach: [f64; AXIS_COUNT],
-    /// The last poll's values.
     now: [f64; AXIS_COUNT],
 }
 
-/// What an input does to a calibration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reply {
     Stay,
-    /// Leave it, nothing saved.
     Cancel,
-    /// Save what was found (`write_into`).
     Save,
 }
 
-/// A calibration in progress.
 #[derive(Debug, Clone)]
 pub struct Calibration {
     pub kind: Kind,
     pub step: Step,
-    /// The wheel the config names: the button steps listen to it alone,
-    /// and its steering is left out of the pedals.
     wheel: String,
-    /// Most forward gears of any car: the shifter asks for each.
     max_gears: u32,
     watch: Vec<Watch>,
-    /// The latest poll of every device.
     pub devices: Vec<DeviceSample>,
-    /// When this step started, and the last poll's time [s].
     step_at: Option<f64>,
     now: f64,
     pub found: Found,
-    /// What just happened ("Upshift: button 12"), or why not.
     pub note: Option<String>,
 }
 
 impl Calibration {
-    /// A calibration of `kind`, the config's wheel named `wheel` (part of
-    /// its product name; empty: none), for cars with up to `max_gears`.
     pub fn new(kind: Kind, wheel: &str, max_gears: u32) -> Self {
         let step = match kind {
             Kind::Wheel => Step::Steer,
@@ -310,7 +235,6 @@ impl Calibration {
         }
     }
 
-    /// The steps it goes through, in order.
     pub fn steps(&self) -> Vec<Step> {
         let mut s = match self.kind {
             Kind::Wheel => vec![Step::Steer],
@@ -322,25 +246,19 @@ impl Calibration {
         s
     }
 
-    /// This step's number (from 1) and how many there are.
     pub fn progress(&self) -> (usize, usize) {
         let steps = self.steps();
         (steps.iter().position(|s| *s == self.step).map_or(steps.len(), |i| i + 1), steps.len())
     }
 
-    /// The step waits for a button: the menu must not take the wheel's
-    /// buttons as its own meanwhile.
     pub fn listens_to_buttons(&self) -> bool {
         matches!(self.step, Step::Button(_) | Step::Gear(_))
     }
 
-    /// Seconds before a step waiting for a button skips (None: it does
-    /// not).
     pub fn wait_left(&self) -> Option<f64> {
         self.listens_to_buttons().then(|| (BUTTON_WAIT - self.step_at.map_or(0.0, |at| self.now - at)).max(0.0))
     }
 
-    /// The step's title and what to do.
     pub fn prompt(&self) -> (String, String) {
         let (title, body): (String, String) = match self.step {
             Step::Rest => ("Feet off".into(), "Take your feet off all the pedals, then press Select.".into()),
@@ -372,7 +290,6 @@ impl Calibration {
         }
     }
 
-    /// One poll of every device at `time` [s].
     pub fn update(&mut self, devices: &[DeviceSample], time: f64) {
         self.now = time;
         self.step_at.get_or_insert(time);
@@ -440,7 +357,6 @@ impl Calibration {
         }
     }
 
-    /// The device whose steering moved furthest this step, if far enough.
     fn steer_candidate(&self) -> Option<String> {
         self.watch
             .iter()
@@ -450,10 +366,6 @@ impl Calibration {
             .map(|(w, _)| w.name.clone())
     }
 
-    /// The axis that has moved furthest from its feet-off value this step
-    /// (on the pedals' device once one pedal is found; not one taken
-    /// already, nor the wheel's steering), if far enough: its device and
-    /// travel.
     pub fn pedal_candidate(&self) -> Option<(String, Axis)> {
         let wheel = find(&self.devices, &self.wheel).map(|d| d.name.as_str());
         let mut best: Option<(&Watch, Axis, f64)> = None;
@@ -475,22 +387,17 @@ impl Calibration {
         best.map(|(w, axis, _)| (w.name.clone(), axis))
     }
 
-    /// Where the pedal being found is now, 0..1 of what it has reached
-    /// this step (for its bar).
     pub fn pedal_live(&self) -> Option<(String, Axis, f64)> {
         let (name, axis) = self.pedal_candidate()?;
         let w = self.watch.iter().find(|w| w.name == name)?;
         Some((name, axis, axis.read(&w.now)))
     }
 
-    /// The wheel's steering now (-1..=1 of its rotation), on the device
-    /// found or the config's.
     pub fn steering(&self) -> Option<(String, f64)> {
         let name = self.found.wheel.clone().or_else(|| find(&self.devices, &self.wheel).map(|d| d.name.clone()))?;
         self.devices.iter().find(|d| d.name == name).map(|d| (name, d.axes[0]))
     }
 
-    /// The pedals found so far, each 0..1 now.
     pub fn pedals_live(&self) -> Vec<(Pedal, f64)> {
         let Some(d) = self.found.pedal_device.as_ref().and_then(|p| self.devices.iter().find(|d| d.name == *p)) else {
             return Vec::new();
@@ -526,7 +433,6 @@ impl Calibration {
         }
     }
 
-    /// Enter or waiting on a step that waits for a button.
     fn skip(&mut self) {
         match self.step {
             Step::Button(k) => {
@@ -581,8 +487,6 @@ impl Calibration {
         Reply::Stay
     }
 
-    /// What it will save, as (label, value) lines; `now` is the config as
-    /// it stands (for what is kept).
     pub fn summary(&self, now: &ControlsInfo) -> Vec<(String, String)> {
         let f = &self.found;
         let button = |b: Option<u32>| b.map_or("none".to_string(), |b| format!("button {b}"));
@@ -630,8 +534,6 @@ impl Calibration {
         }
     }
 
-    /// Can be saved: the pedals need a throttle and a brake, the wheel a
-    /// device.
     pub fn complete(&self) -> bool {
         match self.kind {
             Kind::Wheel => self.found.wheel.is_some(),
@@ -640,10 +542,6 @@ impl Calibration {
         }
     }
 
-    /// The config `text` with what was found written in (`text` None:
-    /// there is no config yet, so a new one with the defaults). Only the
-    /// keys calibrated change; a pedal, shifter or reverse not found is
-    /// removed, a button skipped is left as it was.
     pub fn write_into(&self, text: Option<&str>) -> Result<String, String> {
         if !self.complete() {
             return Err("nothing to save: the calibration did not finish".into());
@@ -656,8 +554,6 @@ impl Calibration {
             Kind::Pedals => {
                 out = set_value(&out, "", "pedal_device", &string(f.pedal_device.as_deref().unwrap_or_default()));
                 for (p, a) in Pedal::ALL.into_iter().zip(f.pedals) {
-                    // In its table, where it is (an inline table goes);
-                    // a clutch not found goes.
                     out = remove_key(&out, "", p.table());
                     match a {
                         Some(a) => {
@@ -680,8 +576,6 @@ impl Calibration {
                 out = remove_key(&out, "", "shifter");
                 match (&f.shifter, f.gears.is_empty()) {
                     (Some(dev), false) => {
-                        // A gears array over several lines goes first:
-                        // `set_value` rewrites one line.
                         out = remove_key(&out, "shifter", "gears");
                         out = set_value(&out, "shifter", "device", &string(dev));
                         let gears: Vec<String> = f.gears.iter().map(u32::to_string).collect();
@@ -699,7 +593,6 @@ impl Calibration {
         Ok(out)
     }
 
-    /// The written text reads back as what was found.
     fn check(&self, text: &str) -> Result<(), String> {
         let info = ControlsInfo::from_toml(text);
         let f = &self.found;
@@ -713,14 +606,10 @@ impl Calibration {
     }
 }
 
-/// An axis value as the config keeps it: to 1e-5 (the device's step is
-/// 1/32767), always with a decimal point.
 fn float(v: f64) -> String {
     Value::Float((v * 1e5).round() / 1e5 + 0.0).to_string()
 }
 
-/// The config a calibration starts when there is none: what `drive
-/// calibrate` writes, the pedals not set yet.
 pub const NEW_CONFIG: &str = "# Written by the front end's Controls screen (or `drive calibrate`).\n\
 # Set base_max_torque_nm to your base's peak torque, and wheel_rotation_deg\n\
 # to the rotation set in the wheelbase's own software. ffb_max_output scales\n\
@@ -748,9 +637,6 @@ pressed = 0.0\n";
 mod tests {
     use super::*;
 
-    /// A rig: a wheelbase (steering on X, paddles 12 and 13), pedals
-    /// (throttle on Z, brake on Rz, clutch on Ry, released at -1) and a
-    /// shifter.
     struct Rig {
         wheel: DeviceSample,
         pedals: DeviceSample,
@@ -765,7 +651,6 @@ mod tests {
             Self { wheel: DeviceSample::new("SIMAGIC Alpha EVO"), pedals, shifter: DeviceSample::new("SHIFTER H"), t: 0.0 }
         }
 
-        /// `seconds` of polls at 100 Hz.
         fn run(&mut self, c: &mut Calibration, seconds: f64) {
             let end = self.t + seconds;
             while self.t < end - 1e-9 {
@@ -774,7 +659,6 @@ mod tests {
             }
         }
 
-        /// A pedal pressed to `to` and let go.
         fn press(&mut self, c: &mut Calibration, axis: usize, to: f64) {
             let rest = self.pedals.axes[axis];
             for k in 1..=10 {
@@ -785,7 +669,6 @@ mod tests {
             self.run(c, 0.1);
         }
 
-        /// A button on `dev` pressed and let go.
         fn tap(&mut self, c: &mut Calibration, dev: fn(&mut Rig) -> &mut DeviceSample, b: u32) {
             dev(self).buttons |= 1 << b;
             self.run(c, 0.1);
@@ -833,23 +716,18 @@ hud = true\n";
         rig.run(&mut c, 0.5);
         c.input(Input::Select);
         assert_eq!(c.step, Step::Pedal(Pedal::Throttle));
-        // Nothing pressed yet: Select asks again.
         c.input(Input::Select);
         assert_eq!(c.step, Step::Pedal(Pedal::Throttle));
         assert!(c.note.as_deref().unwrap().starts_with("No pedal"));
-        // The throttle, with the brake brushed and the wheel turned a lot
-        // meanwhile: the throttle travelled furthest.
         rig.pedals.axes[5] = -0.85;
         rig.wheel.axes[0] = 0.6;
         rig.press(&mut c, 2, 1.0);
         rig.pedals.axes[5] = -1.0;
         assert_eq!(c.pedal_candidate().map(|p| p.1.axis), Some(2));
         c.input(Input::Select);
-        // The brake to 70 % of its axis (a load cell's limit): that is full.
         rig.press(&mut c, 5, 0.4);
         c.input(Input::Select);
         assert_eq!(c.step, Step::Pedal(Pedal::Clutch));
-        // No clutch: Select with nothing moved.
         c.input(Input::Select);
         assert_eq!(c.step, Step::Review);
         let f = &c.found;
@@ -859,11 +737,8 @@ hud = true\n";
         assert_eq!(brake.axis, 5);
         assert!((brake.pressed - 0.4).abs() < 1e-9);
         assert_eq!(f.pedals[2], None);
-        // Half the brake's travel reads half.
         assert!((brake.read(&[0.0, 0.0, 0.0, 0.0, 0.0, -0.3, 0.0, 0.0]) - 0.5).abs() < 1e-9);
 
-        // Written in: the device and pedals, the old clutch gone, the rest
-        // (the comment on the gain, the buttons) as it was.
         let text = c.write_into(Some(CONFIG)).unwrap();
         assert!(text.contains("pedal_device = \"PurrPRO FORMULA PEDALS\"\n"), "{text}");
         assert!(text.contains("[throttle]\naxis = 2\nreleased = -1.0\npressed = 1.0\n"), "{text}");
@@ -885,8 +760,6 @@ hud = true\n";
         c.input(Input::Select);
         rig.press(&mut c, 5, 1.0);
         c.input(Input::Select);
-        // The throttle again, and a stray axis on the shifter: neither is
-        // the clutch.
         rig.shifter.axes[1] = 0.9;
         rig.press(&mut c, 2, 1.0);
         assert_eq!(c.pedal_candidate(), None);
@@ -902,7 +775,6 @@ hud = true\n";
     fn the_wheel_is_the_device_whose_steering_turns() {
         let mut rig = Rig::new();
         let mut c = Calibration::new(Kind::Wheel, "", 4);
-        // Off-centre to start with, then a quarter turn back.
         rig.wheel.axes[0] = 0.05;
         rig.run(&mut c, 0.2);
         c.input(Input::Select);
@@ -921,24 +793,20 @@ hud = true\n";
     #[test]
     fn buttons_are_taken_on_a_press_on_the_wheel_and_skipped_ones_kept() {
         let mut rig = Rig::new();
-        // The select button that chose the calibration is still held.
         rig.wheel.buttons = 1 << 3;
         let mut c = Calibration::new(Kind::Buttons, "SIMAGIC", 4);
         assert!(c.listens_to_buttons());
         rig.run(&mut c, 0.3);
         assert_eq!(c.step, Step::Button(0), "a held button is not a press");
         rig.wheel.buttons = 0;
-        // A press on another device is not the wheel's.
         rig.tap(&mut c, |r| &mut r.shifter, 2);
         assert_eq!(c.step, Step::Button(0));
         rig.tap(&mut c, |r| &mut r.wheel, 40);
         assert_eq!(c.step, Step::Button(1));
-        // The same button again is refused.
         rig.tap(&mut c, |r| &mut r.wheel, 40);
         assert_eq!(c.step, Step::Button(1));
         assert!(c.note.as_deref().unwrap().contains("already"));
         rig.tap(&mut c, |r| &mut r.wheel, 41);
-        // Reset: Enter keeps button 19. The starter: waiting keeps none.
         c.input(Input::Select);
         assert_eq!(c.step, Step::Button(3));
         let now = ControlsInfo::from_toml(CONFIG);
@@ -972,7 +840,6 @@ hud = true\n";
         for b in [1, 2, 3, 4, 5, 6] {
             rig.tap(&mut c, |r| &mut r.wheel, b);
         }
-        // No page keys: waited out.
         rig.run(&mut c, 2.0 * BUTTON_WAIT + 0.5);
         assert_eq!(c.step, Step::Review);
         let text = c.write_into(Some(CONFIG)).unwrap();
@@ -987,14 +854,12 @@ hud = true\n";
         let mut c = Calibration::new(Kind::Shifter, "SIMAGIC", 6);
         assert_eq!(c.steps().len(), 8);
         rig.run(&mut c, 0.1);
-        // 1st on the shifter picks it; a wheel button then does not count.
         rig.tap(&mut c, |r| &mut r.shifter, 0);
         rig.tap(&mut c, |r| &mut r.wheel, 12);
         assert_eq!(c.step, Step::Gear(2));
         for b in 1..4 {
             rig.tap(&mut c, |r| &mut r.shifter, b);
         }
-        // Four gears: Enter on 5th goes to reverse.
         c.input(Input::Select);
         assert_eq!(c.step, Step::Gear(0));
         rig.tap(&mut c, |r| &mut r.shifter, 6);
@@ -1002,7 +867,6 @@ hud = true\n";
         let text = c.write_into(Some(CONFIG)).unwrap();
         assert!(text.contains("[shifter]\ndevice = \"SHIFTER H\"\ngears = [0, 1, 2, 3]\nreverse = 6\n"), "{text}");
         assert!(ControlsInfo::from_toml(&text).shifter);
-        // Again, with 1st skipped: the shifter goes.
         let mut again = Calibration::new(Kind::Shifter, "SIMAGIC", 6);
         again.input(Input::Select);
         assert_eq!(again.step, Step::Review);
@@ -1017,7 +881,6 @@ hud = true\n";
         assert!(c.write_into(Some(CONFIG)).is_err());
         let c = Calibration::new(Kind::Wheel, "", 4);
         assert!(!c.complete());
-        // A new config from nothing reads back with the defaults.
         let info = ControlsInfo::from_toml(NEW_CONFIG);
         assert_eq!((info.wheel.as_deref(), info.base_max_torque_nm), (Some("SIMAGIC"), Some(12.0)));
         assert_eq!(float(-1.0), "-1.0");

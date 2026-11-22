@@ -1,16 +1,3 @@
-//! Cross-sections (APE-412): across the lap at one station, the LiDAR
-//! (ground and surface models), the aerial photo and the built track's own
-//! surface side by side, to check banking, kerbs and edges against the
-//! measurement. `GET /api/track/{id}/section?s=&build=&half=40`.
-//!
-//! Samples every [`STEP`] from `-half` to `+half` metres along the
-//! station's left vector (positive left). Heights are in the track frame:
-//! z up from the frame's z0; the ground and surface models on their grid's
-//! datum minus `frame.origin[2]`.
-//!
-//! Also the loaded builds, kept while their files stand still
-//! ([`built`]), which the findings use too.
-
 use crate::api::{Entry, Server};
 use crate::geometry::Built;
 use crate::workspace::{Build, TrackInfo, Workspace};
@@ -19,19 +6,14 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Sample spacing across [m].
 pub const STEP: f64 = 0.25;
-/// Default and largest reach either side [m].
 pub const HALF: f64 = 40.0;
 const HALF_MAX: f64 = 150.0;
 
-/// The cross-section's sides, [right, left] as the track keeps them.
 const SIDE_NAMES: [&str; 2] = ["right", "left"];
 
 type Loaded = (PathBuf, [Option<u64>; 2], Arc<Built>);
 
-/// A build of a track, loaded once while its track and scenery files stand
-/// still (the last few kept).
 pub fn built(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Arc<Built>, String> {
     static CACHE: OnceLock<Mutex<Vec<Loaded>>> = OnceLock::new();
     let (dir, file) = ws.build_files(t, build);
@@ -52,14 +34,11 @@ pub fn built(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Arc<Built>, 
     Ok(b)
 }
 
-/// The offsets sampled across: -half to +half every [`STEP`].
 pub fn offsets(half: f64) -> Vec<f64> {
     let k = (half / STEP).floor() as i64;
     (-k..=k).map(|i| i as f64 * STEP).collect()
 }
 
-/// Where the section line (`centre + d left`, d in [-half, half]) crosses
-/// a polyline: the offsets d, nearest the centre first.
 pub fn crossings(centre: [f64; 2], left: [f64; 2], half: f64, line: &[[f64; 2]]) -> Vec<f64> {
     let mut out = Vec::new();
     for w in line.windows(2) {
@@ -96,7 +75,6 @@ fn material_name(m: apex_track::Material) -> &'static str {
     }
 }
 
-/// The cross-section JSON (docs/TRACK_EDITOR.md, "Cross-section").
 pub fn section(server: &Server, e: &Entry, build: Build, s: f64, half: f64) -> Result<Value, String> {
     let half = if half.is_finite() { half.clamp(STEP, HALF_MAX) } else { HALF };
     let b = built(&server.ws, &e.info, build)?;
@@ -112,7 +90,6 @@ pub fn section(server: &Server, e: &Entry, build: Build, s: f64, half: f64) -> R
         let p = at(d);
         [origin[0] + p[0], origin[1] + p[1]]
     };
-    // The LiDAR and the photo (on the grid; none without a frame).
     let float = |p: &Option<PathBuf>| -> Option<Arc<crate::rasters::Pyramid>> { frame.and(p.as_ref()).and_then(|p| server.rasters.float(p).ok()) };
     let model = |pyr: Option<Arc<crate::rasters::Pyramid>>| -> Value {
         match pyr {
@@ -126,7 +103,6 @@ pub fn section(server: &Server, e: &Entry, build: Build, s: f64, half: f64) -> R
         Some(pyr) => json!(ds.iter().map(|&d| { let g = grid(d); pyr.levels[0].sample(g[0], g[1]).map(|c| c.map(|v| v.round() as u8)) }).collect::<Vec<_>>()),
         None => Value::Null,
     };
-    // The built track: its mesh's surface where it is, the terrain beyond.
     let mut surface = Vec::with_capacity(ds.len());
     let mut material = Vec::with_capacity(ds.len());
     let mut terrain = Vec::with_capacity(ds.len());
@@ -145,7 +121,6 @@ pub fn section(server: &Server, e: &Entry, build: Build, s: f64, half: f64) -> R
             }
         }
     }
-    // Marks across: [right, left] offsets (negative right).
     let level = st.half_width * st.bank.cos();
     let strip = t.kerb_strip(i);
     let kinds = t.kerb_kinds()[i];
@@ -170,7 +145,6 @@ pub fn section(server: &Server, e: &Entry, build: Build, s: f64, half: f64) -> R
         }
     }
     barriers.sort_by(|a, b| a["offset"].as_f64().unwrap_or(0.0).total_cmp(&b["offset"].as_f64().unwrap_or(0.0)));
-    // The pit lane, where the line crosses its edges.
     let pit = t.pit_lane().and_then(|p| {
         let ps = p.stations();
         let edge = |sign: f64| ps.iter().map(|q| [q.centre.x + sign * q.half_width * q.left.x, q.centre.y + sign * q.half_width * q.left.y]).collect::<Vec<_>>();
@@ -210,7 +184,6 @@ pub fn section(server: &Server, e: &Entry, build: Build, s: f64, half: f64) -> R
     }))
 }
 
-/// `?s=&build=&half=` for the API.
 pub fn route(server: &Server, e: &Entry, r: &crate::http::Request) -> Result<Value, String> {
     let build = Build::parse(r.param("build"))?;
     let s: f64 = r.param("s").ok_or("section needs s (a lap distance) ")?.parse().map_err(|_| "s: a number")?;
@@ -218,11 +191,6 @@ pub fn route(server: &Server, e: &Entry, r: &crate::http::Request) -> Result<Val
     section(server, e, build, s, half)
 }
 
-/// `section TRACK S [--build current|preview] [--half 20] [--png OUT]`
-/// (APE-421): the cross-section as text, a line every 0.5 m (offset, the
-/// LiDAR's ground and surface, the photo's luma and asphalt-ness, the
-/// built surface and its material), then what crosses it; `--png` also
-/// draws it as the browser's chart.
 pub fn cli(server: &Server, e: &Entry, a: &crate::cli::Args) -> Result<(), String> {
     a.only(&["--build", "--half", "--png"])?;
     let v = a.positional.get(1).ok_or("section needs a lap distance: section TRACK S [--half 20] [--png OUT]")?;
@@ -305,7 +273,6 @@ pub fn cli(server: &Server, e: &Entry, a: &crate::cli::Args) -> Result<(), Strin
     Ok(())
 }
 
-/// The section JSON's sample arrays, read once.
 struct Parsed {
     d: Vec<f64>,
     dtm: Vec<Option<f64>>,
@@ -343,7 +310,6 @@ fn luma(c: [u8; 3]) -> f64 {
     0.299 * f64::from(c[0]) + 0.587 * f64::from(c[1]) + 0.114 * f64::from(c[2])
 }
 
-/// The browser's section colours (`web/inspect-logic.js`, `section.js`).
 fn material_colour(m: &str) -> crate::draw::Rgba {
     match m {
         "asphalt" => [0x4b, 0x4f, 0x55, 255],
@@ -362,10 +328,6 @@ fn barrier_colour(kind: &str) -> crate::draw::Rgba {
     k.map_or([0xdd, 0xdd, 0xdd, 255], |k| crate::render::colour::barrier(k).0)
 }
 
-/// The cross-section drawn as the browser's chart, larger: heights (the
-/// built surface filled by material, the ground model solid orange, the
-/// surface model dashed blue, barriers as posts), the edges and kerbs'
-/// outer edges, then the photo's luma and asphalt-ness, and its colours.
 fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
     use crate::draw::{Canvas, Rgba, text_width};
     use crate::render::colour;
@@ -387,7 +349,6 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
     let mut c = Canvas::new(W, H, [22, 24, 27, 255]);
     let half = j["half"].as_f64().unwrap_or(HALF);
     let x = |d: f64| L + (half - d) / (2.0 * half) * (right - L);
-    // Heights: the surface and ground, the surface model within 3 m above.
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for v in sec.surface.iter().copied().chain(sec.dtm.iter().flatten().copied()) {
         lo = lo.min(v);
@@ -413,7 +374,6 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
     for (t, col) in [("SURFACE BY MATERIAL  ", fg), ("DTM  ", DTM), ("DSM (DASHED)  ", DSM), ("LEFT EDGE  ", colour::LEFT), ("RIGHT EDGE  ", colour::RIGHT), ("KERB OUTER (DASHED)", colour::RAISED)] {
         lx += c.text(lx, 40.0, 1.5, t, col, None);
     }
-    // Height grid.
     let z_step = [0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0].into_iter().find(|s| s / (hi - lo) * (bottom - top) >= 40.0).unwrap_or(10.0);
     let mut z = (lo / z_step).ceil() * z_step;
     while z <= hi {
@@ -422,7 +382,6 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
         c.text(L - 8.0 - text_width(&label, 1.5), y(z) - 5.0, 1.5, &label, dim, None);
         z += z_step;
     }
-    // Offset grid: every metre (out to 20 m), labelled every 5 (10).
     let every = if half > 40.0 { 10.0 } else { 5.0 };
     let mut d = -half.floor();
     while d <= half {
@@ -437,7 +396,6 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
         d += 1.0;
     }
     c.text(L, pbottom + 34.0, 1.5, "OFFSET FROM THE CENTRELINE (M), LEFT +", dim, None);
-    // The built surface, filled by material down to the plot's foot.
     let n = sec.d.len();
     let cell = |k: usize| {
         let a = if k == 0 { x(sec.d[0]) } else { 0.5 * (x(sec.d[k - 1]) + x(sec.d[k])) };
@@ -451,10 +409,8 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
     }
     let surf: Vec<[f64; 2]> = (0..n).map(|k| [x(sec.d[k]), y(sec.surface[k])]).collect();
     c.polyline(&surf, 1.0, [240, 240, 240, 140]);
-    // The LiDAR.
     let series = |c: &mut Canvas, v: &[Option<f64>], col: Rgba, dashed: bool| {
         let mut run: Vec<[f64; 2]> = Vec::new();
-        // One more than the samples, to draw the last run.
         for (d, z) in sec.d.iter().map(Some).chain([None]).zip(v.iter().copied().chain([None])) {
             match (d, z) {
                 (Some(d), Some(z)) => run.push([x(*d), y(z.clamp(lo, hi))]),
@@ -473,7 +429,6 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
     };
     series(&mut c, &sec.dsm, DSM, true);
     series(&mut c, &sec.dtm, DTM, false);
-    // Barriers: a post from the surface to their height.
     let first = sec.d.first().copied().unwrap_or(0.0);
     for b in j["barriers"].as_array().into_iter().flatten() {
         let off = b["offset"].as_f64().unwrap_or(0.0);
@@ -484,7 +439,6 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
         c.polyline(&[[x(off), y(z)], [x(off), y(z + h)]], if b["solid"] == Value::Bool(true) { 4.0 } else { 2.0 }, col);
         c.text(x(off) + 4.0, y(z + h) - 10.0, 1.0, &b["kind"].as_str().unwrap_or("").to_uppercase(), col, HALO);
     }
-    // Marks: the edges, the kerbs' outer edges, the pit lane.
     let mark = |c: &mut Canvas, d: Option<f64>, col: Rgba, label: &str, dashed: bool| {
         let Some(d) = d.filter(|d| d.abs() <= half) else { return };
         let pts = [[x(d), top], [x(d), lbottom]];
@@ -507,7 +461,6 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
     for p in j["pit"]["edges"].as_array().into_iter().flatten() {
         mark(&mut c, p.as_f64(), colour::PIT, "PIT", true);
     }
-    // Luma (0-255) and asphalt-ness (0 to the band's white), the photo.
     c.rect(L, ltop, right - L, lbottom - ltop, [255, 255, 255, 8]);
     let ly = |v: f64, full: f64| lbottom - (v / full).clamp(0.0, 1.0) * (lbottom - ltop);
     for (v, label) in [(0.0, "0"), (128.0, "128"), (255.0, "255")] {
@@ -542,9 +495,6 @@ mod tests {
         assert_eq!(offsets(0.3), [-0.25, 0.0, 0.25]);
     }
 
-    /// A section across a station heading north-east (left to the
-    /// north-west): a wall running north-south 3 m east of the centre is
-    /// crossed on the right at 3 / cos 45 deg; one out of reach is not.
     #[test]
     fn crossings_along_the_left_vector() {
         let h = std::f64::consts::FRAC_1_SQRT_2;
@@ -554,7 +504,6 @@ mod tests {
         assert_eq!(x.len(), 1);
         assert!((x[0] + 3.0 / h).abs() < 1e-9, "{x:?}");
         assert!(crossings(c, l, 4.0, &wall).is_empty());
-        // Two crossings, nearest the centre first.
         let zig = [[5.0, 0.0], [5.0, 40.0], [16.0, 40.0], [16.0, 0.0]];
         let x = crossings(c, l, 40.0, &zig);
         assert_eq!(x.len(), 2);

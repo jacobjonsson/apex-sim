@@ -31,7 +31,6 @@ def smooth_by_angle(mesh, angle_deg=32.0):
             e.smooth = False
     bm.to_mesh(mesh)
     bm.free()
-    # Kept for the export (export_glb), which smooths again after reducing.
     mesh["smooth_angle"] = angle_deg
 
 def obj_from_bm(name, bm, mat=None, angle=32.0):
@@ -415,8 +414,6 @@ def decal(name, me, mat, matrix, target, lift, par=None):
     me = ob.data
     for p in me.polygons:
         p.use_smooth = True
-    # The export's coarser levels of detail leave decals out, and it lays
-    # them again on their target once that is reduced (export_glb).
     ob["decal"] = True
     ob["decal_target"] = target.name
     ob["decal_lift"] = lift
@@ -447,11 +444,8 @@ def ring_text(text, radius, size, start_deg):
     bpy.data.objects.remove(ring)
     return me
 
-# Text plane (xy, normal z) to a wheel's outboard wall (xz, normal +y).
 SIDEWALL = Matrix(((-1, 0, 0, 0), (0, 0, 1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
 
-
-# ------------------------------------------------------------------- staging
 
 
 def raw_dir(repo):
@@ -490,10 +484,6 @@ def track_scene(repo, cam_az, sun_deg, bg, wn):
         sys.exit(f"missing {hdri}: download zwartkops_start_morning_8k.hdr from Poly Haven, or run with --scene studio")
     env = wn.add("ShaderNodeTexEnvironment")
     env.image = bpy.data.images.load(hdri)
-    # The sun is at u 0.600, v 0.552 in the image (brightest texel):
-    # azimuth -36.1 deg (Cycles' equirect: u = 0.5 - azimuth / 360 deg),
-    # 9.3 deg up. Turn it to stand `sun_deg` round from the camera (positive:
-    # to the camera's right, seen from behind it).
     sun_az = -36.1
     turn = math.radians(sun_az) - (cam_az + math.radians(sun_deg))
     tc = wn.add("ShaderNodeTexCoord")
@@ -518,7 +508,7 @@ def track_scene(repo, cam_az, sun_deg, bg, wn):
     p = principled(asphalt)
     tcg = g.add("ShaderNodeTexCoord")
     sc = g.add("ShaderNodeMapping", _vector_type="POINT")
-    sc.inputs["Scale"].default_value = (0.5, 0.5, 0.5)  # the scan covers 2 m
+    sc.inputs["Scale"].default_value = (0.5, 0.5, 0.5)
     g.l.new(tcg.outputs["Object"], sc.inputs["Vector"])
     diff = image_node(g, "asphalt_track_diff_1k.jpg", False)
     arm = image_node(g, "asphalt_track_arm_1k.jpg", True)
@@ -527,7 +517,6 @@ def track_scene(repo, cam_az, sun_deg, bg, wn):
         g.l.new(sc.outputs["Vector"], n.inputs["Vector"])
     arm_rgb = g.add("ShaderNodeSeparateColor")
     g.l.new(arm.outputs["Color"], arm_rgb.inputs["Color"])
-    # Macro variation so the 2 m tile does not repeat.
     macro = g.add("ShaderNodeTexNoise", Scale=0.12, Detail=4.0)
     g.l.new(tcg.outputs["Object"], macro.inputs["Vector"])
     shade = g.add("ShaderNodeMapRange", **{"From Min": 0.3, "From Max": 0.7, "To Min": 1.35, "To Max": 1.95})
@@ -543,7 +532,6 @@ def track_scene(repo, cam_az, sun_deg, bg, wn):
     nm = g.add("ShaderNodeNormalMap", Strength=1.0)
     g.l.new(nor.outputs["Color"], nm.inputs["Color"])
     g.l.new(nm.outputs["Normal"], p.inputs["Normal"])
-    # Fade into the HDRI's own ground from 7 to 20 m out.
     dist = g.add("ShaderNodeVectorMath", _operation="LENGTH")
     g.l.new(tcg.outputs["Object"], dist.inputs[0])
     fade = g.add("ShaderNodeMapRange", **{"From Min": 7.0, "From Max": 20.0, "To Min": 0.0, "To Max": 1.0})
@@ -577,7 +565,7 @@ def studio_scene(cam_az, bg):
     g.l.new(nz.outputs["Fac"], rr.inputs["Value"])
     g.l.new(rr.outputs["Result"], principled(floor).inputs["Roughness"])
     cyc = obj_from_bm("cyclorama", bm, floor, 89)
-    cyc.rotation_euler = (0, 0, cam_az)  # the wall faces the camera
+    cyc.rotation_euler = (0, 0, cam_az)
     area("softbox_top", (0.3, 0.0, 3.6), (0, 0, 0), 4.2, 1.6, 500.0, spread=120)
     area("strip_left", (0.6, 3.2, 1.4), (math.radians(90), 0, math.radians(180)), 4.0, 0.5, 160.0, spread=90)
     area("strip_right", (0.6, -3.2, 1.4), (math.radians(-90), 0, 0), 4.0, 0.5, 110.0, spread=90)
@@ -601,7 +589,6 @@ def film(path):
     rad = np.hypot((xx - cx) / cx, (yy - cy) / cy * (h / w)) / math.hypot(1.0, h / w)
 
     def scaled(ch, k):
-        # Channel `ch` with the image scaled by (1 + k) about its centre.
         sx = np.clip(cx + (xx - cx) / (1 + k), 0, w - 1.001)
         sy = np.clip(cy + (yy - cy) / (1 + k), 0, h - 1.001)
         x0, y0 = sx.astype(np.int32), sy.astype(np.int32)
@@ -616,7 +603,6 @@ def film(path):
     px[:, :, :3] *= vig[:, :, None]
     rng = np.random.default_rng(7)
     grain = rng.normal(0.0, 1.0, (h, w)).astype(np.float32)
-    # Soften the grain a touch: film grain is not single-pixel noise.
     grain = (grain + np.roll(grain, 1, 0) + np.roll(grain, 1, 1) + np.roll(np.roll(grain, 1, 0), 1, 1)) * 0.5
     lum = px[:, :, :3].mean(axis=2)
     amp = 0.007 * (0.35 + 0.65 * np.sqrt(np.clip(lum * (1 - lum) * 4, 0, 1)))
@@ -638,7 +624,7 @@ def cycles_on_gpu(scene):
         for dev in prefs.devices:
             dev.use = dev.type == "OPTIX"
         scene.cycles.device = "GPU"
-    except Exception as e:  # CPU fallback
+    except Exception as e:
         print("GPU setup failed:", e)
 
 
@@ -664,8 +650,6 @@ def stage(car, views, view, scene_kind, *, repo, out_dir, quick=False, exposure=
     else:
         studio_scene(cam_az, bg)
 
-    # Camera: on track opened up so the background goes soft as in a
-    # photograph.
     cam_data = bpy.data.cameras.new("camera")
     cam_data.lens = v["lens"]
     cam_data.dof.use_dof = True

@@ -1,8 +1,3 @@
-// The editor server's HTTP API (docs/TRACK_EDITOR.md). Every call throws an
-// ApiError with the status and the server's message; `missing` is true for
-// a 404 (an endpoint this server does not have yet), so callers can hide
-// what depends on it.
-
 export class ApiError extends Error {
   constructor(status, message, body) {
     super(message);
@@ -63,11 +58,6 @@ export const api = {
   diagnosticText: (id, file, build) => call('GET', `${t(id)}/diagnostics/${file.split('/').map(encodeURIComponent).join('/')}?build=${build}`),
 };
 
-/**
- * The server's events (`/api/events`). Calls `onEvent(obj)` per event and
- * `onState('open' | 'down' | 'missing')`; 'missing' when it never opened
- * (no endpoint), after which callers poll instead.
- */
 export function connectEvents(onEvent, onState) {
   if (typeof EventSource === 'undefined') { onState('missing'); return () => {}; }
   let opened = false, closed = false, es = null, retry = 0;
@@ -75,7 +65,7 @@ export function connectEvents(onEvent, onState) {
     es = new EventSource('/api/events');
     es.onopen = () => { opened = true; retry = 0; onState('open'); };
     es.onmessage = (m) => {
-      try { onEvent(JSON.parse(m.data)); } catch { /* not JSON: ignore */ }
+      try { onEvent(JSON.parse(m.data)); } catch {  }
     };
     es.onerror = () => {
       es.close();

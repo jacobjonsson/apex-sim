@@ -1,61 +1,3 @@
-//! Headless tire test rig, the software equivalent of a flat-track tire tester.
-//!
-//! Usage: tire-rig [TIRE_TOML] [WHEEL_TOML] [OUT_DIR] [--summary FILE]
-//!        tire-rig report [TIRE_TOML] [WHEEL_TOML] [OUT_DIR]
-//!        tire-rig fit [TIRE_TOML] [MAX_LOAD_FACTOR]
-//!        tire-rig fit-brush [TIRE_TOML] [PATCH_LENGTH_FACTOR] [MAX_LOAD_FACTOR]
-//!        tire-rig fit-friction [TIRE_TOML]
-//!
-//! `report` checks the tire's brush against its `[targets]`
-//! (`apex_tire::targets`, APE-198): each target measured on the brush (and
-//! on the MF for reference), pass / fail with value and margin, into
-//! `out/tire-rig/<tire>/report.txt` with the sweeps (lateral.csv,
-//! longitudinal.csv, load.csv, temperature.csv with a friction law). A
-//! tire without targets gets a survey; one without a `[brush]` is fitted
-//! first. Exits with failure when a target fails. `fit` fits the brush to
-//! the targets (`apex_tire::target_fit`, which says what each target sets),
-//! or to the MF when there are none (fit-brush, then fit-friction).
-//!
-//! Writes one CSV per test into OUT_DIR (default `out/tire-rig`):
-//!   lateral_sweep.csv       Fy vs slip angle at several loads
-//!   longitudinal_sweep.csv  Fx vs slip ratio at several loads
-//!   aligning_sweep.csv      Mz and pneumatic trail vs slip angle
-//!   combined.csv            Fx/Fy vs slip ratio at several slip angles
-//!   transient.csv           step steer at 1 kHz through the wheel's
-//!                           transient (MF, and the brush when the tire has one)
-//!   lockup.csv              quarter car: 20 m/s, brakes locked, to a stop
-//!   launch.csv              quarter car: standing start just under traction limit
-//!   thermal.csv             temperatures, pressure and grip: a cold tire
-//!                           warmed by sustained cornering, overheated by
-//!                           sliding at the peak, cooled on a straight
-//!
-//! When the tire file has a `[brush]` section (`apex_tire::brush`) also:
-//!   brush_vs_mf.csv         brush and MF Fy, Mz vs slip angle and Fx vs slip
-//!                           ratio at several loads (the MF is the oracle)
-//!   camber_brush.csv        brush and MF Fy vs slip angle at -3..3 deg camber
-//!   lockup_brush.csv, launch_brush.csv   the quarter-car runs on the brush
-//!   slope_brush.csv         quarter car parked on a 20 % slope, then
-//!                           pulling away
-//! and the cost of a wheel step on each model. When the brush has a
-//! friction law (`[brush.friction]`, `apex_tire::friction`) also:
-//!   temperature_sweep.csv   peak Fy, Fx against surface temperature at
-//!                           several road speeds, with the old thermal
-//!                           window (the regression target); prints the
-//!                           working range (peak within 3 %)
-//!   load_sweep.csv          peak mu against load: patch only, with flash
-//!                           heating, with the pressure term
-//!   history.csv             a sliding element's friction against the
-//!                           distance it has slid (cold to hot)
-//!   thermal_brush.csv       the thermal stint on the brush
-//!
-//! `fit-brush` prints a `[brush]` section's geometry fitted to the tire's
-//! MF from 0.5 to MAX_LOAD_FACTOR x its nominal load on constant mu
-//! (`apex_tire::brush_fit`; default patch length factor 1.0, load range to
-//! 2 x; the AV-21 tires use 3). Then, for a tire with a friction law,
-//! `fit-friction` keeps the file's brush and its friction law's shape and
-//! prints the T_g that centres the working range on the law's reference
-//! temperature, with mu_x, mu_y calibrated to the MF peaks there.
-
 use apex_core::clock::FixedStep;
 use apex_core::rig_summary::{RigSummary, quote};
 use apex_core::telemetry::{Channel, Recorder};
@@ -76,17 +18,11 @@ use std::time::Instant;
 const DEFAULT_TIRE: &str = "data/tires/ff1600_front_placeholder.toml";
 const DEFAULT_WHEEL: &str = "data/wheels/ff1600_front_placeholder.toml";
 const DEFAULT_OUT: &str = "out/tire-rig";
-/// FF1600 with driver, per corner [kg].
 const CORNER_MASS: f64 = 140.0;
 const LOAD_FACTORS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
-/// Loads the brush is compared with the MF at (x Fz0): the FF1600's range
-/// is to 2, the AV-21's (downforce) to 3.
 const BRUSH_LOAD_FACTORS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
-/// Camber angles the brush's camber thrust is compared at [deg].
 const CAMBERS_DEG: [f64; 7] = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
 
-/// The numbers `--summary FILE` writes (APE-372; `apex_core::rig_summary`),
-/// gathered as the default run prints them.
 static SUMMARY: Mutex<RigSummary> = Mutex::new(RigSummary { metrics: Vec::new() });
 
 fn metric(name: impl Into<String>, unit: &str, value: f64) {
@@ -96,7 +32,6 @@ fn metric(name: impl Into<String>, unit: &str, value: f64) {
 }
 
 fn main() -> ExitCode {
-    // `--summary FILE` anywhere: the default run's numbers as JSON.
     let mut all: Vec<String> = std::env::args().skip(1).collect();
     let summary = match all.iter().position(|a| a == "--summary") {
         Some(i) if i + 1 < all.len() => {
@@ -114,7 +49,6 @@ fn main() -> ExitCode {
     let result = if args.peek().map(String::as_str) == Some("report") {
         args.next();
         let tire_path = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_TIRE.into()));
-        // "-" (or empty) for the default wheel, to give an OUT_DIR.
         let wheel_path = args.next().filter(|w| !w.is_empty() && w != "-").map(PathBuf::from);
         let out_dir = args.next().map(PathBuf::from);
         report(&tire_path, wheel_path.as_deref(), out_dir.as_deref())
@@ -206,8 +140,6 @@ fn run(tire_path: &Path, wheel_path: &Path, out_dir: &Path) -> Result<(), Box<dy
             save(&rec, out_dir, "temperature_sweep.csv")?;
             save(&load_sweep(&full_tire, &brush, &law), out_dir, "load_sweep.csv")?;
             save(&history(&full_tire, &brush, &law), out_dir, "history.csv")?;
-            // The brush's grip against surface temperature, from the sweep,
-            // times the pressure factor: the equivalent of the MF's window.
             let grip = move |w: &Wheel| brush_fit::interpolate(&curve, w.thermal().surface - ZERO_CELSIUS) * w.tire().thermal.pressure_grip_of(w.thermal());
             print!("\nbrush");
             save(&thermal(new_wheel(TireModel::Brush), &grip, "brush"), out_dir, "thermal_brush.csv")?;
@@ -224,12 +156,10 @@ fn save(rec: &Recorder, dir: &Path, name: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Evenly spaced samples from `lo` to `hi` inclusive.
 fn range(lo: f64, hi: f64, n: usize) -> impl Iterator<Item = f64> {
     (0..n).map(move |i| lo + (hi - lo) * i as f64 / (n - 1) as f64)
 }
 
-/// Prints the peak of each force column (column 0 is the sweep variable).
 fn report_peaks(title: &str, rec: &Recorder, loads: &[f64], x_label: &str) {
     println!("{title}");
     let group = if title.contains("lateral") { "lateral" } else { "longitudinal" };
@@ -271,9 +201,6 @@ fn longitudinal_sweep(tire: &MagicFormula, loads: &[f64]) -> Recorder {
     rec
 }
 
-/// Mz and pneumatic trail vs slip angle. Mz is restoring (negative for
-/// positive alpha); the summary compares where |Mz| and Fy peak, since the
-/// gap between them is the steering's early warning of the grip limit.
 fn aligning_sweep(tire: &MagicFormula, loads: &[f64]) -> Recorder {
     let mut ch = vec![Channel::new("slip_angle", "deg")];
     ch.extend(loads.iter().map(|fz| Channel::new(format!("mz_fz{fz:.0}"), "N m")));
@@ -344,7 +271,6 @@ fn quarter_car_channels() -> Vec<Channel> {
     ]
 }
 
-/// Runs the quarter car at 1 kHz for `seconds` with fixed torques.
 fn run_quarter_car(mut car: QuarterCar, drive: f64, brake: f64, seconds: f64) -> Recorder {
     let dt = FixedStep::from_rate_hz(1000, 1).dt();
     let steps = (seconds / dt).round() as usize;
@@ -363,13 +289,12 @@ fn run_quarter_car(mut car: QuarterCar, drive: f64, brake: f64, seconds: f64) ->
     rec
 }
 
-/// Index of the first row where `pred` holds for channel `ch`.
 fn first_row(rec: &Recorder, ch: &str, pred: impl Fn(f64) -> bool) -> Option<usize> {
     rec.column(rec.channel_index(ch).expect("channel exists")).position(pred)
 }
 
 fn lockup(car: QuarterCar, model: &str) -> Recorder {
-    const BRAKE: f64 = 5000.0; // N m, far beyond what the tire can react
+    const BRAKE: f64 = 5000.0;
     let rec = run_quarter_car(car, 0.0, BRAKE, 4.0);
     let time = |i: usize| rec.value(i, 0);
     let lock = first_row(&rec, "wheel_speed", |w| w == 0.0);
@@ -390,9 +315,6 @@ fn lockup(car: QuarterCar, model: &str) -> Recorder {
 }
 
 fn launch(car: QuarterCar, model: &str) -> Recorder {
-    // Just under the traction limit (~515 N m for this load). Excess torque
-    // with no engine to limit it just spins the wheel up without bound; that
-    // case is covered by the wheel tests and comes back with the drivetrain.
     const DRIVE: f64 = 450.0;
     let rec = run_quarter_car(car, DRIVE, 0.0, 2.0);
     let at = |t: f64| rec.row(((t / rec.value(0, 0)).round() as usize).min(rec.rows()) - 1).collect::<Vec<_>>();
@@ -409,16 +331,10 @@ fn launch(car: QuarterCar, model: &str) -> Recorder {
     rec
 }
 
-/// Step steer at speed through the wheel's transient, stepped at the
-/// physics rate: the MF on its carcass-deflection lag (relaxation length
-/// C / k) and, when the tire has one, the brush on its carcass (2a/3 + C / k
-/// from the brush's own memory and the carcass). Isothermal. Both are
-/// measured by their mean delay, the integral of (1 - Fy / Fy_steady) over
-/// the distance rolled, which is the relaxation length of a first-order lag.
 fn transient(new_wheel: &dyn Fn(TireModel) -> Wheel, with_brush: bool) -> Recorder {
-    const SPEED: f64 = 30.0; // m/s
-    const STEP_AT: f64 = 0.1; // s
-    const STEP_DEG: f64 = 0.25; // small: the linear range, where relaxation length is defined
+    const SPEED: f64 = 30.0;
+    const STEP_AT: f64 = 0.1;
+    const STEP_DEG: f64 = 0.25;
     let dt = FixedStep::from_rate_hz(1000, 1).dt();
     let models: &[TireModel] = if with_brush { &[TireModel::MagicFormula, TireModel::Brush] } else { &[TireModel::MagicFormula] };
     let mut ch = vec![Channel::new("time", "s"), Channel::new("slip_angle_kinematic", "deg")];
@@ -450,7 +366,6 @@ fn transient(new_wheel: &dyn Fn(TireModel) -> Wheel, with_brush: bool) -> Record
         let steady = rows.last().expect("rows")[2 + i];
         let (mut delay, mut t63, mut before) = (0.0, None, 0.0);
         for row in rows.iter().filter(|r| r[0] >= STEP_AT) {
-            // Trapezoids: the force before the step was zero.
             delay += (1.0 - 0.5 * (before + row[2 + i]) / steady) * SPEED * dt;
             before = row[2 + i];
             if t63.is_none() && row[2 + i] >= 0.632 * steady {
@@ -478,9 +393,6 @@ fn transient(new_wheel: &dyn Fn(TireModel) -> Wheel, with_brush: bool) -> Record
     rec
 }
 
-/// Brush against the MF in pure slip at several loads, steady state, no
-/// camber: Fy and Mz over slip angle, Fx over slip ratio. Prints the error
-/// up to the MF peaks (where the brush is fitted) and past them.
 fn brush_vs_mf(tire: &Tire, brush: &Brush, loads: &[f64]) -> Recorder {
     let mf = &tire.mf;
     let mut ch = vec![Channel::new("slip_angle", "deg"), Channel::new("slip_ratio", "%")];
@@ -542,8 +454,6 @@ fn brush_vs_mf(tire: &Tire, brush: &Brush, loads: &[f64]) -> Recorder {
             e.trail_mf * 1e3
         );
     }
-    // Tremlett's contact length for racing tires, c_l = 0.056 Fz^0.7
-    // (m, Fz in kN): a cross-check on the patch length.
     let fz = mf.nominal_load;
     println!(
         "  patch length at {fz:.0} N: {:.0} mm (Tremlett: {:.0} mm); trail column: brush / MF",
@@ -553,8 +463,6 @@ fn brush_vs_mf(tire: &Tire, brush: &Brush, loads: &[f64]) -> Recorder {
     rec
 }
 
-/// Quarter car parked on a 20 % slope, brake on, for 5 s; then the brake
-/// off and twice the holding torque on, for 3 s.
 fn slope(mut wheel: Wheel) -> Recorder {
     let dt = FixedStep::from_rate_hz(1000, 1).dt();
     let theta = 0.2f64.atan();
@@ -596,8 +504,6 @@ fn slope(mut wheel: Wheel) -> Recorder {
     rec
 }
 
-/// Cost of one wheel step [us] on each model, in release builds: a wheel
-/// at 30 m/s weaving through +-6 deg of slip and braking, at 1 kHz.
 fn cost(new_wheel: &dyn Fn(TireModel) -> Wheel) {
     const STEPS: usize = 200_000;
     let dt = 1e-3;
@@ -625,8 +531,6 @@ fn cost(new_wheel: &dyn Fn(TireModel) -> Wheel) {
     }
 }
 
-/// Camber: brush and MF lateral force over slip angle at -3..3 deg camber,
-/// nominal load. Prints the camber thrust at zero slip at 0.5, 1 and 2 x Fz0.
 fn camber_brush(tire: &Tire, brush: &Brush) -> Recorder {
     let mf = &tire.mf;
     let fz0 = mf.nominal_load;
@@ -663,8 +567,6 @@ fn camber_brush(tire: &Tire, brush: &Brush) -> Recorder {
     rec
 }
 
-/// Print the friction law's T_g and mu_x, mu_y fitted to the tire's MF
-/// (`brush_fit::centre_window`), keeping the rest of its brush.
 fn fit_friction(tire_path: &Path) -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string(tire_path).map_err(|e| format!("reading {}: {e}", tire_path.display()))?;
     let tire = Tire::from_toml_str(&text)?;
@@ -693,7 +595,6 @@ fn fit_friction(tire_path: &Path) -> Result<(), Box<dyn Error>> {
             e.peak_y * 100.0
         );
     }
-    // Quick look: the window's flanks, past the peak, load.
     let temps: Vec<f64> = (0..=40).map(|i| -10.0 + 4.0 * i as f64).collect();
     let curve = brush_fit::temperature_curve(&tire, &b, fz, true, fitted.reference_speed, &temps);
     let centre = 0.5 * (lo + hi);
@@ -720,9 +621,6 @@ fn fit_friction(tire_path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Print a `[brush]` section's geometry fitted to the tire's MF from 0.5 to
-/// `max_load_factor` x its nominal load, on constant mu (a friction law in
-/// the file is kept as it is: `fit-friction` refits it on this geometry).
 fn fit_brush(tire_path: &Path, patch_length_factor: f64, max_load_factor: f64) -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string(tire_path).map_err(|e| format!("reading {}: {e}", tire_path.display()))?;
     let tire = Tire::from_toml_str(&text)?;
@@ -776,7 +674,6 @@ fn fit_brush(tire_path: &Path, patch_length_factor: f64, max_load_factor: f64) -
     Ok(())
 }
 
-/// A `[brush]` section's parameters, as a tire file holds them.
 fn print_brush(b: &Brush) {
     println!("[brush]");
     println!("elements = {}", b.elements);
@@ -806,9 +703,6 @@ fn read_tuning_tire(path: &Path) -> Result<TuningTire, Box<dyn Error>> {
     Ok(TuningTire::from_toml_str(&text).map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
-/// `tire-rig fit`: the brush fitted to the tire's `[targets]`, or to its MF
-/// when it has none (`apex_tire::target_fit`), printed as `[brush]` with
-/// what each target set, then checked against the targets.
 fn fit(tire_path: &Path, max_load_factor: f64) -> Result<(), Box<dyn Error>> {
     let t = read_tuning_tire(tire_path)?;
     let start = Instant::now();
@@ -837,12 +731,6 @@ fn fit(tire_path: &Path, max_load_factor: f64) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// `tire-rig report`: every target measured on the tire's brush (and its MF
-/// when it has one), pass or fail; `report.txt` and the sweeps it measured
-/// in OUT_DIR (default `out/tire-rig/<tire>`). A tire without `[targets]`
-/// gets a survey (what the brush does); one without `[brush]` is fitted
-/// first. With a wheel file (default: `data/wheels/<the tire file's name>`
-/// when it exists) the relaxation length is also measured by a step steer.
 fn report(tire_path: &Path, wheel_path: Option<&Path>, out_dir: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let t = read_tuning_tire(tire_path)?;
     let stem = tire_path.file_stem().map_or("tire".into(), |s| s.to_string_lossy().into_owned());
@@ -870,8 +758,6 @@ fn report(tire_path: &Path, wheel_path: Option<&Path>, out_dir: Option<&Path>) -
     text += &r.to_text();
     text += &format!("measured in {seconds:.2} s\n");
 
-    // The relaxation length by a step steer through the wheel (the brush
-    // model, on the carcass), against the formula the report uses.
     let default_wheel = Path::new("data/wheels").join(tire_path.file_name().unwrap_or_default());
     let wheel_path = wheel_path.map(Path::to_path_buf).or_else(|| default_wheel.exists().then_some(default_wheel));
     if let (Some(tire), Some(wp)) = (&t.tire, wheel_path) {
@@ -906,7 +792,6 @@ fn report(tire_path: &Path, wheel_path: Option<&Path>, out_dir: Option<&Path>) -
     }
 }
 
-/// Every load a per-load target is at.
 fn target_loads(tg: &Targets) -> Vec<f64> {
     let mut loads: Vec<f64> = [&tg.peak_mu_y, &tg.peak_mu_x, &tg.peak_slip_angle_deg, &tg.peak_slip_ratio, &tg.cornering_stiffness, &tg.slip_stiffness, &tg.trail, &tg.camber_thrust_per_deg, &tg.locked_mu]
         .iter()
@@ -919,9 +804,6 @@ fn target_loads(tg: &Targets) -> Vec<f64> {
     loads
 }
 
-/// Lateral relaxation length by a 0.25 deg step steer at 30 m/s and load
-/// `fz`: the mean delay, the integral of (1 - Fy / Fy_steady) over the
-/// distance rolled (as `transient`).
 fn step_steer_relaxation(mut wheel: Wheel, fz: f64) -> f64 {
     const SPEED: f64 = 30.0;
     let dt = FixedStep::from_rate_hz(1000, 1).dt();
@@ -941,7 +823,6 @@ fn step_steer_relaxation(mut wheel: Wheel, fz: f64) -> f64 {
         .sum()
 }
 
-/// Fy and Mz against slip angle at `loads`, brush and MF (when there is one).
 fn report_lateral(t: &TuningTire, brush: &Brush, loads: &[f64]) -> Recorder {
     let mf = t.mf();
     let mut ch = vec![Channel::new("slip_angle", "deg")];
@@ -969,7 +850,6 @@ fn report_lateral(t: &TuningTire, brush: &Brush, loads: &[f64]) -> Recorder {
     rec
 }
 
-/// Fx against slip ratio, locked to +40 %, at `loads`.
 fn report_longitudinal(t: &TuningTire, brush: &Brush, loads: &[f64]) -> Recorder {
     let mf = t.mf();
     let mut ch = vec![Channel::new("slip_ratio", "%")];
@@ -993,7 +873,6 @@ fn report_longitudinal(t: &TuningTire, brush: &Brush, loads: &[f64]) -> Recorder
     rec
 }
 
-/// Peak mu and where it peaks against load, 0.25 to 3 x Fz0.
 fn report_load(t: &TuningTire, brush: &Brush) -> Recorder {
     let mf = t.mf();
     let mut ch = vec![Channel::new("fz", "N"), Channel::new("mu_y_brush", "-"), Channel::new("slip_angle_brush", "deg"), Channel::new("mu_x_brush", "-"), Channel::new("slip_ratio_brush", "-"), Channel::new("trail_brush", "m"), Channel::new("relaxation_y_brush", "m")];
@@ -1014,8 +893,6 @@ fn report_load(t: &TuningTire, brush: &Brush) -> Recorder {
     rec
 }
 
-/// Peak Fy at the nominal load against surface temperature (the working
-/// range and warm-up), and relative to its peak.
 fn report_temperature(t: &TuningTire, brush: &Brush) -> Recorder {
     let curve = targets::brush_temperature_curve(t, brush);
     let peak = curve.iter().map(|p| p.1).fold(0.0, f64::max);
@@ -1026,15 +903,8 @@ fn report_temperature(t: &TuningTire, brush: &Brush) -> Recorder {
     rec
 }
 
-/// Temperatures and grip through a stint on the flat track: the tire at the
-/// nominal load rolling at 25 m/s from 20 degC, held at a slip angle per
-/// phase. Fy is the force at that slip angle (not the peak); `grip` is the
-/// thermal factor on the peak.
-/// `grip` is the tire's grip factor (relative peak force) in the wheel's
-/// state: the thermal window on the MF, the friction law on the brush.
 fn thermal(mut wheel: Wheel, grip: &dyn Fn(&Wheel) -> f64, model: &str) -> Recorder {
     const SPEED: f64 = 25.0;
-    /// (name, slip angle [deg], duration [s])
     const PHASES: [(&str, f64, f64); 4] = [
         ("warm-up, 2 deg", 2.0, 240.0),
         ("overheat at the peak, 7 deg", 7.0, 60.0),
@@ -1104,10 +974,6 @@ fn thermal(mut wheel: Wheel, grip: &dyn Fn(&Wheel) -> f64, model: &str) -> Recor
     rec
 }
 
-/// Peak Fy and Fx of the brush at the nominal load against surface
-/// temperature, at the law's reference speed (and Fy at two more), against
-/// the old thermal window. Returns the recorder and the relative peak Fy at
-/// the reference speed against temperature [degC].
 fn temperature_sweep(tire: &Tire, brush: &Brush, law: &FrictionLaw) -> (Recorder, Vec<(f64, f64)>) {
     let fz = tire.mf.nominal_load;
     let a = tire.brush_half_length(fz);
@@ -1175,15 +1041,10 @@ fn temperature_sweep(tire: &Tire, brush: &Brush, law: &FrictionLaw) -> (Recorder
     (rec, curve(1))
 }
 
-/// The law with no flash heating (an infinitely conductive rubber).
 fn without_flash(law: &FrictionLaw) -> FrictionLaw {
     FrictionLaw { conductivity: 1e30, ..*law }
 }
 
-/// Peak mu against load at the reference speed and temperature: the patch
-/// alone (no flash heating, no pressure term), with flash heating, and with
-/// the pressure term too (the file's law). "Per doubling" is the fall of
-/// peak mu over a doubling of load, half to nominal and nominal to twice.
 fn load_sweep(tire: &Tire, brush: &Brush, law: &FrictionLaw) -> Recorder {
     let fz0 = tire.mf.nominal_load;
     let factors = [0.5, 0.71, 1.0, 1.41, 2.0];
@@ -1247,12 +1108,8 @@ fn load_sweep(tire: &Tire, brush: &Brush, law: &FrictionLaw) -> Recorder {
     rec
 }
 
-/// History: the brush at standstill (rigid carcass), every cell pushed
-/// sideways at 1 m/s from rest, at three surface temperatures. Once the
-/// bristles reach their limit they slide; the friction is cold at first and
-/// turns hot over the first few tenths of a millimetre of sliding.
 fn history(tire: &Tire, brush: &Brush, law: &FrictionLaw) -> Recorder {
-    const PUSH: f64 = 1.0; // m/s
+    const PUSH: f64 = 1.0;
     let fz = tire.mf.nominal_load;
     let a = tire.brush_half_length(fz);
     let temps = [law.reference_temperature_c - 30.0, law.reference_temperature_c, law.reference_temperature_c + 30.0];

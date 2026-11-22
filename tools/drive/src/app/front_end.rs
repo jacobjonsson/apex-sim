@@ -1,5 +1,3 @@
-//! `drive menu` and `drive menu-preview`: the front end.
-
 use apex_platform::dinput::{Access, Device, DirectInput};
 use crate::frontend::{self, FrontEnd};
 use std::fs;
@@ -9,8 +7,6 @@ use super::config::{CONFIG_PATH, ControlsConfig, TripleScreenConfig, check_confi
 use super::display::DisplayArgs;
 use super::AnyResult;
 
-/// The front end's settings for a run: the config's display (with the
-/// command line's over it) and where the wheel's buttons are read.
 fn front_end_settings(display: &DisplayArgs, track: Option<&str>, config: PathBuf) -> AnyResult<FrontEnd> {
     let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
     let d = display.apply(cfg.as_ref().map(|c| c.display.clone()).unwrap_or_default());
@@ -33,11 +29,7 @@ fn front_end_settings(display: &DisplayArgs, track: Option<&str>, config: PathBu
     })
 }
 
-/// Every game controller (wheel, pedals, shifter, button box), read
-/// shared: never force feedback. The front end's menus and
-/// calibrations read them (APE-200).
 struct InputDevices {
-    /// Before `di`: the devices go first.
     open: Vec<(apex_platform::dinput::DeviceInfo, Device)>,
     di: DirectInput,
 }
@@ -52,7 +44,6 @@ impl InputDevices {
 
 impl frontend::Devices for InputDevices {
     fn poll(&mut self) -> Vec<crate::menu::calibrate::DeviceSample> {
-        // One that does not answer (unplugged) is left out until it does.
         self.open
             .iter_mut()
             .filter_map(|(info, dev)| {
@@ -74,9 +65,6 @@ impl frontend::Devices for InputDevices {
     }
 }
 
-/// `drive menu`: the front end, reading every game controller (shared,
-/// never force feedback): the wheel's buttons and hat drive the menus,
-/// and the controls screen calibrates them all.
 pub(crate) fn front_end(display: &DisplayArgs, track: Option<&str>) -> AnyResult<Option<crate::menu::Selection>> {
     let mut fe = front_end_settings(display, track, PathBuf::from(CONFIG_PATH))?;
     match InputDevices::new() {
@@ -89,12 +77,6 @@ pub(crate) fn front_end(display: &DisplayArgs, track: Option<&str>) -> AnyResult
     frontend::run(fe)
 }
 
-/// `drive menu-preview`: the front end with no devices at all. With
-/// `--shots DIR` it walks through every screen by itself and
-/// photographs each, then does it again on triple screens (5760 x 1080,
-/// the menus on the centre one; `--triple` for only that). The
-/// settings screen writes to a copy of the config,
-/// out/menu-preview/controls.toml, never the config itself.
 pub(crate) fn menu_preview(display: &DisplayArgs, track: Option<&str>) -> AnyResult<()> {
     let _gpu = apex_platform::gpu_lock::acquire("drive menu-preview")?;
     let copy = PathBuf::from("out/menu-preview/controls.toml");
@@ -116,19 +98,13 @@ pub(crate) fn menu_preview(display: &DisplayArgs, track: Option<&str>) -> AnyRes
         fresh_copy()?;
         let mut args = display.clone();
         args.triple = triple;
-        // The extra triple-screen walk is always three 1920 x 1080
-        // screens (`--size` is for the single one).
         if triple && (display.size.is_none() || !display.triple) {
             args.size = Some(BENCH_SIZE);
         }
         let mut fe = front_end_settings(&args, track, copy.clone())?;
-        // A rig without a triple-screen config still gets the default
-        // geometry.
         if triple && fe.triple.is_none() {
             fe.triple = Some(TripleScreenConfig::default().geometry()?);
         }
-        // The single-screen walk is single even if the rig's config
-        // turns triple screens on.
         if !triple && display.shots.is_some() && !display.triple {
             fe.triple = None;
             fe.size = display.size.unwrap_or((1600, 900));
