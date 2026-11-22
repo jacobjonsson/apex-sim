@@ -1648,16 +1648,37 @@ impl Track {
     /// previous result's index) only the 60 stations either side of it
     /// are searched. Of stations at equal distance, the first from the
     /// window's start (from 0 without a hint) is chosen.
+    ///
+    /// `s` and `offset` are continuous as `p` moves (APE-376): between
+    /// two neighbouring stations' cross-sections `p` is the share `w` of
+    /// the way from one to the other that its distances past the first and
+    /// short of the second give, and `s` and `offset` are that share
+    /// between theirs. Measured in the nearest station's frame alone they
+    /// jumped where the nearest station changed, by about the offset times
+    /// the turn between stations (0.38 m of `s` at 5.7 m out in a 27 m
+    /// corner): the robot's pedals and steering jumped with them.
     pub fn locate(&self, p: Vec3, hint: Option<usize>) -> Location {
         let best = self.centres.nearest(p.x, p.y, hint);
-        let st = self.stations[best];
-        let d = p - st.centre;
-        let along = d.x * st.tangent.x + d.y * st.tangent.y;
-        Location {
-            s: (st.s + along).rem_euclid(self.length),
-            offset: d.x * st.left.x + d.y * st.left.y,
-            index: best,
-        }
+        let n = self.stations.len();
+        // Along and across a station's frame.
+        let frame = |st: &Station| {
+            let d = p - st.centre;
+            (d.x * st.tangent.x + d.y * st.tangent.y, d.x * st.left.x + d.y * st.left.y)
+        };
+        let (along, offset) = frame(&self.stations[best]);
+        // The neighbour on the point's side.
+        let (a, b) = if along >= 0.0 { (best, (best + 1) % n) } else { ((best + n - 1) % n, best) };
+        let (sa, sb) = (&self.stations[a], &self.stations[b]);
+        let ((past, oa), (short, ob)) = (frame(sa), frame(sb));
+        let (s, offset) = if past >= 0.0 && short <= 0.0 && past - short > 1e-12 {
+            let w = past / (past - short);
+            (sa.s + w * (sb.s - sa.s).rem_euclid(self.length), oa + w * (ob - oa))
+        } else {
+            // Not between them (far inside a tight bend, where the
+            // cross-sections meet): the nearest station's frame.
+            (self.stations[best].s + along, offset)
+        };
+        Location { s: s.rem_euclid(self.length), offset, index: best }
     }
 
     /// Grid position: on the centreline `grid_offset` behind the line,
@@ -3033,6 +3054,47 @@ mod tests {
         assert!((loc.s - (t.length() - 15.0)).abs() < 1.0 && loc.offset.abs() < 0.01, "{loc:?}");
         let tangent = t.stations()[loc.index].tangent;
         assert!((yaw - tangent.y.atan2(tangent.x)).abs() < 1e-9);
+    }
+
+    /// A point moving smoothly 4 m either side of the centreline, through
+    /// the oval's bends, has a smooth lap distance and offset (APE-376):
+    /// in the nearest station's frame alone they jumped where it changed,
+    /// 12 times the 1 cm step on the outside of the bend.
+    #[test]
+    fn locate_is_continuous_between_stations() {
+        let t = Track::from_toml_str(OVAL).unwrap();
+        let st = t.stations();
+        let n = st.len();
+        let ds = t.length() / n as f64;
+        for side in [-4.0, 4.0] {
+            let at = |u: f64| {
+                let (i, f) = (u.floor() as usize % n, u - u.floor());
+                let j = (i + 1) % n;
+                let left = (st[i].left * (1.0 - f) + st[j].left * f).try_normalize().unwrap_or(st[i].left);
+                st[i].centre * (1.0 - f) + st[j].centre * f + left * side
+            };
+            let step = 0.01 / ds;
+            let mut hint = None;
+            let mut last: Option<Location> = None;
+            let (mut most, mut least, mut across) = (0.0_f64, f64::INFINITY, 0.0_f64);
+            let mut u = 0.0;
+            while u < n as f64 {
+                let loc = t.locate(at(u), hint);
+                hint = Some(loc.index);
+                if let Some(l) = last {
+                    let d = (loc.s - l.s).rem_euclid(t.length());
+                    most = most.max(d);
+                    least = least.min(d);
+                    across = across.max((loc.offset - l.offset).abs());
+                }
+                last = Some(loc);
+                u += step;
+            }
+            // 1 cm a step on the centreline: a little more outside a bend,
+            // a little less inside, never a jump.
+            assert!(least > 0.008 && most < 0.012, "side {side}: s moved {least:.4}..{most:.4} m a step");
+            assert!(across < 1e-3, "side {side}: offset moved {across:.5} m in a step");
+        }
     }
 
     #[test]

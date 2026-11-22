@@ -37,11 +37,15 @@ pub(crate) struct TorqueStats {
     pub peak_slew_nm_s: f64,
     /// When it came, into the lap [s].
     pub peak_slew_at_s: f64,
+    /// Where: the car's lap distance [m] (APE-376).
+    pub peak_slew_at_m: f64,
     pub p99_slew_nm_s: f64,
     /// Largest |T(t) - T(t - 10 ms)| [N m].
     pub max_step_10ms_nm: f64,
     /// When it ended, into the lap [s].
     pub max_step_at_s: f64,
+    /// Where: the car's lap distance [m].
+    pub max_step_at_m: f64,
     /// Times the 10 ms change rose past [`SPIKE_STEP_NM`].
     pub spikes: usize,
 }
@@ -60,8 +64,10 @@ struct Samples {
     slew: Vec<f64>,
     max_step: f64,
     max_step_at: f64,
+    max_step_at_m: f64,
     peak_slew: f64,
     peak_slew_at: f64,
+    peak_slew_at_m: f64,
     spikes: usize,
 }
 
@@ -79,9 +85,11 @@ impl Samples {
             mean_nm: mean,
             peak_slew_nm_s: percentile(&mut self.slew, 1.0),
             peak_slew_at_s: self.peak_slew_at,
+            peak_slew_at_m: self.peak_slew_at_m,
             p99_slew_nm_s: percentile(&mut self.slew, 0.99),
             max_step_10ms_nm: self.max_step,
             max_step_at_s: self.max_step_at,
+            max_step_at_m: self.max_step_at_m,
             spikes: self.spikes,
         }
     }
@@ -120,9 +128,9 @@ impl SteeringWatch {
         Self { dt, ramp_in, ring: [0.0; WINDOW + 1], seen: 0, lap_steps: 0, over: false, all: Samples::default(), kerb: Samples::default() }
     }
 
-    /// One physics step: the rim torque [N m] and whether a front wheel is
-    /// on a kerb.
-    pub(crate) fn add(&mut self, torque: f64, on_kerb: bool) {
+    /// One physics step: the rim torque [N m], whether a front wheel is
+    /// on a kerb, and the car's lap distance [m].
+    pub(crate) fn add(&mut self, torque: f64, on_kerb: bool, s: f64) {
         let since_start = self.seen as f64 * self.dt;
         let torque = if self.ramp_in > 0.0 { torque * (since_start / self.ramp_in).min(1.0) } else { torque };
         let k = self.seen % (WINDOW + 1);
@@ -137,20 +145,22 @@ impl SteeringWatch {
         let over = step > SPIKE_STEP_NM;
         let spike = over && !self.over;
         self.over = over;
-        for s in std::iter::once(&mut self.all).chain(on_kerb.then_some(&mut self.kerb)) {
-            s.torque.push(torque.abs());
+        for m in std::iter::once(&mut self.all).chain(on_kerb.then_some(&mut self.kerb)) {
+            m.torque.push(torque.abs());
             if prev.is_some() {
-                s.slew.push(slew);
-                if slew > s.peak_slew {
-                    s.peak_slew = slew;
-                    s.peak_slew_at = at;
+                m.slew.push(slew);
+                if slew > m.peak_slew {
+                    m.peak_slew = slew;
+                    m.peak_slew_at = at;
+                    m.peak_slew_at_m = s;
                 }
             }
-            if step > s.max_step {
-                s.max_step = step;
-                s.max_step_at = at;
+            if step > m.max_step {
+                m.max_step = step;
+                m.max_step_at = at;
+                m.max_step_at_m = s;
             }
-            s.spikes += usize::from(spike);
+            m.spikes += usize::from(spike);
         }
     }
 
@@ -182,8 +192,18 @@ impl SteeringLap {
             )
         };
         format!(
-            "steering torque |T| peak {:.2} / p99 {:.2} / mean {:.2} N m, slew peak {:.0} at {:.2} s / p99 {:.0} N m/s, largest 10 ms step {:.2} N m at {:.2} s, {} spikes (> {SPIKE_STEP_NM:.0} N m in 10 ms); {kerb}",
-            a.peak_nm, a.p99_nm, a.mean_nm, a.peak_slew_nm_s, a.peak_slew_at_s, a.p99_slew_nm_s, a.max_step_10ms_nm, a.max_step_at_s, a.spikes
+            "steering torque |T| peak {:.2} / p99 {:.2} / mean {:.2} N m, slew peak {:.0} at {:.2} s (s = {:.0} m) / p99 {:.0} N m/s, largest 10 ms step {:.2} N m at {:.2} s (s = {:.0} m), {} spikes (> {SPIKE_STEP_NM:.0} N m in 10 ms); {kerb}",
+            a.peak_nm,
+            a.p99_nm,
+            a.mean_nm,
+            a.peak_slew_nm_s,
+            a.peak_slew_at_s,
+            a.peak_slew_at_m,
+            a.p99_slew_nm_s,
+            a.max_step_10ms_nm,
+            a.max_step_at_s,
+            a.max_step_at_m,
+            a.spikes
         )
     }
 }
@@ -198,7 +218,7 @@ mod tests {
     fn a_ramp_has_its_slope_and_no_spikes() {
         let mut w = SteeringWatch::new(DT, 0.0);
         for i in 0..1000 {
-            w.add(f64::from(i) * 0.002, false); // 2 N m/s
+            w.add(f64::from(i) * 0.002, false, 0.0); // 2 N m/s
         }
         let l = w.take();
         assert_eq!(l.all.steps, 1000);
@@ -215,9 +235,12 @@ mod tests {
         let mut w = SteeringWatch::new(DT, 0.0);
         for i in 0..200 {
             let t = if (100..120).contains(&i) { 8.0 } else { 1.0 };
-            w.add(t, (95..125).contains(&i));
+            // 10 m a step: where it happened, along the lap.
+            w.add(t, (95..125).contains(&i), 10.0 * f64::from(i));
         }
         let l = w.take();
+        assert_eq!(l.all.peak_slew_at_m, 1000.0);
+        assert_eq!(l.all.max_step_at_m, 1000.0);
         // Up 7 N m at step 100 and down at 120: two spikes.
         assert_eq!(l.all.spikes, 2);
         assert_eq!(l.kerb.spikes, 2);
@@ -227,7 +250,7 @@ mod tests {
         assert!((l.all.max_step_at_s - 0.101).abs() < 1e-12, "{}", l.all.max_step_at_s);
         assert!((l.kerb.peak_nm - 8.0).abs() < 1e-12);
         // The next lap starts clean but the signal carries on.
-        w.add(1.0, false);
+        w.add(1.0, false, 0.0);
         let next = w.take();
         assert_eq!(next.all.steps, 1);
         assert_eq!(next.all.spikes, 0);
@@ -240,7 +263,7 @@ mod tests {
     fn the_start_is_faded_in() {
         let mut w = SteeringWatch::new(DT, 0.5);
         for _ in 0..1000 {
-            w.add(8.0, false);
+            w.add(8.0, false, 0.0);
         }
         let l = w.take();
         assert_eq!(l.all.spikes, 0);

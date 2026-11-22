@@ -14,7 +14,7 @@ version = "ff1600 v1"
 car = "cars/ff1600_placeholder.toml"
 track = "zandvoort"
 saved = "2026-11-22"
-commit = "4a333e3"
+commit = "ff03962"
 
 [conditions]
 air_c = 20.0
@@ -160,123 +160,135 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "hands_off.physics.residual" = { value = 0.0003860048112796031, unit = "deg", case = "hands_off" }
 "hands_off.physics.settle" = { value = 1.114, unit = "s", case = "hands_off" }
 # lap
-"lap.best" = { value = 121.74706125610982, unit = "s", case = "lap" }
-"lap.lap_1.disc_hottest_c_front" = { value = 403.1336345903451, unit = "degC", case = "lap" }
-"lap.lap_1.disc_hottest_c_rear" = { value = 321.52149682508093, unit = "degC", case = "lap" }
-"lap.lap_1.disc_mean_c_front" = { value = 228.70356496546745, unit = "degC", case = "lap" }
-"lap.lap_1.disc_mean_c_rear" = { value = 183.2098299577146, unit = "degC", case = "lap" }
+"lap.best" = { value = 121.74786457871171, unit = "s", case = "lap" }
+"lap.lap_1.disc_hottest_c_front" = { value = 403.1610944139202, unit = "degC", case = "lap" }
+"lap.lap_1.disc_hottest_c_rear" = { value = 321.5429304290054, unit = "degC", case = "lap" }
+"lap.lap_1.disc_mean_c_front" = { value = 228.69454061091108, unit = "degC", case = "lap" }
+"lap.lap_1.disc_mean_c_rear" = { value = 183.2021119509508, unit = "degC", case = "lap" }
 "lap.lap_1.lowest_thermal_grip_front" = { value = 0.9484864554637282, unit = "-", case = "lap" }
 "lap.lap_1.lowest_thermal_grip_rear" = { value = 0.9484864554637282, unit = "-", case = "lap" }
-"lap.lap_1.sector_1" = { value = 44.86079391417352, unit = "s", case = "lap" }
-"lap.lap_1.sector_2" = { value = 42.267862172288574, unit = "s", case = "lap" }
-"lap.lap_1.sector_3" = { value = 39.30913871508663, unit = "s", case = "lap" }
-"lap.lap_1.steering_all.max_step_10ms_nm" = { value = 1.73277303477445, unit = "N m", case = "lap" }
-"lap.lap_1.steering_all.max_step_at_s" = { value = 28.788, unit = "s", case = "lap" }
-"lap.lap_1.steering_all.mean_nm" = { value = 5.201650993350252, unit = "N m", case = "lap" }
-"lap.lap_1.steering_all.p99_nm" = { value = 10.880296376374664, unit = "N m", case = "lap" }
-"lap.lap_1.steering_all.p99_slew_nm_s" = { value = 136.50426718504605, unit = "N m/s", case = "lap" }
-"lap.lap_1.steering_all.peak_nm" = { value = 12.60092349592472, unit = "N m", case = "lap" }
-"lap.lap_1.steering_all.peak_slew_at_s" = { value = 94.246, unit = "s", case = "lap" }
-"lap.lap_1.steering_all.peak_slew_nm_s" = { value = 1127.4038652231511, unit = "N m/s", case = "lap" }
+"lap.lap_1.sector_1" = { value = 44.8612821356773, unit = "s", case = "lap" }
+"lap.lap_1.sector_2" = { value = 42.267544782145784, unit = "s", case = "lap" }
+"lap.lap_1.sector_3" = { value = 39.3087189299583, unit = "s", case = "lap" }
+"lap.lap_1.steering_all.max_step_10ms_nm" = { value = 1.4538038282308423, unit = "N m", case = "lap" }
+"lap.lap_1.steering_all.max_step_at_m" = { value = 580.9008402942934, unit = "m", case = "lap" }
+"lap.lap_1.steering_all.max_step_at_s" = { value = 22.092, unit = "s", case = "lap" }
+"lap.lap_1.steering_all.mean_nm" = { value = 5.2016829730401195, unit = "N m", case = "lap" }
+"lap.lap_1.steering_all.p99_nm" = { value = 10.878457099466148, unit = "N m", case = "lap" }
+"lap.lap_1.steering_all.p99_slew_nm_s" = { value = 66.3854309328542, unit = "N m/s", case = "lap" }
+"lap.lap_1.steering_all.peak_nm" = { value = 12.6392259337026, unit = "N m", case = "lap" }
+"lap.lap_1.steering_all.peak_slew_at_m" = { value = 4252.753052341386, unit = "m", case = "lap" }
+"lap.lap_1.steering_all.peak_slew_at_s" = { value = 0.66, unit = "s", case = "lap" }
+"lap.lap_1.steering_all.peak_slew_nm_s" = { value = 504.5125986198951, unit = "N m/s", case = "lap" }
 "lap.lap_1.steering_all.spikes" = { value = 0.0, unit = "count", case = "lap" }
 "lap.lap_1.steering_all.steps" = { value = 127904.0, unit = "count", case = "lap" }
 "lap.lap_1.steering_kerb.max_step_10ms_nm" = { value = 0.0, unit = "N m", case = "lap" }
+"lap.lap_1.steering_kerb.max_step_at_m" = { value = 0.0, unit = "m", case = "lap" }
 "lap.lap_1.steering_kerb.max_step_at_s" = { value = 0.0, unit = "s", case = "lap" }
 "lap.lap_1.steering_kerb.mean_nm" = { value = 0.0, unit = "N m", case = "lap" }
 "lap.lap_1.steering_kerb.p99_nm" = { value = 0.0, unit = "N m", case = "lap" }
 "lap.lap_1.steering_kerb.p99_slew_nm_s" = { value = 0.0, unit = "N m/s", case = "lap" }
 "lap.lap_1.steering_kerb.peak_nm" = { value = 0.0, unit = "N m", case = "lap" }
+"lap.lap_1.steering_kerb.peak_slew_at_m" = { value = 0.0, unit = "m", case = "lap" }
 "lap.lap_1.steering_kerb.peak_slew_at_s" = { value = 0.0, unit = "s", case = "lap" }
 "lap.lap_1.steering_kerb.peak_slew_nm_s" = { value = 0.0, unit = "N m/s", case = "lap" }
 "lap.lap_1.steering_kerb.spikes" = { value = 0.0, unit = "count", case = "lap" }
 "lap.lap_1.steering_kerb.steps" = { value = 0.0, unit = "count", case = "lap" }
-"lap.lap_1.thermal_grip_front" = { value = 0.9722252237605769, unit = "-", case = "lap" }
-"lap.lap_1.thermal_grip_rear" = { value = 0.9791634497355028, unit = "-", case = "lap" }
-"lap.lap_1.time" = { value = 126.43779480154872, unit = "s", case = "lap" }
-"lap.lap_1.tire_carcass_c_front" = { value = 30.154979485700096, unit = "degC", case = "lap" }
-"lap.lap_1.tire_carcass_c_rear" = { value = 34.4765037791052, unit = "degC", case = "lap" }
-"lap.lap_1.tire_pressure_kpa_front" = { value = 145.75451620061716, unit = "kPa", case = "lap" }
-"lap.lap_1.tire_pressure_kpa_rear" = { value = 148.34482729985018, unit = "kPa", case = "lap" }
-"lap.lap_1.tire_surface_c_front" = { value = 33.16232337810709, unit = "degC", case = "lap" }
-"lap.lap_1.tire_surface_c_rear" = { value = 38.02874768379064, unit = "degC", case = "lap" }
+"lap.lap_1.thermal_grip_front" = { value = 0.9722230053480138, unit = "-", case = "lap" }
+"lap.lap_1.thermal_grip_rear" = { value = 0.9791640841454988, unit = "-", case = "lap" }
+"lap.lap_1.time" = { value = 126.43754584778138, unit = "s", case = "lap" }
+"lap.lap_1.tire_carcass_c_front" = { value = 30.154371149946485, unit = "degC", case = "lap" }
+"lap.lap_1.tire_carcass_c_rear" = { value = 34.47664032799281, unit = "degC", case = "lap" }
+"lap.lap_1.tire_pressure_kpa_front" = { value = 145.7541621636767, unit = "kPa", case = "lap" }
+"lap.lap_1.tire_pressure_kpa_rear" = { value = 148.34489796457643, unit = "kPa", case = "lap" }
+"lap.lap_1.tire_surface_c_front" = { value = 33.16075658357295, unit = "degC", case = "lap" }
+"lap.lap_1.tire_surface_c_rear" = { value = 38.0294821613989, unit = "degC", case = "lap" }
 "lap.lap_1.valid" = { value = 1.0, unit = "bool", case = "lap" }
-"lap.lap_2.disc_hottest_c_front" = { value = 471.7953149680741, unit = "degC", case = "lap" }
-"lap.lap_2.disc_hottest_c_rear" = { value = 381.10740409597224, unit = "degC", case = "lap" }
-"lap.lap_2.disc_mean_c_front" = { value = 393.7182422296215, unit = "degC", case = "lap" }
-"lap.lap_2.disc_mean_c_rear" = { value = 318.5899302108061, unit = "degC", case = "lap" }
-"lap.lap_2.lowest_thermal_grip_front" = { value = 0.972207589844348, unit = "-", case = "lap" }
-"lap.lap_2.lowest_thermal_grip_rear" = { value = 0.983140728754978, unit = "-", case = "lap" }
-"lap.lap_2.sector_1" = { value = 40.95485896254286, unit = "s", case = "lap" }
-"lap.lap_2.sector_2" = { value = 42.25935358800669, unit = "s", case = "lap" }
-"lap.lap_2.sector_3" = { value = 39.306858036597845, unit = "s", case = "lap" }
-"lap.lap_2.steering_all.max_step_10ms_nm" = { value = 1.7324603631484283, unit = "N m", case = "lap" }
-"lap.lap_2.steering_all.max_step_at_s" = { value = 23.42, unit = "s", case = "lap" }
-"lap.lap_2.steering_all.mean_nm" = { value = 5.440040416883104, unit = "N m", case = "lap" }
-"lap.lap_2.steering_all.p99_nm" = { value = 10.93634876452012, unit = "N m", case = "lap" }
-"lap.lap_2.steering_all.p99_slew_nm_s" = { value = 139.32832038108776, unit = "N m/s", case = "lap" }
-"lap.lap_2.steering_all.peak_nm" = { value = 12.644461611397798, unit = "N m", case = "lap" }
-"lap.lap_2.steering_all.peak_slew_at_s" = { value = 88.865, unit = "s", case = "lap" }
-"lap.lap_2.steering_all.peak_slew_nm_s" = { value = 1126.8072355287816, unit = "N m/s", case = "lap" }
+"lap.lap_2.disc_hottest_c_front" = { value = 471.8170975229766, unit = "degC", case = "lap" }
+"lap.lap_2.disc_hottest_c_rear" = { value = 381.1246425955734, unit = "degC", case = "lap" }
+"lap.lap_2.disc_mean_c_front" = { value = 393.7291321646934, unit = "degC", case = "lap" }
+"lap.lap_2.disc_mean_c_rear" = { value = 318.5985119939129, unit = "degC", case = "lap" }
+"lap.lap_2.lowest_thermal_grip_front" = { value = 0.9722067057627952, unit = "-", case = "lap" }
+"lap.lap_2.lowest_thermal_grip_rear" = { value = 0.9831410612696476, unit = "-", case = "lap" }
+"lap.lap_2.sector_1" = { value = 40.955356447090466, unit = "s", case = "lap" }
+"lap.lap_2.sector_2" = { value = 42.2595496611676, unit = "s", case = "lap" }
+"lap.lap_2.sector_3" = { value = 39.30670700941158, unit = "s", case = "lap" }
+"lap.lap_2.steering_all.max_step_10ms_nm" = { value = 1.439512513456786, unit = "N m", case = "lap" }
+"lap.lap_2.steering_all.max_step_at_m" = { value = 580.8728869821125, unit = "m", case = "lap" }
+"lap.lap_2.steering_all.max_step_at_s" = { value = 16.724, unit = "s", case = "lap" }
+"lap.lap_2.steering_all.mean_nm" = { value = 5.439957116777692, unit = "N m", case = "lap" }
+"lap.lap_2.steering_all.p99_nm" = { value = 10.924749888747591, unit = "N m", case = "lap" }
+"lap.lap_2.steering_all.p99_slew_nm_s" = { value = 66.86699605342206, unit = "N m/s", case = "lap" }
+"lap.lap_2.steering_all.peak_nm" = { value = 12.64083327055888, unit = "N m", case = "lap" }
+"lap.lap_2.steering_all.peak_slew_at_m" = { value = 580.6870083633851, unit = "m", case = "lap" }
+"lap.lap_2.steering_all.peak_slew_at_s" = { value = 16.719, unit = "s", case = "lap" }
+"lap.lap_2.steering_all.peak_slew_nm_s" = { value = 153.5593263755519, unit = "N m/s", case = "lap" }
 "lap.lap_2.steering_all.spikes" = { value = 0.0, unit = "count", case = "lap" }
-"lap.lap_2.steering_all.steps" = { value = 122521.0, unit = "count", case = "lap" }
+"lap.lap_2.steering_all.steps" = { value = 122522.0, unit = "count", case = "lap" }
 "lap.lap_2.steering_kerb.max_step_10ms_nm" = { value = 0.0, unit = "N m", case = "lap" }
+"lap.lap_2.steering_kerb.max_step_at_m" = { value = 0.0, unit = "m", case = "lap" }
 "lap.lap_2.steering_kerb.max_step_at_s" = { value = 0.0, unit = "s", case = "lap" }
 "lap.lap_2.steering_kerb.mean_nm" = { value = 0.0, unit = "N m", case = "lap" }
 "lap.lap_2.steering_kerb.p99_nm" = { value = 0.0, unit = "N m", case = "lap" }
 "lap.lap_2.steering_kerb.p99_slew_nm_s" = { value = 0.0, unit = "N m/s", case = "lap" }
 "lap.lap_2.steering_kerb.peak_nm" = { value = 0.0, unit = "N m", case = "lap" }
+"lap.lap_2.steering_kerb.peak_slew_at_m" = { value = 0.0, unit = "m", case = "lap" }
 "lap.lap_2.steering_kerb.peak_slew_at_s" = { value = 0.0, unit = "s", case = "lap" }
 "lap.lap_2.steering_kerb.peak_slew_nm_s" = { value = 0.0, unit = "N m/s", case = "lap" }
 "lap.lap_2.steering_kerb.spikes" = { value = 0.0, unit = "count", case = "lap" }
 "lap.lap_2.steering_kerb.steps" = { value = 0.0, unit = "count", case = "lap" }
-"lap.lap_2.thermal_grip_front" = { value = 0.9879351331229383, unit = "-", case = "lap" }
-"lap.lap_2.thermal_grip_rear" = { value = 0.9949225102881932, unit = "-", case = "lap" }
-"lap.lap_2.time" = { value = 122.5210705871474, unit = "s", case = "lap" }
-"lap.lap_2.tire_carcass_c_front" = { value = 46.46592151245329, unit = "degC", case = "lap" }
-"lap.lap_2.tire_carcass_c_rear" = { value = 57.21451946420643, unit = "degC", case = "lap" }
-"lap.lap_2.tire_pressure_kpa_front" = { value = 155.62427319491132, unit = "kPa", case = "lap" }
-"lap.lap_2.tire_pressure_kpa_rear" = { value = 162.37323756998774, unit = "kPa", case = "lap" }
-"lap.lap_2.tire_surface_c_front" = { value = 42.55128197867214, unit = "degC", case = "lap" }
-"lap.lap_2.tire_surface_c_rear" = { value = 50.24871285859814, unit = "degC", case = "lap" }
+"lap.lap_2.thermal_grip_front" = { value = 0.9879337763873868, unit = "-", case = "lap" }
+"lap.lap_2.thermal_grip_rear" = { value = 0.9949231705804727, unit = "-", case = "lap" }
+"lap.lap_2.time" = { value = 122.52161311766965, unit = "s", case = "lap" }
+"lap.lap_2.tire_carcass_c_front" = { value = 46.46510576069022, unit = "degC", case = "lap" }
+"lap.lap_2.tire_carcass_c_rear" = { value = 57.21535223965094, unit = "degC", case = "lap" }
+"lap.lap_2.tire_pressure_kpa_front" = { value = 155.6237899144435, unit = "kPa", case = "lap" }
+"lap.lap_2.tire_pressure_kpa_rear" = { value = 162.3737378387219, unit = "kPa", case = "lap" }
+"lap.lap_2.tire_surface_c_front" = { value = 42.54995447317651, unit = "degC", case = "lap" }
+"lap.lap_2.tire_surface_c_rear" = { value = 50.25001476399228, unit = "degC", case = "lap" }
 "lap.lap_2.valid" = { value = 1.0, unit = "bool", case = "lap" }
-"lap.lap_3.disc_hottest_c_front" = { value = 478.82865680029875, unit = "degC", case = "lap" }
-"lap.lap_3.disc_hottest_c_rear" = { value = 387.58687652885874, unit = "degC", case = "lap" }
-"lap.lap_3.disc_mean_c_front" = { value = 411.658011109232, unit = "degC", case = "lap" }
-"lap.lap_3.disc_mean_c_rear" = { value = 335.165028623775, unit = "degC", case = "lap" }
-"lap.lap_3.lowest_thermal_grip_front" = { value = 0.9819575122243024, unit = "-", case = "lap" }
-"lap.lap_3.lowest_thermal_grip_rear" = { value = 0.9917662384029065, unit = "-", case = "lap" }
-"lap.lap_3.sector_1" = { value = 40.72927513094271, unit = "s", case = "lap" }
-"lap.lap_3.sector_2" = { value = 41.960116974289235, unit = "s", case = "lap" }
-"lap.lap_3.sector_3" = { value = 39.05766915087787, unit = "s", case = "lap" }
-"lap.lap_3.steering_all.max_step_10ms_nm" = { value = 1.5026802747257155, unit = "N m", case = "lap" }
-"lap.lap_3.steering_all.max_step_at_s" = { value = 23.426, unit = "s", case = "lap" }
-"lap.lap_3.steering_all.mean_nm" = { value = 5.522135347041965, unit = "N m", case = "lap" }
-"lap.lap_3.steering_all.p99_nm" = { value = 11.143098294296554, unit = "N m", case = "lap" }
-"lap.lap_3.steering_all.p99_slew_nm_s" = { value = 141.73084658293078, unit = "N m/s", case = "lap" }
-"lap.lap_3.steering_all.peak_nm" = { value = 12.932594780285884, unit = "N m", case = "lap" }
-"lap.lap_3.steering_all.peak_slew_at_s" = { value = 88.281, unit = "s", case = "lap" }
-"lap.lap_3.steering_all.peak_slew_nm_s" = { value = 1121.033835394254, unit = "N m/s", case = "lap" }
+"lap.lap_3.disc_hottest_c_front" = { value = 478.7943659127708, unit = "degC", case = "lap" }
+"lap.lap_3.disc_hottest_c_rear" = { value = 387.5580659737181, unit = "degC", case = "lap" }
+"lap.lap_3.disc_mean_c_front" = { value = 411.65478046565875, unit = "degC", case = "lap" }
+"lap.lap_3.disc_mean_c_rear" = { value = 335.16230405765464, unit = "degC", case = "lap" }
+"lap.lap_3.lowest_thermal_grip_front" = { value = 0.9819567562495612, unit = "-", case = "lap" }
+"lap.lap_3.lowest_thermal_grip_rear" = { value = 0.9917666821256036, unit = "-", case = "lap" }
+"lap.lap_3.sector_1" = { value = 40.7297135888862, unit = "s", case = "lap" }
+"lap.lap_3.sector_2" = { value = 41.96071497866399, unit = "s", case = "lap" }
+"lap.lap_3.sector_3" = { value = 39.05743601116154, unit = "s", case = "lap" }
+"lap.lap_3.steering_all.max_step_10ms_nm" = { value = 1.4258861697750955, unit = "N m", case = "lap" }
+"lap.lap_3.steering_all.max_step_at_m" = { value = 3050.190333152908, unit = "m", case = "lap" }
+"lap.lap_3.steering_all.max_step_at_s" = { value = 88.60300000000001, unit = "s", case = "lap" }
+"lap.lap_3.steering_all.mean_nm" = { value = 5.522138175454438, unit = "N m", case = "lap" }
+"lap.lap_3.steering_all.p99_nm" = { value = 11.12588672927965, unit = "N m", case = "lap" }
+"lap.lap_3.steering_all.p99_slew_nm_s" = { value = 67.32235809324737, unit = "N m/s", case = "lap" }
+"lap.lap_3.steering_all.peak_nm" = { value = 12.972721479341663, unit = "N m", case = "lap" }
+"lap.lap_3.steering_all.peak_slew_at_m" = { value = 580.6475115288991, unit = "m", case = "lap" }
+"lap.lap_3.steering_all.peak_slew_at_s" = { value = 16.606, unit = "s", case = "lap" }
+"lap.lap_3.steering_all.peak_slew_nm_s" = { value = 149.78938276259734, unit = "N m/s", case = "lap" }
 "lap.lap_3.steering_all.spikes" = { value = 0.0, unit = "count", case = "lap" }
 "lap.lap_3.steering_all.steps" = { value = 121748.0, unit = "count", case = "lap" }
 "lap.lap_3.steering_kerb.max_step_10ms_nm" = { value = 0.0, unit = "N m", case = "lap" }
+"lap.lap_3.steering_kerb.max_step_at_m" = { value = 0.0, unit = "m", case = "lap" }
 "lap.lap_3.steering_kerb.max_step_at_s" = { value = 0.0, unit = "s", case = "lap" }
 "lap.lap_3.steering_kerb.mean_nm" = { value = 0.0, unit = "N m", case = "lap" }
 "lap.lap_3.steering_kerb.p99_nm" = { value = 0.0, unit = "N m", case = "lap" }
 "lap.lap_3.steering_kerb.p99_slew_nm_s" = { value = 0.0, unit = "N m/s", case = "lap" }
 "lap.lap_3.steering_kerb.peak_nm" = { value = 0.0, unit = "N m", case = "lap" }
+"lap.lap_3.steering_kerb.peak_slew_at_m" = { value = 0.0, unit = "m", case = "lap" }
 "lap.lap_3.steering_kerb.peak_slew_at_s" = { value = 0.0, unit = "s", case = "lap" }
 "lap.lap_3.steering_kerb.peak_slew_nm_s" = { value = 0.0, unit = "N m/s", case = "lap" }
 "lap.lap_3.steering_kerb.spikes" = { value = 0.0, unit = "count", case = "lap" }
 "lap.lap_3.steering_kerb.steps" = { value = 0.0, unit = "count", case = "lap" }
-"lap.lap_3.thermal_grip_front" = { value = 0.9936338379292716, unit = "-", case = "lap" }
-"lap.lap_3.thermal_grip_rear" = { value = 0.9977919315667586, unit = "-", case = "lap" }
-"lap.lap_3.time" = { value = 121.74706125610982, unit = "s", case = "lap" }
-"lap.lap_3.tire_carcass_c_front" = { value = 56.2107367160981, unit = "degC", case = "lap" }
-"lap.lap_3.tire_carcass_c_rear" = { value = 70.80507795034504, unit = "degC", case = "lap" }
-"lap.lap_3.tire_pressure_kpa_front" = { value = 161.54023649230626, unit = "kPa", case = "lap" }
-"lap.lap_3.tire_pressure_kpa_rear" = { value = 170.77940986455764, unit = "kPa", case = "lap" }
-"lap.lap_3.tire_surface_c_front" = { value = 47.97992192671069, unit = "degC", case = "lap" }
-"lap.lap_3.tire_surface_c_rear" = { value = 57.54463695811563, unit = "degC", case = "lap" }
+"lap.lap_3.thermal_grip_front" = { value = 0.9936325738410808, unit = "-", case = "lap" }
+"lap.lap_3.thermal_grip_rear" = { value = 0.9977919968289578, unit = "-", case = "lap" }
+"lap.lap_3.time" = { value = 121.74786457871171, unit = "s", case = "lap" }
+"lap.lap_3.tire_carcass_c_front" = { value = 56.20958854279888, unit = "degC", case = "lap" }
+"lap.lap_3.tire_carcass_c_rear" = { value = 70.8060944792781, unit = "degC", case = "lap" }
+"lap.lap_3.tire_pressure_kpa_front" = { value = 161.53955849237826, unit = "kPa", case = "lap" }
+"lap.lap_3.tire_pressure_kpa_rear" = { value = 170.78002699693204, unit = "kPa", case = "lap" }
+"lap.lap_3.tire_surface_c_front" = { value = 47.978125730759814, unit = "degC", case = "lap" }
+"lap.lap_3.tire_surface_c_rear" = { value = 57.5461632372934, unit = "degC", case = "lap" }
 "lap.lap_3.valid" = { value = 1.0, unit = "bool", case = "lap" }
 "lap.valid_laps" = { value = 3.0, unit = "count", case = "lap" }
 # parking
@@ -298,11 +310,11 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "parking.deg_25.out" = { value = -8.627995613209787, unit = "N m", case = "parking" }
 "parking.peak_out" = { value = 13.385417545894745, unit = "N m", case = "parking" }
 # scenarios
-"scenarios.ff1600_braking.100_0_km_h_stopping_distance" = { value = 30.204515681024453, unit = "m", case = "scenarios", min = 26.0, max = 36.0, basis = "est", source = "data/scenarios/ff1600_braking.toml#100-0 km/h stopping distance: v^2 / (2 mu g) with mu 1.1-1.5; FF1600_TARGETS ThresholdBraking100, docs/VALIDATION.md" }
-"scenarios.ff1600_braking.drift_across" = { value = 0.8305827595812242, unit = "m", case = "scenarios" }
-"scenarios.ff1600_braking.heading_held" = { value = 0.44427541720899266, unit = "deg", case = "scenarios", max = 5.0, basis = "policy", source = "data/scenarios/ff1600_braking.toml#heading held: a straight stop does not turn the car (0 under 1 m/s)" }
+"scenarios.ff1600_braking.100_0_km_h_stopping_distance" = { value = 30.204487431614893, unit = "m", case = "scenarios", min = 26.0, max = 36.0, basis = "est", source = "data/scenarios/ff1600_braking.toml#100-0 km/h stopping distance: v^2 / (2 mu g) with mu 1.1-1.5; FF1600_TARGETS ThresholdBraking100, docs/VALIDATION.md" }
+"scenarios.ff1600_braking.drift_across" = { value = 0.8306586625689861, unit = "m", case = "scenarios" }
+"scenarios.ff1600_braking.heading_held" = { value = 0.4442578806464131, unit = "deg", case = "scenarios", max = 5.0, basis = "policy", source = "data/scenarios/ff1600_braking.toml#heading held: a straight stop does not turn the car (0 under 1 m/s)" }
 "scenarios.ff1600_braking.max_impulse" = { value = 0.0, unit = "N s", case = "scenarios" }
-"scenarios.ff1600_braking.mean_decel_90_20_km_h" = { value = -1.2641219310762626, unit = "g", case = "scenarios", min = -1.55, max = -1.1, basis = "est", source = "data/scenarios/ff1600_braking.toml#mean decel 90-20 km/h: tire mu, no downforce; FF1600_TARGETS ThresholdDecel (as deceleration, so negative here)" }
+"scenarios.ff1600_braking.mean_decel_90_20_km_h" = { value = -1.2641229947049084, unit = "g", case = "scenarios", min = -1.55, max = -1.1, basis = "est", source = "data/scenarios/ff1600_braking.toml#mean decel 90-20 km/h: tire mu, no downforce; FF1600_TARGETS ThresholdDecel (as deceleration, so negative here)" }
 "scenarios.ff1600_braking.no_spin" = { value = 0.0, unit = "count", case = "scenarios", max = 0.0, basis = "policy", source = "data/scenarios/ff1600_braking.toml#no spin" }
 "scenarios.ff1600_braking.simulated" = { value = 2.742, unit = "s", case = "scenarios" }
 "scenarios.ff1600_kerb.max_impulse" = { value = 0.0, unit = "N s", case = "scenarios" }
@@ -316,14 +328,14 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "scenarios.ff1600_kerb.wheels_on_the_kerb_longest" = { value = 2.0, unit = "count", case = "scenarios" }
 "scenarios.ff1600_launch.0_100_km_h" = { value = 5.1530000000000005, unit = "s", case = "scenarios", min = 4.8, max = 6.5, basis = "pub", source = "data/scenarios/ff1600_launch.toml#0-100 km/h: secondary listings ~6.0 s (low confidence); FF1600_TARGETS ZeroTo100, docs/VALIDATION.md" }
 "scenarios.ff1600_launch.0_60_km_h" = { value = 2.983, unit = "s", case = "scenarios" }
-"scenarios.ff1600_launch.drives_straight" = { value = 0.42808529848508337, unit = "m", case = "scenarios", max = 0.5, basis = "policy", source = "data/scenarios/ff1600_launch.toml#drives straight: the lane holder keeps a launch within half a metre of the centreline" }
+"scenarios.ff1600_launch.drives_straight" = { value = 0.42824140211205386, unit = "m", case = "scenarios", max = 0.5, basis = "policy", source = "data/scenarios/ff1600_launch.toml#drives straight: the lane holder keeps a launch within half a metre of the centreline" }
 "scenarios.ff1600_launch.max_impulse" = { value = 0.0, unit = "N s", case = "scenarios" }
 "scenarios.ff1600_launch.no_spin" = { value = 0.0, unit = "count", case = "scenarios", max = 0.0, basis = "policy", source = "data/scenarios/ff1600_launch.toml#no spin" }
 "scenarios.ff1600_launch.simulated" = { value = 6.726, unit = "s", case = "scenarios" }
 "scenarios.ff1600_skidpad.max_impulse" = { value = 0.0, unit = "N s", case = "scenarios" }
-"scenarios.ff1600_skidpad.max_steady_lateral" = { value = 1.301268666308395, unit = "g", case = "scenarios", min = 1.2, max = 1.5, basis = "est", source = "data/scenarios/ff1600_skidpad.toml#max steady lateral: no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad); FF1600_TARGETS MaxLateral, docs/VALIDATION.md" }
-"scenarios.ff1600_skidpad.simulated" = { value = 58.869, unit = "s", case = "scenarios" }
-"scenarios.ff1600_skidpad.speed_at_the_limit" = { value = 82.51680388819172, unit = "km/h", case = "scenarios" }
+"scenarios.ff1600_skidpad.max_steady_lateral" = { value = 1.3012621392991277, unit = "g", case = "scenarios", min = 1.2, max = 1.5, basis = "est", source = "data/scenarios/ff1600_skidpad.toml#max steady lateral: no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad); FF1600_TARGETS MaxLateral, docs/VALIDATION.md" }
+"scenarios.ff1600_skidpad.simulated" = { value = 58.870000000000005, unit = "s", case = "scenarios" }
+"scenarios.ff1600_skidpad.speed_at_the_limit" = { value = 82.51907178241693, unit = "km/h", case = "scenarios" }
 "scenarios.ff1600_skidpad.upright" = { value = 1.0, unit = "", case = "scenarios", min = 1.0, basis = "policy", source = "data/scenarios/ff1600_skidpad.toml#upright" }
 # tire_front
 "tire_front.aligning.fz_1500.mz_peak" = { value = 34.17582584891867, unit = "N m", case = "tire_front" }
