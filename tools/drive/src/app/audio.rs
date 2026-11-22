@@ -1,5 +1,3 @@
-//! `drive audio`: the robot's or a replay's sound to a WAV.
-
 use crate::laps::{self, wheel_contacts};
 use crate::replay::{Tape, TapeWriter, Taped};
 use crate::sound::{self, SoundTap};
@@ -12,8 +10,6 @@ use super::playback::Playback;
 use super::shared::PHYSICS_HZ;
 use super::venue::{Robot, Venue, marshal_robot, track_mismatch};
 
-/// `drive audio [SECONDS]`: the robot drives headless for SECONDS and its
-/// sound goes to a WAV file.
 pub(crate) fn render_robot_audio(venue: &Venue, seconds: f64, robot: Robot, out_path: &Path, volume: f32) -> AnyResult<()> {
     let track = venue.track.as_ref().ok_or("drive audio needs a track")?;
     let mut car = venue.new_car();
@@ -45,11 +41,6 @@ pub(crate) fn render_robot_audio(venue: &Venue, seconds: f64, robot: Robot, out_
     Ok(())
 }
 
-/// The plank scraping in `drive audio` (APE-236): each scrape (blocks
-/// of the sound in which the skids' friction energy grew; a gap under
-/// 0.1 s joins two) with its time, length and friction energy, and how
-/// much louder the sound is over it than the same run rendered without
-/// the plank. Nothing for a car that never touched.
 fn print_plank_scrapes(frames: &[apex_audio::AudioFrame], samples: &[f32], dt: f64, volume: f32) {
     let block = sound::block_steps(dt);
     let energy: Vec<f64> = frames.chunks(block).map(|c| c.last().map_or(0.0, |f| f.plank_energy)).collect();
@@ -77,14 +68,12 @@ fn print_plank_scrapes(frames: &[apex_audio::AudioFrame], samples: &[f32], dt: f
     println!("plank: scraped {} times, {:.1} kJ of friction all told", scrapes.len(), energy.last().unwrap_or(&0.0) / 1e3);
     for &(a, b) in &scrapes {
         let e = energy[b - 1] - if a == 0 { 0.0 } else { energy[a - 1] };
-        // Over the scrape and the touchdown's thud after it.
         let to = (b + 2).min(energy.len());
         let louder = 20.0 * (rms(samples, a, to) / rms(&without, a, to).max(1e-9)).log10();
         println!("  at {:.2} s for {:.0} ms: {:.0} J, the sound {louder:+.1} dB over the run without the plank", a as f64 * block_time, (b - a) as f64 * block_time * 1e3, e);
     }
 }
 
-/// `drive audio FILE [SECONDS]`: a recorded session's sound to a WAV file.
 pub(crate) fn render_replay_audio(path: &Path, seconds: Option<f64>, out_path: &Path, volume: f32) -> AnyResult<()> {
     let tape = Tape::read(path)?;
     let venue = Venue::from_replay(&tape.header, Path::new("data"))?;

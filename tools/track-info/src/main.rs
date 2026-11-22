@@ -1,13 +1,3 @@
-//! Track statistics: length, sectors and track limits, surface grip by
-//! material (painted lines, wetness), corners (with radius and where), elevation,
-//! terrain (its range and steepest slope, and the steepest verge against
-//! the old flat z = 0 ground), and a centreline CSV for plotting.
-//!
-//! Usage: track-info [TRACK]   (a library id such as zandvoort, or a
-//!                              track file relative to data/; default: the
-//!                              library's first track, zandvoort)
-//! Writes out/track-info/<file stem>.csv: s, x, y, z, bank_deg, radius.
-
 use apex_core::telemetry::{Channel, Recorder};
 use apex_track::{Material, Track, TrackLibrary};
 use std::path::Path;
@@ -45,7 +35,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         grip(Material::Grass)
     );
 
-    // Terrain, and the verges against the old flat z = 0 ground.
     let mut flat_def = def.clone();
     flat_def.terrain = false;
     flat_def.heightmap = None;
@@ -68,11 +57,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Corners: runs where the radius is under 150 m.
     println!("\ncorners (radius < 150 m):");
     let n = st.len();
     let mut i = 0;
-    // Start outside a corner so none is split across the line.
     while i < n && st[i].curvature.abs() > 1.0 / 150.0 {
         i += 1;
     }
@@ -83,7 +70,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let curved = st[idx].curvature.abs() > 1.0 / 150.0;
         let prev = st[(idx + n - 1) % n].curvature.abs() > 1.0 / 150.0;
         if curved && !prev {
-            // Walk the corner.
             let mut j = idx;
             let mut tightest = idx;
             let mut turn = 0.0;
@@ -110,7 +96,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Kerbs: runs per side.
     println!("\nkerbs:");
     let kerbs = track.kerbs();
     for (side, name) in [(1, "left"), (0, "right")] {

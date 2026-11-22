@@ -1,6 +1,3 @@
-// Diagnostics tab: the importer's files for a build (overlays, report,
-// profile); images open in a pan-and-zoom viewer, text shows here.
-
 import { h, fill } from '../dom.js';
 
 export function diagnosticsPanel(app, el) {
@@ -61,7 +58,6 @@ export function diagnosticsPanel(app, el) {
   };
 }
 
-/** A full-window image viewer: wheel zooms about the cursor, drag pans. */
 export function viewer(url, title) {
   const root = document.getElementById('viewer');
   const stage = document.getElementById('viewer-stage');

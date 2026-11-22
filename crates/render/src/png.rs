@@ -1,19 +1,5 @@
-//! Minimal PNG codec, no dependency.
-//!
-//! - Writer (screenshots, stand-in texture sets): 8-bit RGBA, stored
-//!   (uncompressed) deflate blocks. Larger files than a real encoder.
-//! - Reader (photo-scanned texture sets, `texture.rs`): every colour type
-//!   at every bit depth (grey, grey + alpha, RGB, RGBA, palette with its
-//!   transparency), all five row filters, with a full inflate (stored,
-//!   fixed and dynamic Huffman blocks). Interlaced files are refused:
-//!   texture sets are not published that way. Samples come out as 16 bits
-//!   (8-bit values scaled by 257), so 8- and 16-bit maps read the same.
-
-/// Encode `rgba` (row-major, `width * height * 4` bytes, top row first) as
-/// a PNG file.
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     assert_eq!(rgba.len(), width as usize * height as usize * 4, "pixel buffer size");
-    // Raw scanlines: filter byte 0 (none) then the row.
     let row = width as usize * 4;
     let mut raw = Vec::with_capacity((row + 1) * height as usize);
     for line in rgba.chunks_exact(row.max(1)).take(height as usize) {
@@ -21,7 +7,6 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         raw.extend_from_slice(line);
     }
 
-    // zlib stream of stored blocks (at most 65535 bytes each).
     let mut z = vec![0x78, 0x01];
     let blocks: Vec<&[u8]> = if raw.is_empty() { vec![&[]] } else { raw.chunks(65_535).collect() };
     for (i, block) in blocks.iter().enumerate() {
@@ -36,11 +21,10 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8 bit, RGBA, deflate, no filter set, no interlace
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
 
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     chunk(&mut out, b"IHDR", &ihdr);
-    // sRGB chunk: the pixels are sRGB-encoded (rendering intent: perceptual).
     chunk(&mut out, b"sRGB", &[0]);
     chunk(&mut out, b"IDAT", &z);
     chunk(&mut out, b"IEND", &[]);
@@ -76,9 +60,6 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// A decoded image: `channels` samples per pixel (1 grey, 2 grey + alpha,
-/// 3 RGB, 4 RGBA), row by row from the top, each 0 ..= 65535 as stored
-/// (no colour conversion: an sRGB file's samples are still sRGB-encoded).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
     pub width: usize,
@@ -88,16 +69,13 @@ pub struct Image {
 }
 
 impl Image {
-    /// Sample `c` of pixel (x, y), 0 .. 1.
     pub fn at(&self, x: usize, y: usize, c: usize) -> f32 {
         f32::from(self.samples[(y * self.width + x) * self.channels + c]) / 65535.0
     }
 }
 
-/// Largest side a decoded image may have (a 16K texture is beyond any set).
 const MAX_SIDE: u32 = 16_384;
 
-/// Decode a PNG file (see the module docs for what is read).
 pub fn decode_png(file: &[u8]) -> Result<Image, String> {
     if !file.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("not a PNG file".into());
@@ -136,7 +114,6 @@ pub fn decode_png(file: &[u8]) -> Result<Image, String> {
     let (w, ht) = (h.width as usize, h.height as usize);
     let depth = u32::from(h.depth);
     let max = (1u32 << depth) - 1;
-    // Sample k of a row, at the file's depth.
     let sample = |row: &[u8], k: usize| -> u32 {
         match depth {
             16 => u32::from(u16::from_be_bytes([row[2 * k], row[2 * k + 1]])),
@@ -173,7 +150,6 @@ pub fn decode_png(file: &[u8]) -> Result<Image, String> {
     Ok(Image { width: w, height: ht, channels, samples })
 }
 
-/// What IHDR says.
 struct Header {
     width: u32,
     height: u32,
@@ -216,11 +192,9 @@ impl Header {
         }
     }
 
-    /// The scanlines with their filters undone.
     fn unfilter(&self, raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         let bits = self.channels() * usize::from(self.depth);
         let stride = (self.width as usize * bits).div_ceil(8);
-        // Bytes back to the same sample of the previous pixel (at least 1).
         let bpp = bits.div_ceil(8);
         let height = self.height as usize;
         if raw.len() != (stride + 1) * height {
@@ -264,7 +238,6 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-/// Inflate a zlib stream (RFC 1950/1951), checking its Adler-32.
 pub fn inflate_zlib(z: &[u8]) -> Result<Vec<u8>, String> {
     if z.len() < 6 || (u16::from(z[0]) << 8 | u16::from(z[1])) % 31 != 0 || z[0] & 0x0f != 8 {
         return Err("zlib: bad header".into());
@@ -280,8 +253,6 @@ pub fn inflate_zlib(z: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Bits least significant first, as deflate packs them. Past the end it
-/// reads zeros; [`Bits::used`] tells whether that happened.
 struct Bits<'a> {
     src: &'a [u8],
     pos: usize,
@@ -309,7 +280,6 @@ impl Bits<'_> {
         v
     }
 
-    /// Whole bytes consumed so far, or an error past the end of the data.
     fn used(&self) -> Result<usize, String> {
         let bytes = (self.pos * 8 - self.count as usize).div_ceil(8);
         if bytes > self.src.len() { Err("deflate: data ends early".into()) } else { Ok(bytes) }
@@ -330,8 +300,6 @@ impl Bits<'_> {
     }
 }
 
-/// A canonical Huffman code as a table on the next 15 bits: entry =
-/// symbol << 4 | code length, 0 where no code matches.
 struct Huffman {
     table: Vec<u16>,
 }
@@ -376,7 +344,6 @@ const DIST_BASE: [u16; 30] =
     [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
 const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
-/// Inflate raw deflate data: the output and the bytes it took.
 fn inflate(src: &[u8]) -> Result<(Vec<u8>, usize), String> {
     let mut b = Bits { src, pos: 0, buf: 0, count: 0 };
     let mut out: Vec<u8> = Vec::with_capacity(src.len() * 3);
@@ -384,7 +351,6 @@ fn inflate(src: &[u8]) -> Result<(Vec<u8>, usize), String> {
         let last = b.bits(1) == 1;
         match b.bits(2) {
             0 => {
-                // Stored: to the byte boundary, then LEN, NLEN and the bytes.
                 let skip = b.count % 8;
                 b.bits(skip);
                 let (len, nlen) = (b.bits(16), b.bits(16));
@@ -495,7 +461,6 @@ mod tests {
 
     #[test]
     fn png_layout_and_stored_blocks() {
-        // 200 x 100 RGBA: 80100 raw bytes, so two stored blocks.
         let (w, h) = (200u32, 100u32);
         let px: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
         let png = encode_png(w, h, &px);
@@ -504,7 +469,6 @@ mod tests {
         assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), w);
         assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), h);
         assert_eq!(&png[png.len() - 12..], b"\0\0\0\0IEND\xAE\x42\x60\x82");
-        // Walk the chunks, checking each CRC, and inflate the stored blocks.
         let mut i = 8;
         let mut z = Vec::new();
         while i < png.len() {
@@ -544,13 +508,6 @@ mod tests {
         assert!(img.samples.iter().zip(&px).all(|(&s, &p)| s == u16::from(p) * 257));
     }
 
-    /// Files from zlib (Python's), one per colour type and depth, through
-    /// stored, fixed and dynamic blocks and every row filter (row y uses
-    /// filter y % 5), split over two IDAT chunks. Their samples follow a
-    /// formula (see `testdata/`'s generator, described here):
-    /// (x 37 + y 91 + c 53 + 11) mod 2^d, at 16 bits
-    /// ((x 37 + y 91 + c 53) 251 + 7) mod 65536; palette images index
-    /// (x + 2y) mod 16 into (16i, 255 - 8i, 3i), alpha 60i for the first 4.
     #[test]
     fn reads_every_colour_type_depth_and_filter() {
         let files: [(&str, &[u8], usize, u32); 8] = [
@@ -588,8 +545,6 @@ mod tests {
         }
     }
 
-    /// Long back-references (matches overlapping their own output) through
-    /// dynamic Huffman codes.
     #[test]
     fn inflates_long_matches() {
         let out = inflate_zlib(include_bytes!("testdata/repeats.zlib")).unwrap();

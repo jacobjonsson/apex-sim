@@ -1,7 +1,3 @@
-// Edits tab: every hand edit with its kind, side and s range, enabled and
-// note, the selected one's fields; save, undo and redo; what the last
-// build did with each edit.
-
 import { h, fill, editColour } from '../dom.js';
 import * as E from '../edits.js';
 import { sOfGrid } from '../geometry.js';
@@ -13,7 +9,6 @@ export function editsPanel(app, el) {
     return [h('label', null, label), full ? h('div', { class: 'full' }, input) : input];
   }
 
-  /** A select bound to an edit field. */
   function choice(id, key, values, opt = {}) {
     const f = E.find(app.edits, id);
     return h('select', {
@@ -22,7 +17,6 @@ export function editsPanel(app, el) {
     }, values.map((v) => h('option', { value: v, selected: (f.edit[key] ?? opt.fallback) === v }, v.replace('_', ' '))));
   }
 
-  /** A number bound to an edit field (empty clears it when optional). */
   function number(id, key, attrs, optional) {
     const f = E.find(app.edits, id);
     return h('input', {
@@ -83,7 +77,6 @@ export function editsPanel(app, el) {
     return h('div', { class: 'edit-detail' }, parts);
   }
 
-  /** An elevation edit's fields and its points (value each, and what was measured there). */
   function elevation(id, e) {
     const kindSelect = (key, values) => h('select', {
       title: key === 'mode' ? 'set: the value there (a height in the terrain\'s datum); shift: added to the measured. Switching converts the values.' : 'Switching starts each point at the profile as it is there',

@@ -1,37 +1,12 @@
-//! A JPEG decoder for the photo-scanned texture sets (`texture.rs`), with
-//! no dependency, like `png.rs`: what Poly Haven and ambientCG serve.
-//!
-//! Read: Huffman-coded DCT JPEG, 8-bit samples, baseline and extended
-//! sequential (SOF0, SOF1) and progressive (SOF2: spectral selection and
-//! successive approximation, EOB runs); greyscale or three components
-//! (YCbCr as JFIF says, or RGB when an Adobe marker says so) at any
-//! sampling factors (4:4:4, 4:2:2, 4:2:0, ...); restart intervals. Not
-//! read: arithmetic coding, lossless and hierarchical JPEG, 12-bit
-//! samples, CMYK (no texture set comes so).
-//!
-//! The coefficients of every scan are gathered, then each block is
-//! dequantised and inverse-transformed (a separable float IDCT). Chroma
-//! is upsampled bilinearly between sample centres (for 2:1, libjpeg's
-//! "fancy" triangle filter), then converted to RGB. Samples come out as
-//! [`Image`]'s 16-bit (the byte times 257).
-//!
-//! [`encode_jpeg`] writes baseline files (4:2:0, Huffman tables fitted to
-//! the image) for the stand-in sets; the tests also have it write
-//! progressive files and restart markers.
-
 use crate::png::Image;
 
-/// Largest side a decoded image may have (as `png.rs`).
 const MAX_SIDE: usize = 16_384;
 
-/// Natural (row-major) position of the k-th coefficient in zigzag order.
 pub(crate) const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
     30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// `c[x][u] = C(u) / 2 * cos((2x + 1) u pi / 16)`, C(0) = 1/sqrt 2, C(u) =
-/// 1 otherwise: the orthonormal 8-point DCT's basis.
 pub(crate) fn dct_basis() -> [[f32; 8]; 8] {
     std::array::from_fn(|x| {
         std::array::from_fn(|u| {
@@ -41,11 +16,8 @@ pub(crate) fn dct_basis() -> [[f32; 8]; 8] {
     })
 }
 
-/// A Huffman table (JPEG's canonical codes, at most 16 bits).
 #[derive(Debug, Clone)]
 struct Huffman {
-    /// Per code length: the largest code (-1: none), the first code, and
-    /// where its values start.
     maxcode: [i32; 17],
     mincode: [i32; 17],
     valptr: [usize; 17],
@@ -89,14 +61,11 @@ impl Huffman {
     }
 }
 
-/// Bits of entropy-coded data, most significant first, skipping the
-/// stuffed zero after each 0xFF. At a marker (or the end) it reads zeros.
 struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
     acc: u32,
     n: u32,
-    /// At a marker: `pos` is its 0xFF.
     at_marker: bool,
 }
 
@@ -144,7 +113,6 @@ impl<'a> Bits<'a> {
         v
     }
 
-    /// `s` bits as a signed value (JPEG's EXTEND).
     fn signed(&mut self, s: u32) -> i32 {
         if s == 0 {
             return 0;
@@ -153,7 +121,6 @@ impl<'a> Bits<'a> {
         if v < 1 << (s - 1) { v - (1 << s) + 1 } else { v }
     }
 
-    /// Past the next restart marker, the bit buffer emptied.
     fn restart(&mut self) -> Result<(), String> {
         self.acc = 0;
         self.n = 0;
@@ -171,7 +138,6 @@ impl<'a> Bits<'a> {
         Err("missing restart marker".into())
     }
 
-    /// Where the next marker after the scan's data starts.
     fn end(&self) -> usize {
         let mut p = self.pos;
         while p + 1 < self.data.len() {
@@ -190,14 +156,10 @@ struct Component {
     h: usize,
     v: usize,
     tq: usize,
-    /// Blocks per row and column, to whole MCUs.
     bw: usize,
     bh: usize,
-    /// Blocks per row and column that hold the image (non-interleaved
-    /// scans cover only these).
     cw: usize,
     ch: usize,
-    /// bw * bh blocks of 64 coefficients, natural order.
     coefs: Vec<i32>,
 }
 
@@ -213,16 +175,14 @@ struct Frame {
     mcuy: usize,
 }
 
-/// One scan's parameters.
 struct Scan {
-    comps: Vec<(usize, usize, usize)>, // (component index, DC table, AC table)
+    comps: Vec<(usize, usize, usize)>,
     ss: usize,
     se: usize,
     ah: u32,
     al: u32,
 }
 
-/// Decode a JPEG file (see the module docs for what is read).
 pub fn decode_jpeg(file: &[u8]) -> Result<Image, String> {
     if !file.starts_with(&[0xFF, 0xD8]) {
         return Err("not a JPEG file".into());
@@ -234,7 +194,6 @@ pub fn decode_jpeg(file: &[u8]) -> Result<Image, String> {
     let mut adobe_transform: Option<u8> = None;
     let mut at = 2;
     loop {
-        // Fill bytes (0xFF 0xFF ...) may come before a marker.
         while at < file.len() && file[at] == 0xFF && file.get(at + 1) == Some(&0xFF) {
             at += 1;
         }
@@ -292,7 +251,7 @@ pub fn decode_jpeg(file: &[u8]) -> Result<Image, String> {
                 let scan = parse_scan(seg, f)?;
                 at = decode_scan(file, at, f, &scan, &dc, &ac, restart)?;
             }
-            _ => {} // APPn, COM, ...
+            _ => {}
         }
     }
     let f = frame.ok_or("no frame")?;
@@ -348,8 +307,6 @@ fn parse_scan(s: &[u8], f: &Frame) -> Result<Scan, String> {
     Ok(Scan { comps, ss, se, ah, al })
 }
 
-/// Decode a scan's entropy-coded data from `at` into the frame's
-/// coefficients; returns where the next marker starts.
 fn decode_scan(file: &[u8], at: usize, f: &mut Frame, scan: &Scan, dc: &[Option<Huffman>; 4], ac: &[Option<Huffman>; 4], restart: usize) -> Result<usize, String> {
     let mut b = Bits::new(file, at);
     let mut preds = vec![0i32; scan.comps.len()];
@@ -361,7 +318,6 @@ fn decode_scan(file: &[u8], at: usize, f: &mut Frame, scan: &Scan, dc: &[Option<
             return Err("scan uses a Huffman table that is not defined".into());
         }
     }
-    // Blocks in decoding order, as (scan component, block index).
     let units: Vec<Vec<(usize, usize)>> = if scan.comps.len() == 1 {
         let c = &f.comps[scan.comps[0].0];
         (0..c.ch).flat_map(|y| (0..c.cw).map(move |x| vec![(0, y * c.bw + x)])).collect()
@@ -459,8 +415,6 @@ fn ac_first(b: &mut Bits, ac: &Huffman, coefs: &mut [i32; 64], scan: &Scan, eobr
     Ok(())
 }
 
-/// A successive-approximation refinement of AC coefficients (as libjpeg's
-/// `decode_mcu_AC_refine`).
 fn ac_refine(b: &mut Bits, ac: &Huffman, coefs: &mut [i32; 64], scan: &Scan, eobrun: &mut u32) -> Result<(), String> {
     let (p1, m1) = (1i32 << scan.al, -1i32 << scan.al);
     let correct = |b: &mut Bits, c: &mut i32| {
@@ -480,8 +434,6 @@ fn ac_refine(b: &mut Bits, ac: &Huffman, coefs: &mut [i32; 64], scan: &Scan, eob
                 *eobrun = (1 << r) + b.bits(r as u32);
                 break;
             }
-            // Past the coefficients already nonzero (each takes a
-            // correction bit) and r zero ones.
             while k <= scan.se {
                 let c = &mut coefs[ZIGZAG[k]];
                 if *c != 0 {
@@ -516,10 +468,8 @@ fn ac_refine(b: &mut Bits, ac: &Huffman, coefs: &mut [i32; 64], scan: &Scan, eob
     Ok(())
 }
 
-/// Dequantise, inverse-transform, upsample and convert to RGB.
 fn finish(f: &Frame, qt: &[[u16; 64]; 4], adobe_transform: Option<u8>) -> Image {
     let basis = dct_basis();
-    // Each component's samples at its own resolution (whole blocks).
     let planes: Vec<Vec<u8>> = f
         .comps
         .iter()
@@ -531,7 +481,6 @@ fn finish(f: &Frame, qt: &[[u16; 64]; 4], adobe_transform: Option<u8>) -> Image 
                 for bx in 0..c.bw {
                     let i = by * c.bw + bx;
                     let coef: [f32; 64] = std::array::from_fn(|k| (c.coefs[64 * i + k] * i32::from(q[k])) as f32);
-                    // Rows (v along y) first: tmp[y][u] = sum_v c[y][v] F[v][u].
                     let mut tmp = [0.0f32; 64];
                     for y in 0..8 {
                         for u in 0..8 {
@@ -550,8 +499,6 @@ fn finish(f: &Frame, qt: &[[u16; 64]; 4], adobe_transform: Option<u8>) -> Image 
         })
         .collect();
     let (w, h) = (f.width, f.height);
-    // A component's sample at image pixel (x, y): bilinear between its
-    // sample centres (clamped at the image's edge).
     let sample = |k: usize, x: usize, y: usize| -> f32 {
         let c = &f.comps[k];
         let p = &planes[k];
@@ -575,7 +522,6 @@ fn finish(f: &Frame, qt: &[[u16; 64]; 4], adobe_transform: Option<u8>) -> Image 
         let samples = (0..w * h).map(|i| byte(sample(0, i % w, i / w))).collect();
         return Image { width: w, height: h, channels: 1, samples };
     }
-    // JFIF: YCbCr; an Adobe marker with transform 0: RGB as it is.
     let ycc = adobe_transform != Some(0);
     let mut samples = Vec::with_capacity(w * h * 3);
     for y in 0..h {
@@ -592,24 +538,15 @@ fn finish(f: &Frame, qt: &[[u16; 64]; 4], adobe_transform: Option<u8>) -> Image 
     Image { width: w, height: h, channels: 3, samples }
 }
 
-// ---------------------------------------------------------------------------
-// Encoding: baseline (with restarts) and progressive (spectral selection
-// and successive approximation, as libjpeg's default progression), with
-// Huffman tables built per scan from its symbols. For stand-ins and test
-// files; the progressive and restart paths are for the tests.
-
-/// What a scan's entropy-coded data holds, before Huffman coding.
 enum Token {
     Sym(usize, u8),
     Bits(u32, u32),
     Restart(u8),
 }
 
-/// Code lengths per JPEG's Annex K.2 (as libjpeg's
-/// `jpeg_gen_optimal_table`): counts per length and the values.
 fn optimal_table(freq: &[u64; 256]) -> ([u8; 16], Vec<u8>) {
     let mut f: Vec<u64> = freq.to_vec();
-    f.push(1); // a pseudo-symbol, so no code is all ones
+    f.push(1);
     let mut size = [0usize; 257];
     let mut others = [-1i64; 257];
     loop {
@@ -662,16 +599,13 @@ fn optimal_table(freq: &[u64; 256]) -> ([u8; 16], Vec<u8>) {
     }
     bits[i] -= 1;
     let counts = std::array::from_fn(|k| bits[k + 1] as u8);
-    // Values by code length (as given out), then symbol.
     let mut values = Vec::new();
     let mut order: Vec<usize> = (0..256).filter(|&s| size[s] > 0).collect();
     order.sort_by_key(|&s| (size[s], s));
     values.extend(order.iter().map(|&s| s as u8));
-    // The pseudo-symbol had the longest code: the lengths now fit.
     (counts, values)
 }
 
-/// Canonical codes for (counts, values): symbol -> (code, length).
 fn codes(counts: &[u8; 16], values: &[u8]) -> [(u32, u32); 256] {
     let mut out = [(0, 0); 256];
     let (mut code, mut k) = (0u32, 0);
@@ -723,16 +657,13 @@ fn segment(out: &mut Vec<u8>, marker: u8, data: &[u8]) {
     out.extend(data);
 }
 
-/// Bits needed for |v|, and v's bits as JPEG codes them.
 fn category(v: i32) -> (u32, u32) {
     let n = 32 - v.unsigned_abs().leading_zeros();
     let bits = if v < 0 { (v - 1) as u32 & ((1 << n) - 1) } else { v as u32 };
     (n, bits)
 }
 
-/// Tables per scan from its tokens, then the scan written.
 fn write_scan(out: &mut Vec<u8>, header: &[u8], tokens: &[Token], tables: &[(u8, usize)]) {
-    // tables: (DHT class/id byte, token table index)
     let mut all_codes = Vec::new();
     for &(id, t) in tables {
         let mut freq = [0u64; 256];
@@ -770,21 +701,15 @@ fn write_scan(out: &mut Vec<u8>, header: &[u8], tokens: &[Token], tables: &[(u8,
     out.extend(w.out);
 }
 
-/// How a file is made.
 #[derive(Debug, Clone, Copy)]
 struct Options {
     grey: bool,
-    /// Chroma subsampled 2:1 both ways (4:2:0).
     subsample: bool,
-    /// The standard tables (Annex K) scaled to this quality (1 .. 100, as
-    /// libjpeg's); None: 1 throughout (near lossless).
     quality: Option<u8>,
     progressive: bool,
-    /// Restart interval in MCUs (sequential only), 0: none.
     restart: usize,
 }
 
-/// Annex K's luminance and chrominance quantisation tables, row by row.
 const STANDARD_Q: [[u16; 64]; 2] = [
     [
         16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103,
@@ -796,11 +721,6 @@ const STANDARD_Q: [[u16; 64]; 2] = [
     ],
 ];
 
-/// An image (`width` x `height`, RGBA row by row, as `encode_png` takes)
-/// as a baseline JPEG at `quality` (1 .. 100, libjpeg's scale), 4:2:0,
-/// with Huffman tables fitted to it; greyscale if every pixel is grey.
-/// For stand-in texture sets (`texture::stand_in`) in place of
-/// downloads.
 pub fn encode_jpeg(width: u32, height: u32, rgba: &[u8], quality: u8) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     assert_eq!(rgba.len(), 4 * w * h, "RGBA image of {w} x {h}");
@@ -809,11 +729,9 @@ pub fn encode_jpeg(width: u32, height: u32, rgba: &[u8], quality: u8) -> Vec<u8>
     encode(&rgb, w, h, Options { grey, subsample: true, quality: Some(quality.clamp(1, 100)), progressive: false, restart: 0 })
 }
 
-/// An RGB image (w x h, row by row) as a JPEG file.
 fn encode(rgb: &[[u8; 3]], w: usize, h: usize, o: Options) -> Vec<u8> {
     let n = if o.grey { 1 } else { 3 };
     let (hs, vs) = if o.subsample && !o.grey { (2, 2) } else { (1, 1) };
-    // Component planes at full resolution, then the chroma averaged.
     let ycc: Vec<[f32; 3]> = rgb
         .iter()
         .map(|p| {
@@ -823,8 +741,6 @@ fn encode(rgb: &[[u8; 3]], w: usize, h: usize, o: Options) -> Vec<u8> {
         })
         .collect();
     let (mcux, mcuy) = (w.div_ceil(8 * hs), h.div_ceil(8 * vs));
-    // Quantisation per table (luminance, chrominance), as libjpeg scales
-    // the standard ones.
     let q: [[u16; 64]; 2] = match o.quality {
         None => [[1; 64]; 2],
         Some(quality) => {
@@ -833,7 +749,6 @@ fn encode(rgb: &[[u8; 3]], w: usize, h: usize, o: Options) -> Vec<u8> {
         }
     };
     let basis = dct_basis();
-    // Per component: (h, v, bw, bh, blocks of quantised coefficients).
     type Plane = (usize, usize, usize, usize, Vec<[i32; 64]>);
     let mut comps: Vec<Plane> = Vec::new();
     for k in 0..n {
@@ -841,7 +756,6 @@ fn encode(rgb: &[[u8; 3]], w: usize, h: usize, o: Options) -> Vec<u8> {
         let (fx, fy) = (hs / ch, vs / cv);
         let (bw, bh) = (mcux * ch, mcuy * cv);
         let px = |x: usize, y: usize| -> f32 {
-            // The average over the fx x fy pixels, edges repeated.
             let mut s = 0.0;
             for dy in 0..fy {
                 for dx in 0..fx {
@@ -887,13 +801,10 @@ fn encode(rgb: &[[u8; 3]], w: usize, h: usize, o: Options) -> Vec<u8> {
     if o.restart > 0 {
         segment(&mut out, 0xDD, &(o.restart as u16).to_be_bytes());
     }
-    // Blocks of an interleaved scan, MCU by MCU: (component, block).
     let interleaved: Vec<Vec<(usize, usize)>> = (0..mcuy)
         .flat_map(|my| (0..mcux).map(move |mx| (mx, my)))
         .map(|(mx, my)| comps.iter().enumerate().flat_map(|(k, c)| (0..c.1).flat_map(move |v| (0..c.0).map(move |hh| (k, (my * c.1 + v) * c.2 + mx * c.0 + hh)))).collect())
         .collect();
-    // A component's own blocks (those over the image), for a
-    // non-interleaved scan.
     let own = |k: usize| -> Vec<usize> {
         let c = &comps[k];
         let (cw, chh) = ((w * c.0).div_ceil(hs.max(1)).div_ceil(8), (h * c.1).div_ceil(vs.max(1)).div_ceil(8));
@@ -908,7 +819,7 @@ fn encode(rgb: &[[u8; 3]], w: usize, h: usize, o: Options) -> Vec<u8> {
         s.extend([ss, se, ah << 4 | al]);
         s
     };
-    let table = |k: usize| usize::from(k > 0); // luma 0, chroma 1
+    let table = |k: usize| usize::from(k > 0);
     let dc_token = |tokens: &mut Vec<Token>, t: usize, diff: i32| {
         let (s, bits) = category(diff);
         tokens.push(Token::Sym(t, s as u8));
@@ -954,7 +865,6 @@ fn encode(rgb: &[[u8; 3]], w: usize, h: usize, o: Options) -> Vec<u8> {
         }
         write_scan(&mut out, &header(&cs, 0, 63, 0, 0), &tokens, &tables);
     } else {
-        // DC first (Al 1), interleaved.
         let dc_scan = |out: &mut Vec<u8>, refine: bool| {
             let mut tokens = Vec::new();
             let mut preds = vec![0; n];
@@ -974,7 +884,6 @@ fn encode(rgb: &[[u8; 3]], w: usize, h: usize, o: Options) -> Vec<u8> {
             let tables: Vec<(u8, usize)> = if refine { vec![] } else if n > 1 { vec![(0x00, 0), (0x01, 1)] } else { vec![(0x00, 0)] };
             write_scan(out, &header(&cs, 0, 0, u8::from(refine), u8::from(!refine)), &tokens, &tables);
         };
-        // AC scans of one component: first (ah 0) or refine.
         let ac_scan = |out: &mut Vec<u8>, k: usize, ss: usize, se: usize, ah: u32, al: u32| {
             let mut tokens = Vec::new();
             let mut eobrun = 0u32;
@@ -1053,7 +962,6 @@ fn encode(rgb: &[[u8; 3]], w: usize, h: usize, o: Options) -> Vec<u8> {
             emit_eobrun(&mut tokens, &mut eobrun, &mut be);
             write_scan(out, &header(&[(k, 0)], ss as u8, se as u8, ah as u8, al as u8), &tokens, &[(0x10, 0)]);
         };
-        // libjpeg's default progression for colour.
         dc_scan(&mut out, false);
         ac_scan(&mut out, 0, 1, 5, 0, 2);
         for k in 1..n {
@@ -1073,18 +981,12 @@ fn encode(rgb: &[[u8; 3]], w: usize, h: usize, o: Options) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    //! Test files come from the encoder above: no downloaded images.
-
     use super::*;
 
-    /// A test picture: smooth colour gradients, a hard-edged stripe
-    /// pattern (in red and blue), and noise.
     fn picture(w: usize, h: usize) -> Vec<[u8; 3]> {
         picture_with(w, h, false)
     }
 
-    /// The picture with grey stripes (`grey`): its hard edges in the
-    /// luminance only, as a ground scan has them.
     fn picture_with(w: usize, h: usize, grey: bool) -> Vec<[u8; 3]> {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         (0..w * h)
@@ -1109,7 +1011,6 @@ mod tests {
             .collect()
     }
 
-    /// (max, rms) per channel difference.
     fn error(a: &[[u8; 3]], b: &[[u8; 3]], channels: usize) -> (i32, f64) {
         let (mut max, mut sum) = (0, 0.0);
         for (p, q) in a.iter().zip(b) {
@@ -1124,8 +1025,6 @@ mod tests {
 
     const BASE: Options = Options { grey: false, subsample: false, quality: None, progressive: false, restart: 0 };
 
-    /// Quantisation of 1 at 4:4:4: back within the rounding of the DCT
-    /// and the colour conversion, at a size with partial blocks.
     #[test]
     fn near_lossless_files_round_trip() {
         let (w, h) = (37, 29);
@@ -1137,7 +1036,6 @@ mod tests {
         assert!(max <= 3 && rms < 1.0, "max {max}, rms {rms:.2}");
     }
 
-    /// Greyscale: one channel.
     #[test]
     fn greyscale_files_have_one_channel() {
         let (w, h) = (24, 17);
@@ -1149,11 +1047,6 @@ mod tests {
         assert!(max <= 1, "max {max}");
     }
 
-    /// At 4:2:0 (what a texture set's JPEG is like), with its hard edges
-    /// in the luminance: near lossless, only the chroma's halved
-    /// resolution shows (smoothly upsampled); with the standard table
-    /// (quality 50, for the chroma too) a typical JPEG error: about 29 dB
-    /// on this small, busy picture, its noise (+-8) mostly gone.
     #[test]
     fn lossy_subsampled_files_decode_close() {
         let (w, h) = (64, 48);
@@ -1168,9 +1061,6 @@ mod tests {
         assert!(rms < 11.0 && max < 50, "max {max}, rms {rms:.2}");
     }
 
-    /// Progressive files (DC and AC in bands, refined bit by bit, EOB
-    /// runs) and files with restart markers decode to exactly what the
-    /// same image does sequentially.
     #[test]
     fn progressive_and_restart_files_match_sequential() {
         let (w, h) = (53, 41);
@@ -1186,7 +1076,6 @@ mod tests {
         }
     }
 
-    /// The canonical codes the decoder builds from a table.
     #[test]
     fn huffman_tables_decode_their_codes() {
         let mut freq = [0u64; 256];
@@ -1209,9 +1098,6 @@ mod tests {
         assert!(c.iter().all(|&(code, len)| len == 0 || code != (1 << len) - 1), "no code is all ones");
     }
 
-    /// `encode_jpeg` (the stand-ins' files): grey images as greyscale,
-    /// colour as 4:2:0 with a table each for luminance and chrominance;
-    /// close at quality 95, closer than at 50.
     #[test]
     fn stand_in_files_round_trip() {
         let (w, h) = (48, 40);
@@ -1239,7 +1125,6 @@ mod tests {
         assert!(decode_jpeg(b"\x89PNG").unwrap_err().contains("not a JPEG"));
         let rgb = picture(8, 8);
         let mut f = encode(&rgb, 8, 8, BASE);
-        // Make the frame arithmetic-coded (SOF9).
         let sof = f.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
         f[sof + 1] = 0xC9;
         assert!(decode_jpeg(&f).unwrap_err().contains("SOF9"));

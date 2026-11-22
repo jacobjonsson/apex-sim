@@ -1,41 +1,3 @@
-//! A car drawn from a glTF model (APE-192): `[visual] model` in the car
-//! file names a `.glb` whose parts replace the procedural car's
-//! (`car_model.rs`). tools/blender/game_model.py writes them from the
-//! scripted Blender cars; a model made by hand goes the same way, through
-//! Blender's glTF exporter. The physics never sees it.
-//!
-//! The parts, by node name (each node with everything under it):
-//!
-//! - `body`: what rides on the sprung body, in the car's ground frame (x
-//!   forward, y left, z up, the origin on the ground under the CG at
-//!   design ride height; `apex_render::gltf` turns glTF's +y up into it).
-//!   With a model body the procedural body, suspension, driver's arms and
-//!   cockpit are not drawn: the model brings its own.
-//! - `wheel_front`, `wheel_rear`: the left wheel of each axle in its own
-//!   frame, as the node places it: the axle along its y, the outboard face
-//!   to +y, the origin at the wheel's centre. The sim poses all four
-//!   (`CarModel::wheel_pose`: the right ones turned half round). Without
-//!   them the procedural wheels are drawn.
-//! - `steering_wheel`: turns with the steering about its node's x (along
-//!   the column, forwards), as the driver turns it: positive to the left.
-//! - `mirror_left`, `mirror_right`: the mirrors' glass. On the driver's
-//!   car their faces towards the eye show the renderer's mirror images.
-//! - `eye`: the driver's eye, for the cockpit camera.
-//!
-//! One level of detail: the coarser `body_lod1`, `wheel_front_lod2` and so
-//! on that drew the robot field's cars are not read (APE-388: one car on
-//! the track, never small in the picture); a file that has them is warned
-//! of them as nodes that are not parts.
-//!
-//! Materials as glTF's metallic-roughness ones (`Material::textured` with
-//! the file's images as layers of the car's arrays, resampled to
-//! [`SKIN_SIZE`]), with the sim's meaning for some names: `mirror*` is
-//! mirror glass, `rain_light` is dark until the rain lights come on (its
-//! emission is the lit lamp's). Emission is scaled by [`EMISSIVE_SCALE`].
-//! Not drawn as the file says, with a warning: alpha masks and blending
-//! (drawn opaque), emissive images (the factor alone) and double-sided
-//! materials (one-sided, as the renderer culls back faces).
-
 use crate::car_model::SKIN_SIZE;
 use apex_core::math::{Transform, Vec3};
 use apex_render::gltf::{Affine, AlphaMode, Gltf, GltfMaterial, resample};
@@ -43,28 +5,16 @@ use apex_render::{Detail, Material, Mesh, MeshTextures, MeshVertex, TextureLayer
 use std::collections::HashMap;
 use std::path::Path;
 
-/// glTF's emission (Blender's emission strength, 1 as bright as a white
-/// surface lit to 1) in the renderer's units (1 as bright as a sunlit
-/// white card): the AV-21's rain light, strength 6 in Blender, comes out
-/// as bright as the procedural car's lit lamp (3).
 pub const EMISSIVE_SCALE: f32 = 0.5;
 
-/// How a piece of the model is shaded.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Shading {
-    /// As the file says.
     Plain(Material),
-    /// The rain light: `unlit` until the rain lights come on.
     RainLight { unlit: Material, lit: Material },
-    /// Mirror glass: plain silvered glass (the driver's own car shows the
-    /// mirror images on [`MirrorFace::quad`]s in front of it).
     Mirror,
 }
 
 impl Shading {
-    /// This shading with its texture layers moved up by `base` (where the
-    /// model's images land in the car's arrays: after the procedural
-    /// car's).
     pub fn offset(self, base: TextureLayers) -> Self {
         let shift = |m: Material| {
             if m.detail != Detail::Textured {
@@ -87,16 +37,12 @@ impl Shading {
     }
 }
 
-/// A mesh of one material.
 #[derive(Debug, Clone)]
 pub struct Piece {
     pub mesh: Mesh,
     pub shading: Shading,
 }
 
-/// A mirror's glass as the driver sees it: the centre of its face, its
-/// right and up as seen from in front (ground frame), its half width and
-/// height [m].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MirrorFace {
     pub centre: Vec3,
@@ -110,9 +56,6 @@ impl MirrorFace {
         self.right.cross(self.up)
     }
 
-    /// The face a millimetre proud of the glass, uv 0..1 left to right and
-    /// bottom to top as seen from in front (what `Material::mirror` maps
-    /// the image by).
     pub fn quad(&self) -> Mesh {
         let n = self.normal();
         let mut m = Mesh::new();
@@ -124,9 +67,6 @@ impl MirrorFace {
         m
     }
 
-    /// The face of `glass` (ground frame) that looks towards `eye`: the
-    /// faces turned to the eye, their area-weighted normal and centre, and
-    /// how far they reach across and up.
     fn of(glass: &[Piece], eye: Vec3) -> Option<MirrorFace> {
         let (mut n, mut c, mut area) = (Vec3::ZERO, Vec3::ZERO, 0.0);
         let mut faces = Vec::new();
@@ -161,28 +101,18 @@ impl MirrorFace {
     }
 }
 
-/// A model's parts, as `CarMeshes` draws them.
 #[derive(Debug, Clone, Default)]
 pub struct VisualModel {
-    /// Ground frame.
     pub body: Option<Vec<Piece>>,
-    /// Front and rear: the left wheel in its own frame.
     pub wheels: Option<[Vec<Piece>; 2]>,
-    /// Its pivot (ground frame, x along the column) and the pieces in it.
     pub steering_wheel: Option<(Transform, Vec<Piece>)>,
-    /// The glass, left then right (ground frame), and its faces.
     pub mirror_glass: Vec<Piece>,
     pub mirrors: Option<[MirrorFace; 2]>,
     pub eye: Option<Vec3>,
-    /// The model's images, [`SKIN_SIZE`] square; its materials' layers
-    /// count from 0 in these (see [`Shading::offset`]).
     pub textures: MeshTextures,
-    /// What the file asks for that is not drawn as asked (see the module
-    /// docs), and nodes that are not parts.
     pub warnings: Vec<String>,
 }
 
-/// The node names that are parts (see the module docs).
 const PARTS: [&str; 6] = [
     "body",
     "wheel_front",
@@ -192,14 +122,11 @@ const PARTS: [&str; 6] = [
     "mirror_right",
 ];
 
-/// Where the driver's eye is when the model has none: the procedural
-/// car's (`cockpit::EYE`), for finding the mirror faces.
 fn default_eye() -> Vec3 {
     crate::cockpit::EYE
 }
 
 impl VisualModel {
-    /// Read the model at `path`.
     pub fn load(path: &Path) -> Result<VisualModel, String> {
         let g = Gltf::load(path)?;
         VisualModel::from_gltf(&g).map_err(|e| format!("{}: {e}", path.display()))
@@ -212,8 +139,6 @@ impl VisualModel {
         let mut default_shading = None;
         let mut warned = vec![false; g.materials.len()];
 
-        // A part: its node and everything under it, in `frame` (None: the
-        // node's own), grouped by material.
         let mut part = |name: &str, own_frame: bool, out: &mut VisualModel| -> Result<Option<Vec<Piece>>, String> {
             let Some(k) = g.find(name) else { return Ok(None) };
             let to_part = if own_frame { g.world(k).inverse().ok_or_else(|| format!("node {name} is squashed flat"))? } else { Affine::IDENTITY };
@@ -277,7 +202,6 @@ impl VisualModel {
         Ok(out)
     }
 
-    /// How many triangles the model draws, wheels four times over.
     pub fn triangles(&self) -> usize {
         let count = |p: &[Piece]| p.iter().map(|p| p.mesh.triangle_count()).sum::<usize>();
         self.body.as_ref().map_or(0, |b| count(b)) + self.wheels.as_ref().map_or(0, |w| 2 * (count(&w[0]) + count(&w[1]))) + self.steering_wheel.as_ref().map_or(0, |s| count(&s.1)) + count(&self.mirror_glass)
@@ -285,7 +209,6 @@ impl VisualModel {
 
 }
 
-/// `k` and every node under it.
 fn subtree(g: &Gltf, k: usize) -> Vec<usize> {
     let mut out = vec![k];
     let mut i = 0;
@@ -297,7 +220,6 @@ fn subtree(g: &Gltf, k: usize) -> Vec<usize> {
     out
 }
 
-/// The file's images as layers of the car's arrays, each made once.
 #[derive(Default)]
 struct Layers {
     color: HashMap<usize, u16>,
@@ -344,7 +266,6 @@ impl Layers {
     }
 }
 
-/// What a glTF material is drawn as (see the module docs).
 fn shading(m: &GltfMaterial, layers: TextureLayers) -> Shading {
     if m.name.starts_with("mirror") {
         return Shading::Mirror;
@@ -365,7 +286,6 @@ fn shading(m: &GltfMaterial, layers: TextureLayers) -> Shading {
     Shading::Plain(base)
 }
 
-/// Warnings for what `m` asks that is not drawn as asked.
 fn unsupported(m: &GltfMaterial) -> Vec<String> {
     let mut w = Vec::new();
     match m.alpha_mode {

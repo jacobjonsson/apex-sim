@@ -28,8 +28,6 @@ use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, REPEATABLE_FRAME_STEPS, Shared, 
 use super::telemetry::{telemetry_channels, telemetry_row};
 use super::venue::{PadsArg, Pace, Robot, TireStart, Venue, format_lap, recover, track_mismatch};
 
-/// Every library track says where it is, so the sun can be put
-/// where it is there; the default is a summer afternoon.
 #[test]
 fn every_track_has_a_place_and_the_default_sky_is_a_summer_afternoon() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -37,27 +35,18 @@ fn every_track_has_a_place_and_the_default_sky_is_a_summer_afternoon() {
     for t in &library.tracks {
         let place = Place::of(&data, Some(&t.id)).unwrap_or_else(|e| panic!("{}: {e}", t.id));
         let [lat, lon] = place.location;
-        // The Netherlands so far: Europe.
         assert!((35.0..61.0).contains(&lat) && (-10.0..20.0).contains(&lon), "{}: {lat} {lon}", t.id);
         assert!(place.true_north_deg.abs() < 5.0, "{}", t.id);
     }
-    // The proving ground and unlisted files: the default track's.
     assert_eq!(Place::of(&data, None).unwrap().id, library.tracks[0].id);
     assert_eq!(Place::of(&data, Some("no_such_track")).unwrap().id, library.tracks[0].id);
 
-    // 20 June, 14:00 CEST at Zandvoort (Dutch clocks, Central European):
-    // ~16 min past the sun's highest there (90 - 52.4 + 23.4 = 61.0 deg,
-    // at about 13:44 CEST at 4.54 E), so just below it (60.9 deg), a
-    // little west of south (188 deg).
     let zandvoort = Place::of(&data, Some("zandvoort")).unwrap();
     let (sky, from) = SkyConfig::default().settings(&zandvoort).unwrap();
     let (e, b) = (sky.sun_elevation.to_degrees(), (sky.sun_bearing.to_degrees() - zandvoort.true_north_deg).rem_euclid(360.0));
     assert!((59.5..61.5).contains(&e) && (182.0..195.0).contains(&b), "{e} up at {b}");
     assert!(from.starts_with("2026-06-20 14:00 local at zandvoort (52.39 N, 4.54 E)"), "{from}");
-    // In the track's frame the bearing is turned by true north's.
     assert!((sky.sun_bearing.to_degrees() - (b + zandvoort.true_north_deg)).abs() < 1e-9);
-    // The evening is lower and to the west (21:00 CEST: ~8 deg up, in
-    // the north-west); by hand overrides it.
     let evening = SkyConfig { time: "21:00".into(), ..SkyConfig::default() }.settings(&zandvoort).unwrap().0;
     assert!(evening.sun_elevation.to_degrees() < 15.0 && evening.sun_bearing.to_degrees().rem_euclid(360.0) > 280.0);
     let by_hand = SkyConfig { sun_elevation_deg: Some(30.0), sun_bearing_deg: Some(90.0), ..SkyConfig::default() };
@@ -65,15 +54,11 @@ fn every_track_has_a_place_and_the_default_sky_is_a_summer_afternoon() {
     assert!((sky.sun_elevation.to_degrees() - 30.0).abs() < 1e-9 && from == "placed by hand");
     assert!(SkyConfig { sun_elevation_deg: Some(30.0), ..SkyConfig::default() }.settings(&zandvoort).is_err());
     assert!(SkyConfig { time: "25:00".into(), ..SkyConfig::default() }.settings(&zandvoort).is_err());
-    // The command line: --time puts the sun by the clock over a
-    // config that placed it by hand; --sun places it by hand.
     let config = DisplayConfig { sky: by_hand.clone(), ..DisplayConfig::default() };
     let timed = DisplayArgs { time: Some("09:30".into()), ..DisplayArgs::default() }.apply(config.clone());
     assert_eq!((timed.sky.time.as_str(), timed.sky.sun_elevation_deg), ("09:30", None));
     let placed = DisplayArgs { sun: Some((10.0, 250.0)), ..DisplayArgs::default() }.apply(DisplayConfig::default());
     assert_eq!((placed.sky.sun_elevation_deg, placed.sky.sun_bearing_deg), (Some(10.0), Some(250.0)));
-    // Rain clouds the sky over and shortens the view; dry, the
-    // config's sky stands.
     let rainy = DisplayArgs { rain: Some(1.0), ..DisplayArgs::default() }.apply(DisplayConfig::default());
     let (wet, _) = rainy.sky.settings(&zandvoort).unwrap();
     assert!(wet.cloud_cover >= 0.999 && wet.visibility <= 3500.0, "{wet:?}");
@@ -109,21 +94,12 @@ fn venue(tires: TireStart) -> Venue {
     }
 }
 
-/// The per-track robot check (APE-62): on every track in the library,
-/// as `drive lap 3 --track ID` runs it (racing robot at the car's
-/// default pace, 20 degC air, tires at ambient), all three laps are
-/// valid. In the default car the flying laps (2 and 3) land in the
-/// track's `robot_lap` window in data/tracks/library.toml. The runs
-/// go in parallel; the track crate checks the rest (loads, no self-overlap, centreline
-/// on asphalt).
 #[test]
 fn every_library_track_has_a_valid_robot_lap() {
     const LAPS: usize = 3;
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let library = TrackLibrary::load(&data).expect("library");
     let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
-    // From lap to lap the robot learns (APE-233): a lap may be at
-    // most this much slower than the one before [s].
     const LEARNED_SLOWER: f64 = 0.05;
     let wall = Instant::now();
     let results: Vec<_> = thread::scope(|s| {
@@ -174,9 +150,6 @@ fn every_library_track_has_a_valid_robot_lap() {
             if k == 0 || pace.is_some() {
                 continue;
             }
-            // Lap 2, the first flying lap, drives the plan as it
-            // is; from lap 3 the robot drives what it learned
-            // (APE-233): never slower.
             if k == 1 && *car_file == DEFAULT_CAR && !(fastest..=slowest).contains(&lap.time) {
                 failures.push(format!("{id}: lap {} {} outside the window {fastest:.3} .. {slowest:.3} s", k + 1, format_lap(lap.time)));
             }
@@ -189,10 +162,6 @@ fn every_library_track_has_a_valid_robot_lap() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// `calibrate-buttons` asks for the starter and then pause last and
-/// writes them under `[buttons]`; skipping either keeps the one set
-/// now, while a skipped paddle or reset is cleared as before
-/// (APE-75, APE-244).
 #[test]
 fn calibrate_buttons_asks_for_the_starter_and_pause() {
     let found = [Some(12), Some(13), Some(19), Some(7), Some(8)];
@@ -208,15 +177,12 @@ fn calibrate_buttons_asks_for_the_starter_and_pause() {
     );
     let text = toml::to_string(&buttons).unwrap();
     assert_eq!(text, "upshift = 12\ndownshift = 13\nreset = 19\nstarter = 7\npause = 8\n");
-    // Run again, reset, the starter and pause skipped.
     for (prompt, b) in BUTTON_PROMPTS.iter().zip([Some(12), Some(13), None, None, None]) {
         prompt.take(&mut buttons, b);
     }
     assert_eq!((buttons.reset, buttons.starter, buttons.pause), (None, Some(7), Some(8)));
 }
 
-/// One press of the starter (no auto-start) cranks a stalled engine
-/// until it runs, then lets go; the setting survives a reset.
 #[test]
 fn starter_press_cranks_until_the_engine_runs() {
     let v = Venue { auto_start: false, ..venue(TireStart::default()) };
@@ -232,7 +198,6 @@ fn starter_press_cranks_until_the_engine_runs() {
     for _ in 0..2000 {
         car.step(&Controls { clutch: Some(0.0), ..Default::default() }, 1e-3);
     }
-    // Clutch pressed: stays dead without the starter.
     let mut starter = StarterButton::default();
     let mut t = 0.0;
     for _ in 0..500 {
@@ -254,13 +219,9 @@ fn starter_press_cranks_until_the_engine_runs() {
     car.set_starter(false);
     assert!(!car.drivetrain().stalled() && car.drivetrain().rpm() > 500.0);
     assert!((50..1000).contains(&cranked), "cranked {cranked} ms");
-    // A press while running does nothing.
     assert!(!starter.update(&car, true, true, t));
 }
 
-/// The session starts the tires and brakes at ambient (cold), a
-/// reset keeps what they have since gained, and the log carries
-/// them.
 #[test]
 fn tires_start_at_ambient_and_survive_a_reset() {
     let ambient = Ambient::from_celsius(12.0, 18.0);
@@ -287,8 +248,6 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!(reset.brake_temperatures(), Some(braked));
     assert!(car.pad_thickness().unwrap()[FL] < car.definition().params.brakes.front.as_ref().unwrap().pad.thickness().unwrap(), "no pad wear");
     assert_eq!(reset.pad_thickness(), car.pad_thickness(), "the pads keep their wear");
-    // --warm-tires warms the tires only, --warm-brakes the brakes
-    // only (APE-222).
     let warm = venue(TireStart { warm: true, ..TireStart::default() }).new_car();
     assert_eq!(warm.wheel(RL).thermal(), &warm.wheel(RL).tire().thermal.warm());
     let air = TireStart::default().ambient.air;
@@ -297,9 +256,6 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!(warm.wheel(RL).thermal().surface, air);
     let front = warm.definition().params.brakes.front.clone().unwrap();
     assert_eq!(warm.brake_temperatures().unwrap()[FL], front.warm());
-    // --cold-engine (APE-259): the driver's engine off at the air's
-    // temperature, the robots' warm; a reset keeps its temperature
-    // and idles it.
     let ambient = Ambient::from_celsius(5.0, 8.0);
     let v = venue(TireStart { ambient, cold_engine: true, ..TireStart::default() });
     let cold = v.new_car();
@@ -313,16 +269,6 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     let mut row = Vec::new();
     telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
     let channels = telemetry_channels();
-    // The channel count of the log and stream (26 before tire
-    // temperatures, 34 before every wheel's slip ratio, APE-209, 36
-    // before the fuel, APE-189, 38 before the brakes, APE-188, 46
-    // before the driveline's, APE-75, 51 before the aero's, APE-212,
-    // with the plank's, APE-211; 64 before the calipers, pads and
-    // pedal travel, APE-222; 74 before the barrel's and firing
-    // pulses, APE-230, 77 before the fuel's slosh and feed, APE-220,
-    // 82 before the plank's power and wear, APE-236, 84 before the
-    // calipers' vapour, APE-238, 88 before the aids', APE-264, 95
-    // before the rack's and the assist's torque, APE-275).
     assert_eq!(channels.len(), 97);
     assert_eq!(row.len(), channels.len());
     let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
@@ -334,19 +280,12 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!((at("dog_ratchets"), at("knocked_out"), at("firing_torque")), (0.0, 0.0, 0.0));
     assert_eq!(at("brake_vapour_rr"), braked[RR].vapour * 1e6);
     assert_eq!((at("brake_pressure_fl"), at("abs_active"), at("tc_torque_cap"), at("esc_active")), (0.0, 0.0, 0.0, 0.0));
-    // The steering's split (APE-275), the last two.
     let o = CarOutput { rack_torque: 3.0, assist_torque: 2.0, steering_torque: 1.0, ..CarOutput::default() };
     telemetry_row(&mut row, 0.0, &car, &o, &c, 0.0, None, &mut None);
     assert_eq!(&channels[channels.len() - 2..].iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), &["rack_torque", "assist_torque"]);
     assert_eq!(row[row.len() - 2..], [3.0, 2.0]);
 }
 
-/// The aero channels (APE-212) reach session.csv: the car at
-/// speed logged as `drive` logs it, written and read back by name.
-/// They are appended, so the older columns keep their positions,
-/// and no new name starts like a column the readers find by prefix
-/// (ffb-replay's `time`, `steering_wheel`, `throttle`, `brake`;
-/// its track mode's `speed`, `gear`, `track_*`).
 #[test]
 fn aero_channels_reach_the_session_log() {
     let channels = telemetry_channels();
@@ -383,7 +322,6 @@ fn aero_channels_reach_the_session_log() {
     let values: Vec<f64> = lines.last().unwrap().split(',').map(|v| v.parse().unwrap()).collect();
     let col = |name: &str| values[header.iter().position(|h| h.starts_with(&format!("{name} ["))).unwrap()];
     let a = &last.aero;
-    // The FF1600 has drag and no downforce.
     assert_eq!(col("ride_height_front"), a.attitude.ride_height[0] * 1e3);
     assert_eq!(col("ride_height_rear"), a.attitude.ride_height[1] * 1e3);
     assert_eq!(col("downforce_front"), a.downforce[0]);
@@ -395,13 +333,9 @@ fn aero_channels_reach_the_session_log() {
     assert!(col("aero_yaw") >= 0.0 && col("aero_roll") >= 0.0);
 }
 
-/// A replay header rebuilds the venue it came from: same files,
-/// weather and options, and a car that starts bit-identical. Then
-/// the playback (resets included) ends where the recording did.
 #[test]
 fn replay_header_rebuilds_the_venue_and_plays_back() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    // By id, as `--track zandvoort`.
     let (sel, mut track) = Track::open(&data, Some("zandvoort")).unwrap();
     track.set_wetness(0.35);
     let digest = track.data_digest();
@@ -411,7 +345,6 @@ fn replay_header_rebuilds_the_venue_and_plays_back() {
         track_id: sel.id,
         wet: Some(0.35),
         auto_start: false,
-        // Fuel aboard, burned (APE-189): the replay carries it.
         fuel: Some(3.0),
         ..venue(TireStart { ambient: Ambient::from_celsius(9.0, 14.0), warm: false, warm_brakes: false, cold_engine: true, thermal_grip: false, model: TireModel::MagicFormula })
     };
@@ -430,8 +363,6 @@ fn replay_header_rebuilds_the_venue_and_plays_back() {
     assert_eq!((back.tires.ambient, back.tires.warm, back.tires.thermal_grip), (v.tires.ambient, false, false));
     assert_eq!(back.new_car().state_digest(), h.start_digest);
     assert_eq!((back.fuel, back.new_car().fuel()), (Some(3.0), Some(3.0)));
-    // The brakes (APE-238): worn pads, old fluid and a travel pedal
-    // come back from the header.
     let braked = Venue { brake_pedal: PedalSensor::Travel { reserve: 0.25 }, ..v.clone() }.with_brakes(Some(PadsArg::Millimetres(6.0)), Some(9.0)).unwrap();
     let hb = braked.replay_header("test");
     let tb = Tape::parse(TapeWriter::new(&hb).finish(&braked.new_car())).unwrap();
@@ -441,7 +372,6 @@ fn replay_header_rebuilds_the_venue_and_plays_back() {
     assert_eq!(bb.new_car().state_digest(), hb.start_digest);
     assert_ne!(hb.start_digest, h.start_digest);
 
-    // Record a robot with a reset partway, play it back.
     let mut car = v.new_car();
     let mut tape = TapeWriter::new(&h);
     let mut pilot = Autopilot::new();
@@ -471,8 +401,6 @@ fn replay_header_rebuilds_the_venue_and_plays_back() {
     assert_eq!(pb.car.state_digest(), car.state_digest());
 }
 
-/// Practice fuels the car (APE-189): none, the car as weighed; `--fuel`
-/// (or the menu's share) within the tank. The car carries it.
 #[test]
 fn the_session_sets_the_fuel() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -489,7 +417,6 @@ fn the_session_sets_the_fuel() {
     assert!(fuel(Some(FuelArg::Litres(tank.capacity_l + 1.0))).is_err(), "more than the tank holds");
     let fuelled = Venue { fuel_arg: Some(FuelArg::Litres(10.0)), ..v.clone() }.refuel().unwrap();
     assert_eq!(fuelled.new_car().fuel(), Some(10.0 * tank.density_kg_per_l));
-    // A car without a tank carries none, and refuses --fuel.
     let mut bare = v.clone();
     bare.def.params.fuel = None;
     bare.fuel_plan = Arc::default();
@@ -497,11 +424,6 @@ fn the_session_sets_the_fuel() {
     assert!(Venue { fuel_arg: Some(FuelArg::Full), ..bare }.refuel().is_err());
 }
 
-/// Practice in `drive` starts the driver in the pit box, and a reset
-/// goes back there; the robot modes start at the track's start
-/// position, and a replay starts where the session did. Parked there
-/// the car stays put, and no lap is timed before it reaches the
-/// start/finish line.
 #[test]
 fn practice_starts_in_the_pit_lane() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -522,12 +444,10 @@ fn practice_starts_in_the_pit_lane() {
     assert!(timer.in_progress().is_none(), "no lap from the pit box");
     let reset = v.reset_car(&car);
     assert!(at(&reset) < 1e-9, "a reset goes back to the pit box");
-    // The replay starts there too.
     let h = v.replay_header("test");
     assert!(h.pit_start);
     let back = Venue::from_replay(&h, &data).unwrap();
     assert_eq!(back.new_car().state_digest(), h.start_digest);
-    // The robot modes start at the track's start position.
     let (sx, sy, _) = track.start_position();
     let robot_mode = Venue { pit_start: false, ..v };
     assert!(from(&robot_mode.new_car(), (sx, sy)) < 1e-9);
@@ -566,24 +486,19 @@ fn configs_without_clutch_or_shifter_still_load() {
             "#;
     let cfg: ControlsConfig = toml::from_str(minimal).unwrap();
     assert!(cfg.clutch.is_none() && cfg.shifter.is_none());
-    // An axis the device does not have reads released, not a panic.
     let state = InputState::default();
     assert_eq!(cfg.brake.read(&state), 0.0);
-    // Round trip without a shifter writes no [shifter] section.
     assert!(!toml::to_string(&cfg).unwrap().contains("shifter"));
 
     let with_shifter = format!("{minimal}\n[shifter]\ndevice = \"H\"\ngears = [0, 1, 2, 3]\n");
     let cfg: ControlsConfig = toml::from_str(&with_shifter).unwrap();
     assert_eq!(cfg.shifter.as_ref().unwrap().reverse, None);
 
-    // No [display]: 4x MSAA, HUD on, triple screens off.
     let cfg: ControlsConfig = toml::from_str(minimal).unwrap();
     assert_eq!(cfg.display, DisplayConfig::default());
     assert!(!cfg.display.triple_screen.enabled && cfg.display.hud && cfg.display.preset().msaa_samples == 4);
     assert!(cfg.display.preset().shadows, "shadows on by default");
     assert_eq!(cfg.display.quality, Quality::High);
-    // A [display] without `shadows` (as written before it existed)
-    // keeps them on; `shadows = false` turns them off.
     let older = format!("{minimal}
 [display]
 msaa_samples = 4
@@ -595,7 +510,6 @@ hud = true
 shadows = false
 ");
     assert!(!toml::from_str::<ControlsConfig>(&off).unwrap().display.preset().shadows);
-    // A preset, with the config's own MSAA over it.
     let low = format!("{minimal}
 [display]
 quality = \"low\"
@@ -608,27 +522,19 @@ msaa_samples = 4
     let o = d.render_options();
     assert!(o.msaa_samples == 4 && o.anisotropy == 4 && o.detail_distance == 0.5 && o.shadow_map_size == 1024);
     assert!(toml::from_str::<ControlsConfig>(&format!("{minimal}\n[display]\nquality = \"ultra\"\n")).is_err());
-    // Written back, the unset overrides stay unset.
     let written = toml::to_string(&cfg).unwrap();
     assert!(written.contains("quality = \"high\"") && !written.contains("msaa_samples"), "{written}");
-    // Partial triple-screen section: the rest keeps its defaults.
     let triple = format!("{minimal}\n[display.triple_screen]\nenabled = true\nbezel_mm = 30.0\n");
     let cfg: ControlsConfig = toml::from_str(&triple).unwrap();
     let t = &cfg.display.triple_screen;
     assert!(t.enabled && t.bezel_mm == 30.0 && t.distance_mm == 650.0);
     let g = t.geometry().unwrap();
     assert!((g.bezel - 0.030).abs() < 1e-12 && (g.side_angle - 60f64.to_radians()).abs() < 1e-12);
-    // Typos and impossible rigs are errors, not silent defaults.
     assert!(toml::from_str::<ControlsConfig>(&format!("{minimal}\n[display]\nmsaa = 4\n")).is_err());
     let flat_out = TripleScreenConfig { side_angle_deg: 95.0, ..TripleScreenConfig::default() };
     assert!(flat_out.geometry().is_err());
 }
 
-/// `preview --repeatable` (APE-148): frame k sees the car after k *
-/// REPEATABLE_FRAME_STEPS physics steps, however the physics and
-/// render threads happen to be timed, so two runs see the same
-/// states, bit for bit (wheel spin and the smoothed acceleration
-/// integrate from snapshot to snapshot, so the cadence counts too).
 #[test]
 fn repeatable_frames_see_the_same_states_however_the_threads_are_timed() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -639,8 +545,6 @@ fn repeatable_frames_see_the_same_states_however_the_threads_are_timed() {
     let dt = 1.0 / f64::from(PHYSICS_HZ);
     let total = repeatable_steps(0.8);
     assert_eq!(total, 800);
-    // Every `physics_pause`th publish and `render_pause`th frame
-    // sleeps a millisecond (0: never), to shuffle the timing.
     let run = |physics_pause: u64, render_pause: u64| -> Vec<[u64; 7]> {
         let shared = Shared::default();
         let (mut to_render, mut from_physics) = handoffs();
@@ -666,8 +570,6 @@ fn repeatable_frames_see_the_same_states_however_the_threads_are_timed() {
                 }
             });
             let mut seen = Vec::new();
-            // A few frames past the end, as the preview takes its
-            // last shots.
             for frame in 0..total / REPEATABLE_FRAME_STEPS + 3 {
                 shared.want_steps((frame * REPEATABLE_FRAME_STEPS).min(total));
                 if render_pause > 0 && frame.is_multiple_of(render_pause) {
@@ -685,16 +587,12 @@ fn repeatable_frames_see_the_same_states_however_the_threads_are_timed() {
         })
     };
     let steady = run(0, 0);
-    // The robot is on its way and the wheels turning by the end.
     let last = steady.last().map(|v| v.map(f64::from_bits)).expect("frames");
     assert!(last[4] != 0.0 && steady.first() != steady.last());
     assert!(steady == run(3, 0), "physics paused now and then");
     assert!(steady == run(0, 5), "frames paused now and then");
 }
 
-/// On triple screens a shot with its own camera (a mirror zoom, an
-/// orbit) is one symmetric view; the live view and the driver's eye
-/// keep the three screens (APE-116).
 #[test]
 fn shots_with_their_own_camera_skip_the_triple_projection() {
     let triple = Some(TripleScreenConfig::default().geometry().unwrap());
@@ -709,7 +607,6 @@ fn shots_with_their_own_camera_skip_the_triple_projection() {
         assert!(frame_screens(triple, Some(rig), aspect).is_some(), "{rig:?}");
     }
     assert!(frame_screens(triple, None, aspect).is_some());
-    // A single screen stays one view whatever the shot.
     assert!(frame_screens(None, None, aspect).is_none() && frame_screens(None, Some(ShotView::Cockpit), aspect).is_none());
 }
 
@@ -718,11 +615,8 @@ fn display_args_override_the_config() {
     let args = DisplayArgs { triple: true, msaa: Some(1), no_hud: true, no_shadows: true, ..Default::default() };
     let d = args.apply(DisplayConfig::default());
     assert!(d.triple_screen.enabled && !d.hud && d.preset().msaa_samples == 1 && !d.preset().shadows);
-    // No flags: the config stands.
     let cfg = DisplayConfig { msaa_samples: Some(8), ..DisplayConfig::default() };
     assert_eq!(DisplayArgs::default().apply(cfg.clone()), cfg);
-    // --quality replaces the config's preset and its own settings;
-    // flags go over it.
     let medium = DisplayArgs { quality: Some(Quality::Medium), ..Default::default() }.apply(cfg.clone());
     assert_eq!(medium.preset(), Quality::Medium.preset());
     let p = DisplayArgs { quality: Some(Quality::Medium), no_ao: true, msaa: Some(4), ..Default::default() }.apply(cfg).preset();
@@ -740,7 +634,6 @@ fn cli(args: &[&str]) -> Result<Cli, String> {
     parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
 }
 
-/// `args` parsed into a mode and its options; panics if they don't.
 fn runs(args: &[&str]) -> (Mode, Options) {
     match cli(args) {
         Ok(Cli::Run(mode, options)) => (mode, *options),
@@ -748,7 +641,6 @@ fn runs(args: &[&str]) -> (Mode, Options) {
     }
 }
 
-/// The error `args` give; panics if they parse.
 fn refused(args: &[&str]) -> String {
     match cli(args) {
         Err(e) => e,
@@ -756,11 +648,8 @@ fn refused(args: &[&str]) -> String {
     }
 }
 
-/// APE-158: a stray argument, an unknown command or option, or an
-/// option's missing or bad value is an error, never a drive.
 #[test]
 fn a_slip_on_the_command_line_is_an_error_not_a_drive() {
-    // `cargo run -p apex-drive -- drive menu` drove, FFB live.
     assert!(refused(&["drive", "menu"]).contains("\"drive\""));
     assert!(refused(&["drive"]).contains("\"drive\""));
     assert!(refused(&["menu", "extra"]).contains("\"extra\""));
@@ -768,7 +657,6 @@ fn a_slip_on_the_command_line_is_an_error_not_a_drive() {
     assert!(refused(&["preview", "abc"]).contains("\"abc\""));
     assert!(refused(&["bench", "--quality"]).contains("--quality"));
     assert!(refused(&["bench", "--quality", "ultra"]).contains("\"ultra\""));
-    // A command after the options, or a second one.
     assert!(refused(&["--triple", "menu"]).contains("comes first"));
     assert!(refused(&["--track", "zandvoort", "preview"]).contains("comes first"));
     assert!(refused(&["menu", "drive"]).contains("comes first"));
@@ -815,7 +703,6 @@ fn a_slip_on_the_command_line_is_an_error_not_a_drive() {
         &["--volume", "1.5"],
         &["--msaa", "four"],
         &["--camera", "drone"],
-        // Races, qualifying and robot opponents went (APE-386).
         &["--field", "12"],
         &["--race", "5"],
         &["--qualify", "10"],
@@ -843,8 +730,6 @@ fn a_slip_on_the_command_line_is_an_error_not_a_drive() {
     }
 }
 
-/// Every form in the usage header, README and CLAUDE.md parses
-/// as before.
 #[test]
 fn the_documented_command_lines_parse() {
     let (mode, o) = runs(&[]);
@@ -920,9 +805,6 @@ fn the_documented_command_lines_parse() {
     ));
 }
 
-/// APE-352: `preview --video` / `--frames` record in lockstep (they
-/// imply --repeatable), 60 frames a simulated second unless --fps says
-/// otherwise; only the preview records, and a clip must lie in the run.
 #[test]
 fn a_preview_records_a_video_or_frames() {
     let (mode, o) = runs(&[
@@ -938,7 +820,6 @@ fn a_preview_records_a_video_or_frames() {
     let r = &o.display.record;
     assert!(r.frames == Some(PathBuf::from("DIR")) && r.fps() == 30 && r.clip.is_none() && r.wants(0.0) && !r.past(1e6));
     assert!(o.display.repeatable && r.ffmpeg == Some(PathBuf::from("C:/ffmpeg/bin/ffmpeg.exe")));
-    // Without them nothing is recorded and the run is as before.
     let (_, o) = runs(&["preview", "20"]);
     assert!(!o.display.record.on() && !o.display.repeatable);
     for args in [
@@ -959,14 +840,11 @@ fn a_preview_records_a_video_or_frames() {
     ] {
         refused(args);
     }
-    // Frame k shows the nearest physics step to k / fps: 4 a frame as
-    // --repeatable always did, 16 or 17 at 60 fps.
     assert!((0..1000).all(|k| lockstep_steps(k, REPEATABLE_FPS) == k * REPEATABLE_FRAME_STEPS));
     assert_eq!((1..=6).map(|k| lockstep_steps(k, 60)).collect::<Vec<_>>(), [17, 33, 50, 67, 83, 100]);
     assert_eq!(lockstep_steps(60 * 125, 60), 125 * u64::from(PHYSICS_HZ));
 }
 
-/// Every option in the usage header, with its value.
 #[test]
 fn every_option_parses() {
     let (mode, o) = runs(&[
@@ -985,15 +863,12 @@ fn every_option_parses() {
     assert!(o.tires.warm && !o.tires.warm_brakes && !o.tires.thermal_grip && o.tires.ambient == Ambient::from_celsius(-5.0, 10.0));
     assert!(o.wet == Some(0.5) && !o.auto_start && o.record == Some(PathBuf::from("out/x.replay")) && o.stream_port == Some(5000) && o.no_dash);
     assert!(o.damage);
-    // The road defaults to the air plus 5; --no-stream; --track
-    // after --proving-ground wins, as before.
     let (_, o) = runs(&["--ambient", "10", "--no-stream", "--proving-ground", "--track", "t"]);
     assert!(o.tires.ambient == Ambient::from_celsius(10.0, 15.0) && o.stream_port.is_none() && !o.proving_ground);
     let (_, o) = runs(&["--warm-brakes"]);
     assert!(o.tires.warm_brakes && !o.tires.warm, "--warm-brakes warms the brakes only (APE-222)");
     let (_, o) = runs(&["--cold-engine"]);
     assert!(o.tires.cold_engine && !TireStart::default().cold_engine);
-    // The brakes across sessions (APE-238).
     let (_, o) = runs(&["--pads", "carried", "--fluid-age", "6"]);
     assert_eq!((o.pads, o.fluid_age), (Some(PadsArg::Carried), Some(6.0)));
     assert_eq!(runs(&["--pads", "4.5"]).1.pads, Some(PadsArg::Millimetres(4.5)));
@@ -1002,9 +877,6 @@ fn every_option_parses() {
     assert!(refused(&["--fluid-age", "-1"]).contains("--fluid-age"));
 }
 
-/// The brakes as set up (APE-238): the fluid's age into every car,
-/// pads of a thickness into the driver's car only, the robots on
-/// new pads; too thick refused.
 #[test]
 fn fluid_age_and_pads_set_the_driver_s_brakes() {
     let v = venue(TireStart::default()).with_brakes(Some(PadsArg::Millimetres(4.0)), Some(12.0)).unwrap();
@@ -1026,18 +898,12 @@ fn column_feel_is_the_car_column_through_the_gain() {
     let (gain, base, half) = (0.5, 12.0, 450f64.to_radians());
     let feel = column_feel(&column, gain, base, half);
     for omega in [-6.0, -1.0, -0.2, 0.0, 0.05, 0.4, 3.0] {
-        // ISO + = left; device + = right.
         let device = feel.force(-omega / half);
         let expected = -column.torque(omega) * gain / base;
         assert!((device - expected).abs() < 1e-12, "omega {omega}: {device} vs {expected}");
     }
 }
 
-/// The robot's physics step at Zandvoort allocates nothing once it has
-/// settled (APE-318): the barriers, the marshal, the robot, the tape, the
-/// car, the sound tap and a telemetry row, as `drive preview` steps them,
-/// over 4 s mid-lap. The drive binary's counting allocator counts this
-/// thread's allocations by phase, so a failure names where.
 #[test]
 fn a_steady_robot_step_allocates_nothing() {
     use apex_core::phase::{self, Phase, PhaseTimes};
@@ -1071,7 +937,6 @@ fn a_steady_robot_step_allocates_nothing() {
         let _phase = phase::enter(Phase::Telemetry);
         telemetry_row(&mut row, k as f64 * dt, car, out, &c, 0.0, Some(&track), &mut hint);
     };
-    // Away from the pit lane and up to speed: buffers at their size.
     for k in 0..6000 {
         step(k, &mut car, &mut out);
     }

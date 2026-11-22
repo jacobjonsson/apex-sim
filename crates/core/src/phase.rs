@@ -1,93 +1,26 @@
-//! Time per phase of a physics step, measured headless (APE-318).
-//!
-//! The Tracy zones in [`crate::profile`] show the split only with the
-//! `tracy` feature and the profiler attached. This module measures a few
-//! named phases in every build, cheaply enough to leave on in `drive
-//! preview` and `drive lap`, and reports each phase's time per step as
-//! p50 / p95 / p99 in their `--summary`.
-//!
-//! The times are exclusive: entering a phase pauses the one it is nested
-//! in (the ground queries inside the car's step are charged to
-//! [`Phase::Surface`], not to [`Phase::Car`] as well), and the time inside
-//! a step that no phase claims is [`Phase::Other`]. So a step's phases add
-//! up to the whole step.
-//!
-//! Use:
-//!
-//! ```
-//! use apex_core::phase::{self, Phase, PhaseTimes};
-//!
-//! phase::record_on_this_thread(true);
-//! let mut times = PhaseTimes::new();
-//! for _ in 0..3 {
-//!     phase::begin_step();
-//!     {
-//!         let _phase = phase::enter(Phase::Car);
-//!         // ... the car's step; a nested phase::enter pauses Car ...
-//!     }
-//!     phase::end_step(&mut times);
-//! }
-//! assert_eq!(times.steps(), 3);
-//! ```
-//!
-//! Off (the default on every thread) [`enter`] reads one thread-local
-//! flag and returns a guard that does nothing, so the car's step costs the
-//! same in tests and tools that never turn it on. On, each phase boundary
-//! reads the clock once (`Instant::now`, ~25 ns on Windows); a step of the
-//! FF1600 crosses about 20 of them.
-//!
-//! The clock is wall time. It is only ever read into [`PhaseTimes`]: the
-//! physics never sees it, so stepping is the same with it on or off
-//! (CONVENTIONS, "Time").
-//!
-//! The per-thread state is fixed-size `Cell`s and [`PhaseTimes`] fixed
-//! histograms allocated once, so timing a step allocates nothing.
-
-// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
 #![deny(clippy::disallowed_types)]
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-/// A named part of a physics step. The numbering is the order of
-/// [`Phase::ALL`] and of the summaries' tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Phase {
-    /// In the step, in no named phase: the lap timer, the FFB command,
-    /// the replay tape, the tool's own statistics.
     Other,
-    /// The car's own step: kinematics, suspension, aero, brakes, fuel and
-    /// the body's integration (`Car::step` less the phases below).
     Car,
-    /// Ground queries under the wheels: the surface and the tire's
-    /// envelope over it.
     Surface,
-    /// The tire model: contact forces, slip, bristles and heat
-    /// (`Wheel::update_contact`).
     Tires,
-    /// The driveline solve and the wheels' spin (`Drivetrain::step`,
-    /// `Wheel::integrate_spin`, the shafts' twist).
     Drivetrain,
-    /// The barrier walls: contact before the step, impulse and scrape
-    /// after it.
     Barriers,
-    /// The robot driver's controls.
     Robot,
-    /// The robot's marshal: is the car stuck or off, and where it goes
-    /// back on.
     Marshal,
-    /// The sound tap: the audio frame for the synth.
     Sound,
-    /// Telemetry: building the row and publishing it (stream, recorder).
     Telemetry,
 }
 
-/// How many phases there are.
 pub const COUNT: usize = 10;
 
 impl Phase {
-    /// Every phase, in order.
     pub const ALL: [Phase; COUNT] = [
         Phase::Other,
         Phase::Car,
@@ -101,7 +34,6 @@ impl Phase {
         Phase::Telemetry,
     ];
 
-    /// The phase's key in summaries.
     pub const fn name(self) -> &'static str {
         match self {
             Phase::Other => "other",
@@ -122,9 +54,6 @@ impl Phase {
     }
 }
 
-/// The calling thread's clock: whether it records, the phase it is in,
-/// since when, and each phase's time in this step so far [ns]; with an
-/// allocation count to read, each phase's allocations too.
 struct Clock {
     on: Cell<bool>,
     current: Cell<Phase>,
@@ -137,8 +66,6 @@ struct Clock {
 }
 
 impl Clock {
-    /// Charge the time (and allocations) since the last boundary to the
-    /// current phase.
     #[inline]
     fn charge(&self, now: Instant) {
         let k = self.current.get().index();
@@ -172,10 +99,6 @@ thread_local! {
     };
 }
 
-/// Count each phase's heap allocations too, on the calling thread:
-/// `count` is the thread's allocations so far (`apex_platform::alloc_count`
-/// in a binary that installs its counting allocator; this crate cannot
-/// install one). [`end_step`] returns them.
 pub fn count_allocations_with(count: Option<fn() -> u64>) {
     CLOCK.with(|c| c.allocations.set(count));
 }
@@ -184,8 +107,6 @@ fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Turn the phase clock on or off on the calling thread (off on every
-/// thread until turned on).
 pub fn record_on_this_thread(on: bool) {
     CLOCK.with(|c| {
         c.on.set(on);
@@ -194,28 +115,20 @@ pub fn record_on_this_thread(on: bool) {
     });
 }
 
-/// Whether the calling thread records phases.
 pub fn recording() -> bool {
     CLOCK.with(|c| c.on.get())
 }
 
-/// Whether the environment allows the clock: `APEX_PHASE_TIMES=0` turns
-/// it off, to measure what it costs (the run's busy time with and without).
 pub fn allowed_by_env() -> bool {
     std::env::var_os("APEX_PHASE_TIMES").is_none_or(|v| v != "0")
 }
 
-/// While held, the calling thread's time goes to the phase it entered;
-/// dropped, back to the phase it was in.
 #[derive(Debug)]
 #[must_use = "the phase ends when the guard is dropped"]
 pub struct PhaseGuard {
-    /// The phase to go back to; None when the clock is off.
     back_to: Option<Phase>,
 }
 
-/// Enter `phase` until the guard drops. Does nothing (one flag read)
-/// while the calling thread does not record.
 #[inline]
 pub fn enter(phase: Phase) -> PhaseGuard {
     let back_to = CLOCK.with(|c| {
@@ -242,8 +155,6 @@ impl Drop for PhaseGuard {
     }
 }
 
-/// Start a step on the calling thread: every phase's time to zero, the
-/// clock running in [`Phase::Other`]. Does nothing while off.
 #[inline]
 pub fn begin_step() {
     CLOCK.with(|c| {
@@ -263,10 +174,6 @@ pub fn begin_step() {
     });
 }
 
-/// End the step begun by [`begin_step`] and add its phases to `times`.
-/// Returns each phase's allocations in the step (zeros without
-/// [`count_allocations_with`]). Does nothing while off, or outside a
-/// step.
 #[inline]
 pub fn end_step(times: &mut PhaseTimes) -> [u64; COUNT] {
     CLOCK.with(|c| {
@@ -275,7 +182,6 @@ pub fn end_step(times: &mut PhaseTimes) -> [u64; COUNT] {
         }
         c.charge(Instant::now());
         let spent: [u64; COUNT] = std::array::from_fn(|i| c.spent[i].get());
-        // The step's own end is not a phase boundary.
         times.add(&spent, c.crossings.get() - 1);
         c.since.set(None);
         c.current.set(Phase::Other);
@@ -283,19 +189,16 @@ pub fn end_step(times: &mut PhaseTimes) -> [u64; COUNT] {
     })
 }
 
-/// Buckets of the log-linear histogram: exact below 64 ns, then 32 per
-/// power of two (each ~3 % wide) up to 2^40 ns (~18 min).
 const LINEAR: usize = 64;
 const SUB: usize = 32;
 const OCTAVES: usize = 34;
 const BUCKETS: usize = LINEAR + OCTAVES * SUB;
 
-/// The bucket of a time [ns].
 fn bucket(ns: u64) -> usize {
     if ns < LINEAR as u64 {
         return ns as usize;
     }
-    let e = 63 - ns.leading_zeros() as usize; // >= 6
+    let e = 63 - ns.leading_zeros() as usize;
     if e >= 6 + OCTAVES {
         return BUCKETS - 1;
     }
@@ -303,7 +206,6 @@ fn bucket(ns: u64) -> usize {
     LINEAR + (e - 6) * SUB + m
 }
 
-/// The middle of a bucket [ns].
 fn bucket_mid(b: usize) -> f64 {
     if b < LINEAR {
         return b as f64;
@@ -313,8 +215,6 @@ fn bucket_mid(b: usize) -> f64 {
     (SUB + m) as f64 * width + 0.5 * width
 }
 
-/// One phase's time per step [us]: the mean (exact) and percentiles
-/// (from the histogram, within ~1.5 %).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Spread {
     pub mean: f64,
@@ -324,11 +224,8 @@ pub struct Spread {
     pub max: f64,
 }
 
-/// A histogram of time per step for each phase and the whole step,
-/// allocated once (~50 kB), then filled without allocating.
 #[derive(Debug, Clone)]
 pub struct PhaseTimes {
-    /// `COUNT` phases, then the step's total.
     counts: Box<[[u32; BUCKETS]; COUNT + 1]>,
     sum_ns: [u64; COUNT + 1],
     max_ns: [u64; COUNT + 1],
@@ -347,8 +244,6 @@ impl PhaseTimes {
         Self { counts: Box::new([[0; BUCKETS]; COUNT + 1]), sum_ns: [0; COUNT + 1], max_ns: [0; COUNT + 1], steps: 0, crossings: 0 }
     }
 
-    /// Add one step: each phase's time in it [ns] and the phase
-    /// boundaries it crossed.
     pub fn add(&mut self, spent: &[u64; COUNT], crossings: u32) {
         let total: u64 = spent.iter().sum();
         for (k, &ns) in spent.iter().chain(std::iter::once(&total)).enumerate() {
@@ -361,23 +256,18 @@ impl PhaseTimes {
         self.crossings += u64::from(crossings);
     }
 
-    /// Steps added.
     pub fn steps(&self) -> u64 {
         self.steps
     }
 
-    /// Phase boundaries crossed per step, on average: what the clock
-    /// costs is about this many clock reads.
     pub fn crossings_per_step(&self) -> f64 {
         if self.steps == 0 { 0.0 } else { self.crossings as f64 / self.steps as f64 }
     }
 
-    /// A phase's time per step [us]; zeros before the first step.
     pub fn spread(&self, phase: Phase) -> Spread {
         self.spread_of(phase.index())
     }
 
-    /// The whole step's time [us].
     pub fn total(&self) -> Spread {
         self.spread_of(COUNT)
     }
@@ -407,7 +297,6 @@ impl PhaseTimes {
         }
     }
 
-    /// One line per phase that took any time, for the console.
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         let row = |name: &str, s: Spread| format!("  {name:<11} mean {:6.2}  p50 {:6.2}  p95 {:6.2}  p99 {:6.2}  max {:7.1} us", s.mean, s.p50, s.p95, s.p99, s.max);
@@ -425,6 +314,20 @@ impl PhaseTimes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recorded_step_counts_once_per_end_step() {
+        record_on_this_thread(true);
+        let mut times = PhaseTimes::new();
+        for _ in 0..3 {
+            begin_step();
+            {
+                let _phase = enter(Phase::Car);
+            }
+            end_step(&mut times);
+        }
+        assert_eq!(times.steps(), 3);
+    }
 
     fn spin(d: Duration) {
         let t = Instant::now();
@@ -465,14 +368,10 @@ mod tests {
         record_on_this_thread(false);
         assert_eq!(times.steps(), 5);
         let (car, ground, total) = (times.spread(Phase::Car), times.spread(Phase::Surface), times.total());
-        // At least as long as spun (the mean is exact; a percentile is
-        // its bucket's middle, within ~1.6 %), and not much more.
         assert!(car.mean >= 200.0 && car.mean < 400.0 && car.p50 >= 0.98 * 200.0, "{car:?}");
         assert!(ground.mean >= 100.0 && ground.mean < 300.0 && ground.p50 >= 0.98 * 100.0, "{ground:?}");
-        // The parts add up to the whole (means are exact).
         let sum: f64 = Phase::ALL.iter().map(|&p| times.spread(p).mean).sum();
         assert!((sum - total.mean).abs() < 1e-6, "{sum} vs {}", total.mean);
-        // Four boundaries per step: into Car, into Surface, out of both.
         assert_eq!(times.crossings_per_step(), 4.0);
     }
 
@@ -485,7 +384,7 @@ mod tests {
         record_on_this_thread(true);
         count_allocations_with(Some(|| MADE.with(Cell::get)));
         let mut times = PhaseTimes::new();
-        make(5); // before the step: not counted
+        make(5);
         begin_step();
         make(1);
         {

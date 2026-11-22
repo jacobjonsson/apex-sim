@@ -1,39 +1,15 @@
-//! Rhineland-Palatinate's open geodata (APE-416): the Landesamt fur
-//! Vermessung und Geobasisinformation's (LVermGeo) DGM1 (the ground) and
-//! DOM1 (the surface), 1 m from airborne LiDAR, as GeoTIFF tiles of 1 x 1
-//! km on ETRS89 / UTM 32N, heights above DHHN2016, under the Datenlizenz
-//! Deutschland Namensnennung 2.0.
-//!
-//! The tiles are files, not answers to a box: `dgm1_32_353_5577_1_rp_2025.tif`
-//! is the tile whose south-west corner is at E 353 km, N 5577 km, flown
-//! in 2025. The year differs from tile to tile, so each tile's name is
-//! read first from the download folder's index filtered to it (Apache's
-//! `?P=` pattern: a 7 KB page instead of the whole folder's). The files
-//! are LZW with the horizontal predictor on the floats (written by
-//! LAStools), strips of 2 rows, -9999 where there is no data: about 1.5
-//! MB a tile for the ground, 1.9 MB for the surface. `fetch` assembles
-//! them like AHN4's tiles (`fetch::fetch_mosaic`), over the grid box
-//! rounded out to whole kilometres ([`align`]).
-
 use crate::fetch;
 use std::process::Command;
 
-/// The download folders' root.
 pub const BASE: &str = "https://geobasis-rlp.de/data";
-/// The products: the ground and the surface.
 pub const DGM1: &str = "dgm1";
 pub const DOM1: &str = "dom1";
-/// Cell and tile side [m].
 pub const CELL: f64 = 1.0;
 pub const TILE: f64 = 1000.0;
-/// Bytes a square metre as served (the Nurburgring's tiles: 1.5 and 1.9 MB).
 pub const DGM1_BYTES_PER_M2: f64 = 1.6;
 pub const DOM1_BYTES_PER_M2: f64 = 2.0;
 
-/// The year the data was downloaded, which the attribution names.
 pub const DOWNLOAD_YEAR: &str = "2026";
-/// The attribution the licence asks for (the LVermGeo's form; "Daten
-/// bearbeitet": the data are processed, resampled and cut).
 pub const ATTRIBUTION: &str = "©GeoBasis-DE / LVermGeoRP (2026), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet]";
 pub const LICENCE: &str = "Datenlizenz Deutschland - Namensnennung - Version 2.0 (GeoBasis-DE / LVermGeoRP)";
 pub const LICENCE_LINE: &str = "LVermGeo RLP DGM1 and DOM1 under the Datenlizenz Deutschland Namensnennung 2.0 (credit: ©GeoBasis-DE / LVermGeoRP (2026), dl-de/by-2-0)";
@@ -44,25 +20,20 @@ pub const SCENERY_CREDIT: [&str; 3] = [
     "  Datenlizenz Deutschland Namensnennung 2.0: https://www.govdata.de/dl-de/by-2-0",
 ];
 
-/// A grid box [e0, n0, e1, n1] rounded out to whole tiles.
 pub fn align([e0, n0, e1, n1]: [f64; 4]) -> [f64; 4] {
     let down = |v: f64| (v / TILE).floor() * TILE;
     let up = |v: f64| (v / TILE).ceil() * TILE;
     [down(e0), down(n0), up(e1), up(n1)]
 }
 
-/// The tile's name without the year: `dgm1_32_353_5577_1_rp_`.
 fn stem(product: &str, e0: f64, n0: f64) -> String {
     format!("{product}_32_{:.0}_{:.0}_1_rp_", (e0 / TILE).floor(), (n0 / TILE).floor())
 }
 
-/// The download folder's index filtered to the tile whose south-west
-/// corner is at (e0, n0) [m].
 pub fn listing_url(product: &str, e0: f64, n0: f64) -> String {
     format!("{BASE}/{product}/current/tif/?P={}*.tif", stem(product, e0, n0))
 }
 
-/// The tile's file in an index page: the latest year's, if any.
 pub fn file_in_listing(html: &str, product: &str, e0: f64, n0: f64) -> Option<String> {
     let stem = stem(product, e0, n0);
     let mut best: Option<String> = None;
@@ -80,8 +51,6 @@ pub fn file_in_listing(html: &str, product: &str, e0: f64, n0: f64) -> Option<St
     best
 }
 
-/// The URL of a tile's file, found in the filtered index (each request
-/// retried like a download).
 pub fn resolve(product: &str, e0: f64, n0: f64) -> Result<String, String> {
     let url = listing_url(product, e0, n0);
     let mut page = String::new();
@@ -117,13 +86,10 @@ pub fn resolve(product: &str, e0: f64, n0: f64) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    /// The Nurburgring's tiles: named by their south-west corner in km,
-    /// the latest year taken from the index; the box rounded out to them.
     #[test]
     fn names_tiles_from_the_index() {
         assert_eq!(align([352_400.0, 5_576_300.0, 354_100.0, 5_578_000.0]), [352_000.0, 5_576_000.0, 355_000.0, 5_578_000.0]);
         assert_eq!(listing_url(DGM1, 353_000.0, 5_577_000.0), "https://geobasis-rlp.de/data/dgm1/current/tif/?P=dgm1_32_353_5577_1_rp_*.tif");
-        // As the server answers (cut down): the .tfw beside each, two years.
         let html = r#"<tr><td><a href="?C=N;O=D;P=dgm1_32_353_5577_1_rp_*.tif">Name</a></td></tr>
 <tr><td><a href="/data/dgm1/current/">Parent Directory</a></td></tr>
 <tr><td><a href="dgm1_32_353_5577_1_rp_2019.tif">dgm1_32_353_5577_1_rp_2019.tif</a></td></tr>

@@ -1,6 +1,3 @@
-//! `drive calibrate`, `calibrate-buttons`, `calibrate-shifter` and
-//! `calibrate-menu`: finding the devices' axes and buttons.
-
 use apex_platform::dinput::{Access, Device, DirectInput};
 use crate::menu::input::MenuButtons;
 use std::fs;
@@ -11,7 +8,6 @@ use super::config::{AudioConfig, ButtonMap, CONFIG_PATH, ControlsConfig, DashCon
 use super::AnyResult;
 use super::venue::Venue;
 
-/// Detect the wheel buttons that drive the front end's menus.
 pub(crate) fn calibrate_menu() -> AnyResult<()> {
     let text = fs::read_to_string(CONFIG_PATH).map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
     let mut cfg: ControlsConfig = toml::from_str(&text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
@@ -21,7 +17,6 @@ pub(crate) fn calibrate_menu() -> AnyResult<()> {
         .into_iter()
         .find(|d| d.product_name.contains(&cfg.wheel_device))
         .ok_or_else(|| format!("wheel {:?} not found", cfg.wheel_device))?;
-    // Shared: buttons only, no force feedback.
     let mut dev = di.open(&info, Access::Shared)?;
     println!("Wheel buttons for the menus on {}. A hat (D-pad) is used by itself; skip what it covers.\n", info.product_name);
     wait_enter("Let go of all wheel buttons and paddles, then press Enter.")?;
@@ -68,7 +63,6 @@ fn wait_enter(prompt: &str) -> AnyResult<()> {
     Ok(())
 }
 
-/// Average axis values over half a second.
 fn sample(dev: &mut Device) -> AnyResult<[f64; 8]> {
     let mut sum = [0.0; 8];
     const N: usize = 50;
@@ -82,7 +76,6 @@ fn sample(dev: &mut Device) -> AnyResult<[f64; 8]> {
     Ok(sum.map(|v| v / N as f64))
 }
 
-/// The axis (not in `exclude`) that moved most between `rest` and `now`.
 fn moved_axis(rest: &[f64; 8], now: &[f64; 8], exclude: &[usize]) -> Option<(usize, f64)> {
     (0..8)
         .filter(|i| !exclude.contains(i))
@@ -91,7 +84,6 @@ fn moved_axis(rest: &[f64; 8], now: &[f64; 8], exclude: &[usize]) -> Option<(usi
         .filter(|(_, d)| d.abs() > 0.3)
 }
 
-/// `drive calibrate [DEVICE]`: DEVICE is part of the pedals' name.
 pub(crate) fn calibrate(device: Option<&str>) -> AnyResult<()> {
     let di = DirectInput::new()?;
     let devices = di.devices()?;
@@ -134,7 +126,6 @@ pub(crate) fn calibrate(device: Option<&str>) -> AnyResult<()> {
     print!("4/4");
     let clutch = detect("CLUTCH", &[throttle.axis, brake.axis], true)?;
 
-    // Keep wheel/FFB settings from an existing config if there is one.
     let previous: Option<ControlsConfig> =
         fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
     let cfg = ControlsConfig {
@@ -172,9 +163,6 @@ pub(crate) fn calibrate(device: Option<&str>) -> AnyResult<()> {
     Ok(())
 }
 
-/// Detect shift paddles, a reset button and (optional) starter and
-/// pause buttons on the wheel: press each when asked (15 s each, or wait it out to
-/// skip), [`BUTTON_PROMPTS`].
 pub(crate) fn calibrate_buttons() -> AnyResult<()> {
     let text = fs::read_to_string(CONFIG_PATH)
         .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
@@ -198,7 +186,6 @@ pub(crate) fn calibrate_buttons() -> AnyResult<()> {
             if new != 0 {
                 let b = new.trailing_zeros();
                 println!("  -> {what}: button {b}");
-                // Wait for release so it isn't picked up by the next prompt.
                 while dev.poll()?.button_mask() & !rest != 0 {
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -218,19 +205,14 @@ pub(crate) fn calibrate_buttons() -> AnyResult<()> {
     Ok(())
 }
 
-/// One `calibrate-buttons` prompt: what to press, and where the button
-/// goes under `[buttons]`.
 #[derive(Clone, Copy)]
 pub(crate) struct ButtonPrompt {
     pub(crate) what: &'static str,
     slot: fn(&mut ButtonMap) -> &mut Option<u32>,
-    /// Optional: skipping keeps the button set now (a required one is
-    /// cleared, as the paddles and reset always were).
     pub(crate) optional: bool,
 }
 
 impl ButtonPrompt {
-    /// Store the button found for this prompt (None: skipped).
     pub(crate) fn take(&self, buttons: &mut ButtonMap, found: Option<u32>) {
         if found.is_some() || !self.optional {
             *(self.slot)(buttons) = found;
@@ -238,9 +220,6 @@ impl ButtonPrompt {
     }
 }
 
-/// `calibrate-buttons` asks for these, in order. The starter (APE-75)
-/// and pause (APE-244, as the front end's Controls screen) are
-/// optional: S and P on the keyboard always work.
 pub(crate) const BUTTON_PROMPTS: [ButtonPrompt; 5] = [
     ButtonPrompt { what: "UPSHIFT paddle", slot: |b| &mut b.upshift, optional: false },
     ButtonPrompt { what: "DOWNSHIFT paddle", slot: |b| &mut b.downshift, optional: false },
@@ -257,9 +236,6 @@ pub(crate) const BUTTON_PROMPTS: [ButtonPrompt; 5] = [
     },
 ];
 
-/// Detect an H-pattern shifter: put the lever in each slot when asked.
-/// Any connected device may be the shifter (a standalone one, or slots
-/// on the wheel or pedal base); the first slot found picks the device.
 pub(crate) fn calibrate_shifter(venue: &Venue) -> AnyResult<()> {
     let text = fs::read_to_string(CONFIG_PATH)
         .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;

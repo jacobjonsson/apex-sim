@@ -1,44 +1,21 @@
-//! The ground the car drives on, as a concrete type (APE-391).
-//!
-//! The car asks its [`Ground`] for the contact under each wheel every step,
-//! and the tire envelope asks it for heights along each patch: up to ~160
-//! queries a step. An enum over the grounds that exist reaches each by
-//! static dispatch, so they inline; `dyn Surface` could not
-//! (docs/ARCHITECTURE.md, rule 3). The test and rig grounds are data here
-//! too: a plane, a split-friction road, a road profile along x, the rig's
-//! kerb strip.
-//!
-//! The track is held by an `Arc`, set once when the car is put on it: the
-//! step only borrows it, never clones it (rule 2).
-
 use crate::validation::{KerbStrip, SplitMu};
 use apex_core::math::Vec3;
 use apex_core::surface::{FlatGround, Surface, SurfaceContact, SurfaceProperties};
 use apex_track::Track;
 use std::sync::Arc;
 
-/// What the car drives on.
 #[derive(Debug, Clone, Default)]
 pub enum Ground {
-    /// The plane z = 0, asphalt everywhere ([`FlatGround`]): how
-    /// `Car::new` starts.
     #[default]
     Flat,
-    /// A track's surface: its mesh, materials and the terrain around it.
     Track(Arc<Track>),
-    /// One material on a plane that falls `grade` per metre towards +x.
     Plane { grade: f64, properties: SurfaceProperties },
-    /// Flat asphalt whose grip differs left and right of y = 0 (APE-264).
     SplitMu(SplitMu),
-    /// A road along x, level across, asphalt: z = road(x), its normal
-    /// straight up (bumps and steps for the suspension's tests).
     Road(fn(f64) -> f64),
-    /// The chassis rig's kerb strip ([`KerbStrip`]).
     Kerb(KerbStrip),
 }
 
 impl Ground {
-    /// The track, when the car is on one.
     pub fn track(&self) -> Option<&Arc<Track>> {
         match self {
             Self::Track(t) => Some(t),
@@ -76,7 +53,6 @@ impl Surface for Ground {
         }
     }
 
-    /// One match for the four points, then each ground's own query.
     #[inline]
     fn contacts(&self, p: [Vec3; 4]) -> [SurfaceContact; 4] {
         match self {
@@ -114,8 +90,6 @@ impl From<KerbStrip> for Ground {
 mod tests {
     use super::*;
 
-    /// Every ground's height is its contact's, bit for bit: the envelope
-    /// samples heights where it used to take whole contacts.
     #[test]
     fn height_is_the_contacts_height() {
         let road: fn(f64) -> f64 = |x| 0.05 * (x * 3.0).sin();

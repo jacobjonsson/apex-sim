@@ -1,22 +1,12 @@
-//! A small antialiased rasterizer for `track-editor render`: lines as
-//! capsules (exact distance to the segment), polygons by signed-area
-//! accumulation (exact coverage, as font rasterizers do it), and a 5 x 7
-//! bitmap font for labels. Pixel (col, row) covers [col, col + 1) x [row,
-//! row + 1); coordinates are in pixels from the top-left corner.
-
-/// An RGBA picture.
 #[derive(Debug, Clone)]
 pub struct Canvas {
     pub w: usize,
     pub h: usize,
     pub rgba: Vec<u8>,
-    /// Coverage of the stroke being drawn (max over its segments), and the
-    /// box it touched.
     mask: Vec<f32>,
     dirty: Option<[usize; 4]>,
 }
 
-/// A colour, not premultiplied.
 pub type Rgba = [u8; 4];
 
 impl Canvas {
@@ -28,7 +18,6 @@ impl Canvas {
         Self { w, h, rgba, mask: vec![0.0; w * h], dirty: None }
     }
 
-    /// Lay an RGBA picture of the same size over this one.
     pub fn over(&mut self, top: &[u8]) {
         for (k, p) in top.as_chunks::<4>().0.iter().enumerate() {
             if p[3] > 0 {
@@ -37,7 +26,6 @@ impl Canvas {
         }
     }
 
-    /// Blend a colour into one pixel with a coverage 0 .. 1.
     pub fn blend(&mut self, x: usize, y: usize, c: Rgba, coverage: f32) {
         let a = coverage.clamp(0.0, 1.0) * f32::from(c[3]) / 255.0;
         if a <= 0.0 || x >= self.w || y >= self.h {
@@ -52,7 +40,6 @@ impl Canvas {
         self.rgba[o + 3] = (255.0 * (a + da * (1.0 - a))).round() as u8;
     }
 
-    /// A filled rectangle (whole pixels).
     pub fn rect(&mut self, x: f64, y: f64, w: f64, h: f64, c: Rgba) {
         let (x0, y0) = (x.round().max(0.0) as usize, y.round().max(0.0) as usize);
         let (x1, y1) = (((x + w).round().max(0.0) as usize).min(self.w), ((y + h).round().max(0.0) as usize).min(self.h));
@@ -63,7 +50,6 @@ impl Canvas {
         }
     }
 
-    /// Mark one segment's capsule (half width `hw`) in the stroke mask.
     fn capsule(&mut self, a: [f64; 2], b: [f64; 2], hw: f64) {
         let pad = hw + 1.0;
         let (lo_x, hi_x) = (a[0].min(b[0]) - pad, a[0].max(b[0]) + pad);
@@ -93,7 +79,6 @@ impl Canvas {
         });
     }
 
-    /// Blend the stroke mask in one colour and clear it.
     fn flush(&mut self, c: Rgba) {
         let Some([x0, y0, x1, y1]) = self.dirty.take() else { return };
         for y in y0..y1 {
@@ -107,7 +92,6 @@ impl Canvas {
         }
     }
 
-    /// A polyline `width` pixels wide with round joins and caps.
     pub fn polyline(&mut self, pts: &[[f64; 2]], width: f64, c: Rgba) {
         let hw = 0.5 * width;
         if pts.len() == 1 {
@@ -119,18 +103,10 @@ impl Canvas {
         self.flush(c);
     }
 
-    /// A dashed polyline: `on` pixels drawn, `off` left, along its length.
-    ///
-    /// Each segment is clipped to the canvas (plus the pen): the pattern
-    /// runs on over the parts outside by arithmetic, so the work is bounded
-    /// by what is on the canvas, whatever the line's length; a segment that
-    /// is not finite is skipped, and dashes shorter than half a pixel are
-    /// drawn half a pixel long.
     pub fn dashed(&mut self, pts: &[[f64; 2]], width: f64, on: f64, off: f64, c: Rgba) {
         let hw = 0.5 * width;
         let (on, off) = (on.max(0.5), off.max(0.5));
         let period = on + off;
-        // Where in the pattern the line is: [0, on) a dash, [on, period) a gap.
         let mut phase = 0.0f64;
         let pad = hw + 1.0;
         let rect = [-pad, -pad, self.w as f64 + pad, self.h as f64 + pad];
@@ -151,9 +127,6 @@ impl Canvas {
             let (t0, t1) = (u0 * len, u1 * len);
             phase = (phase + t0).rem_euclid(period);
             let mut t = t0;
-            // At most two pieces a period, and the visible stretch is at
-            // most the canvas's diagonal (the bound also stops a loop that
-            // rounding could keep from ending).
             let most = 2 * ((t1 - t0) / period).ceil() as usize + 4;
             for _ in 0..most {
                 if t1 - t <= 1e-9 {
@@ -177,14 +150,11 @@ impl Canvas {
         self.flush(c);
     }
 
-    /// A disc.
     pub fn disc(&mut self, at: [f64; 2], r: f64, c: Rgba) {
         self.capsule(at, at, r);
         self.flush(c);
     }
 
-    /// A filled polygon (closed implicitly), antialiased, non-zero winding
-    /// for simple shapes.
     pub fn polygon(&mut self, pts: &[[f64; 2]], c: Rgba) {
         if pts.len() < 3 {
             return;
@@ -209,9 +179,6 @@ impl Canvas {
         }
     }
 
-    /// Text in the 5 x 7 font, `scale` pixels a font pixel, its top-left
-    /// at (x, y), with a one-pixel halo for reading over the photo.
-    /// Returns its width.
     pub fn text(&mut self, x: f64, y: f64, scale: f64, text: &str, c: Rgba, halo: Option<Rgba>) -> f64 {
         if let Some(h) = halo {
             for (dx, dy) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
@@ -238,14 +205,10 @@ impl Canvas {
     }
 }
 
-/// The width of a text in the 5 x 7 font [px].
 pub fn text_width(text: &str, scale: f64) -> f64 {
     text.chars().count() as f64 * 6.0 * scale
 }
 
-/// Coverage of a polygon on a `w` x `h` grid: each edge adds its signed
-/// area to the cells it crosses, a running sum along each row gives the
-/// coverage (Raph Levien's font-rs accumulation).
 pub fn coverage(pts: &[[f32; 2]], w: usize, h: usize) -> Vec<f32> {
     let mut acc = vec![0.0f32; w * h + w + 2];
     for k in 0..pts.len() {
@@ -313,8 +276,6 @@ fn edge(acc: &mut [f32], w: usize, h: usize, p0: [f32; 2], p1: [f32; 2]) {
     }
 }
 
-/// The 5 x 7 glyph of a character (rows top down, 5 bits, MSB left);
-/// lower case is drawn as upper case.
 fn glyph(c: char) -> [u8; 7] {
     match c.to_ascii_uppercase() {
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
@@ -372,8 +333,6 @@ fn glyph(c: char) -> [u8; 7] {
     }
 }
 
-/// The part of segment a-b inside `rect` ([x0, y0, x1, y1]) as fractions
-/// of its length (Liang-Barsky), or None when it misses.
 fn clip(a: [f64; 2], b: [f64; 2], rect: [f64; 4]) -> Option<(f64, f64)> {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let (mut u0, mut u1) = (0.0f64, 1.0f64);
@@ -404,9 +363,6 @@ mod tests {
         c.rgba[4 * (y * c.w + x)]
     }
 
-    /// A horizontal line 2 px wide along y = 5 covers rows 4 and 5 fully
-    /// between its ends, nothing two rows off, and half a pixel past each
-    /// end (round caps).
     #[test]
     fn a_lines_pixels() {
         let mut c = Canvas::new(12, 10, [0, 0, 0, 255]);
@@ -419,13 +375,11 @@ mod tests {
         }
         assert_eq!(red_at(&c, 0, 5), 0);
         assert!(red_at(&c, 1, 5) > 0 && red_at(&c, 1, 5) < 255);
-        // A diagonal: symmetric about it.
         let mut d = Canvas::new(10, 10, [0, 0, 0, 255]);
         d.polyline(&[[0.0, 0.0], [10.0, 10.0]], 1.0, RED);
         assert_eq!(red_at(&d, 4, 4), 255);
         assert_eq!(red_at(&d, 5, 4), red_at(&d, 4, 5));
         assert_eq!(red_at(&d, 7, 2), 0);
-        // Dashes: on, off, on.
         let mut e = Canvas::new(30, 4, [0, 0, 0, 255]);
         e.dashed(&[[0.0, 2.0], [30.0, 2.0]], 2.0, 6.0, 4.0, RED);
         assert_eq!(red_at(&e, 3, 1), 255);
@@ -433,11 +387,6 @@ mod tests {
         assert_eq!(red_at(&e, 13, 1), 255);
     }
 
-    /// The dashed line's former endless loop: lines far longer than the
-    /// canvas (a whole lap at a close zoom, or a stray point at 1e15),
-    /// zero-length dashes, points that are not finite, and a pattern
-    /// whose remainder rounding cannot use up all end, quickly; the
-    /// pattern runs on unbroken across a stretch off the canvas.
     #[test]
     fn dashed_lines_always_end() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -455,27 +404,20 @@ mod tests {
             let _ = tx.send(c);
         });
         let c = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("dashed() did not end in 10 s");
-        // The long line is dashed where it crosses the canvas.
         let lit = (0..64).filter(|&x| red_at(&c, x, 32) == 255).count();
         assert!((20..=50).contains(&lit), "{lit} of 64 lit");
-        // One line, or the same line through a point far off the canvas:
-        // the same pixels (the pattern counted along the part outside).
         let mut a = Canvas::new(40, 8, [0, 0, 0, 255]);
         a.dashed(&[[0.0, 4.0], [40.0, 4.0]], 2.0, 6.0, 4.0, RED);
         let mut b = Canvas::new(40, 8, [0, 0, 0, 255]);
         b.dashed(&[[0.0, 4.0], [20.0, 4.0], [20.0, 504.0], [20.0, 4.0], [40.0, 4.0]], 2.0, 6.0, 4.0, RED);
         let mut d = Canvas::new(40, 8, [0, 0, 0, 255]);
         d.dashed(&[[-1000.0, 4.0], [0.0, 4.0], [40.0, 4.0]], 2.0, 6.0, 4.0, RED);
-        // 1000 px before: 100 whole periods, so the canvas starts on a dash.
         assert_eq!(a.rgba, d.rgba);
-        // 1000 px off and back: also 100 periods, the dashes line up again.
         let row = |c: &Canvas| (0..40).map(|x| red_at(c, x, 3)).collect::<Vec<_>>();
         assert_eq!(row(&a)[..19], row(&b)[..19]);
         assert_eq!(row(&a)[21..], row(&b)[21..]);
     }
 
-    /// A square on half pixels covers its inside fully and its border
-    /// pixels by half (a quarter at the corners); a triangle covers half.
     #[test]
     fn polygon_coverage_is_exact() {
         let cov = coverage(&[[1.5, 1.5], [4.5, 1.5], [4.5, 4.5], [1.5, 4.5]], 6, 6);
@@ -487,7 +429,6 @@ mod tests {
         assert_eq!(at(5, 3), 0.0);
         let tri = coverage(&[[0.0, 0.0], [4.0, 0.0], [0.0, 4.0]], 4, 4);
         assert!((tri.iter().sum::<f32>() - 8.0).abs() < 1e-4);
-        // Off the canvas to the left and right: clipped, rows still sum right.
         let wide = coverage(&[[-5.0, 1.0], [9.0, 1.0], [9.0, 2.0], [-5.0, 2.0]], 4, 3);
         assert_eq!(&wide[4..8], &[1.0, 1.0, 1.0, 1.0]);
         assert_eq!(&wide[8..12], &[0.0, 0.0, 0.0, 0.0]);
@@ -498,7 +439,6 @@ mod tests {
         let mut c = Canvas::new(20, 10, [0, 0, 0, 255]);
         let w = c.text(1.0, 1.0, 1.0, "1", RED, None);
         assert_eq!(w, 6.0);
-        // '1': the stem is column 2 of the glyph.
         assert_eq!(red_at(&c, 3, 3), 255);
         assert_eq!(red_at(&c, 1, 3), 0);
         assert_eq!(text_width("abc", 2.0), 36.0);

@@ -1,29 +1,14 @@
-//! Where the sun is: elevation and bearing from a date, a local time and a
-//! place on Earth, for [`crate::sky::SkySettings`].
-//!
-//! The solar position is the Astronomical Almanac's low-precision formula
-//! (mean longitude and anomaly, ecliptic longitude, obliquity, then right
-//! ascension and declination against the local sidereal time): good to
-//! about 0.01 deg between 1950 and 2050, far finer than anyone sees a
-//! shadow. Near the horizon the atmosphere lifts the sun a little;
-//! Sæmundsson's refraction formula adds that (half a degree at sunset).
-//!
-//! Local time goes to UTC by the place's [`TimeZone`].
-
 use std::f64::consts::PI;
 
-/// A calendar date and a time of day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DateTime {
     pub year: i32,
     pub month: u32,
     pub day: u32,
-    /// Minutes since midnight.
     pub minute: u32,
 }
 
 impl DateTime {
-    /// From `YYYY-MM-DD` or `MM-DD` (then `default_year`) and `HH:MM`.
     pub fn parse(date: &str, time: &str, default_year: i32) -> Result<Self, String> {
         let parts: Vec<&str> = date.trim().split('-').collect();
         let number = |s: &str, what: &str| s.parse::<i64>().map_err(|_| format!("{what} in date {date:?}: expected YYYY-MM-DD or MM-DD"));
@@ -43,47 +28,24 @@ impl DateTime {
         Ok(Self { year, month: month as u32, day: day as u32, minute: h * 60 + m })
     }
 
-    /// Days since 1970-01-01 (proleptic Gregorian).
     fn days(&self) -> i64 {
         days_from_civil(self.year, self.month, self.day)
     }
 }
 
-/// When a place's clocks go forward an hour and back (APE-419), as the
-/// rules stand today (no history: a date before a rule changed is taken
-/// by today's rule). Transitions in UTC or in local standard time, as
-/// each law puts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dst {
-    /// Standard time all year.
     None,
-    /// The EU's (and the UK's, Ukraine's): from 01:00 UTC on the last
-    /// Sunday of March to 01:00 UTC on the last Sunday of October.
     Eu,
-    /// The US's and Canada's (since 2007): from 02:00 local standard time
-    /// on the second Sunday of March to 02:00 local daylight time (01:00
-    /// standard) on the first Sunday of November.
     NorthAmerica,
-    /// South-eastern Australia's (since 2008): from 02:00 local standard
-    /// time on the first Sunday of October to 03:00 local daylight time
-    /// (02:00 standard) on the first Sunday of April.
     AustraliaSouth,
-    /// New Zealand's (since 2007): from 02:00 local standard time on the
-    /// last Sunday of September to 03:00 local daylight time (02:00
-    /// standard) on the first Sunday of April.
     NewZealand,
-    /// Chile's (since 2023): from 04:00 UTC on the first Sunday on or after
-    /// 2 September (midnight standard time) to 03:00 UTC on the first
-    /// Sunday on or after 2 April (midnight daylight time).
     Chile,
 }
 
-/// How a place's clocks relate to UTC: an IANA zone from [`ZONES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeZone {
-    /// Its IANA name.
     pub name: &'static str,
-    /// Minutes the clocks are ahead of UTC in standard time.
     pub standard: i32,
     pub dst: Dst,
 }
@@ -92,17 +54,11 @@ const fn zone(name: &'static str, standard: i32, dst: Dst) -> TimeZone {
     TimeZone { name, standard, dst }
 }
 
-/// UTC, the clocks of a place no zone is known for.
 pub const UTC: TimeZone = zone("UTC", 0, Dst::None);
 
-/// The time zones known, by IANA name (APE-419): those of the circuits
-/// in Europe, the Americas, Japan and East Asia, Australia and New
-/// Zealand, the Middle East and South Africa, with their standard offsets
-/// and summer time rules as they stand (a fixed table, no tz database).
 pub const ZONES: &[TimeZone] = &[
     UTC,
     zone("Etc/UTC", 0, Dst::None),
-    // Europe: western, central and eastern European time, EU summer time.
     zone("Europe/London", 0, Dst::Eu),
     zone("Europe/Dublin", 0, Dst::Eu),
     zone("Europe/Lisbon", 0, Dst::Eu),
@@ -130,7 +86,6 @@ pub const ZONES: &[TimeZone] = &[
     zone("Europe/Kyiv", 120, Dst::Eu),
     zone("Europe/Istanbul", 180, Dst::None),
     zone("Europe/Moscow", 180, Dst::None),
-    // The Americas.
     zone("America/New_York", -300, Dst::NorthAmerica),
     zone("America/Toronto", -300, Dst::NorthAmerica),
     zone("America/Chicago", -360, Dst::NorthAmerica),
@@ -146,7 +101,6 @@ pub const ZONES: &[TimeZone] = &[
     zone("America/Argentina/Buenos_Aires", -180, Dst::None),
     zone("America/Montevideo", -180, Dst::None),
     zone("America/Santiago", -240, Dst::Chile),
-    // Asia and Oceania.
     zone("Asia/Tokyo", 540, Dst::None),
     zone("Asia/Seoul", 540, Dst::None),
     zone("Asia/Shanghai", 480, Dst::None),
@@ -167,36 +121,25 @@ pub const ZONES: &[TimeZone] = &[
     zone("Australia/Darwin", 570, Dst::None),
     zone("Australia/Perth", 480, Dst::None),
     zone("Pacific/Auckland", 720, Dst::NewZealand),
-    // The Middle East.
     zone("Asia/Bahrain", 180, Dst::None),
     zone("Asia/Qatar", 180, Dst::None),
     zone("Asia/Riyadh", 180, Dst::None),
     zone("Asia/Dubai", 240, Dst::None),
     zone("Asia/Baku", 240, Dst::None),
-    // Africa.
     zone("Africa/Johannesburg", 120, Dst::None),
 ];
 
 impl TimeZone {
-    /// The zone of an IANA name in [`ZONES`].
     pub fn from_name(name: &str) -> Result<Self, String> {
         ZONES.iter().find(|z| z.name == name).copied().ok_or_else(|| format!("time zone {name:?}: not one of the {} known (apex_render::sun::ZONES)", ZONES.len()))
     }
 
-    /// Minutes the clocks are ahead of UTC at local time `t`. Local times
-    /// in the hour that does not exist or repeats fall either side; it does
-    /// not matter for the sun.
     pub fn offset_minutes(&self, t: &DateTime) -> i64 {
         let standard = i64::from(self.standard);
-        // Minutes since 1970, UTC, taking the clocks to be on standard
-        // time; a transition at local standard time `m` minutes into day
-        // `d`, in the same terms.
         let utc = t.days() * 1440 + i64::from(t.minute) - standard;
         let local = |d: i64, m: i64| d * 1440 + m - standard;
         let at_utc = |d: i64, m: i64| d * 1440 + m;
         let y = t.year;
-        // Summer time from `start` up to `end` (both on the standard-time
-        // scale; `end` when the clocks, an hour on, reach it).
         let (start, end) = match self.dst {
             Dst::None => return standard,
             Dst::Eu => (at_utc(last_sunday(y, 3), 60), at_utc(last_sunday(y, 10), 60)),
@@ -208,19 +151,14 @@ impl TimeZone {
         let summer = if start < end {
             utc >= start && utc - 60 < end
         } else {
-            // The southern summer: from late in the year into the next.
             utc >= start || utc - 60 < end
         };
         standard + 60 * i64::from(summer)
     }
 }
 
-/// The sun's elevation above the horizon and its bearing (clockwise from
-/// true north) [rad] seen from latitude `lat` and longitude `lon` [deg,
-/// east positive] at local time `t` in `zone`, refraction included.
 pub fn sun_position(t: &DateTime, zone: TimeZone, lat: f64, lon: f64) -> (f64, f64) {
     let utc_minutes = t.days() as f64 * 1440.0 + f64::from(t.minute) - zone.offset_minutes(t) as f64;
-    // Days from J2000.0 (2000-01-01 12:00 UTC; 1970-01-01 is JD 2440587.5).
     let n = utc_minutes / 1440.0 + 2_440_587.5 - 2_451_545.0;
     let deg = |x: f64| x.to_radians();
     let l = deg((280.460 + 0.985_647_4 * n).rem_euclid(360.0));
@@ -237,9 +175,6 @@ pub fn sun_position(t: &DateTime, zone: TimeZone, lat: f64, lon: f64) -> (f64, f
     (elevation + refraction(elevation), bearing)
 }
 
-/// How much the atmosphere lifts the sun at true elevation `e` [rad]
-/// (Sæmundsson 1986, from the true elevation; standard pressure and
-/// temperature).
 fn refraction(e: f64) -> f64 {
     let d = e.to_degrees();
     if d < -1.0 {
@@ -262,7 +197,6 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     }
 }
 
-/// Days since 1970-01-01 (Howard Hinnant's algorithm).
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = i64::from(y) - i64::from(m <= 2);
     let era = y.div_euclid(400);
@@ -273,21 +207,15 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Day of the week of a day since 1970: 0 = Sunday (1970-01-01 was a
-/// Thursday).
 fn weekday(days: i64) -> i64 {
     (days + 4).rem_euclid(7)
 }
 
-/// Days since 1970 of the last Sunday of month `m` of year `y`.
 fn last_sunday(y: i32, m: u32) -> i64 {
     let last = days_from_civil(y, m, days_in_month(y, m));
     last - weekday(last)
 }
 
-/// Days since 1970 of the first Sunday on or after day `d` of month `m`
-/// of year `y` (the second Sunday of a month is the first on or after the
-/// 8th).
 fn sunday_on_or_after(y: i32, m: u32, d: u32) -> i64 {
     let day = days_from_civil(y, m, d);
     day + (7 - weekday(day)) % 7
@@ -313,14 +241,12 @@ mod tests {
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
     }
 
-    /// A zone by name (all of them are in the table).
     fn tz(name: &str) -> TimeZone {
         TimeZone::from_name(name).unwrap()
     }
 
     #[test]
     fn british_summer_time_starts_and_ends_on_the_last_sundays() {
-        // 2026: 29 March and 25 October.
         assert_eq!(last_sunday(2026, 3), days_from_civil(2026, 3, 29));
         assert_eq!(last_sunday(2026, 10), days_from_civil(2026, 10, 25));
         let uk = tz("Europe/London");
@@ -333,8 +259,6 @@ mod tests {
         assert_eq!(UTC.offset_minutes(&at("2026-06-20", "14:00")), 0);
         assert_eq!((uk.name, uk.standard, uk.dst), ("Europe/London", 0, Dst::Eu));
         assert!(TimeZone::from_name("Europe/Atlantis").is_err());
-        // Italy, Belgium, the Netherlands, France, Germany: CET, CEST from
-        // 03:00 local on 29 March to 03:00 local (02:00 CET) on 25 October.
         for name in ["Europe/Rome", "Europe/Brussels", "Europe/Amsterdam", "Europe/Paris", "Europe/Berlin"] {
             let it = tz(name);
             assert_eq!((it.standard, it.dst), (60, Dst::Eu), "{name}");
@@ -345,16 +269,10 @@ mod tests {
             assert_eq!(it.offset_minutes(&at("2026-10-25", "04:00")), 60);
             assert_eq!(it.offset_minutes(&at("2026-12-01", "12:00")), 60);
         }
-        // Eastern Europe goes over at the same instant: 03:00 EET.
         let fi = tz("Europe/Helsinki");
         assert_eq!((fi.offset_minutes(&at("2026-03-29", "02:30")), fi.offset_minutes(&at("2026-03-29", "04:30"))), (120, 180));
     }
 
-    /// The other summer times (APE-419), either side of their 2026
-    /// changes: the US's 8 March and 1 November, south-eastern
-    /// Australia's 5 April and 4 October, New Zealand's 5 April and 27
-    /// September, Chile's 5 April and 6 September (at midnight); none in
-    /// Japan, Arizona or Queensland.
     #[test]
     fn summer_times_change_on_their_days() {
         assert_eq!(sunday_on_or_after(2026, 3, 8), days_from_civil(2026, 3, 8));
@@ -363,7 +281,6 @@ mod tests {
         assert_eq!(sunday_on_or_after(2026, 9, 2), days_from_civil(2026, 9, 6));
         assert_eq!(last_sunday(2026, 9), days_from_civil(2026, 9, 27));
         let cases: [(&str, &str, &str, i64); 26] = [
-            // The US and Canada: 02:00 EST to 03:00 EDT, 02:00 EDT to 01:00 EST.
             ("America/New_York", "2026-03-08", "01:30", -300),
             ("America/New_York", "2026-03-08", "03:30", -240),
             ("America/New_York", "2026-11-01", "00:30", -240),
@@ -373,9 +290,6 @@ mod tests {
             ("America/Chicago", "2026-07-04", "12:00", -300),
             ("America/Toronto", "2026-01-15", "12:00", -300),
             ("America/Phoenix", "2026-07-04", "12:00", -420),
-            // South-eastern Australia: 03:00 AEDT to 02:00 AEST in April,
-            // 02:00 AEST to 03:00 AEDT in October; Adelaide half an hour
-            // behind; Brisbane none.
             ("Australia/Melbourne", "2026-04-05", "01:30", 660),
             ("Australia/Melbourne", "2026-04-05", "03:30", 600),
             ("Australia/Melbourne", "2026-10-04", "01:30", 600),
@@ -383,17 +297,14 @@ mod tests {
             ("Australia/Adelaide", "2026-01-15", "12:00", 630),
             ("Australia/Adelaide", "2026-07-15", "12:00", 570),
             ("Australia/Brisbane", "2026-01-15", "12:00", 600),
-            // New Zealand.
             ("Pacific/Auckland", "2026-04-05", "01:30", 780),
             ("Pacific/Auckland", "2026-04-05", "03:30", 720),
             ("Pacific/Auckland", "2026-09-27", "01:30", 720),
             ("Pacific/Auckland", "2026-09-27", "03:30", 780),
-            // Chile: Saturday midnight, local.
             ("America/Santiago", "2026-04-04", "22:30", -180),
             ("America/Santiago", "2026-04-05", "01:00", -240),
             ("America/Santiago", "2026-09-05", "23:30", -240),
             ("America/Santiago", "2026-09-06", "01:30", -180),
-            // None.
             ("Asia/Tokyo", "2026-07-15", "12:00", 540),
             ("Asia/Kolkata", "2026-01-15", "12:00", 330),
         ];
@@ -402,16 +313,8 @@ mod tests {
         }
     }
 
-    /// Every zone in the table at one of its circuits, in mid-January and
-    /// mid-July (APE-419): the sun peaks when the clocks there say it
-    /// should (12:00 at the zone's offset that day, less the longitude's
-    /// 4 minutes a degree and the equation of time: -9.2 min on 15
-    /// January, -6.0 on 15 July), and at that moment stands due south of a
-    /// place north of it, due north of one south of it.
     #[test]
     fn every_zone_puts_noon_where_the_sun_is() {
-        // Zone, circuit (or city), latitude, longitude, the clocks' offset
-        // on 15 January and on 15 July [min].
         let places: &[(&str, &str, f64, f64, i64, i64)] = &[
             ("UTC", "Greenwich", 51.48, 0.0, 0, 0),
             ("Etc/UTC", "Greenwich", 51.48, 0.0, 0, 0),
@@ -494,19 +397,16 @@ mod tests {
                 let (e, m) = noon(date, zone, lat, lon);
                 let want = 720.0 + offset as f64 - 4.0 * lon - eot;
                 assert!((f64::from(m) - want).abs() <= 3.0, "{name} ({place}) {date}: noon at {}:{:02}, not {want:.0} min", m / 60, m % 60);
-                // Within a few degrees of the zenith the bearing turns fast.
                 if e.to_degrees() < 86.0 {
                     let b = sun_position(&DateTime { minute: m, ..at(date, "00:00") }, zone, lat, lon).1.to_degrees();
                     let south = (b - 180.0).abs() < 10.0;
                     let north = b < 10.0 || b > 350.0;
-                    // The sun is overhead at about 21 S in January and 21.5 N in July.
                     let sun_lat = if date.ends_with("01-15") { -21.2 } else { 21.5 };
                     assert!(if lat > sun_lat { south } else { north }, "{name} ({place}) {date}: the noon sun at bearing {b:.1}");
                 }
             }
         }
     }
-    /// The highest the sun gets on a day, and when (local time, minutes).
     fn noon(date: &str, zone: TimeZone, lat: f64, lon: f64) -> (f64, u32) {
         (0..24 * 60)
             .map(|m| {
@@ -518,10 +418,6 @@ mod tests {
 
     #[test]
     fn noon_heights_follow_the_seasons() {
-        // London: at the June solstice the sun peaks at 90 - 51.51 + 23.44
-        // = 61.93 deg (plus 0.01 of refraction), at about 13:02 BST; in
-        // December at 15.05 deg (+0.06) about 11:58 GMT; at the March
-        // equinox at 38.49 deg about 12:07 GMT (the equation of time).
         let (lat, lon) = (51.5074, -0.1278);
         let uk = tz("Europe/London");
         for (date, height, minute) in [("2026-06-21", 61.94, 13 * 60 + 2), ("2026-12-21", 15.11, 11 * 60 + 58), ("2026-03-20", 38.6, 12 * 60 + 8)] {
@@ -533,7 +429,7 @@ mod tests {
 
     #[test]
     fn the_sun_rises_in_the_east_peaks_south_and_sets_in_the_west() {
-        let (lat, lon) = (51.36, 0.26); // Brands Hatch
+        let (lat, lon) = (51.36, 0.26);
         let uk = tz("Europe/London");
         let morning = sun_position(&at("2026-06-20", "08:00"), uk, lat, lon);
         let noon = sun_position(&at("2026-06-20", "13:00"), uk, lat, lon);
@@ -542,9 +438,7 @@ mod tests {
         assert!((60.0..120.0).contains(&deg(morning.1)), "morning bearing {}", deg(morning.1));
         assert!((170.0..190.0).contains(&deg(noon.1)), "noon bearing {}", deg(noon.1));
         assert!((260.0..300.0).contains(&deg(evening.1)), "evening bearing {}", deg(evening.1));
-        // At night it is below the horizon.
         assert!(sun_position(&at("2026-06-20", "01:00"), uk, lat, lon).0 < 0.0);
-        // Midsummer sunset in Kent is about 21:20 BST.
         let set = (19 * 60..23 * 60).find(|&m| sun_position(&DateTime { minute: m, ..at("2026-06-20", "00:00") }, uk, lat, lon).0 < -0.0145).unwrap();
         assert!(set.abs_diff(21 * 60 + 20) <= 6, "sunset {}:{:02}", set / 60, set % 60);
     }

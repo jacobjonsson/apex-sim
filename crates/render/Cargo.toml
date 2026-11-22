@@ -22,8 +22,6 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# Only for the GPU tests: a window to render into, and the machine-wide
-# GPU lock they take turns on (`gpu_lock`, also across processes).
 apex-platform.workspace = true
 
 [lints]

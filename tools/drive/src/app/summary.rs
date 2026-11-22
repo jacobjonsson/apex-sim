@@ -1,12 +1,3 @@
-//! `--summary FILE`: what `drive preview`, `bench` and `lap` measured, as
-//! JSON for tools (`cargo xtask verify`) rather than people. The console
-//! output stays as it is; this is written beside it.
-//!
-//! Every summary has `mode`, `pass` (the run finished and every check
-//! held: what the exit code says, and for `lap` the lap checks too),
-//! `failure` (why not, else null), `wall_s` and `command`. Times are in
-//! ms unless the key says otherwise (`_us`, `_s`).
-
 use apex_core::latency::{Measured, Summary as Latency};
 use apex_platform::ffb::FfbStats;
 use apex_track::{Lap, LapTimer, TrackLibrary};
@@ -25,7 +16,6 @@ use super::steer_stats::SteeringLap;
 use super::step_meter::{AllocSummary, FrameAllocations, PhaseSummary, StepMeter};
 use super::venue::Venue;
 
-/// The physics thread's busy time per loop [us].
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub(crate) struct BusyTime {
     pub(crate) loops: u64,
@@ -34,8 +24,6 @@ pub(crate) struct BusyTime {
     pub(crate) max: f64,
 }
 
-/// What the physics thread measured of itself: busy time per loop, and
-/// per step its phases and allocations (APE-318).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PhysicsCost {
     pub(crate) busy: Option<BusyTime>,
@@ -49,8 +37,6 @@ impl PhysicsCost {
     }
 }
 
-/// A latency chain [ms] and its verdict against its target ("PASS",
-/// "FAIL", "n/a" without samples, "-" without a target).
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Chain {
     count: u64,
@@ -86,7 +72,6 @@ impl Chain {
     }
 }
 
-/// The FFB thread's counters.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub(crate) struct FfbCounters {
     ticks: u64,
@@ -97,19 +82,12 @@ pub(crate) struct FfbCounters {
     errors: u64,
 }
 
-/// What a preview run timed off the render thread: the FFB thread, the
-/// latency chains (input to force, input to photon) and the physics
-/// loop.
 #[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct RunTiming {
     ffb: Option<FfbCounters>,
-    /// By chain, e.g. `set_torque_to_write`, `input_to_force_write`,
-    /// `input_to_present` [ms].
     latency_ms: BTreeMap<String, Chain>,
     physics_busy_us: Option<BusyTime>,
-    /// The physics thread per step, by phase (APE-318).
     physics_phases_us: Option<PhaseSummary>,
-    /// Heap allocations on the physics thread per step (APE-318).
     physics_allocations: Option<AllocSummary>,
 }
 
@@ -132,8 +110,6 @@ impl RunTiming {
     }
 }
 
-/// A chain's name as a key: "set_torque -> write" is
-/// `set_torque_to_write`.
 fn key(name: &str) -> String {
     name.replace("->", "to").split_whitespace().collect::<Vec<_>>().join("_").to_lowercase()
 }
@@ -145,7 +121,6 @@ struct Gpu {
     frame_p50: f64,
     frame_p99: f64,
     frame_max: f64,
-    /// Each pass's mean per frame.
     passes: BTreeMap<&'static str, f64>,
 }
 
@@ -158,7 +133,6 @@ struct BudgetCheck {
     pass: bool,
 }
 
-/// One rendered run: the preview, or one of the bench's.
 #[derive(Debug, Serialize)]
 struct Run {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,22 +144,16 @@ struct Run {
     fps: f64,
     frames: u64,
     gpu_ms: Option<Gpu>,
-    /// None when not checked (no GPU timestamps).
     budget_pass: Option<bool>,
     budget_ms: Vec<BudgetCheck>,
-    /// The render thread's time per frame [ms].
     cpu_render_p50_ms: f64,
     cpu_render_p99_ms: f64,
-    /// Per frame, all passes; of which into the shadow map.
     draws: f64,
     shadow_draws: f64,
     triangles_m: f64,
-    /// What the CPU wrote into upload buffers per frame [kB] (APE-320).
     upload_kb: f64,
-    /// None without sound.
     audio_underruns: Option<u64>,
     audio_blocks: Option<u64>,
-    /// The render thread's heap allocations per frame (APE-326).
     render_allocations: Option<FrameAllocations>,
     #[serde(flatten)]
     timing: RunTiming,
@@ -235,23 +203,17 @@ impl Run {
     }
 }
 
-/// One lap of `drive lap`.
 #[derive(Debug, Serialize)]
 struct LapRow {
     lap: usize,
     time_s: f64,
     sectors_s: Vec<f64>,
     valid: bool,
-    /// "valid", or why not.
     validity: String,
-    /// The rim torque over the lap (APE-371; `steer_stats`).
     steering: Option<SteeringLap>,
-    /// Tire and brake temperatures over the lap (APE-372).
     thermal: Option<ThermalLap>,
 }
 
-/// One lap's tire and brake temperatures, per axle `[front, rear]`: lap
-/// means, the lowest thermal grip and the hottest disc (APE-372).
 #[derive(Debug, Clone, Copy, Serialize)]
 pub(crate) struct ThermalLap {
     pub(crate) tire_surface_c: [f64; 2],
@@ -263,7 +225,6 @@ pub(crate) struct ThermalLap {
     pub(crate) disc_hottest_c: Option<[f64; 2]>,
 }
 
-/// `drive lap`'s session.
 #[derive(Debug, Serialize)]
 pub(crate) struct LapSession {
     laps: Vec<LapRow>,
@@ -274,14 +235,9 @@ pub(crate) struct LapSession {
     real_time_factor: f64,
     furthest_from_centreline_m: f64,
     furthest_from_line_m: f64,
-    /// Furthest any tire went past the edge (negative: all inside) [m].
     outermost_tire_m: f64,
-    /// Per step (barriers, marshal, robot, tape, car), by phase (APE-318).
     physics_phases_us: Option<PhaseSummary>,
-    /// Heap allocations in those steps (APE-318).
     physics_allocations: Option<AllocSummary>,
-    /// The lateral g the robot's racing line is planned at (APE-438;
-    /// None: the centreline robot).
     robot_pace_g: Option<f64>,
 }
 
@@ -314,18 +270,15 @@ impl LapSession {
         }
     }
 
-    /// With the pace its robot planned at (APE-438).
     pub(crate) fn with_pace(self, pace_g: Option<f64>) -> Self {
         Self { robot_pace_g: pace_g, ..self }
     }
 
-    /// With what its steps cost (APE-318).
     pub(crate) fn with_cost(self, meter: &StepMeter) -> Self {
         Self { physics_phases_us: meter.phases(), physics_allocations: meter.allocations(), ..self }
     }
 }
 
-/// A check of `drive lap`'s summary.
 #[derive(Debug, Serialize)]
 struct LapCheck {
     name: &'static str,
@@ -333,7 +286,6 @@ struct LapCheck {
     detail: String,
 }
 
-/// The run and where it ran, shared by every mode.
 #[derive(Debug)]
 pub(crate) struct Context {
     pub(crate) path: PathBuf,
@@ -369,15 +321,11 @@ impl Context {
         Ok(())
     }
 
-    /// A summary saying only why `mode` failed, unless the mode wrote
-    /// its own since the run started (an error before it measured
-    /// anything: no such track, a renderer that would not start).
     pub(crate) fn failed_unless_written(&self, mode: &'static str, error: &str) -> AnyResult<()> {
         let written = fs::metadata(&self.path).and_then(|m| m.modified()).is_ok_and(|t| t >= self.started_at);
         if written { Ok(()) } else { self.write(mode, None, Some(error.to_string()), serde_json::json!({}), &[]) }
     }
 
-    /// The PNGs in `dir` written since the run started.
     fn shots(&self, dir: Option<&Path>) -> Vec<String> {
         let Some(entries) = dir.and_then(|d| fs::read_dir(d).ok()) else { return Vec::new() };
         let mut shots: Vec<String> = entries
@@ -390,7 +338,6 @@ impl Context {
         shots
     }
 
-    /// `drive preview`'s summary; `verdict` is what the run returns.
     pub(crate) fn preview(&self, venue: &Venue, shots: Option<&Path>, record: &Path, result: &AnyResult<(RenderReport, Vec<Check>)>, verdict: &AnyResult<()>) -> AnyResult<()> {
         let failure = verdict.as_ref().err().map(ToString::to_string);
         let body = match result {
@@ -401,7 +348,6 @@ impl Context {
         self.write("preview", Some(venue), failure, body, &files)
     }
 
-    /// `drive bench`'s summary: one run per sky and preset.
     pub(crate) fn bench(&self, venue: &Venue, runs: &[(&str, Quality, RenderReport, Vec<Check>)], verdict: &AnyResult<()>) -> AnyResult<()> {
         let failure = verdict.as_ref().err().map(ToString::to_string);
         let runs: Vec<Run> = runs.iter().map(|(sky, _, r, c)| Run::of(Some(sky), r, c)).collect();
@@ -409,10 +355,6 @@ impl Context {
         self.write("bench", Some(venue), failure, serde_json::json!({ "runs": runs }), &files)
     }
 
-    /// `drive lap`'s summary, with its checks: every lap driven, every
-    /// lap valid and, for the robot as `cargo test` checks it (default
-    /// car, pace and air), the first flying lap inside
-    /// the track's `robot_lap` window.
     pub(crate) fn lap(&self, venue: &Venue, laps_asked: usize, as_tested: bool, sessions: &[LapSession], record: &Path, result: &AnyResult<()>) -> AnyResult<()> {
         let mut checks = Vec::new();
         let mut failure = result.as_ref().err().map(ToString::to_string);

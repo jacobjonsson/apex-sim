@@ -1,51 +1,26 @@
-//! Writing a recipe again from the wizard keeps what its form does not
-//! edit (APE-429): tables and keys added by hand (`[far]`, `[[stand]]`,
-//! `[[runoff]]`, `barrier_closeups`, `bridges`, a library `note`...) with
-//! their comments. The form decides the keys it writes (a choice left out
-//! is the default, so those it can write go with the old text); every
-//! other key stays as it was. If a key would still be lost (a layout the
-//! merge cannot place), the write is refused and says which.
-//!
-//! The recipe is split into its statements, table headers and the comment
-//! lines above each, as TOML reads them (strings, arrays and inline tables
-//! across lines), so what is kept is kept as written.
-
 use std::collections::BTreeSet;
 
-/// The top-level names the wizard's form decides: written from the form,
-/// or left out for their defaults. A table of one of these names (`[pit_lane]`,
-/// `[layout]`) is the form's too.
 pub const FORM_KEYS: [&str; 25] = [
     "name", "output", "bbox", "raw", "terrain", "dtm", "dsm", "ways", "start_node", "layout", "start", "photo", "intensity", "width", "despike", "kerbs",
     "barriers", "runoff_zones", "kerb_width", "verge_width", "grid_offset", "margin", "cell", "notes", "pit_lane",
 ];
 
-/// The library note the wizard writes itself (`[library] note`); any
-/// other note was written by hand and is kept.
 pub const WIZARD_NOTE: &str = "start line placed by hand";
 
-/// A `key = value` statement and the lines above it.
 #[derive(Debug, Clone)]
 struct Item {
-    /// The blank and comment lines between the statement before and this.
     pre: String,
-    /// The statement's lines, to its newline.
     stmt: String,
-    /// Its key as written, trimmed (`unmapped`, `a.b`).
     key: String,
 }
 
-/// A table (`[name]`) or an array table's element (`[[name]]`).
 #[derive(Debug, Clone)]
 struct Section {
-    /// The comment lines right above its header.
     lead: String,
     header: String,
-    /// The header's name (`far`, `library`, `stand`).
     name: String,
     array: bool,
     items: Vec<Item>,
-    /// What follows its last statement up to the next table's comments.
     tail: String,
 }
 
@@ -77,8 +52,6 @@ impl Doc {
     }
 }
 
-/// Where a statement starting at `start` ends: after the newline that
-/// closes it outside any string, array or inline table (or at the end).
 fn statement_end(text: &str, start: usize) -> usize {
     let b = text.as_bytes();
     let (mut i, mut depth) = (start, 0i32);
@@ -116,7 +89,6 @@ fn statement_end(text: &str, start: usize) -> usize {
     b.len()
 }
 
-/// The key of a statement: what comes before its first `=` outside quotes.
 fn key_of(stmt: &str) -> String {
     let mut quote = None;
     for (k, c) in stmt.char_indices() {
@@ -130,12 +102,10 @@ fn key_of(stmt: &str) -> String {
     stmt.trim().to_string()
 }
 
-/// A dotted key's first part, unquoted.
 fn first_name(key: &str) -> String {
     key.split('.').next().unwrap_or("").trim().trim_matches(['"', '\'']).to_string()
 }
 
-/// The trailing comment lines of `text` (no blank line among them).
 fn split_comments(text: &str) -> (&str, &str) {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let n = lines.iter().rev().take_while(|l| l.trim_start().starts_with('#')).count();
@@ -183,17 +153,14 @@ fn parse(text: &str) -> Doc {
     doc
 }
 
-/// An old statement kept: only the comment lines right above it.
 fn kept_item(it: &Item) -> Item {
     Item { pre: split_comments(&it.pre).1.to_string(), ..it.clone() }
 }
 
-/// Whether the old recipe's library note is the wizard's own.
 fn wizard_note(old: &toml::Table) -> bool {
     old.get("library").and_then(|l| l.get("note")).and_then(toml::Value::as_str) == Some(WIZARD_NOTE)
 }
 
-/// A table's leaves by dotted path (arrays, array tables included, whole).
 fn leaves(prefix: &str, t: &toml::Table, out: &mut Vec<(String, toml::Value)>) {
     for (k, v) in t {
         let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
@@ -213,8 +180,6 @@ fn get<'a>(t: &'a toml::Table, path: &str) -> Option<&'a toml::Value> {
     Some(v)
 }
 
-/// The keys of `old` the form does not decide and that `new` (the form's
-/// recipe) does not write: those a rewrite must keep.
 fn must_keep(old: &toml::Table, new: &toml::Table) -> Vec<(String, toml::Value)> {
     let mut all = Vec::new();
     leaves("", old, &mut all);
@@ -227,9 +192,6 @@ fn must_keep(old: &toml::Table, new: &toml::Table) -> Vec<(String, toml::Value)>
         .collect()
 }
 
-/// The form's recipe `new` with what `old` has that the form does not edit:
-/// the text, and what was kept (`[far]`, `library.note`, `bridges`). Err
-/// names the keys that would be lost, or why the result does not parse.
 pub fn merge(old_text: &str, new_text: &str) -> Result<(String, Vec<String>), String> {
     let old_t: toml::Table = toml::from_str(old_text).map_err(|e| format!("the recipe there does not parse: {e}"))?;
     let new_t: toml::Table = toml::from_str(new_text).map_err(|e| format!("the form's recipe does not parse: {e}"))?;
@@ -246,7 +208,6 @@ pub fn merge(old_text: &str, new_text: &str) -> Result<(String, Vec<String>), St
         }
         let mut item = kept_item(it);
         if kept.is_empty() {
-            // A blank line between the form's keys and those kept.
             item.pre.insert(0, '\n');
         }
         new.root.push(item);
@@ -269,7 +230,6 @@ pub fn merge(old_text: &str, new_text: &str) -> Result<(String, Vec<String>), St
                 }
             }
             None => {
-                // Before the library entry, as the recipes written by hand have them.
                 let at = new.sections.iter().position(|n| !n.array && n.name == "library").unwrap_or(new.sections.len());
                 new.sections.insert(at, Section { tail: "\n".into(), ..s.clone() });
                 kept.push(if s.array { format!("[[{}]]", s.name) } else { format!("[{}]", s.name) });
@@ -282,7 +242,6 @@ pub fn merge(old_text: &str, new_text: &str) -> Result<(String, Vec<String>), St
     if !lost.is_empty() {
         return Err(format!("writing it again would lose {} (not in the form): edit the recipe by hand, or write it under another id", lost.join(", ")));
     }
-    // (The array tables count once each.)
     kept.dedup();
     Ok((text, kept))
 }
@@ -291,8 +250,6 @@ pub fn merge(old_text: &str, new_text: &str) -> Result<(String, Vec<String>), St
 mod tests {
     use super::*;
 
-    /// The text splits into statements as TOML reads them, and goes back
-    /// together byte for byte.
     #[test]
     fn splits_and_renders_back() {
         for f in ["zandvoort", "magny_cours", "nurburgring_gp", "paul_ricard"] {

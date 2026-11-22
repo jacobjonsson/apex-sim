@@ -48,15 +48,10 @@ from mathutils import Matrix, Vector
 
 import kit
 
-# Triangles the body and each wheel are reduced to: what the shadow map's
-# budget allowed with a 24-car grid on high (the AV-21 at 90k on the body
-# took the January shadows to their 0.292 ms; the procedural FF1600 draws
-# 48k in all).
 TARGETS = {
     "body": 60_000,
     "wheel": 8_000,
 }
-# Objects smaller than this keep every triangle at the full level.
 KEEP_BELOW = 300
 
 
@@ -260,8 +255,6 @@ def _bake_atlas(name, objs, size, others, quick):
     orm = _image(f"{name}_orm", size, False)
     a, r, m = px(ao), px(rough), px(metal)
     out = np.ones_like(a)
-    # A little ambient occlusion goes a long way under the sim's own SSAO:
-    # baked at full strength it would darken crevices twice.
     out[:, 0] = 0.25 + 0.75 * a[:, 0]
     out[:, 1] = r[:, 0]
     out[:, 2] = m[:, 0]
@@ -359,7 +352,6 @@ def _rematerial(objs, atlas, images, rain_lights, made):
             if key not in made:
                 made[key] = _atlas_material(key, images, cls == "coat") if cls in ("coat", "base") else _plain_material(key, src)
             s.material = made[key]
-        # Only the atlas's coordinates go to the file.
         for uv in [uv for uv in o.data.uv_layers if uv.name != "atlas"]:
             o.data.uv_layers.remove(uv)
 
@@ -428,7 +420,6 @@ def export_glb(path, *, steering=(), steering_pivot=None, eye=None, rain_lights=
     kit.cycles_on_gpu(scene)
     scene.render.bake.use_selected_to_active = False
 
-    # The right wheels go: the sim mirrors the left ones.
     for root in ("wheel_FR", "wheel_RR"):
         r = bpy.data.objects.get(root)
         if r:
@@ -463,11 +454,6 @@ def export_glb(path, *, steering=(), steering_pivot=None, eye=None, rain_lights=
         parts.setdefault(part(o), []).append(o)
     before = {k: sum(_tris(o) for o in v) for k, v in parts.items()}
 
-    # Full level: the body and each wheel down to their budgets. Decals keep
-    # every triangle (reduced, their long faces would sag into the curved
-    # paint under them) and are laid again on the reduced paint.
-    # (Up to a quarter of the budget: text runs to many triangles; past that
-    # the decals are reduced too, before they are laid again.)
     def reduce_part(objs, budget):
         decals = [o for o in objs if o.get("decal_target")]
         if sum(_tris(o) for o in decals) > budget // 4:
@@ -490,7 +476,6 @@ def export_glb(path, *, steering=(), steering_pivot=None, eye=None, rain_lights=
         images = _bake_atlas(name, objs, atlas_size // 2 if quick else atlas_size, others, quick)
         _rematerial(objs, name, images, set(rain_lights), made)
 
-    # The parts in their own frames, joined.
     out = []
     out.append(_join("body", parts["body"]))
     pivot = Matrix.Identity(4)
@@ -507,8 +492,6 @@ def export_glb(path, *, steering=(), steering_pivot=None, eye=None, rain_lights=
         frame = r.matrix_world.copy()
         place = Matrix.Translation(frame.translation)
         ob = _join(w, parts[w], frame)
-        # The mesh in the wheel's frame (no steer or camber), the node at
-        # the wheel's place.
         ob.matrix_world = place
         out.append(ob)
     if eye is not None:
@@ -517,7 +500,6 @@ def export_glb(path, *, steering=(), steering_pivot=None, eye=None, rain_lights=
         e.location = eye
         out.append(e)
 
-    # Only the export's objects stay.
     keep = set(out)
     for o in list(scene.objects):
         if o not in keep:

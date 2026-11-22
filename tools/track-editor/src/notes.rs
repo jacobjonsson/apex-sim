@@ -1,38 +1,8 @@
-//! Notes pinned on the map (APE-415): Jacob writes what is wrong at a
-//! place, an agent answers (naming the edits it made), either resolves.
-//!
-//! The file is `data/tracks/edits/<recipe stem>.notes.toml`, beside the
-//! edits file. A note is pinned at a point on the source grid (like the
-//! edits: it stays put when the start line moves) and remembers the lap
-//! distance on the build it was made on:
-//!
-//! ```toml
-//! [[note]]
-//! id = "n1"
-//! at = [97520.40, 489611.25]        # easting, northing on the source grid [m]
-//! s = 312.4                         # lap distance when made [m] (optional)
-//! status = "open"                   # open | answered | resolved
-//! created = "2026-11-18T21:04:05Z"  # UTC
-//! title = "Kerb missing on the exit of Tarzan"
-//!
-//! [[note.thread]]
-//! author = "jacob"
-//! time = "2026-11-18T21:04:05Z"
-//! text = "Kerb missing on the exit of Tarzan"
-//!
-//! [[note.thread]]
-//! author = "agent"
-//! time = "2026-11-18T21:10:00Z"
-//! text = "Added k1 (raised, 1.2 m)."
-//! edits = ["k1"]
-//! ```
-
 use crate::util::{now_iso, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::Path;
 
-/// Where a note stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -60,26 +30,21 @@ impl Status {
     }
 }
 
-/// One message in a note's thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub author: String,
     pub time: String,
     pub text: String,
-    /// The edits (ids in the edits file) this message made or refers to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<String>,
 }
 
-/// A note pinned at a grid point.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Note {
     pub id: String,
-    /// Easting, northing on the source grid [m].
     pub at: [f64; 2],
-    /// Lap distance on the build it was made on [m].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s: Option<f64>,
     pub status: Status,
@@ -89,7 +54,6 @@ pub struct Note {
     pub thread: Vec<Message>,
 }
 
-/// A notes file.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Notes {
@@ -97,11 +61,9 @@ pub struct Notes {
     pub notes: Vec<Note>,
 }
 
-/// The longest title made from a note's first message [chars].
 const TITLE_CHARS: usize = 80;
 
 impl Notes {
-    /// Read a notes file; a missing file is no notes.
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
@@ -120,7 +82,6 @@ impl Notes {
         Ok(n)
     }
 
-    /// Write the file (atomically).
     pub fn save(&self, path: &Path) -> Result<(), String> {
         write_atomic(path, self.to_toml().as_bytes())
     }
@@ -133,13 +94,11 @@ impl Notes {
         self.notes.iter_mut().find(|n| n.id == id).ok_or_else(|| format!("no note {id:?}"))
     }
 
-    /// A new note's id: `n` and one more than the highest number used.
     pub fn next_id(&self) -> String {
         let top = self.notes.iter().filter_map(|n| n.id.strip_prefix('n')?.parse::<u32>().ok()).max().unwrap_or(0);
         format!("n{}", top + 1)
     }
 
-    /// Add a note with its first message; returns its id.
     pub fn add(&mut self, at: [f64; 2], s: Option<f64>, text: &str, author: &str, title: Option<&str>) -> Result<String, String> {
         check_text(text, author)?;
         if !at.iter().all(|v| v.is_finite()) || s.is_some_and(|s| !s.is_finite()) {
@@ -160,8 +119,6 @@ impl Notes {
         Ok(id)
     }
 
-    /// Answer a note; without `status`, an agent's reply answers an open
-    /// note and anyone else's reopens an answered one, else it stays.
     pub fn reply(&mut self, id: &str, text: &str, author: &str, edits: Vec<String>, status: Option<Status>) -> Result<(), String> {
         check_text(text, author)?;
         if let Some(e) = edits.iter().find(|e| e.is_empty() || !e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
@@ -174,7 +131,6 @@ impl Notes {
         } else if author == "agent" && note.status == Status::Open {
             note.status = Status::Answered;
         } else if author != "agent" && note.status == Status::Answered {
-            // Jacob answers back: the note is the agent's to look at again.
             note.status = Status::Open;
         }
         Ok(())
@@ -185,7 +141,6 @@ impl Notes {
         Ok(())
     }
 
-    /// The file's text: a fixed layout, so saves diff cleanly.
     pub fn to_toml(&self) -> String {
         let mut t = String::new();
         let _ = writeln!(t, "# Notes pinned on the map (track-editor; see tools/track-editor/src/notes.rs).");
@@ -224,7 +179,6 @@ fn check_text(text: &str, author: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A title from a message: its first line, cut at TITLE_CHARS.
 fn title_of(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     if line.chars().count() <= TITLE_CHARS {
@@ -235,7 +189,6 @@ fn title_of(text: &str) -> String {
     cut
 }
 
-/// A TOML basic string.
 fn quote(s: &str) -> String {
     let mut q = String::with_capacity(s.len() + 2);
     q.push('"');
@@ -260,7 +213,6 @@ fn quote(s: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A file with a thread, quotes and new lines reads back as written.
     #[test]
     fn notes_round_trip_through_their_file() {
         let mut n = Notes::default();
@@ -279,7 +231,6 @@ mod tests {
         assert_eq!(back.notes[1].title, "A title");
         assert_eq!(Notes::parse("").unwrap(), Notes::default());
         assert!(n.reply("n9", "x", "agent", vec![], None).unwrap_err().contains("no note"));
-        // Jacob answers back: open again; resolved stays resolved.
         n.reply("n1", "Still too short.", "jacob", vec![], None).unwrap();
         assert_eq!(n.notes[0].status, Status::Open);
         n.reply("n2", "Thanks.", "jacob", vec![], None).unwrap();

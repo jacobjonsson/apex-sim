@@ -1,50 +1,3 @@
-//! The car as the renderer draws it: a procedural Formula Ford 1600-class
-//! single-seater built from the car file. Original design; each car's
-//! colours (body, centre stripe, helmet), race number and (invented)
-//! sponsors come from its [`Livery`] (`livery.rs`, APE-25), printed into
-//! the paint's texture with the panels' seams and fasteners and the tires'
-//! lettering (APE-183): the bodywork and tires carry texture coordinates
-//! into one atlas ([`Panel`], [`skin_layout`], `skin.rs`), shaded with
-//! glTF's metallic-roughness images (`apex_render::MeshTextures`). No real
-//! logos.
-//!
-//! Sizes come from the car definition: axle positions (wheelbase and CG),
-//! tracks, tire sizes (and the 13 in rims their sizes give), the loaded
-//! radius at static load (wheel centre height at ride height), the
-//! wishbones from the suspension linkage (`apex_vehicle::suspension`), the
-//! caster. The bodywork's own shape (nose, tub, sidepods, engine cover) is
-//! drawn to fit inside those.
-//!
-//! Everything is built once in a *ground frame*: body axes (x forward, y
-//! left, z up) with the origin on the ground under the CG at design ride
-//! height. Each frame [`CarMeshes::instances`] poses the parts from a
-//! [`Snapshot`]: the body with the car, each wheel from its travel, camber,
-//! steer and spin, and the suspension links between body pivots and the
-//! moving uprights, so they follow the travel. Rendering only: nothing here
-//! feeds back into physics.
-//!
-//! A wheel turning fast enough for its spokes to strobe (more than
-//! [`BLUR_FROM`] in a frame) draws them as a blur instead: a disc in their
-//! plane, as opaque as the spokes cover it over the frame
-//! (`apex_render::Detail::Spokes`). The mirrors' glass shows what the
-//! renderer draws from the camera's reflection in it ([`CarMeshes::mirrors`]).
-//!
-//! Materials (`apex_render::Material`, physically based): lacquered paint
-//! over the bodywork and helmet, a carbon-fibre seat (woven, under a
-//! clearcoat), painted steel for the roll hoop and frame, cast metal for
-//! the gearbox, steel brushed along each link for the uprights and
-//! wishbones (`apex_render::Detail::Brushed`), chromed damper rods,
-//! rubber tires with a scrubbed tread, alloy rims and iron brake discs
-//! turned round the axle (`apex_render::Detail::Turned`), a smoked visor
-//! and silvered mirror glass. The driver's arms and gloves hold the steering
-//! wheel (`arms.rs`).
-//!
-//! The car is built at one level of detail. The coarser levels that drew
-//! the robot field's cars from 15 and 60 m went with the field (practice
-//! only, APE-386, APE-388): the one car is seen from the cockpit, the
-//! chase camera, or a TV camera zoomed to keep it the same size in the
-//! picture near or far (`tv.rs`), never small.
-
 use crate::livery::{Livery, paint_material, tire_material};
 use crate::skin::{self, Layout};
 use crate::visual::{MirrorFace, Piece, Shading, VisualModel};
@@ -56,39 +9,20 @@ use apex_vehicle::CarDefinition;
 use apex_vehicle::suspension::{CornerKinematics, LinkagePoints};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-/// Bead seat radius of the class's 13 in rims (the tire files' sizes,
-/// 6.0/21.0-13 and 7.0/22.0-13) [m].
 pub const RIM_RADIUS: f64 = 0.5 * 13.0 * 0.0254;
-/// The rim's spokes: how many, half their width [m], from the hub's
-/// radius out [m].
 const SPOKES: u32 = 5;
 const SPOKE_HALF_WIDTH: f64 = 0.019;
 const SPOKE_FROM: f64 = 0.045;
-/// Angle a wheel turns in a frame [rad] beyond which its spokes are drawn
-/// as a blur: at 240 Hz about 8 m/s (they no longer look still, and soon
-/// strobe).
 pub const BLUR_FROM: f64 = 0.12;
-/// Each mirror's glass: the centre of its face (the left one; the right
-/// mirrors it in y), ground frame [m], and half its silvered area [m].
 const MIRROR_FACE: Vec3 = Vec3::new(0.1915, 0.45, 0.61);
 const MIRROR_HALF: (f64, f64) = (0.039, 0.019);
-/// Where each mirror is aimed: back along the car, a little out and down,
-/// as a driver sets them (the left one; ground frame).
 const MIRROR_AIM: Vec3 = Vec3::new(-1.0, 0.06, -0.02);
 
-/// Section width over the tread width (the sidewalls bulge past it).
 const SECTION_OVER_TREAD: f64 = 1.09;
 
-/// Where the driver's helmet sits (ground frame) and its radius. The
-/// cockpit camera (`CarShape::cockpit_camera`, x -0.35, 0.85 m up) is
-/// inside it; its faces all turn away from the eye there and are culled.
 pub const HELMET: (Vec3, f64) = (Vec3::new(-0.40, 0.0, 0.84), 0.125);
 
-/// Top of the roll hoop (ground frame): 2.5 cm of tube above the helmet's
-/// top would fail scrutineering, so it clears it by more than 5 cm.
 const HOOP_TOP: f64 = 1.02;
-
-// ---------------------------------------------------------------- livery
 
 const PAINT: Material = Material::paint([0.02, 0.11, 0.42], 0.35);
 const DARK: Material = Material::glossy([0.025, 0.025, 0.028], 0.75);
@@ -96,62 +30,34 @@ const FRAME: Material = Material::metal([0.55, 0.56, 0.58], 0.35);
 const CASTING: Material = Material::metal([0.42, 0.42, 0.40], 0.55);
 const EXHAUST: Material = Material::metal([0.50, 0.42, 0.34], 0.45);
 const HELMET_PAINT: Material = Material::paint([0.85, 0.62, 0.05], 0.3);
-/// Smoked visor: a dark, smooth dielectric (its reflection is all that
-/// shows from outside).
 const VISOR: Material = Material::glossy([0.012, 0.012, 0.015], 0.04);
 const SUIT: Material = Material::glossy([0.10, 0.10, 0.12], 0.85);
-/// The forearms' sleeves and the gloves: their colours are the vertex
-/// colours (`arms::SLEEVE_COLOR`, `arms::GLOVE_COLOR`).
 const SLEEVE_AND_GLOVE: Material = Material::glossy([1.0; 3], 0.8);
-/// The seat's shell: carbon fibre, lacquered.
 const SEAT: Material = Material::carbon([0.045, 0.045, 0.05], 0.4);
-/// The rain light on its post behind the gearbox: a dark red lens, lit
-/// red in the wet ([`CarMeshes::set_rain_light`]), several times as bright
-/// as a sunlit white card so it shows through the spray.
 const LAMP: Material = Material::glossy([0.30, 0.01, 0.01], 0.2);
 const LAMP_LIT: Material = Material::emissive([3.0, 0.06, 0.02]);
 const GLASS: Material = Material::metal([0.10, 0.10, 0.11], 0.3);
 const ALLOY: Material = Material::metal([0.62, 0.63, 0.66], 0.3);
-/// The rim's barrel and hub: the same alloy turned on a lathe, in rings
-/// round the wheel's axis (its y). The spokes stay plain: their blur is
-/// [`ALLOY`] too, so they do not change as they start to blur.
 const RIM: Material = Material::turned([0.62, 0.63, 0.66], 0.3).grain_about(GrainAxis::Y);
-/// Wishbones, rockers and uprights: steel, brushed along each link (the
-/// unit tube's z).
 const ARM: Material = Material::brushed([0.60, 0.60, 0.62], 0.3);
-/// Their ball joints and pivots.
 const JOINT: Material = Material::metal([0.60, 0.60, 0.62], 0.3);
 const SPRING: Material = Material::glossy([0.85, 0.55, 0.03], 0.3);
 const DAMPER: Material = Material::glossy([0.06, 0.06, 0.07], 0.35);
 const ROD: Material = Material::metal([0.85, 0.85, 0.88], 0.15);
-/// Cast iron, its faces ground in rings round the axle (the disc's link,
-/// a unit tube along it, turns round its z).
 const DISC: Material = Material::turned([0.30, 0.30, 0.31], 0.5);
 
-// ------------------------------------------------------------- dimensions
-
-/// The car's dimensions and suspension, from its definition.
 #[derive(Debug, Clone)]
 pub struct CarModel {
-    /// Front and rear axle positions ahead of the CG [m] (rear negative).
     pub axle_x: [f64; 2],
-    /// Front and rear track [m].
     pub track: [f64; 2],
     pub cg_height: f64,
-    /// Front and rear tires as drawn.
     pub tires: [TireShape; 2],
-    /// Loaded radius at static load: wheel centre height at ride height [m].
     pub radius: [f64; 2],
-    /// FL, FR, RL, RR.
     kinematics: [CornerKinematics; 4],
-    /// Caster angle [rad] (top of the steering axis rearward).
     caster: f64,
-    /// The glTF model the car file names (`[visual] model`, `visual.rs`),
-    /// read when the car's meshes are made.
     pub visual: Option<std::path::PathBuf>,
 }
 
-/// +1 on the left (FL, RL), -1 on the right.
 fn side(corner: usize) -> f64 {
     if corner.is_multiple_of(2) { 1.0 } else { -1.0 }
 }
@@ -180,15 +86,11 @@ impl CarModel {
         }
     }
 
-    /// Design contact patch of a corner, ground frame.
     pub fn design_patch(&self, corner: usize) -> Vec3 {
         let a = corner / 2;
         Vec3::new(self.axle_x[a], side(corner) * 0.5 * self.track[a], 0.0)
     }
 
-    /// The front-view linkage at `travel` (see [`LinkagePoints`]). The
-    /// linear model has no hardpoints: then a stand-in of the same shape
-    /// (arms that stretch a little) so the car still draws.
     fn linkage(&self, corner: usize, travel: f64) -> LinkagePoints {
         if let Some(p) = self.kinematics[corner].linkage_points(travel) {
             return p;
@@ -203,20 +105,12 @@ impl CarModel {
         }
     }
 
-    /// The wheel's pose in the ground frame: centred on its hub, the tire's
-    /// spin axis along its y. It rides on the travel (the contact patch
-    /// moves as the kinematics say), leans by the camber, turns by the steer
-    /// (fronts about the steering axis, so the patch scrubs round) and spins
-    /// by the spin angle. Right-hand wheels are turned half round so the
-    /// rim's face looks outboard.
     pub fn wheel_pose(&self, corner: usize, w: &WheelState) -> Transform {
         let (centre, upright) = self.hub(corner, w);
         let flip = if side(corner) > 0.0 { Quat::IDENTITY } else { Quat::from_axis_angle(Vec3::Z, PI) };
         Transform::new(centre, upright * Quat::from_axis_angle(Vec3::Y, w.spin) * flip)
     }
 
-    /// Wheel centre and the upright's orientation (steered and cambered,
-    /// not spun), ground frame.
     fn hub(&self, corner: usize, w: &WheelState) -> (Vec3, Quat) {
         let r = self.radius[corner / 2];
         let pose = self.kinematics[corner].pose(w.travel);
@@ -228,8 +122,6 @@ impl CarModel {
         (centre, steer * Quat::from_axis_angle(Vec3::X, -w.camber))
     }
 
-    /// Lower and upper ball joints at `travel`, ground frame. The upper one
-    /// sits back by the caster at the front.
     fn ball_joints(&self, corner: usize, travel: f64) -> (Vec3, Vec3) {
         let lp = self.linkage(corner, travel);
         let d = self.design_patch(corner);
@@ -242,17 +134,11 @@ impl CarModel {
         (lbj, ubj)
     }
 
-    /// The point at height `z` on the line through the ball joints (the
-    /// steering axis at the front).
     fn kingpin_at(&self, corner: usize, travel: f64, z: f64) -> Vec3 {
         let (l, u) = self.ball_joints(corner, travel);
         l + (u - l) * ((z - l.z) / (u.z - l.z))
     }
 
-    /// The suspension of one corner, ground frame: wishbones, upright, the
-    /// spring and damper (front: pushrod and rocker; rear: outboard
-    /// coil-over), the track rod or half-shaft. `wheels` are all four (the
-    /// rack moves with both fronts).
     pub fn corner_parts(&self, corner: usize, wheels: &[WheelState; 4]) -> CornerParts {
         let w = &wheels[corner];
         let (a, s) = (corner / 2, side(corner));
@@ -268,8 +154,6 @@ impl CarModel {
         let mut joints = Fixed::new((Vec3::ZERO, 0.0));
         let mut link = |a: Vec3, b: Vec3, radius: f64, part: Part| links.push(Link { a, b, radius, part });
 
-        // Wishbones: two legs each from the ball joint to pivots on the
-        // chassis, which brackets tie into the frame inside the bodywork.
         for (bj, inner, spread) in [(lbj, lower_in, spread_lower), (ubj, upper_in, spread_upper)] {
             for dx in [-spread, spread] {
                 let pivot = inner + Vec3::new(dx, 0.0, 0.0);
@@ -279,23 +163,16 @@ impl CarModel {
             }
             joints.push((bj, 0.026));
         }
-        // Upright between the ball joints, hub out to the wheel centre.
         let (centre, upright) = self.hub(corner, w);
         let axis = self.kingpin_at(corner, w.travel, centre.z);
         link(lbj, ubj, 0.022, Part::Upright);
         link(axis, centre, 0.03, Part::Upright);
-        // Brake disc inboard of the hub (steers, does not need to spin).
         let out = upright.rotate(Vec3::Y) * s;
         let disc = centre - out * 0.06;
         link(disc, disc + out * DISC_THICKNESS, DISC_RADIUS, Part::Disc);
 
-        // Pushrod or coil-over lower end, on the lower wishbone just inboard
-        // of the ball joint: it rises and falls with the travel.
         let mount = lbj + (lower_in - lbj) * 0.12 + Vec3::new(0.0, 0.0, 0.015);
         let spring = if front {
-            // Rocker on the chassis top, turned by the pushrod (constant
-            // length); its other arm works a damper running back inside the
-            // nose.
             let k = (s * 0.17, 0.36);
             let (ra, rb) = (0.07, 0.06);
             let rest = self.linkage(corner, 0.0);
@@ -313,8 +190,6 @@ impl CarModel {
             link(k3, a3, 0.012, Part::Arm);
             link(k3, b3, 0.012, Part::Arm);
             joints.push((k3, 0.02));
-            // The damper stands in the nose along the way that arm moves
-            // at ride height (down and inboard), so the rocker works it.
             let b_rest = add2(k, scale2(rot2(unit2(sub2(a0, k)), s * FRAC_PI_2), rb));
             let along = rot2(unit2(sub2(b_rest, k)), s * FRAC_PI_2);
             let along = if along.1 > 0.0 { scale2(along, -1.0) } else { along };
@@ -323,8 +198,6 @@ impl CarModel {
             link(b3, top, 0.006, Part::Rod);
             link(b3 + (top - b3) * 0.45, top, 0.02, Part::Damper);
 
-            // Steering: arm ahead of the axis, track rod in to the rack,
-            // which slides with the mean steer of the two fronts.
             let z = 0.19;
             let arm_end = self.kingpin_at(corner, w.travel, z) + Quat::from_axis_angle(Vec3::Z, w.steer).rotate(Vec3::new(0.11, -s * 0.02, 0.0));
             let shift = 0.11 * 0.5 * (wheels[0].steer.sin() + wheels[1].steer.sin());
@@ -332,8 +205,6 @@ impl CarModel {
             link(arm_end, Vec3::new(ax + 0.11, s * 0.20 + shift, z), 0.009, Part::Rod);
             (b3, top)
         } else {
-            // Outboard coil-over between the wishbone legs to a frame
-            // cross-tube; half-shaft from the gearbox to the hub.
             let top = Vec3::new(ax, s * 0.42, 0.47);
             link(mount, top, 0.007, Part::Rod);
             link(mount + (top - mount) * 0.45, top, 0.022, Part::Damper);
@@ -343,24 +214,20 @@ impl CarModel {
             link(inboard, centre, 0.016, Part::Shaft);
             joints.push((inboard, 0.035));
             joints.push((centre - out * 0.075, 0.035));
-            // Toe link behind the axle, upright to chassis.
             link(lbj + Vec3::new(-0.10, 0.0, 0.04), lower_in + Vec3::new(-0.20, 0.0, 0.04), 0.009, Part::Arm);
             (mount, top)
         };
         CornerParts { links, joints, spring }
     }
 
-    /// Spring length at ride height (between the perches), front or rear.
     fn spring_length(&self, axle: usize) -> f64 {
         let (a, b) = self.corner_parts(2 * axle, &[WheelState::default(); 4]).spring;
         SPRING_SPAN * (b - a).length()
     }
 }
 
-/// The spring runs over this share of its damper's length, at the top.
 const SPRING_SPAN: f64 = 0.6;
 
-/// What a suspension link is, for its material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     Arm,
@@ -372,7 +239,6 @@ pub enum Part {
     Disc,
 }
 
-/// A round link from `a` to `b`, ground frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Link {
     pub a: Vec3,
@@ -381,24 +247,16 @@ pub struct Link {
     pub part: Part,
 }
 
-/// The most links and joints a corner has (the front's links, the rear's
-/// joints; `the_corners_fit_their_parts` checks them).
 pub const CORNER_LINKS: usize = 18;
 pub const CORNER_JOINTS: usize = 9;
 
-/// One corner's suspension, ground frame. Held in place, not on the heap:
-/// the car is posed from it every frame (ARCHITECTURE.md rule 4).
 #[derive(Debug, Clone, Copy)]
 pub struct CornerParts {
     pub links: Fixed<Link, CORNER_LINKS>,
-    /// Ball joints, pivots and CV joints: centre and radius.
     pub joints: Fixed<(Vec3, f64), CORNER_JOINTS>,
-    /// The damper's ends (lower, upper); the spring sits on its top part.
     pub spring: (Vec3, Vec3),
 }
 
-/// Up to `N` items in an array, read as a slice: a list whose most is
-/// known, kept off the heap. Pushing past `N` panics.
 #[derive(Debug, Clone, Copy)]
 pub struct Fixed<T: Copy, const N: usize> {
     items: [T; N],
@@ -406,7 +264,6 @@ pub struct Fixed<T: Copy, const N: usize> {
 }
 
 impl<T: Copy, const N: usize> Fixed<T, N> {
-    /// Empty; `fill` stands in the unused places.
     fn new(fill: T) -> Self {
         Self { items: [fill; N], len: 0 }
     }
@@ -432,7 +289,6 @@ impl<'a, T: Copy, const N: usize> IntoIterator for &'a Fixed<T, N> {
     }
 }
 
-// --------------------------------------------------------------- 2D help
 type V2 = (f64, f64);
 fn add2(a: V2, b: V2) -> V2 {
     (a.0 + b.0, a.1 + b.1)
@@ -449,12 +305,10 @@ fn len2(a: V2) -> f64 {
 fn unit2(a: V2) -> V2 {
     scale2(a, 1.0 / len2(a).max(1e-12))
 }
-/// Rotated counter-clockwise (y towards z) by `angle`.
 fn rot2(a: V2, angle: f64) -> V2 {
     let (s, c) = angle.sin_cos();
     (a.0 * c - a.1 * s, a.0 * s + a.1 * c)
 }
-/// Where two circles cross; None if they do not.
 fn circles(c0: V2, r0: f64, c1: V2, r1: f64) -> Option<[V2; 2]> {
     let d = sub2(c1, c0);
     let dist = len2(d);
@@ -472,10 +326,6 @@ fn circles(c0: V2, r0: f64, c1: V2, r1: f64) -> Option<[V2; 2]> {
     Some([add2(mid, n), sub2(mid, n)])
 }
 
-// ----------------------------------------------------------------- meshes
-
-/// One loft section of the bodywork: at `x`, `half_width` across, from
-/// `bottom` to `top` above the ground, a superellipse of `exponent`.
 #[derive(Debug, Clone, Copy)]
 struct Section {
     x: f64,
@@ -489,9 +339,6 @@ const fn sec(x: f64, half_width: f64, bottom: f64, top: f64, exponent: f64) -> S
     Section { x, half_width, bottom, top, exponent }
 }
 
-/// How finely the curved parts are built: points round each body
-/// section, segments round a tire, a rim's barrel and its hub, a ball, a
-/// tube, a cast cylinder and the helmet.
 #[derive(Debug, Clone, Copy)]
 struct Segments {
     outline: usize,
@@ -505,42 +352,30 @@ struct Segments {
     helmet: usize,
 }
 
-/// The brake disc: radius and thickness [m]. It has its own round mesh
-/// ([`disc_mesh`]), not the shared tube's few sides scaled up to it.
 const DISC_RADIUS: f64 = 0.115;
 const DISC_THICKNESS: f64 = 0.014;
 
-/// A brake disc along +z from the origin, `segments` round.
 fn disc_mesh(segments: usize) -> Mesh {
     tube(Vec3::ZERO, Vec3::new(0.0, 0.0, DISC_THICKNESS), DISC_RADIUS, segments)
 }
 
-/// The car, as finely as it is seen up close.
 const FULL: Segments = Segments {
     outline: 40,
     tire: 64,
     rim: 48,
-    // Its turned highlight shows a coarser hub's facets in a close-up.
     hub: 32,
     ball: 14,
     tube: 14,
-    // Seen side-on through the blurred spokes, a coarse disc is a polygon.
     disc: 48,
     cylinder: 28,
     helmet: 32,
 };
 
-/// A loft through `sections` at `y`, `outline` points round each. Each
-/// outline starts at its bottom, so the texture's seam (`mesh::loft`) is
-/// underneath and v runs round the section from its top (0) down each
-/// side: - on the left, + on the right.
 fn body_loft(sections: &[Section], y: f64, outline: usize) -> Mesh {
     let s: Vec<LoftSection> = sections
         .iter()
         .map(|s| {
             let mut points = superellipse(s.half_width, 0.5 * (s.top - s.bottom), s.exponent, outline);
-            // The superellipse starts on the left (+y); a quarter turn
-            // back is its bottom.
             points.rotate_left(3 * outline / 4);
             LoftSection { center: Vec3::new(s.x, y, 0.5 * (s.bottom + s.top)), outline: points }
         })
@@ -548,14 +383,12 @@ fn body_loft(sections: &[Section], y: f64, outline: usize) -> Mesh {
     loft_uv(&s, true)
 }
 
-/// Round solid along x from `x0` to `x1` (radius `r0` to `r1`) at (y, z).
 fn x_cylinder(x0: f64, x1: f64, r0: f64, r1: f64, y: f64, z: f64, segments: usize) -> Mesh {
     let len = (x1 - x0).abs();
     let dir = if x1 > x0 { Vec3::X } else { -Vec3::X };
     lathe(&[[0.0, 0.0], [r0, 0.0], [r1, len], [0.0, len]], segments, false).transformed(z_to(dir), Vec3::new(x0, y, z))
 }
 
-/// A bent tube through `points`, balls at the bends, `segments` round.
 fn tube_path(points: &[Vec3], radius: f64, segments: usize) -> Mesh {
     let mut m = Mesh::new();
     for w in points.windows(2) {
@@ -567,7 +400,6 @@ fn tube_path(points: &[Vec3], radius: f64, segments: usize) -> Mesh {
     m
 }
 
-/// Nose cone and the tub ahead of the cockpit, back to the dash bulkhead.
 const NOSE: [Section; 10] = [
     sec(0.22, 0.30, 0.035, 0.60, 3.2),
     sec(0.45, 0.295, 0.035, 0.585, 3.2),
@@ -581,12 +413,9 @@ const NOSE: [Section; 10] = [
     sec(2.12, 0.05, 0.12, 0.225, 2.2),
 ];
 
-/// Front of the cockpit opening: the scuttle, where the nose starts [m].
 #[cfg(test)]
 pub const SCUTTLE_X: f64 = NOSE[0].x;
 
-/// Height of the nose's top on the centreline at `x` (between its
-/// sections), with the stripe on it [m]: what the driver looks over.
 #[cfg(test)]
 pub fn nose_top(x: f64) -> f64 {
     let i = NOSE.windows(2).position(|w| x <= w[1].x).unwrap_or(NOSE.len() - 2);
@@ -595,7 +424,6 @@ pub fn nose_top(x: f64) -> f64 {
     a.top + (b.top - a.top) * t + 0.008
 }
 
-/// A loft's section at `x`, between its sections (clamped to its ends).
 fn section_at(sections: &[Section], x: f64) -> Section {
     let i = sections.windows(2).position(|w| x <= w[1].x).unwrap_or(sections.len() - 2);
     let (a, b) = (sections[i], sections[i + 1]);
@@ -604,7 +432,6 @@ fn section_at(sections: &[Section], x: f64) -> Section {
     sec(mix(a.x, b.x), mix(a.half_width, b.half_width), mix(a.bottom, b.bottom), mix(a.top, b.top), mix(a.exponent, b.exponent))
 }
 
-/// Height of a loft's top at `x`, `y` across from its middle [m].
 fn loft_top(sections: &[Section], x: f64, y: f64) -> f64 {
     let s = section_at(sections, x);
     let (a, b) = (s.half_width, 0.5 * (s.top - s.bottom));
@@ -612,14 +439,10 @@ fn loft_top(sections: &[Section], x: f64, y: f64) -> f64 {
     0.5 * (s.top + s.bottom) + b * (1.0 - t.powf(s.exponent)).max(0.0).powf(1.0 / s.exponent)
 }
 
-/// Height of the instrument cowl's top at `x`, `y` [m]: what the wind
-/// deflector stands on (`cockpit.rs`).
 pub fn cowl_top(x: f64, y: f64) -> f64 {
     loft_top(&COWL, x, y)
 }
 
-/// How far a loft's side stands out from its middle at `x`, `z` above
-/// the ground [m].
 #[cfg(test)]
 fn loft_side(sections: &[Section], x: f64, z: f64) -> f64 {
     let s = section_at(sections, x);
@@ -628,25 +451,18 @@ fn loft_side(sections: &[Section], x: f64, z: f64) -> f64 {
     a * (1.0 - t.powf(s.exponent)).max(0.0).powf(1.0 / s.exponent)
 }
 
-/// Where the race numbers go (`livery.rs`): on top of the nose, read from
-/// in front of the car, and on the outside of each sidepod, read from
-/// that side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NumberPanel {
     Nose,
-    /// +1 the left sidepod, -1 the right.
     Side(f64),
 }
 
-/// The nose's number centre [m along x], and the sidepods' (x, z).
 const NOSE_NUMBER_X: f64 = 1.0;
 const SIDE_NUMBER: (f64, f64) = (-0.36, 0.205);
 
 impl NumberPanel {
     pub const ALL: [NumberPanel; 3] = [Self::Nose, Self::Side(1.0), Self::Side(-1.0)];
 
-    /// The paint under the panel's point (`u` right, `v` up as its viewer
-    /// sees it, from its centre [m]), ground frame.
     #[cfg(test)]
     fn surface(self, u: f64, v: f64) -> Vec3 {
         match self {
@@ -661,8 +477,6 @@ impl NumberPanel {
         }
     }
 
-    /// The point `lift` [m] off the paint at (`u`, `v`), and the paint's
-    /// outward normal there, ground frame.
     #[cfg(test)]
     pub fn place(self, u: f64, v: f64, lift: f64) -> (Vec3, Vec3) {
         let e = 1e-3;
@@ -672,16 +486,10 @@ impl NumberPanel {
         (self.surface(u, v) + n * lift, n)
     }
 
-    /// Whether the panel lies on `panel` (the nose's on the nose, the
-    /// sides' on the sidepods).
     pub fn on(self, panel: Panel) -> bool {
         matches!((self, panel), (Self::Nose, Panel::Nose) | (Self::Side(_), Panel::Sidepod))
     }
 
-    /// The panel's (u right, v up) [m] at the paint's point `p` (ground
-    /// frame) whose outward normal is `n`; None where the paint faces
-    /// away from the panel's reader. The inverse of [`Self::surface`],
-    /// projected along the reader's line of sight.
     pub fn project(self, p: [f64; 3], n: [f64; 3]) -> Option<[f64; 2]> {
         match self {
             Self::Nose => (n[2] > 0.5).then(|| [p[1], NOSE_NUMBER_X - p[0]]),
@@ -690,11 +498,6 @@ impl NumberPanel {
     }
 }
 
-/// The car's painted parts, each a region of its texture atlas
-/// (`skin.rs`, APE-183) with coordinates in metres over its surface: the
-/// bodywork's lofts (along the spine, round the section from its top),
-/// the small painted bits that take the plain body colour, and the tires
-/// (round, along the profile).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     Nose,
@@ -703,15 +506,11 @@ pub enum Panel {
     Cowl,
     CockpitSide,
     Sidepod,
-    /// Mirror stalks and pods: the body colour alone.
     Plain,
-    /// The front (0) or rear (1) tire.
     Tire(usize),
 }
 
 impl Panel {
-    /// How many times the atlas's density the part is mapped at: the
-    /// tires finer, so their lettering reads from the cockpit.
     pub fn texel_scale(self) -> f64 {
         match self {
             Panel::Tire(_) => TIRE_TEXEL_SCALE,
@@ -720,17 +519,11 @@ impl Panel {
     }
 }
 
-/// See [`Panel::texel_scale`].
 const TIRE_TEXEL_SCALE: f64 = 1.5;
-/// The car's atlas: texels across, and the most texels per metre of the
-/// bodywork (the layout takes less if the parts do not fit).
 pub const SKIN_SIZE: usize = 2048;
 const SKIN_DENSITY: f64 = 512.0;
-/// The plain region's size [m]: a patch of body colour.
 const PLAIN_PATCH: f64 = 0.02;
 
-/// Behind the driver: the seat-back bulkhead, the hump over the engine and
-/// its carburettor, tapering down over the bellhousing.
 const ENGINE_COVER: [Section; 6] = [
     sec(-1.25, 0.15, 0.17, 0.42, 2.6),
     sec(-1.10, 0.20, 0.12, 0.52, 2.8),
@@ -740,14 +533,10 @@ const ENGINE_COVER: [Section; 6] = [
     sec(-0.55, 0.30, 0.05, 0.64, 3.4),
 ];
 
-/// Cockpit floor and lower sides, between the bulkheads.
 const TUB: [Section; 2] = [sec(-0.60, 0.31, 0.035, 0.33, 4.0), sec(0.25, 0.31, 0.035, 0.33, 4.0)];
 
-/// Instrument cowl over the dash (`cockpit.rs`, a panel at x 0.40),
-/// faired into the nose.
 const COWL: [Section; 3] = [sec(0.405, 0.15, 0.45, 0.745, 3.0), sec(0.55, 0.145, 0.45, 0.70, 3.0), sec(0.78, 0.11, 0.42, 0.53, 2.8)];
 
-/// The driver's torso and shoulders in the seat, below the helmet.
 const DRIVER: [Section; 4] = [
     sec(-0.56, 0.17, 0.36, 0.66, 2.6),
     sec(-0.48, 0.21, 0.36, 0.72, 3.0),
@@ -755,12 +544,10 @@ const DRIVER: [Section; 4] = [
     sec(-0.28, 0.16, 0.36, 0.60, 2.6),
 ];
 
-/// Cockpit side walls (one each side, at +-y).
 const COCKPIT_SIDE: [Section; 4] =
     [sec(-0.60, 0.04, 0.28, 0.55, 3.0), sec(-0.40, 0.04, 0.28, 0.56, 3.0), sec(0.0, 0.04, 0.28, 0.57, 3.0), sec(0.25, 0.04, 0.28, 0.58, 3.0)];
 const COCKPIT_SIDE_Y: f64 = 0.275;
 
-/// Radiator sidepods (one each side): inlet at the front, tapering tail.
 const SIDEPOD: [Section; 5] = [
     sec(-0.85, 0.07, 0.08, 0.26, 2.6),
     sec(-0.60, 0.11, 0.05, 0.34, 3.0),
@@ -770,44 +557,29 @@ const SIDEPOD: [Section; 5] = [
 ];
 const SIDEPOD_Y: f64 = 0.41;
 
-/// The car's meshes, built once.
 pub struct Parts {
-    /// Bodywork in the body colour.
     pub paint: Mesh,
-    /// Seat, radiator inlets.
     pub dark: Mesh,
-    /// Roll hoop and its stays.
     pub frame: Mesh,
-    /// Bellhousing and gearbox.
     pub casting: Mesh,
     pub exhaust: Mesh,
     pub helmet: Mesh,
-    /// The helmet's visor: a shell over its front, round the eye.
     pub visor: Mesh,
-    /// The driver's race suit.
     pub suit: Mesh,
     pub lamp: Mesh,
     pub glass: Mesh,
-    /// The seat's shell, uv for the carbon's weave.
     pub seat: Mesh,
-    /// Front and rear: tire and rim, about the y axis, rim face to +y.
     pub tires: [Mesh; 2],
     pub rims: [Mesh; 2],
-    /// Front and rear: the rim's spokes, and their blur (a flat ring, not
-    /// closed).
     pub spokes: [Mesh; 2],
     pub spoke_discs: [Mesh; 2],
-    /// The mirrors' silvered faces, left and right (flat, not closed).
     pub mirrors: [Mesh; 2],
-    /// Unit tube (radius 1, 0 to +z) and unit ball for the links.
     pub tube: Mesh,
     pub ball: Mesh,
-    /// Front and rear springs: a helix up +z, its rest length long.
     pub springs: [Mesh; 2],
 }
 
 impl Parts {
-    /// Every part, named, for checks.
     #[cfg(test)]
     pub fn all(&self) -> Vec<(&'static str, &Mesh)> {
         vec![
@@ -835,7 +607,6 @@ impl Parts {
         ]
     }
 
-    /// The bodywork that rides with the body (not wheels or links).
     pub fn body(&self) -> [&Mesh; 11] {
         [
             &self.paint,
@@ -853,29 +624,21 @@ impl Parts {
     }
 }
 
-/// What each of [`Parts::body`] is drawn with.
 const BODY_MATERIALS: [Material; 11] = [PAINT, DARK, FRAME, CASTING, EXHAUST, HELMET_PAINT, VISOR, SUIT, LAMP, GLASS, SEAT];
 
-/// The visor's shell: an ellipsoid round the eye, centred a little ahead of
-/// and above the helmet's centre, its half sizes along x, y and z [m]. It
-/// stands proud of the helmet across the front only.
 const VISOR_CENTRE: Vec3 = Vec3::new(-0.392, 0.0, 0.862);
 const VISOR_HALF: Vec3 = Vec3::new(0.128, 0.110, 0.05);
 
-/// A tire's shape, `seg.tire` segments round.
 fn tire_shape(tire: &TireShape, seg: Segments) -> Mesh {
     lathe_uv(&tire.profile(), seg.tire, true).transformed(Quat::from_axis_angle(Vec3::X, -FRAC_PI_2), Vec3::ZERO)
 }
 
-/// The rim's barrel radius and the y of its spokes' plane for `tire`.
 fn rim_size(tire: &TireShape) -> (f64, f64) {
     let rb = tire.rim_radius - 0.002;
     let hw = 0.5 * 0.84 * tire.width - 0.002;
     (rb, hw - 0.03)
 }
 
-/// A rim for `tire`: barrel at the bead seat and a hub on the outer (+y)
-/// face; its spokes are [`spokes`].
 fn rim(tire: &TireShape, seg: Segments) -> Mesh {
     let (rb, face) = rim_size(tire);
     let hw = face + 0.03;
@@ -885,11 +648,6 @@ fn rim(tire: &TireShape, seg: Segments) -> Mesh {
     m
 }
 
-/// The hub's profile (radius, along the axle) [m]: a 55 mm boss from
-/// behind the spokes to just past their face, then a dome (a quarter
-/// ellipse) to the axle 28 mm out. No crease where the boss meets the
-/// dome, so seen edge-on its outline is round; the dome has a step per six
-/// of the hub's `segments` round, up to five (one, a cone, further off).
 fn hub_profile(face: f64, segments: usize) -> Vec<[f64; 2]> {
     const R: f64 = 0.055;
     const BOSS: f64 = 0.006;
@@ -898,15 +656,12 @@ fn hub_profile(face: f64, segments: usize) -> Vec<[f64; 2]> {
     let mut p = vec![[0.0, face - 0.03], [R, face - 0.03], [R, face + BOSS]];
     for k in 1..=steps {
         let t = FRAC_PI_2 * k as f64 / steps as f64;
-        // The last point exactly on the axle: the lathe's pole.
         let r = if k == steps { 0.0 } else { R * t.cos() };
         p.push([r, face + BOSS + DOME * t.sin()]);
     }
     p
 }
 
-/// The rim's five spokes, from the hub to the barrel, so its turning shows:
-/// spoke k points at angle 2 pi k / 5 from +z towards +x.
 fn spokes(tire: &TireShape) -> Mesh {
     let (rb, face) = rim_size(tire);
     let (r0, r1) = (SPOKE_FROM, rb - 0.008);
@@ -919,9 +674,6 @@ fn spokes(tire: &TireShape) -> Mesh {
     m
 }
 
-/// The spokes' blur: a flat ring on their outer face, facing +y, from the
-/// hub to the barrel; its uv are its own x and z [m] (the angle round it
-/// is the spokes' angle).
 fn spoke_disc(tire: &TireShape) -> Mesh {
     const SEGMENTS: u32 = 48;
     let (rb, face) = rim_size(tire);
@@ -934,22 +686,15 @@ fn spoke_disc(tire: &TireShape) -> Mesh {
             m.vertices.push(MeshVertex { position: [x as f32, y as f32, z as f32], normal: [0.0, 1.0, 0.0], color: [1.0; 3], uv: [x as f32, z as f32] });
         }
         let (i, j) = (2 * k, 2 * ((k + 1) % SEGMENTS));
-        // Counter-clockwise seen from +y.
         m.indices.extend([i, i + 1, j + 1, i, j + 1, j]);
     }
     m
 }
 
-/// Whether a wheel turning at `omega` [rad/s] has its spokes drawn
-/// blurred, a frame being seen for `shutter` [s].
 pub fn spokes_blurred(omega: f64, shutter: f64) -> bool {
     (omega * shutter).abs() > BLUR_FROM
 }
 
-/// Mirror `side` (+1 left, -1 right) in the ground frame: its glass's face
-/// centre, and its right and up as seen from in front. It is turned so the
-/// driver's eye sees along [`MIRROR_AIM`] in it: its normal halves the
-/// angle between the way to the eye and that aim.
 pub fn mirror_frame(side: f64) -> (Vec3, Vec3, Vec3) {
     let face = Vec3::new(MIRROR_FACE.x, side * MIRROR_FACE.y, MIRROR_FACE.z);
     let aim = Vec3::new(MIRROR_AIM.x, side * MIRROR_AIM.y, MIRROR_AIM.z).try_normalize().unwrap_or(-Vec3::X);
@@ -959,17 +704,12 @@ pub fn mirror_frame(side: f64) -> (Vec3, Vec3, Vec3) {
     (face, right, n.cross(right))
 }
 
-/// The rotation taking a part built along +x (into the housing, away from
-/// the driver), y and z up onto mirror `side`'s frame.
 fn mirror_rotation(side: f64) -> Quat {
     let (_, right, up) = mirror_frame(side);
     let n = right.cross(up);
-    // Columns: local x, y, z in the ground frame.
     Quat::from_mat3(&Mat3::from_rows(-n, n.cross(up), up).transpose())
 }
 
-/// The silvered face of mirror `side`, half a millimetre proud of the
-/// glass: uv 0..1 left to right and bottom to top as seen from in front.
 fn mirror_face(side: f64) -> Mesh {
     let (face, right, up) = mirror_frame(side);
     let n = right.cross(up);
@@ -988,7 +728,6 @@ fn mirror_face(side: f64) -> Mesh {
     m
 }
 
-/// A coil spring up +z, `length` long, round a damper.
 fn spring(length: f64) -> Mesh {
     const TURNS: f64 = 6.0;
     const PER_TURN: usize = 14;
@@ -1007,16 +746,10 @@ fn spring(length: f64) -> Mesh {
     loft(&sections, true)
 }
 
-/// Builds every part from the model's dimensions.
 pub fn parts(model: &CarModel) -> Parts {
     parts_at(model, FULL)
 }
 
-/// The painted parts built as finely as `seg` says, ground frame (the
-/// tires about the y axis, like [`Parts::tires`]), each with its texture
-/// coordinates in metres over it (the tires' scaled by
-/// [`Panel::texel_scale`]); always the same parts in the same order, so
-/// one [`skin_layout`] maps them.
 fn panel_meshes(model: &CarModel, seg: Segments) -> Vec<(Panel, Mesh)> {
     let o = seg.outline;
     let mut panels = vec![
@@ -1029,15 +762,12 @@ fn panel_meshes(model: &CarModel, seg: Segments) -> Vec<(Panel, Mesh)> {
     for y in [-1.0, 1.0] {
         panels.push((Panel::CockpitSide, body_loft(&COCKPIT_SIDE, y * COCKPIT_SIDE_Y, o)));
         panels.push((Panel::Sidepod, body_loft(&SIDEPOD, y * SIDEPOD_Y, o)));
-        // Mirror on a stalk from the cockpit side: a rounded pod behind
-        // the glass, turned with it (see `mirror_frame`).
         let (face, ..) = mirror_frame(y);
         let turn = mirror_rotation(y);
         plain.append(&tube(Vec3::new(0.20, y * 0.30, 0.55), face + turn.rotate(Vec3::new(0.03, -0.02 * y, 0.0)), 0.008, seg.tube.min(10)));
         let pod = [sec(0.003, 0.045, -0.026, 0.026, 3.5), sec(0.038, 0.05, -0.03, 0.03, 3.5), sec(0.063, 0.03, -0.018, 0.018, 3.0)];
         plain.append(&body_loft(&pod, 0.0, o).transformed(turn, face));
     }
-    // All of it on one spot of the plain patch.
     for v in &mut plain.vertices {
         v.uv = [(0.5 * PLAIN_PATCH) as f32; 2];
     }
@@ -1046,8 +776,6 @@ fn panel_meshes(model: &CarModel, seg: Segments) -> Vec<(Panel, Mesh)> {
     panels.push((Panel::Plain, plain));
     for (axle, tire) in model.tires.iter().enumerate() {
         let mut m = tire_shape(tire, seg);
-        // Round the tire [m] at its tread, along the profile [m]; both
-        // finer by the tires' texel scale. Its colours are the texture's.
         let round = TAU * tire.outer_radius;
         for v in &mut m.vertices {
             v.uv = [(f64::from(v.uv[0]) * round * TIRE_TEXEL_SCALE) as f32, (f64::from(v.uv[1]) * TIRE_TEXEL_SCALE) as f32];
@@ -1057,15 +785,11 @@ fn panel_meshes(model: &CarModel, seg: Segments) -> Vec<(Panel, Mesh)> {
     panels
 }
 
-/// Where the painted parts lie in the car's texture atlas: packed from
-/// the parts at full detail ([`panel_meshes`]).
 pub fn skin_layout(model: &CarModel) -> Layout {
     let extents: Vec<_> = panel_meshes(model, FULL).iter().map(|(_, m)| skin::uv_extent(m)).collect();
     Layout::pack(&extents, SKIN_SIZE, SKIN_DENSITY)
 }
 
-/// The car's texture images for race numbers `numbers` (a colour layer
-/// each, in that order; `livery.rs`), and the layout they are painted in.
 pub fn skin_textures(model: &CarModel, numbers: &[u32]) -> MeshTextures {
     let layout = skin_layout(model);
     let panels = panel_meshes(model, FULL);
@@ -1076,8 +800,6 @@ pub fn skin_textures(model: &CarModel, numbers: &[u32]) -> MeshTextures {
     crate::livery::car_textures(&layout, &kinds, &bake, &model.tires, numbers)
 }
 
-/// The paintwork in one piece and the two tires, their coordinates in the
-/// atlas.
 fn painted(model: &CarModel, seg: Segments) -> (Mesh, [Mesh; 2]) {
     let layout = skin_layout(model);
     let mut paint = Mesh::new();
@@ -1087,7 +809,6 @@ fn painted(model: &CarModel, seg: Segments) -> (Mesh, [Mesh; 2]) {
         match panel {
             Panel::Tire(axle) => tires[*axle] = m,
             Panel::Plain => {
-                // Drop the two corner points that only set its extent.
                 let mut m = m;
                 m.vertices.truncate(m.vertices.len() - 2);
                 paint.append(&m);
@@ -1098,23 +819,18 @@ fn painted(model: &CarModel, seg: Segments) -> (Mesh, [Mesh; 2]) {
     (paint, tires)
 }
 
-/// The same, curved parts built as finely as `seg` says.
 fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     let o = seg.outline;
     let (paint, textured_tires) = painted(model, seg);
     let mut dark = Mesh::new();
     for y in [-1.0, 1.0] {
-        // Radiator inlet, just ahead of the pod's front face.
         let inlet = [sec(0.055, 0.085, 0.075, 0.295, 3.0), sec(0.07, 0.085, 0.075, 0.295, 3.0)];
         dark.append(&body_loft(&inlet, y * SIDEPOD_Y, o));
     }
 
-    // Seat: base and a reclined back, a carbon shell (the weave mapped
-    // over each face before it is placed).
     let mut seat = crate::cockpit::box_uv(cuboid(Vec3::new(0.40, 0.44, 0.04))).transformed(Quat::IDENTITY, Vec3::new(-0.33, 0.0, 0.345));
     seat.append(&crate::cockpit::box_uv(cuboid(Vec3::new(0.04, 0.44, 0.30))).transformed(Quat::from_axis_angle(Vec3::Y, -0.25), Vec3::new(-0.50, 0.0, 0.50)));
 
-    // Roll hoop with stays back to the engine bay frame.
     let mut frame = Mesh::new();
     let (xh, r) = (-0.63, 0.018);
     let hoop = [
@@ -1130,8 +846,6 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
         frame.append(&tube(Vec3::new(xh - 0.005, y * 0.12, HOOP_TOP), Vec3::new(-0.98, y * 0.15, 0.55), 0.014, seg.tube.min(12)));
     }
 
-    // Bellhousing, gearbox (its axle line through the rear hubs' height)
-    // with the selector housing on top, rain light on a post.
     let rear_x = model.axle_x[1];
     let zg = model.radius[1] - 0.02;
     let mut casting = x_cylinder(rear_x + 0.18, rear_x, 0.16, 0.115, 0.0, zg, seg.cylinder);
@@ -1140,8 +854,6 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     casting.append(&tube(Vec3::new(rear_x - 0.44, 0.0, zg + 0.07), Vec3::new(rear_x - 0.51, 0.0, zg + 0.16), 0.008, seg.tube.min(8)));
     let lamp = cuboid(Vec3::new(0.03, 0.08, 0.05)).transformed(Quat::IDENTITY, Vec3::new(rear_x - 0.525, 0.0, zg + 0.17));
 
-    // Exhaust out of the right side of the engine cover, back past the
-    // gearbox.
     let mut exhaust = tube_path(
         &[
             Vec3::new(-0.70, -0.20, 0.33),
@@ -1154,8 +866,6 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     );
     exhaust.append(&tube(Vec3::new(rear_x - 0.45, -0.17, 0.30), Vec3::new(rear_x - 0.56, -0.165, 0.31), 0.036, seg.cylinder.min(16)));
 
-    // Helmet with a dark visor band across its front (vertex colours
-    // multiply the paint).
     let (hc, hr) = HELMET;
     let mut helmet = sphere(hr, seg.helmet).transformed(Quat::IDENTITY, hc);
     for v in &mut helmet.vertices {
@@ -1166,8 +876,6 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     }
     let visor = sphere(1.0, seg.helmet).scaled(VISOR_HALF).transformed(Quat::IDENTITY, VISOR_CENTRE);
     let suit = body_loft(&DRIVER, 0.0, o);
-    // The mirrors' glass: a thin dark slab in each pod's back, its face on
-    // `mirror_frame`'s plane (the silvered face is `mirror_face`).
     let mut glass = Mesh::new();
     for y in [-1.0, 1.0] {
         let (face, ..) = mirror_frame(y);
@@ -1198,36 +906,21 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     }
 }
 
-/// The mirror glass a model brings ([`Shading::Mirror`]); the driver's
-/// mirror images are drawn on its faces' quads over it.
 const MIRROR_GLASS: Material = Material::metal([0.9; 3], 0.08);
 
-// ----------------------------------------------------------- on the GPU
-
-/// The car's meshes on the GPU.
 pub struct CarMeshes {
     model: CarModel,
     ids: Ids,
-    /// The parts a glTF model brings (`visual.rs`, APE-192), drawn in
-    /// place of the procedural ones.
     look: ModelParts<MeshId>,
-    /// The race numbers with a colour layer of their own, in layer order
-    /// (`livery.rs`).
     numbers: Vec<u32>,
-    /// The cockpit's texture layers (`cockpit_layers`).
     cockpit_layers: TextureLayers,
-    /// The driver's eye, ground frame (the model's, else `cockpit::EYE`).
     eye: Vec3,
     spring_length: [f64; 2],
-    /// Whether the rain lights are on (every car's: the track is wet or
-    /// it rains).
     rain_light: bool,
 }
 
 struct Ids {
     body: Vec<(MeshId, Material)>,
-    /// The driver's upper arm and the forearms with their gloves, left
-    /// and right (`arms.rs`).
     upper_arm: MeshId,
     forearms: [MeshId; 2],
     tires: [MeshId; 2],
@@ -1241,19 +934,13 @@ struct Ids {
     springs: [MeshId; 2],
 }
 
-/// Meshes (as `T`) and how each is shaded.
 type Shaded<T> = Vec<(T, Shading)>;
 
-/// A model's parts (`visual::VisualModel`), each mesh as `T`: its index
-/// among the meshes prepared, then its id on the GPU.
 struct ModelParts<T> {
     body: Option<Shaded<T>>,
-    /// Front and rear.
     wheels: Option<[Shaded<T>; 2]>,
     steering_wheel: Option<(Transform, Shaded<T>)>,
     glass: Shaded<T>,
-    /// The mirrors' faces and the quads the driver's car shows the mirror
-    /// images on.
     mirrors: Option<[(MirrorFace, T); 2]>,
 }
 
@@ -1270,9 +957,6 @@ impl<T: Copy> ModelParts<T> {
     }
 }
 
-/// A car's meshes made and packed into GPU memory (`CarMeshes::prepare`,
-/// on any thread: a front end's worker), for `CarMeshes::upload` to give
-/// their ids on the render thread without uploading anything.
 pub struct PreparedCar {
     model: CarModel,
     packed: PackedMeshes,
@@ -1284,17 +968,11 @@ pub struct PreparedCar {
 }
 
 impl CarMeshes {
-    /// Make the car's meshes and upload them (`prepare`, then `upload`),
-    /// with the race numbers 1 to `numbers`.
     pub fn new(renderer: &mut Renderer, model: CarModel, numbers: u32) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let prepared = Self::prepare(&renderer.packer(), model, numbers)?;
         Ok(Self::upload(renderer, prepared))
     }
 
-    /// The CPU half and the copy: the car's meshes made and packed into
-    /// one GPU buffer, in the order `upload` hands out their
-    /// ids. A car whose file names a model (`[visual] model`) reads it
-    /// here.
     pub fn prepare(packer: &MeshPacker, model: CarModel, numbers: u32) -> Result<PreparedCar, Box<dyn std::error::Error + Send + Sync>> {
         let visual = model.visual.as_deref().map(VisualModel::load).transpose()?;
         if let (Some(v), Some(path)) = (&visual, &model.visual) {
@@ -1312,12 +990,9 @@ impl CarMeshes {
         }
         let disc = disc_mesh(FULL.disc);
         meshes.extend([&p.tube, &disc, &p.ball, &p.springs[0], &p.springs[1]]);
-        // The model's meshes after the procedural car's, each named by its
-        // place in the list.
         let quads = visual.as_ref().and_then(|v| v.mirrors).map(|m| m.map(|f| f.quad()));
         let mut look = ModelParts { body: None, wheels: None, steering_wheel: None, glass: Vec::new(), mirrors: None };
         if let Some(v) = &visual {
-            // Their places first, then the meshes in the same order.
             let mut next = meshes.len();
             let mut take = |pieces: &[Piece]| {
                 let l: Vec<(usize, Shading)> = pieces.iter().enumerate().map(|(k, p)| (next + k, p.shading)).collect();
@@ -1340,9 +1015,6 @@ impl CarMeshes {
             }
         }
         let packed = packer.pack_meshes(&meshes)?;
-        // The paint and tires' images: a colour layer per number (not
-        // needed when the model brings the body and the wheels); then the
-        // cockpit's (`cockpit::print_textures`); then the model's.
         let numbers: Vec<u32> = (1..=numbers.max(1)).collect();
         let procedural_skin = visual.as_ref().is_none_or(|v| v.body.is_none() || v.wheels.is_none());
         let mut textures = if procedural_skin { skin_textures(&model, &numbers) } else { MeshTextures { size: SKIN_SIZE, ..MeshTextures::default() } };
@@ -1365,8 +1037,6 @@ impl CarMeshes {
         Ok(PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye })
     }
 
-    /// The render thread's half: the packed meshes get their ids. No
-    /// upload, no wait.
     pub fn upload(renderer: &mut Renderer, prepared: PreparedCar) -> Self {
         let PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye } = prepared;
         renderer.set_uploaded_mesh_textures(textures);
@@ -1393,8 +1063,6 @@ impl CarMeshes {
         Self { model, ids, look, numbers, cockpit_layers, eye, spring_length, rain_light: false }
     }
 
-    /// Every mesh this car uploaded, for `Renderer::remove_meshes` when
-    /// another car takes its place.
     pub fn mesh_ids(&self) -> Vec<MeshId> {
         let i = &self.ids;
         let mut ids: Vec<MeshId> = i.body.iter().map(|b| b.0).collect();
@@ -1411,24 +1079,18 @@ impl CarMeshes {
         ids
     }
 
-    /// Turns the rain lights on or off: on when the track is wet or it
-    /// rains, as the rules ask.
     pub fn set_rain_light(&mut self, on: bool) {
         self.rain_light = on;
     }
 
-    /// What the rain light is drawn with now.
     fn lamp(&self) -> Material {
         if self.rain_light { LAMP_LIT } else { LAMP }
     }
 
-    /// The driver's eye, ground frame: the model's (`eye`), else the
-    /// procedural car's (`cockpit::EYE`).
     pub fn eye(&self) -> Vec3 {
         self.eye
     }
 
-    /// The left mirror's glass, ground frame: where a mirror shot looks.
     pub fn mirror_face(&self) -> Vec3 {
         match &self.look.mirrors {
             Some(m) => m[0].0.centre,
@@ -1436,15 +1098,10 @@ impl CarMeshes {
         }
     }
 
-    /// Whether the procedural cockpit (`cockpit.rs`: dash, steering wheel)
-    /// goes with this car: not when a model brings the body.
     pub fn draws_cockpit(&self) -> bool {
         self.look.body.is_none()
     }
 
-    /// The mirrors' glass in the world, left then right, for the renderer
-    /// to draw their images (the faces `instances` draws show them as
-    /// mirror 0 and 1).
     pub fn mirrors(&self, s: &Snapshot) -> [Mirror; 2] {
         let pose = s.pose();
         let lift = Vec3::new(0.0, 0.0, -self.model.cg_height);
@@ -1464,19 +1121,14 @@ impl CarMeshes {
         })
     }
 
-    /// The colour layer car `number` is painted with: its own, or (no
-    /// number, or one past those prepared) the first.
     fn layer(&self, number: u32) -> u16 {
         self.numbers.iter().position(|&n| n == number).unwrap_or(0) as u16
     }
 
-    /// The cockpit's texture layers, uploaded with the car's: after every
-    /// livery's colour and the car's orm and normals.
     pub fn cockpit_layers(&self) -> TextureLayers {
         self.cockpit_layers
     }
 
-    /// What a model's piece is drawn with now.
     fn shade(&self, s: Shading) -> Material {
         match s {
             Shading::Plain(m) => m,
@@ -1491,14 +1143,9 @@ impl CarMeshes {
         }
     }
 
-    /// The driver's car posed from `s`, in the livery and with the number
-    /// of `s.number`, appended to `out`; its mirrors show the renderer's
-    /// mirror images. `shutter` [s] is how long a frame is seen: spokes
-    /// that turn more than [`BLUR_FROM`] in it are drawn blurred.
     pub fn instances(&self, s: &Snapshot, shutter: f64, out: &mut Vec<MeshInstance>) {
         let m = &self.model;
         let q = s.orientation;
-        // Ground frame -> world.
         let pose = s.pose();
         let lift = Vec3::new(0.0, 0.0, -m.cg_height);
         let world = |p: Vec3| pose.transform_point(p + lift);
@@ -1537,8 +1184,6 @@ impl CarMeshes {
         }
     }
 
-    /// The procedural body: everything on it, with the suspension and the
-    /// driver's arms (the steering wheel is the cockpit's).
     fn procedural_body(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
         let m = &self.model;
         let ids = &self.ids;
@@ -1563,7 +1208,6 @@ impl CarMeshes {
         for (k, &id) in ids.mirrors.iter().enumerate() {
             out.push(MeshInstance::new(id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
         }
-        // The driver's arms on the wheel.
         for (arm, forearm) in crate::arms::pose(s.steering_wheel_angle).into_iter().zip(ids.forearms) {
             out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder), q * arm.upper_arm(), SUIT));
             out.push(MeshInstance::new(forearm, world(arm.elbow), q * arm.forearm, SLEEVE_AND_GLOVE));
@@ -1574,7 +1218,6 @@ impl CarMeshes {
                 let d = l.b - l.a;
                 let Some(dir) = d.try_normalize() else { continue };
                 if l.part == Part::Disc {
-                    // Iron glowing as hot as it is (APE-222).
                     let disc = Material { emissive: s.wheels[i].disc_glow, ..DISC };
                     out.push(MeshInstance::new(ids.disc, world(l.a), q * z_to(dir), disc));
                     continue;
@@ -1588,7 +1231,6 @@ impl CarMeshes {
                 inst.scale = Vec3::new(r, r, r);
                 out.push(inst);
             }
-            // Spring on the damper's top part, stretched to its length now.
             let (lo, hi) = parts.spring;
             if let Some(dir) = (hi - lo).try_normalize() {
                 let len = SPRING_SPAN * (hi - lo).length();
@@ -1599,8 +1241,6 @@ impl CarMeshes {
         }
     }
 
-    /// The procedural wheels in full: tire, rim, and the spokes or their
-    /// blur.
     fn procedural_wheels(&self, s: &Snapshot, shutter: f64, out: &mut Vec<MeshInstance>) {
         let m = &self.model;
         let ids = &self.ids;
@@ -1625,7 +1265,6 @@ impl CarMeshes {
 }
 
 impl ModelParts<usize> {
-    /// Every textured material's layers moved up by `base`.
     fn with_layers(self, base: TextureLayers) -> Self {
         let shift = |l: Vec<(usize, Shading)>| l.into_iter().map(|(k, s)| (k, s.offset(base))).collect::<Vec<_>>();
         ModelParts {
@@ -1684,8 +1323,6 @@ mod tests {
         }
     }
 
-    /// The tires and rims are the car file's sizes, and the rim sits inside
-    /// the tire's bead.
     #[test]
     fn wheels_match_the_car_file() {
         let (d, m) = (def(), model());
@@ -1697,8 +1334,6 @@ mod tests {
             assert!(width > tire.structure.tread_width && width < 1.2 * tire.structure.tread_width, "section width {width}");
             let rim_r = p.rims[a].vertices.iter().map(|v| f64::from(v.position[0]).hypot(f64::from(v.position[2]))).fold(0.0, f64::max);
             assert!(rim_r < RIM_RADIUS && rim_r > RIM_RADIUS - 0.01);
-            // The rim's hub and spokes are on its outer (+y) face, the
-            // spokes' blur on their outer face, as far out as they reach.
             let mean_y = |m: &Mesh| m.vertices.iter().map(|v| f64::from(v.position[1])).sum::<f64>() / m.vertices.len() as f64;
             assert!(mean_y(&p.rims[a]) > 0.01, "rim face at {}", mean_y(&p.rims[a]));
             let spoke_out = p.spokes[a].vertices.iter().map(|v| f64::from(v.position[1])).fold(f64::MIN, f64::max);
@@ -1711,8 +1346,6 @@ mod tests {
         assert_eq!(m.track, [d.params.geometry.track_front, d.params.geometry.track_rear]);
     }
 
-    /// The bodywork stays inside the wheels (with the fronts at full lock),
-    /// above the ground, and spans the car sensibly around the axles.
     #[test]
     fn body_fits_between_the_wheels() {
         let (d, m) = (def(), model());
@@ -1725,8 +1358,6 @@ mod tests {
                 lo = Vec3::new(lo.x.min(q.x), lo.y.min(q.y), lo.z.min(q.z));
                 hi = Vec3::new(hi.x.max(q.x), hi.y.max(q.y), hi.z.max(q.z));
                 assert!(q.z > 0.02, "bodywork scrapes the ground at {q:?}");
-                // Clear of every wheel at rest, at full lock either way and
-                // 40 mm into bump or droop (the tire as a box round it).
                 for i in 0..4 {
                     let a = i / 2;
                     let steers: &[f64] = if a == 0 { &[0.0, lock, -lock] } else { &[0.0] };
@@ -1743,21 +1374,14 @@ mod tests {
             }
         }
         let [xf, xr] = m.axle_x;
-        // Nose ahead of the front wheels, gearbox past the rears, but no
-        // more than a typical FF1600's overhangs.
         assert!(hi.x > xf + m.tires[0].outer_radius && hi.x < xf + 0.8, "nose at {}", hi.x);
         assert!(lo.x < xr - m.tires[1].outer_radius && lo.x > xr - 0.8, "tail at {}", lo.x);
-        // Narrower than the tracks less the tires; symmetric.
         let inner = (0.5 * m.track[1] - 0.5 * m.tires[1].width).min(0.5 * m.track[0] - 0.5 * m.tires[0].width);
         assert!(hi.y < inner && (hi.y + lo.y).abs() < 1e-3, "body half width {}", hi.y);
-        // Roll hoop over the helmet.
         let (hc, hr) = HELMET;
         assert!(hi.z > hc.z + hr + 0.05);
     }
 
-    /// The spoke blur covers where the spokes are: across the disc, the
-    /// share it shows unblurred is the spokes' (the renderer's coverage of
-    /// a ring at no sweep), and the spokes lie where coverage says.
     #[test]
     fn the_spoke_blur_matches_the_spokes() {
         let m = model();
@@ -1767,23 +1391,16 @@ mod tests {
             let a = TAU * f64::from(k) / f64::from(SPOKES);
             let r = 0.5 * (SPOKE_FROM + rb);
             assert_eq!(apex_render::effects::spoke_coverage(a, r, SPOKES, SPOKE_HALF_WIDTH, 0.0), 1.0);
-            // A spoke's centre line is where the coverage says.
             let near = p.spokes[0].vertices.iter().any(|v| {
                 let (x, z) = (f64::from(v.position[0]), f64::from(v.position[2]));
                 (x.atan2(z).rem_euclid(TAU) - a).abs() < 0.3 && x.hypot(z) > r
             });
             assert!(near, "spoke {k}");
         }
-        // Blurred once a frame sweeps past the threshold, either way: at
-        // 240 Hz from about 29 rad/s (8 m/s on these wheels).
         let shutter = 1.0 / 240.0;
         assert!(!spokes_blurred(20.0, shutter) && spokes_blurred(40.0, shutter) && spokes_blurred(-40.0, shutter));
     }
 
-    /// Each mirror shows the driver what is behind the car on its side,
-    /// level: the line of sight from the eye to the glass's centre,
-    /// reflected, runs back along the car; the glass sits in its pod's
-    /// back and faces the eye.
     #[test]
     fn the_mirrors_look_back_along_the_car() {
         let eye = crate::cockpit::EYE;
@@ -1796,11 +1413,9 @@ mod tests {
             let seen = d - n * (2.0 * d.dot(n));
             assert!(seen.x < -0.99 && seen.y * side > 0.0 && seen.z.abs() < 0.05, "side {side}: sees along {seen:?}");
             assert!((eye - face).dot(n) > 0.0, "faces the eye");
-            // The pod and glass are built along +x into the housing.
             let rot = mirror_rotation(side);
             assert!((rot.rotate(Vec3::X) + n).length() < 1e-9 && (rot.rotate(Vec3::Z) - up).length() < 1e-9);
         }
-        // The left and right mirrors mirror each other.
         let ((l, ..), (r, ..)) = (mirror_frame(1.0), mirror_frame(-1.0));
         assert!((l.y + r.y).abs() < 1e-12 && l.x == r.x && l.z == r.z);
     }
@@ -1811,36 +1426,25 @@ mod tests {
         for i in 0..4 {
             let s = side(i);
             let rest = m.wheel_pose(i, &wheel(0.0, 0.0, 0.0, 0.0));
-            // At rest: a radius above the design patch, upright.
             assert!(close(rest.translation, m.design_patch(i) + Vec3::new(0.0, 0.0, m.radius[i / 2]), 1e-9), "corner {i}: {:?}", rest.translation);
-            // The rim's face (+y in the mesh) looks outboard.
             assert!(rest.rotation.rotate(Vec3::Y).y * s > 0.99);
 
-            // Travel: the hub rises with the bump (the patch moves as the
-            // kinematics say, so not exactly).
             let bump = m.wheel_pose(i, &wheel(0.03, 0.0, 0.0, 0.0));
             assert!((bump.translation.z - rest.translation.z - 0.03).abs() < 1e-3);
 
-            // Camber: the top of the wheel leans to +y for positive ISO
-            // inclination.
             let leaned = m.wheel_pose(i, &wheel(0.0, 0.05, 0.0, 0.0));
             let top = leaned.rotation.rotate(Vec3::Z);
             assert!((top.y - 0.05f64.sin()).abs() < 1e-9 && top.x.abs() < 1e-9);
 
-            // Spin: a quarter turn rolling forward takes the top forward.
             let spun = m.wheel_pose(i, &wheel(0.0, 0.0, 0.0, FRAC_PI_2));
             assert!(close(spun.rotation.rotate(Vec3::Z), Vec3::X, 1e-9), "corner {i}");
-            // Spin turns about the axle only: the axle stays put.
             assert!(close(spun.rotation.rotate(Vec3::Y), rest.rotation.rotate(Vec3::Y), 1e-9));
 
-            // Steer: the wheel's heading turns by the steer angle.
             let steered = m.wheel_pose(i, &wheel(0.0, 0.0, 0.3, 0.0));
             let axle = steered.rotation.rotate(Vec3::Y) * s;
             let heading = (-axle.x).atan2(axle.y);
             assert!((heading - 0.3).abs() < 1e-9, "corner {i}: heading {heading}");
             if i < 2 {
-                // Fronts turn about the steering axis, inboard of the hub:
-                // the hub swings round it (scrub), it does not turn in place.
                 let moved = steered.translation - rest.translation;
                 assert!(moved.length() > 0.005 && moved.length() < 0.05, "corner {i}: hub moved {moved:?}");
                 assert!(moved.x * s < 0.0, "left hub moves back on left steer");
@@ -1848,8 +1452,6 @@ mod tests {
         }
     }
 
-    /// A settled car: every tire meets the ground under it, whatever the
-    /// body's attitude; and on the brakes the car pitches nose down.
     #[test]
     fn wheels_stay_on_the_ground_as_the_body_moves() {
         use apex_vehicle::{Car, Controls};
@@ -1864,11 +1466,9 @@ mod tests {
             for (i, w) in snap.wheels.iter().enumerate() {
                 let wp = m.wheel_pose(i, w);
                 let centre = pose.transform_point(wp.translation - Vec3::new(0.0, 0.0, m.cg_height));
-                // Lowest point of the tire's tread circle in the world.
                 let axle = (snap.orientation * wp.rotation).rotate(Vec3::Y);
                 let down = (Vec3::new(0.0, 0.0, -1.0) - axle * -axle.z).try_normalize().unwrap();
                 let bottom = centre + down * m.tires[i / 2].outer_radius;
-                // Sunk by the tire's deflection (a few mm), not floating.
                 assert!(bottom.z < 0.002 && bottom.z > -0.03, "{what}: wheel {i} bottom at {:.4} m", bottom.z);
             }
         };
@@ -1889,14 +1489,11 @@ mod tests {
                 assert!(snap.wheels[0].travel > snap.wheels[2].travel, "fronts in bump, rears in droop");
             }
             if what == "cornering" {
-                // Turning left: rolls right (the left side rises), the
-                // right wheels go into bump.
                 assert!(snap.orientation.rotate(Vec3::Y).z > 0.0);
                 assert!(snap.wheels[1].travel > snap.wheels[0].travel);
                 assert!(snap.wheels[0].steer > 0.0 && snap.wheels[1].steer > 0.0);
             }
         }
-        // Spin: integrated from the wheel speed (25 m/s on ~0.27 m).
         assert!(snap.wheels.iter().all(|w| (0.0..TAU).contains(&w.spin)));
     }
 
@@ -1911,7 +1508,6 @@ mod tests {
         assert!(omega > 60.0, "rolling forward at 20 m/s: {omega}");
         let mut b = Snapshot::of(&car, &out, &Controls::default(), 1.01, &a);
         assert!((b.wheels[0].spin - (a.wheels[0].spin + omega * 0.01).rem_euclid(TAU)).abs() < 1e-9);
-        // A reset (time going back) holds the angle.
         let held = b.wheels[0].spin;
         b = Snapshot::of(&car, &out, &Controls::default(), 0.0, &b);
         assert_eq!(b.wheels[0].spin, held);
@@ -1928,24 +1524,18 @@ mod tests {
             };
             let (rest, bump) = (at(0.0), at(0.04));
             assert_eq!(rest.links.len(), bump.links.len());
-            // Wishbone legs: inner ends fixed, outer ends rise with the
-            // wheel, lengths kept within the side view's fore-aft motion
-            // of the upright (~1 mm; the front-view linkage is exact).
             for (r, b) in rest.links.iter().zip(&bump.links).filter(|(l, _)| l.part == Part::Arm).take(4) {
                 assert!(close(r.b, b.b, 1e-12), "pivot moved");
                 assert!(b.a.z - r.a.z > 0.03, "ball joint rises");
                 let stretch = ((r.b - r.a).length() - (b.b - b.a).length()).abs();
                 assert!(stretch < 2e-3, "corner {i}: arm stretched {stretch}");
             }
-            // The damper shortens in bump.
             let len = |p: &CornerParts| (p.spring.1 - p.spring.0).length();
             assert!(len(&bump) < len(&rest) - 0.005, "corner {i}: damper {} -> {}", len(&rest), len(&bump));
             for p in [&rest, &bump] {
                 assert!(p.links.iter().all(|l| l.a.x.is_finite() && l.b.z.is_finite() && l.radius > 0.0));
             }
         }
-        // The pushrod keeps its length (in the front view, where the rocker
-        // turns) as the wheel moves.
         let rod = |travel: f64| {
             let mut w = [WheelState::default(); 4];
             w[0].travel = travel;
@@ -1958,8 +1548,6 @@ mod tests {
         }
     }
 
-    /// Each corner has as many links and joints whatever the wheels do,
-    /// and the most of them any corner has is what [`CornerParts`] holds.
     #[test]
     fn the_corners_fit_their_parts() {
         let m = model();
@@ -1979,13 +1567,6 @@ mod tests {
         assert_eq!(most, (CORNER_LINKS, CORNER_JOINTS));
     }
 
-    /// Every material is physically sane (albedo and roughness in range,
-    /// metals metallic, only lamps lit) and each part is made of what it
-    /// should be: a woven carbon seat with its weave mapped over it, brushed
-    /// steel links, a smoked visor standing proud of the helmet's front only
-    /// (round the eye, so the cockpit view looks out through it), tires
-    /// coloured by their texture, a rain light dark until it is
-    /// lit red.
     #[test]
     fn materials_suit_the_parts() {
         use apex_render::Detail;
@@ -1998,10 +1579,7 @@ mod tests {
         for metal in [FRAME, CASTING, EXHAUST, ALLOY, RIM, ARM, JOINT, ROD, DISC] {
             assert_eq!(metal.metallic, 1.0);
         }
-        // The links brushed along their length (the unit tube's z).
         assert!(material(Part::Arm).detail == Detail::Brushed && material(Part::Upright) == ARM);
-        // The rim turned round the wheel's axis (its y), the disc round
-        // its link's (z).
         assert!(RIM.detail == Detail::Turned && RIM.detail_params[1] == GrainAxis::Y as u8 as f32);
         assert!(material(Part::Disc).detail == Detail::Turned && DISC.detail_params[1] == 0.0);
         const { assert!(PAINT.clearcoat == 1.0 && HELMET_PAINT.clearcoat == 1.0) };
@@ -2012,11 +1590,8 @@ mod tests {
 
         let m = model();
         let p = parts(&m);
-        // The seat's weave: uv over each face, spanning the seat [m].
         let (ulo, uhi) = p.seat.vertices.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.uv[0]), hi.max(v.uv[0])));
         assert!(uhi - ulo > 0.3, "seat uv {ulo} .. {uhi}");
-        // The visor: out of the helmet only ahead of its centre, round the
-        // eye.
         let (hc, hr) = HELMET;
         let mut proud = 0;
         for v in &p.visor.vertices {
@@ -2029,15 +1604,9 @@ mod tests {
         assert!(proud > 20, "{proud} visor vertices show");
         let e = crate::cockpit::EYE - VISOR_CENTRE;
         assert!((e.x / VISOR_HALF.x).powi(2) + (e.y / VISOR_HALF.y).powi(2) + (e.z / VISOR_HALF.z).powi(2) < 0.8, "eye outside the visor");
-        // The tires take their colours from the texture (white vertices).
         assert!(p.tires[0].vertices.iter().all(|v| v.color == [1.0; 3]));
     }
 
-    /// The painted parts fit the atlas finely enough, each in its own
-    /// rectangle, each part inside it; and the paint printed
-    /// there is where the livery puts it: the stripe along the nose's top,
-    /// a white roundel with its dark digits on each sidepod, the maker's
-    /// name on the tires, a tread lighter than the sidewalls.
     #[test]
     fn the_livery_is_printed_where_it_belongs() {
         let m = model();
@@ -2061,7 +1630,6 @@ mod tests {
         let mapped: Vec<Mesh> = panels.iter().enumerate().map(|(k, (_, mesh))| layout.map(k, mesh)).collect();
         let parts: Vec<(usize, &Mesh)> = mapped.iter().enumerate().collect();
         let bake = skin::bake(&layout, &parts);
-        // The colour of the texel of `part` showing the point nearest `p`.
         let texel = |part: usize, p: Vec3| -> [u8; 4] {
             let r = layout.regions[part];
             let mut best = (f64::MAX, 0);
@@ -2084,15 +1652,11 @@ mod tests {
         let livery = Livery::of(7);
         let srgb = |c: [f32; 3]| c.map(|v| (255.0 * v.powf(1.0 / 2.2)) as i32);
         let near = |got: [u8; 4], want: [f32; 3]| (0..3).all(|i| (i32::from(got[i]) - srgb(want)[i]).abs() < 25);
-        // The nose (part 0): its top at x 1.6 is the stripe, its side the
-        // body.
         let nose_top = Vec3::new(1.6, 0.0, loft_top(&NOSE, 1.6, 0.0));
         assert!(near(texel(0, nose_top), livery.stripe), "nose top {:?}", texel(0, nose_top));
         let s = section_at(&NOSE, 1.8);
         let nose_side = Vec3::new(1.8, s.half_width, 0.5 * (s.top + s.bottom));
         assert!(near(texel(0, nose_side), livery.body), "nose side {:?}", texel(0, nose_side));
-        // The left sidepod: the roundel round its number, the digit's
-        // stroke dark.
         let left_pod = panels.iter().position(|(panel, mesh)| *panel == Panel::Sidepod && mesh.vertices[0].position[1] > 0.0).unwrap();
         let (pod, ..) = NumberPanel::Side(1.0).place(0.0, 0.085, 0.0);
         let rim = texel(left_pod, pod);
@@ -2102,8 +1666,6 @@ mod tests {
             .filter(|&q| texel(left_pod, q).iter().take(3).all(|&c| c < 40))
             .count();
         assert!(ink > 2, "no digit across the roundel's middle");
-        // The front tire (the second last part): lettering on the sidewall
-        // round the top (light), tread darker but lighter than the sidewall.
         let tire = &m.tires[0];
         let front = panels.len() - 2;
         let rt = tire.rim_radius + 0.55 * (tire.outer_radius - tire.rim_radius);
@@ -2118,9 +1680,6 @@ mod tests {
         assert!(tread[0] > wall[0] && tread[0] < 80, "tread {tread:?}, sidewall {wall:?}");
     }
 
-    /// GPU smoke test: the whole car drawn from a three-quarter view, far
-    /// from the origin: paint, tires and the stripe where they should be.
-    /// Needs a Direct3D 12 device and a desktop; without them it passes.
     #[test]
     fn car_renders_on_the_gpu() {
         let _gpu = apex_platform::gpu_lock::for_test();
@@ -2136,8 +1695,6 @@ mod tests {
         };
         window.pump();
         let model = model();
-        // A car replaced by another leaves nothing behind (the front end
-        // swaps cars in one renderer).
         let first = CarMeshes::new(&mut renderer, model.clone(), 1).unwrap();
         let ids = first.mesh_ids();
         let held = renderer.resources();
@@ -2151,7 +1708,6 @@ mod tests {
         snap.wheels[1].steer = 0.25;
         let mut meshes = Vec::new();
         car.instances(&snap, 1.0 / 240.0, &mut meshes);
-        // Looking straight down at the car from 4 m.
         let height = 4.0;
         let camera = Camera {
             position: snap.position + Vec3::new(0.0, 0.0, height),
@@ -2164,29 +1720,20 @@ mod tests {
             .render(&Scene { camera, boxes: &[], meshes: &meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })
             .unwrap();
         let shot = renderer.take_screenshot().unwrap().expect("no screenshot");
-        // A point (x, y, z) of the car (ground frame) in the picture: the
-        // image's up is the car's +x, its right is -y.
         let px = |x: f64, y: f64, z: f64| {
             let scale = 100.0 / (0.45f64.tan() * (height + model.cg_height - z));
             let (u, v) = (160.0 - y * scale, 100.0 - x * scale);
             let i = ((v.round() as u32 * shot.width + u.round() as u32) * 4) as usize;
             [shot.rgba[i], shot.rgba[i + 1], shot.rgba[i + 2]]
         };
-        // Nose top beside the stripe: blue paint.
         let paint = px(1.2, 0.15, 0.42);
         assert!(paint[2] > paint[0] + 20 && paint[2] > paint[1], "paint {paint:?}");
-        // The stripe on the nose centreline: light.
         let stripe = px(1.2, 0.0, 0.43);
         assert!(stripe.iter().all(|&c| c > 120), "stripe {stripe:?}");
-        // Rear tire tread from above: near black.
         let tire = px(model.axle_x[1], 0.5 * model.track[1], 2.0 * model.radius[1]);
         assert!(tire.iter().all(|&c| c < 70), "tire {tire:?}");
-        // Helmet in the cockpit.
         let (hc, hr) = HELMET;
         let helmet = px(hc.x, 0.0, hc.z + hr);
-        // Yellow: the sunlit paint is bright enough that the tone curve
-        // lifts its blue a little, and the clearcoat reflects the sky, so
-        // blue is measured against red rather than a fixed level.
         assert!(helmet[0] > 150 && i32::from(helmet[2]) < i32::from(helmet[0]) - 70, "helmet {helmet:?}");
     }
 }

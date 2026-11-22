@@ -1,16 +1,3 @@
-//! `track-editor sheet`: the whole lap (or a stretch of it) as crops every
-//! N metres, so an agent can review a track in a few pictures instead of
-//! one `render` a corner.
-//!
-//! Each crop is north up (as `render` draws it), centred on the
-//! centreline at a lap distance and titled with that distance and the
-//! corner's name (when the lap's ways are named), and written to
-//! `out/track-editor/<id>/sheet/<s>.png`. The crops are laid 3 x 3 on
-//! contact sheets (`sheet_<k>.png`, at most 2000 px) at their own size,
-//! so a pixel on a sheet is a pixel of its crop: `index.txt` lists, for
-//! every crop, its sheet and where on it, and the line that turns a pixel
-//! (on the crop, or on the sheet) into a grid point E, N for an edit.
-
 use crate::api::Server;
 use crate::draw::{Canvas, Rgba};
 use crate::geometry::{Built, Name};
@@ -30,21 +17,15 @@ pub const USAGE: &str = "usage: track-editor sheet TRACK [--every 100] [--size 9
   (sheet_<k>.png, at most 2000 px) and index.txt (s, corner, files, and the
   pixel -> grid E, N line of every crop, on its own and on its sheet)";
 
-/// Crops a sheet across and down.
 const COLS: usize = 3;
 const ROWS: usize = 3;
-/// Pixels between crops and round a sheet.
 const GAP: usize = 8;
-/// The largest crop side that still lays 3 across a sheet at its own size.
 pub const MAX_CROP: usize = (MAX_PX - (COLS + 1) * GAP) / COLS;
 
 const SHEET_BACKGROUND: Rgba = [16, 16, 18, 255];
 
-/// The overlays a crop has unless `--overlays` says otherwise (no grid: at
-/// a crop's scale its lines hide the kerbs).
 const DEFAULT_OVERLAYS: [Overlay; 6] = [Overlay::Track, Overlay::Kerbs, Overlay::Runoff, Overlay::Barriers, Overlay::Edits, Overlay::Notes];
 
-/// What `sheet` was asked for.
 #[derive(Debug, Clone, PartialEq)]
 struct Opts {
     track: String,
@@ -112,14 +93,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-/// The lap distances to crop at: the round ones, multiples of `every`,
-/// from the first at or after `from` (default 0) to `to` (default: a whole
-/// lap on from `from`, round to it; when given, `to` is included and may
-/// be below `from`, the stretch then running across the start line, where
-/// the multiples start again at 0), each in 0 .. `length`.
 fn distances(length: f64, every: f64, from: Option<f64>, to: Option<f64>) -> Vec<f64> {
     let a = from.unwrap_or(0.0).rem_euclid(length);
-    // Multiples of `every` in [lo, hi] (hi itself only if `closed`), below the lap's end.
     let multiples = |lo: f64, hi: f64, closed: bool| {
         let first = (lo / every - 1e-9).ceil().max(0.0) as usize;
         (first..)
@@ -134,40 +109,31 @@ fn distances(length: f64, every: f64, from: Option<f64>, to: Option<f64>) -> Vec
     }
 }
 
-/// A crop's file: its lap distance, zero-padded to the lap's digits so the
-/// files sort by s (a tenth of a metre where `every` is not whole).
 fn crop_name(s: f64, length: f64) -> String {
     let digits = format!("{:.0}", length.floor()).len();
     if (s - s.round()).abs() < 1e-6 { format!("{:0digits$.0}.png", s) } else { format!("{:0w$.1}.png", s, w = digits + 2) }
 }
 
-/// The named stretch of the lap holding `s`.
 fn corner(names: &[Name], s: f64, length: f64) -> Option<&str> {
     names.iter().find(|n| (s - n.from).rem_euclid(length) <= (n.to - n.from).rem_euclid(length)).map(|n| n.name.as_str())
 }
 
-/// Where crop number `i` sits: its sheet, and its top-left pixel on it.
 fn slot(i: usize, px: usize) -> (usize, [usize; 2]) {
     let k = i % (COLS * ROWS);
     let (col, row) = (k % COLS, k / COLS);
     (i / (COLS * ROWS), [GAP + col * (px + GAP), GAP + row * (px + GAP)])
 }
 
-/// A sheet's size for `n` crops of `px` (the last sheet may be shorter).
 fn sheet_size(n: usize, px: usize) -> [usize; 2] {
     let cols = n.clamp(1, COLS);
     let rows = n.div_ceil(COLS).clamp(1, ROWS);
     [GAP + cols * (px + GAP), GAP + rows * (px + GAP)]
 }
 
-/// The grid point E, N of the centre of pixel (col, row) of a view (north up,
-/// from its top-left corner).
 fn grid_of_pixel(v: &View, col: f64, row: f64) -> [f64; 2] {
     [v.origin[0] + v.x0 + (col + 0.5) * v.res, v.origin[1] + v.y1 - (row + 0.5) * v.res]
 }
 
-/// The line turning a crop's pixels into grid points, on the crop and on
-/// its sheet (`at`: the crop's top-left pixel there).
 fn mapping(v: &View, at: [usize; 2]) -> String {
     let (e0, n0) = (v.origin[0] + v.x0, v.origin[1] + v.y1);
     format!(
@@ -178,8 +144,6 @@ fn mapping(v: &View, at: [usize; 2]) -> String {
     )
 }
 
-/// The tightest bend within `half` metres of station `i`: its radius [m]
-/// and which way (None: nothing tighter than 1000 m).
 fn tightest(b: &Built, i: usize, half: f64) -> Option<(f64, &'static str)> {
     let st = b.track.stations();
     let (s, len) = (st[i].s, b.track.length());
@@ -191,8 +155,6 @@ fn tightest(b: &Built, i: usize, half: f64) -> Option<(f64, &'static str)> {
     (k.abs() > 1e-3).then(|| (1.0 / k.abs(), if k > 0.0 { "left" } else { "right" }))
 }
 
-/// Metres of kerb on each side (left, right) within `half` metres of
-/// station `i`.
 fn kerb_metres(b: &Built, i: usize, half: f64) -> [f64; 2] {
     let st = b.track.stations();
     let len = b.track.length();
@@ -203,7 +165,6 @@ fn kerb_metres(b: &Built, i: usize, half: f64) -> [f64; 2] {
     for (j, q) in st.iter().enumerate() {
         let d = (q.s - s).rem_euclid(len);
         if d <= half || len - d <= half {
-            // kerb_kinds: [right, left].
             m[0] += if kinds[j][1].is_some() { step } else { 0.0 };
             m[1] += if kinds[j][0].is_some() { step } else { 0.0 };
         }
@@ -322,8 +283,6 @@ pub fn run(server: Server, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the last run's crops, sheets and index (so a shorter run leaves
-/// none of an older one's), and make the folder.
 fn clear(dir: &Path) -> Result<(), String> {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for f in rd.flatten() {
@@ -340,7 +299,6 @@ fn write_png(path: &Path, c: &Canvas) -> Result<(), String> {
     std::fs::write(path, crate::tiles::png_rgba(c.w, c.h, &c.rgba)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Copy a crop onto a sheet with its top-left pixel at `at`.
 fn blit(sheet: &mut Canvas, crop: &Canvas, at: [usize; 2]) {
     for row in 0..crop.h.min(sheet.h.saturating_sub(at[1])) {
         let w = crop.w.min(sheet.w.saturating_sub(at[0]));
@@ -361,23 +319,15 @@ mod tests {
     #[test]
     fn distances_along_the_lap() {
         assert_eq!(distances(450.0, 100.0, None, None), vec![0.0, 100.0, 200.0, 300.0, 400.0]);
-        // The end of the lap is the start again: not cropped twice.
         assert_eq!(distances(400.0, 100.0, None, None), vec![0.0, 100.0, 200.0, 300.0]);
-        // A stretch includes its end.
         assert_eq!(distances(4446.0, 50.0, Some(1000.0), Some(1100.0)), vec![1000.0, 1050.0, 1100.0]);
-        // Across the start line.
         assert_eq!(distances(1000.0, 100.0, Some(800.0), Some(100.0)), vec![800.0, 900.0, 0.0, 100.0]);
-        // Round distances, whatever --from: the first multiple at or after it.
         assert_eq!(distances(4446.0, 100.0, Some(1013.0), Some(1400.0)), vec![1100.0, 1200.0, 1300.0, 1400.0]);
         assert_eq!(distances(4446.0, 50.0, Some(1013.0), Some(1099.0)), vec![1050.0]);
-        // Across the line the multiples start again at 0; never the lap's end.
         assert_eq!(distances(4446.0, 100.0, Some(4350.0), Some(150.0)), vec![4400.0, 0.0, 100.0]);
-        // A whole lap from --from, round to it.
         assert_eq!(distances(450.0, 100.0, Some(230.0), None), vec![300.0, 400.0, 0.0, 100.0, 200.0]);
     }
 
-    /// Crop files are named by s, zero-padded to the lap's digits, so they
-    /// sort along the lap.
     #[test]
     fn crops_named_by_s() {
         assert_eq!(crop_name(0.0, 4446.0), "0000.png");
@@ -399,28 +349,20 @@ mod tests {
         let [w, h] = sheet_size(9, px);
         assert!(w <= MAX_PX && h <= MAX_PX && w == h);
         assert_eq!(sheet_size(2, px), [GAP + 2 * (px + GAP), GAP + px + GAP]);
-        // The last crop of a full sheet ends inside it.
         let (_, at) = slot(8, px);
         assert_eq!([at[0] + px + GAP, at[1] + px + GAP], [w, h]);
     }
 
     #[test]
     fn pixels_to_grid_points() {
-        // A 90 m crop of 600 px (0.15 m a pixel) round frame point (10, 20),
-        // the frame's origin at E 512478.3, N 5190073.4.
         let v = View { origin: [512_478.3, 5_190_073.4], x0: 10.0 - 45.0, y1: 20.0 + 45.0, res: 0.15, w: 600, h: 600 };
-        // The pixel left of and above the centre, its centre 0.075 m off.
         let c = grid_of_pixel(&v, 299.0, 299.0);
         assert!((c[0] - (512_478.3 + 10.0 - 0.075)).abs() < 1e-6 && (c[1] - (5_190_073.4 + 20.0 + 0.075)).abs() < 1e-6);
-        // The top-left pixel's centre.
         let tl = grid_of_pixel(&v, 0.0, 0.0);
         assert!((tl[0] - (512_478.3 - 35.0 + 0.075)).abs() < 1e-6 && (tl[1] - (5_190_073.4 + 65.0 - 0.075)).abs() < 1e-6);
-        // Agrees with the frame's own pixel maths (View::px) both ways.
         let p = v.px(17.3, 4.1);
         let g = grid_of_pixel(&v, p[0] - 0.5, p[1] - 0.5);
         assert!((g[0] - (512_478.3 + 17.3)).abs() < 1e-6 && (g[1] - (5_190_073.4 + 4.1)).abs() < 1e-6);
-        // The printed line says the same: E0 = origin + x0, N0 = origin + y1,
-        // and a sheet pixel minus the crop's corner.
         let line = mapping(&v, [664, 8]);
         assert!(line.contains("E = 512443.30 + (u + 0.5) * 0.1500"), "{line}");
         assert!(line.contains("N = 5190138.40 - (v + 0.5) * 0.1500"), "{line}");

@@ -1,10 +1,3 @@
-//! Precise loop timing for kHz-rate threads (physics, force feedback).
-//!
-//! `std::thread::sleep` on Windows has ~1 ms+ granularity, which is useless at
-//! 1 kHz. We sleep on a high-resolution waitable timer until shortly before
-//! the deadline, then spin the last stretch. That gives microsecond-level
-//! wakeups without burning a whole core.
-
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{
@@ -14,7 +7,6 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::PCWSTR;
 
-/// Below this much remaining time we spin instead of asking the OS.
 const SPIN_THRESHOLD: Duration = Duration::from_micros(250);
 
 #[derive(Debug)]
@@ -45,7 +37,6 @@ impl PreciseSleeper {
             let remaining = deadline - now;
             if remaining > SPIN_THRESHOLD {
                 let sleep = remaining - SPIN_THRESHOLD;
-                // Negative due time = relative, in 100 ns units.
                 let due = -((sleep.as_nanos() / 100) as i64).max(1);
                 // SAFETY: `self.timer` is a valid timer handle owned by us.
                 let armed = unsafe { SetWaitableTimer(self.timer, &due, 0, None, None, false) };
@@ -69,7 +60,6 @@ impl Drop for PreciseSleeper {
     }
 }
 
-/// Raise the calling thread to time-critical priority (FFB / physics threads).
 pub fn set_current_thread_time_critical() -> windows::core::Result<()> {
     // SAFETY: GetCurrentThread returns a pseudo-handle valid for this call.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) }

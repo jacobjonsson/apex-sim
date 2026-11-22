@@ -1,12 +1,3 @@
-//! Car sound: the physics thread fills an [`AudioFrame`] every step
-//! ([`SoundTap`]) and publishes it to a latest-value buffer
-//! (`apex_core::latest`); the audio thread renders the latest with an
-//! [`apex_audio::Synth`] ([`start_output`]). `drive audio` renders the
-//! same sound to a WAV file instead ([`render_wav`]).
-//!
-//! Neither side ever waits on the other, and the audio thread always
-//! gets the newest frame published.
-
 use apex_audio::{AudioFrame, Ground, Synth};
 use apex_core::latest::LatestReader;
 use apex_platform::audio::AudioOutput;
@@ -15,21 +6,15 @@ use apex_vehicle::{Car, CarOutput, Controls};
 use std::io::BufWriter;
 use std::path::Path;
 
-/// Output sample rate [Hz] (Windows converts to the device's own).
 pub const SAMPLE_RATE: u32 = 48_000;
-/// The material under each tire is looked up every this many steps.
 const MATERIAL_EVERY: u64 = 5;
-/// A load spike counts once the fast load is this far off the slow one
-/// (fraction of the slow load).
 const BUMP_THRESHOLD: f64 = 0.5;
 
-/// Builds [`AudioFrame`]s from the car, one per physics step.
 #[derive(Debug, Clone)]
 pub struct SoundTap {
     frame: AudioFrame,
     peak_torque: f64,
     shaft_ref: f64,
-    /// Load low-passed at ~15 Hz and ~0.5 Hz per tire [N].
     fast: [f64; 4],
     slow: [f64; 4],
     steps: u64,
@@ -43,14 +28,11 @@ impl SoundTap {
         Self { frame: AudioFrame::default(), peak_torque, shaft_ref: peak_torque * first, fast: [0.0; 4], slow: [0.0; 4], steps: 0 }
     }
 
-    /// The step's contacts (APE-30): their impulse [N s] adds to the
-    /// running total, their friction power [W] is the scrape now.
     pub fn touch(&mut self, impulse: f64, scrape: f64) {
         self.frame.impacts += impulse;
         self.frame.scrape = scrape;
     }
 
-    /// Fold in one physics step of `dt` and return the frame.
     pub fn update(&mut self, car: &Car, out: &CarOutput, controls: &Controls, track: Option<&Track>, dt: f64) -> &AudioFrame {
         let _phase = apex_core::phase::enter(apex_core::phase::Phase::Sound);
         let d = &out.drivetrain;
@@ -63,7 +45,6 @@ impl SoundTap {
         f.stalled = d.stalled;
         f.input_rpm = d.input_rpm;
         f.shaft_load = d.shaft_torque / self.shaft_ref;
-        // A bounce-out or a ratchet clacks; a gear going in clunks.
         if d.dog_bounce || d.dog_ratchet {
             f.dog_knocks += d.dog_impulse.abs().max(0.1);
         } else {
@@ -73,7 +54,6 @@ impl SoundTap {
         f.compression = d.compression_torque;
         f.grinding = d.grinding;
         f.speed = car.state.velocity.length();
-        // The plank scraping (APE-236): its energy as a running total.
         f.plank_energy += out.aero.plank_power * dt;
         if out.aero.plank_skids > 0 {
             f.plank_slide = out.aero.plank_slide.length();
@@ -108,16 +88,13 @@ fn ground(m: Material) -> Ground {
         Material::Kerb => Ground::Kerb,
         Material::Grass => Ground::Grass,
         Material::Gravel => Ground::Gravel,
-        // Paved run-off sounds like the track.
         Material::RunoffAsphalt => Ground::Asphalt,
     }
 }
 
-/// Sound settings from the command line.
 #[derive(Debug, Clone, Copy)]
 pub struct SoundArgs {
     pub enabled: bool,
-    /// Master volume 0..1.
     pub volume: f32,
 }
 
@@ -127,9 +104,6 @@ impl Default for SoundArgs {
     }
 }
 
-/// Start playing the frames physics publishes to `frames` (the audio
-/// thread takes the latest each buffer). Sound is optional: on failure
-/// this prints why and returns None.
 pub fn start_output(mut frames: LatestReader<AudioFrame>, args: SoundArgs) -> Option<AudioOutput> {
     if !args.enabled {
         return None;
@@ -148,7 +122,6 @@ pub fn start_output(mut frames: LatestReader<AudioFrame>, args: SoundArgs) -> Op
     }
 }
 
-/// Print the audio thread's counters (after a session).
 pub fn print_stats(out: Option<&AudioOutput>) {
     if let Some(o) = out {
         let s = o.stats();
@@ -156,16 +129,10 @@ pub fn print_stats(out: Option<&AudioOutput>) {
     }
 }
 
-/// Physics steps per audio block in [`render_wav`]: 10 ms, like the
-/// device's period.
 pub fn block_steps(dt: f64) -> usize {
     ((0.010 / dt).round() as usize).max(1)
 }
 
-/// Render physics-rate `frames` (one per `dt`) to a stereo WAV at
-/// [`SAMPLE_RATE`], one audio block per [`block_steps`] frames (as the
-/// live audio thread would see them, roughly). Returns the samples
-/// (interleaved) and the peak.
 pub fn render_wav(frames: &[AudioFrame], dt: f64, volume: f32, path: &Path) -> std::io::Result<(Vec<f32>, f32)> {
     let samples = render(frames, dt, volume);
     if let Some(dir) = path.parent() {
@@ -176,7 +143,6 @@ pub fn render_wav(frames: &[AudioFrame], dt: f64, volume: f32, path: &Path) -> s
     Ok((samples, peak))
 }
 
-/// [`render_wav`]'s samples, without writing them.
 pub fn render(frames: &[AudioFrame], dt: f64, volume: f32) -> Vec<f32> {
     let mut synth = Synth::new(SAMPLE_RATE as f32);
     synth.mix.master = volume;

@@ -1,25 +1,3 @@
-//! `props`: property and metamorphic tests of the car's physics (APE-334;
-//! the library is `apex_props`). Headless, no devices.
-//!
-//!   props list                         the properties and their assumptions
-//!   props run [NAME[,NAME..]|all]      seeded random cases of each (all)
-//!       --cases N      cases per property (default 40)
-//!       --seed S       the first case's seed (default 1): cases S..S+N
-//!       --jobs N       worker threads (default: every core)
-//!       --inject K@N   a fault at step N of every case (nan, spin, sink,
-//!                      skew), to see the checks catch it
-//!       --no-shrink    report failing cases as drawn
-//!       --out DIR      where failing cases go (default out/props)
-//!   props run --case FILE              one case file again (a failure's)
-//!   props kept                         the kept cases, data/props/cases
-//!
-//! A failing case is shrunk to a minimal one and written to
-//! `<out>/<property>/<seed>.toml` with the step, time and state where it
-//! failed and the command that reruns it; `<out>/result.json` holds the
-//! campaign in the shared verification schema (docs/VERIFICATION.md),
-//! also bundled in out/evidence/props-<id>. Exit 0 when every case holds,
-//! 1 when one fails, 2 on a usage error.
-
 use apex_evidence::{Artifact, Assertion, Check, Metric, Provenance, Report, Source, SourceKind, Threshold, shell_join};
 use apex_props::{CaseFile, Failure, Inject, Lab, PROPERTIES, Property, check, find, generate, kept, shrink};
 use std::path::{Path, PathBuf};
@@ -28,7 +6,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// Cases tried while shrinking one failure, at most.
 const SHRINK_BUDGET: usize = 400;
 
 #[derive(Debug, Clone)]
@@ -90,12 +67,10 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
     Ok(Some(o))
 }
 
-/// One case's outcome.
 #[derive(Debug, Clone)]
 struct Outcome {
     seed: u64,
     result: Result<Option<f64>, Failure>,
-    /// For a failure: the shrunk case file written, and its failure.
     written: Option<(PathBuf, Failure, usize)>,
 }
 
@@ -105,7 +80,6 @@ fn cargo_props(args: &[String]) -> String {
     shell_join(&all)
 }
 
-/// The rerun command for `p` over these seeds.
 fn rerun(p: &Property, o: &Options, seed: u64, cases: u64) -> String {
     let mut a = vec![p.name.to_string(), "--seed".into(), seed.to_string(), "--cases".into(), cases.to_string()];
     if let Some(i) = o.inject {
@@ -114,8 +88,6 @@ fn rerun(p: &Property, o: &Options, seed: u64, cases: u64) -> String {
     cargo_props(&a)
 }
 
-/// Shrink a failure and write its case file; the path, the shrunk case's
-/// failure and the cases tried.
 fn keep_failure(lab: &Lab, p: &Property, o: &Options, case: &apex_props::Case, f: &Failure) -> (PathBuf, Failure, usize) {
     let (small, sf, tried) = if o.shrink { shrink(lab, p, case, f, SHRINK_BUDGET) } else { (case.clone(), f.clone(), 0) };
     let path = o.out.join(p.name).join(format!("{}.toml", case.seed));
@@ -129,7 +101,6 @@ fn keep_failure(lab: &Lab, p: &Property, o: &Options, case: &apex_props::Case, f
     (path, sf, tried)
 }
 
-/// Run cases `seeds` of `p` on `jobs` threads.
 fn campaign(lab: &Lab, p: &'static Property, o: &Options) -> Vec<Outcome> {
     let seeds: Vec<u64> = (o.seed..o.seed + o.cases).collect();
     let next = AtomicUsize::new(0);
@@ -156,7 +127,6 @@ fn campaign(lab: &Lab, p: &'static Property, o: &Options) -> Vec<Outcome> {
     r
 }
 
-/// A property's campaign as a check in the shared schema.
 fn schema_check(p: &Property, o: &Options, runs: &[Outcome], seconds: f64) -> Check {
     let mut c = Check::new(format!("props.{}", p.name));
     let failed: Vec<&Outcome> = runs.iter().filter(|r| r.result.is_err()).collect();
@@ -210,7 +180,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // One case file, or the kept ones.
     let files: Vec<(String, CaseFile)> = if let Some(path) = &o.case {
         match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| CaseFile::parse(&t)) {
             Ok(f) => vec![(apex_evidence::slash(path), f)],

@@ -1,0 +1,119 @@
+# A track is built from a closed centreline into cross-sections every metre, with rules for kerbs, run-off, the pit lane and overlapping parts
+
+- Status: accepted
+- Code: `crates/track/src/lib.rs` (`Track::build`, `TrackDefinition`, `RunoffDefinition`, `KerbDefinition`, `curvature_kerbs`, `neighbour_limits`, `pit_lane`, `Triangle::rank`, `Track::data_digest`, `track_render_mesh`, `GRASS_COLOR`, `STRIPE`, `FLAT_KERB_BLOCK`, `KERB_END_RAMP`, `RUNOFF_END_RAMP`)
+- Issues: APE-100, APE-193, APE-347, APE-354, APE-356, APE-358
+
+## Context
+
+A track is defined by a closed centreline (control points with
+elevation, banking and width, `data/tracks/`). From it the crate builds
+the surface the tires touch, the materials, the terrain, a render mesh,
+lap timing and a racing line. Imported circuits bring hairpins whose legs
+run side by side, pit lanes that join the lap, kerbs and run-off from
+aerial photos.
+
+## Decision
+
+**Surface.** Cross-sections every metre (asphalt with painted edge
+lines, kerbs, a grass verge that slopes down to the terrain, stopping
+short where another part of the lap passes beside; `[[runoff]]` zones
+put a gravel trap or paved run-off in place of the verge's flat grass),
+triangulated and indexed in a uniform grid so a wheel's ground query
+costs a handful of triangle tests. Small height detail the geometry does
+not carry (kerb ridges, the roughness of asphalt and grass) is
+deterministic noise.
+
+**Signs.** A point's bank is positive when it raises the left edge;
+offsets are positive left.
+
+**Cross-section profile** (APE-358): optional, one row per point, the
+asphalt's height above the point's banked plane at `PROFILE_KNOTS` = 5
+places from the right edge to the left (a quarter of the width apart),
+interpolated along the lap as the points are and straight across. With a
+profile the asphalt has nodes at those places too, and every node from
+the edge lines out to the flat verge stands at the profile's height: the
+edges' height, its outermost quarter's slope carried on across the kerb
+strip (a banked apron goes on rising), then held.
+
+**Kerbs.** A track file's `[[kerb]]` list (APE-354) replaces the
+curvature rule. Without one, a bend is where the curvature (averaged
+over 6 m) is tighter than `kerb_radius` one way, carried on (hysteresis)
+while it stays tighter than twice that radius the same way; bends the
+same way within `KERB_MERGE` are joined. The inside gets an apex kerb
+through the whole bend, the outside one from the apex to `KERB_EXIT`
+past its end; both reach far enough that their ramped ends lie outside
+the bend. Kerbs on one side may not overlap; where the pit lane joins the
+lap the kerb gives way to it. Paint from the 2024 aerial photo at
+Zandvoort (APE-354): raised kerbs' stripes about a metre (0.7-1.5 m,
+mostly 0.8-1.0), flat kerbs' blocks about 7 m.
+
+**Ramps at the ends.** Kerbs reach full height `KERB_END_RAMP` = 4 m from
+their ends (no square edge to hit when driving along them). A run-off
+zone's surface goes from the grass verge's height to its own (paved
+3 cm up to the asphalt's, gravel 3 cm further down) over
+`RUNOFF_END_RAMP` = 4 m: a step within one cross-section was a load
+spike in a wheel riding the edge.
+
+**Run-off.** A zone deeper than the verge's flat 3 m widens to its depth
+at 45 degrees from each end; zones on one side may not overlap. Deeper
+than the flat, it continues level (a banked plane carried tens of metres
+out would climb or fall metres) on blended terrain, which then meets it;
+on measured ground it reaches that instead over `RUNOFF_GROUND_BLEND`,
+which a real trap's bed is part of.
+
+**Inner limit.** A cross-section may use only 0.8 of a bend's radius on
+its inside, the tightest curvature within its reach along the track.
+Each side looks as far along as it reaches across (APE-356): one window
+for all, widened by the deepest zone, moved the limit's steps past tight
+bends round the lap and folded the verge at Hans Ernst.
+
+**Neighbour limit.** Where another part of the lap passes beside a
+station (more than twice the grass verge's reach both ways along the
+lap; run-off reaches further across but does not make a hairpin's other
+leg the same stretch), the verge on that side stops halfway across the
+grass between the two parts' kerbs. Otherwise one part's verge lies over
+the other's asphalt, and where it is a little higher the surface lookup
+reads grass on the other part's racing line.
+
+**Pit lane** (APE-100). Its first and last cross-sections lie on the
+lap's asphalt, so a car leaves the lap onto the lane without crossing
+grass. Beside it the verge stops short, leaving room for the pit wall.
+Where the lane ends on the lap's asphalt, the verge beside the clipped
+stretch narrows at `PIT_VERGE_TAPER` instead of jumping from its full
+reach to the lane's skirt in one station (a steep ramp a metre long from
+the terrain up to the asphalt, APE-347). Where the lane set the verge's
+reach, its outer edge is blended to the terrain as the lane's skirt is,
+so the two meet at the seam; where the lane lies across the verge, the
+terrain under it (a tunnel's cutting under Zandvoort's pit entry) would
+pull it metres down. Placing lane samples against the lap: round a
+hairpin's inside the lane covers in tens of metres what the lap takes
+over a hundred and fifty to, so past the search window the nearest
+station further on is taken when it is `PIT_JUMP_NEARER` nearer.
+
+**Layering** where surfaces overlap (`Track::triangle_at`): the lap's
+asphalt and lines rank 2, the pit lane 1, kerbs and grass 0, so where the
+lane joins the lap the lap's asphalt wins and the lane wins over the
+lap's kerbs and verge.
+
+**Render mesh.** Every triangle is wound counter-clockwise seen from the
+side its normal points to (up): the renderer culls the others. Vertices
+carry track coordinates for the rubber map; paved run-off and the pit
+lane keep to the map's border (no rubber), as the map wraps across.
+
+**Grass colour** (APE-193): an olive green, the hue of the circuits'
+grass in summer photographs (about 63 deg; the emerald it had, 110 deg,
+read as computer-made); red at least two thirds of green.
+
+**Data digest.** FNV-1a 64 (`apex_core::digest`) of the data the track
+was built from: the track file's text then its heightmap's bytes, the
+TOML text, or the definition's `Debug` rendering. Replays record it, so
+playback can tell a changed track from the recorded one. CRLF hashes as
+LF, so a Windows checkout and a Unix one agree. Wetness set after loading
+does not change it.
+
+## Consequences
+
+A track file that lists kerbs or run-off turns the generic rules off for
+them. Changing a layering rank or the neighbour rule changes which
+surface a wheel finds where parts of the lap meet.

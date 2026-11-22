@@ -1,30 +1,9 @@
-//! Physical invariants of a car's simulated state (APE-334): what must
-//! hold after every step whatever the inputs, so a run that breaks one has
-//! gone wrong (a NaN, a runaway, a wheel pulling on the road) rather than
-//! merely done something unexpected.
-//!
-//! [`check`] reads a car and its last step's output and returns every
-//! invariant it breaks; it changes nothing, so a monitor can call it after
-//! every step of any run (the scenarios do, `drive scenario`; the property
-//! campaigns do, `tools/props`). [`snapshot`] is the state to print beside
-//! a violation, enough to see what ran away.
-//!
-//! Each invariant says when it applies ([`INVARIANTS`]): the bounds are
-//! plausibility limits far outside anything the car does on a track (a
-//! barrier hit peaks near 70 g), not targets; a violation means the
-//! simulation, not the driving, failed.
-//!
-//! [`Fault`]s break a car's state on purpose (`--inject nan@1500` in
-//! `drive scenario` and `props`), to check that the checks catch it.
-
-// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
 #![deny(clippy::disallowed_types)]
 
 use crate::car::{Car, CarOutput};
 use crate::GRAVITY;
 use serde::{Deserialize, Serialize};
 
-/// Every invariant: its name and when it applies.
 pub const INVARIANTS: [(&str, &str); 12] = [
     ("state.finite", "always: every number of the body, wheels and tires is finite"),
     ("output.finite", "always: the step's loads, forces, torques and engine speed are finite"),
@@ -40,21 +19,13 @@ pub const INVARIANTS: [(&str, &str); 12] = [
     ("temperature.bound", "every tire node between `min_temp` and `max_temp`"),
 ];
 
-/// The bounds the invariants hold the state to: plausibility limits, far
-/// beyond anything the car does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
-    /// [m/s]
     pub max_speed: f64,
-    /// Body angular velocity [rad/s].
     pub max_spin: f64,
-    /// A wheel's angular velocity [rad/s].
     pub max_wheel_spin: f64,
-    /// A wheel's load as a share of the car's weight.
     pub max_load_g: f64,
-    /// [g]
     pub max_accel_g: f64,
-    /// Tire temperatures [K].
     pub min_temp: f64,
     pub max_temp: f64,
 }
@@ -65,8 +36,6 @@ impl Default for Limits {
     }
 }
 
-/// An invariant broken: which, the number that broke it, the limit and
-/// what exactly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Violation {
     pub invariant: &'static str,
@@ -83,8 +52,6 @@ impl std::fmt::Display for Violation {
 
 const CORNERS: [&str; 4] = ["FL", "FR", "RL", "RR"];
 
-/// Per corner, the names of its wheel's spin and its tire's three
-/// temperature nodes, as `state.finite` reports them.
 const WHEEL_STATE: [[&str; 4]; 4] = [
     ["wheel.FL.omega", "tire.FL.surface", "tire.FL.carcass", "tire.FL.gas"],
     ["wheel.FR.omega", "tire.FR.surface", "tire.FR.carcass", "tire.FR.gas"],
@@ -92,21 +59,13 @@ const WHEEL_STATE: [[&str; 4]; 4] = [
     ["wheel.RR.omega", "tire.RR.surface", "tire.RR.carcass", "tire.RR.gas"],
 ];
 
-/// Per corner, the names of its load and tire forces, as `output.finite`
-/// reports them.
 const CORNER_OUTPUT: [[&str; 3]; 4] = [["FL.fz", "FL.fx", "FL.fy"], ["FR.fz", "FR.fx", "FR.fy"], ["RL.fz", "RL.fx", "RL.fy"], ["RR.fz", "RR.fx", "RR.fy"]];
 
-/// Every invariant `car` breaks after a step that put out `out` (None: the
-/// state alone, as before the first step). It reads the numbers against
-/// fixed tables of names and builds text only for a violation, so a car
-/// that breaks nothing costs no allocation (APE-397).
 pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violation> {
     let mut v = Vec::new();
     let mut fail = |invariant: &'static str, value: f64, limit: f64, detail: String| v.push(Violation { invariant, value, limit, detail });
     let q = car.state.orientation;
     let temps = car.tire_temperatures();
-    // Arrays sized by their literals and read through one chain: no
-    // offsets to keep in step, no filler slot that would pass as finite.
     let body = [
         ("position.x", car.state.position.x),
         ("position.y", car.state.position.y),
@@ -130,7 +89,6 @@ pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violati
     if let Some((name, x)) = state().find(|(_, x)| !x.is_finite()) {
         let others = state().filter(|(_, x)| !x.is_finite()).count();
         fail("state.finite", *x, 0.0, format!("{name} = {x}{}", if others > 1 { format!(" (and {} more)", others - 1) } else { String::new() }));
-        // Nothing else means much once the state is not finite.
         return v;
     }
     if let Some(out) = out {
@@ -201,20 +159,13 @@ pub fn check(car: &Car, out: Option<&CarOutput>, limits: &Limits) -> Vec<Violati
     v
 }
 
-/// A fault put into a car's state, to check the checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fault {
-    /// The velocity's x made NaN.
     Nan,
-    /// The body spun up to 1000 rad/s.
     Spin,
-    /// The car moved 5 km under the ground.
     Sink,
-    /// The attitude quaternion scaled off unit length.
     Skew,
-    /// The velocity nudged by 1 um/s: no invariant breaks; only running
-    /// the same case twice and comparing (a repeat) can tell.
     Nudge,
 }
 
@@ -225,7 +176,6 @@ impl Fault {
         Self::ALL.iter().find(|f| f.0 == self).map_or("?", |f| f.1)
     }
 
-    /// Break `car` this way.
     pub fn apply(self, car: &mut Car) {
         match self {
             Fault::Nan => car.state.velocity.x = f64::NAN,
@@ -237,7 +187,6 @@ impl Fault {
     }
 }
 
-/// A fault at a step (before it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Inject {
@@ -246,7 +195,6 @@ pub struct Inject {
 }
 
 impl Inject {
-    /// `KIND@STEP` (`nan@1500`).
     pub fn parse(s: &str) -> Result<Self, String> {
         let (k, step) = s.split_once('@').ok_or(format!("--inject {s:?}: expected KIND@STEP (nan, spin, sink, skew, nudge)"))?;
         let fault = Fault::ALL.iter().find(|f| f.1 == k).map(|f| f.0).ok_or(format!("--inject {s:?}: no fault {k:?} (nan, spin, sink, skew, nudge)"))?;
@@ -261,8 +209,6 @@ impl std::fmt::Display for Inject {
     }
 }
 
-/// The car's state in one line: where, how fast, which way, the wheels'
-/// speeds and loads, the engine (with `out`).
 pub fn snapshot(car: &Car, out: Option<&CarOutput>) -> String {
     let p = car.state.position;
     let v = car.state.velocity;
@@ -292,7 +238,6 @@ mod tests {
         Car::new(CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("the FF1600"))
     }
 
-    /// A car driven hard for a few seconds breaks nothing.
     #[test]
     fn a_driven_car_holds_every_invariant() {
         let mut c = car();
@@ -306,7 +251,6 @@ mod tests {
         }
     }
 
-    /// Each kind of breakage is found and named.
     #[test]
     fn broken_states_are_found() {
         let limits = Limits::default();
@@ -338,8 +282,6 @@ mod tests {
         assert!(snapshot(&c, Some(&out)).contains("loads [0, 0, -50, 0] N"));
     }
 
-    /// The fixed tables name each corner's numbers as the check named
-    /// them when it built the names every step.
     #[test]
     fn the_name_tables_follow_the_corners() {
         for (i, c) in CORNERS.iter().enumerate() {

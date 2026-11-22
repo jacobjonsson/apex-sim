@@ -11,8 +11,6 @@ name = "drive"
 path = "src/main.rs"
 
 [features]
-# Tracy profiling zones on the physics, FFB and render threads (see
-# apex_core::profile). Off by default: the hooks compile to nothing.
 tracy = ["apex-core/tracy"]
 
 [dependencies]

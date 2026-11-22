@@ -1,47 +1,17 @@
-//! What the cars' wheels throw into the air, for the renderer: spray and a
-//! mist of fine droplets off a wet track, dust and grass clippings off it,
-//! smoke from a sliding tire. Emitted from each car's state per wheel (its
-//! surface, its speed over the ground, how hard it slides: the same
-//! friction energy per metre the skid marks follow) and simulated by
-//! `apex_render::particles` on the simulation's clock, so a paused replay
-//! holds still. Rendering only: nothing here feeds back into physics.
-//!
-//! The car has an emitter ([`CarEmitter`]), fed its [`Snapshot`]: one
-//! car on the track (practice only, APE-386; the share of the budget the
-//! robot field's cars split between them by their distance from the
-//! camera went with them, APE-388). It throws what its wheels would, up
-//! to [`BUDGET`] particles alive; past that, its share of it, each
-//! particle denser and bigger for the ones it stands in for, and shorter
-//! lived. Far off, or behind the camera (in the mirrors at most), it
-//! throws a few big puffs of mist only.
-//!
-//! A plank scraping the road throws sparks (APE-236): the titanium its
-//! skids lose, one particle per grain ([`SPARK_GRAIN`]), so their number
-//! follows the wear (load times sliding speed), from where the skids
-//! touch, at a share of their sliding speed. Titanium lights only when it
-//! is torn off fast ([`SPARK_IGNITION`]). Sparks are few and brief: they
-//! are outside the budget, and not thrown when the car is far off.
-
 use crate::quality::Quality;
 use crate::scene::Snapshot;
 use apex_core::math::Vec3;
 use apex_render::particles::{Emission, Particle, ParticleKind, ParticleSystem};
 use apex_track::{Material as Surface, Track};
 
-/// What a wheel runs on, as far as what it throws goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ground {
-    /// Asphalt, paint, kerbs (and the proving ground's paving).
     Hard,
-    /// Grass and the soil under it, on the verges and off the track mesh.
     Soft,
-    /// A gravel trap: stones and their dust.
     Gravel,
 }
 
 impl Ground {
-    /// What a wheel on `material` runs on (None: off every track mesh,
-    /// the terrain's grass).
     pub fn of(material: Option<Surface>) -> Self {
         match material {
             None | Some(Surface::Grass) => Ground::Soft,
@@ -51,23 +21,11 @@ impl Ground {
     }
 }
 
-/// A spark is one grain of the titanium a skid loses: ~0.3 mm across
-/// [est: the fine end of grinding sparks], pi/6 d^3 [m^3].
 pub const SPARK_GRAIN: f64 = std::f64::consts::FRAC_PI_6 * 0.3e-3 * 0.3e-3 * 0.3e-3;
-/// Drawn this big [m]: the burning grain in its flame, ~0.6 mm across
-/// [est].
 pub const SPARK_RADIUS: f64 = 0.3e-3;
-/// The skids' sliding speed [m/s] at which torn-off titanium starts to
-/// burn / always does [est: grinding titanium sparks above a few m/s].
 pub const SPARK_IGNITION: [f64; 2] = [3.0, 12.0];
-/// The most sparks a car throws in one frame (a crash onto the floor).
 pub const MAX_SPARKS_PER_FRAME: f64 = 600.0;
 
-/// Particles per second a wheel throws, by kind (`ParticleKind::WHEEL`'s
-/// order: spray, mist, dust, grass, smoke, stones), on `ground` with `water` on
-/// it (0 dry .. 1 wet), at `speed` over the ground [m/s], sliding with
-/// `skid` [J/m] of friction energy per metre; a rear wheel throws more
-/// spray (it runs in the fronts' wake, through water they have stirred).
 pub fn rates(ground: Ground, water: f64, speed: f64, skid: f64, rear: bool) -> [f64; 6] {
     let water = water.clamp(0.0, 1.0);
     let dry = (1.0 - water) * (1.0 - water);
@@ -80,11 +38,7 @@ pub fn rates(ground: Ground, water: f64, speed: f64, skid: f64, rear: bool) -> [
             0.0,
             0.0,
         ),
-        // Smoke from a tire sliding hard on a dry surface: a lockup or
-        // wheelspin, past where the skid marks are already dark.
         Ground::Hard => (0.0, 0.0, (1.0 - water) * smoothstep(600.0, 1500.0, skid) * 80.0, 0.0),
-        // A gravel trap: dustier than grass (the fines between the
-        // stones), and stones thrown off the tread, more as it slides.
         Ground::Gravel => (
             dry * smoothstep(2.0, 10.0, speed) * (2.5 * speed + skid / 30.0),
             0.0,
@@ -95,87 +49,45 @@ pub fn rates(ground: Ground, water: f64, speed: f64, skid: f64, rear: bool) -> [
     [spray, mist, dust, grass, smoke, stones]
 }
 
-/// The car's wheels' particles alive at most [particles], at every
-/// quality preset (its wet spray at full speed is about 1700).
 pub const BUDGET: f64 = 2400.0;
 
-/// A car throwing `share` of its particles draws each this many times as
-/// dense, at most [`MAX_DENSER`]: by the square root, so a thinned plume
-/// keeps some of its body.
 pub fn denser(share: f64) -> f64 {
     (1.0 / share.max(1e-6)).sqrt().min(MAX_DENSER)
 }
 
-/// ... and growing this many times as fast, at most [`MAX_BIGGER`]: by
-/// the fourth root, so its few puffs overlap into a plume rather than
-/// show as blobs (each covers more pixels, the pass's cost: the share's
-/// square root of what its whole spray would).
 pub fn bigger(share: f64) -> f64 {
     (1.0 / share.max(1e-6)).powf(0.25).min(MAX_BIGGER)
 }
-/// The most a thinned car's particles grow faster.
 pub const MAX_BIGGER: f64 = 1.8;
 
-/// ... and living this share of their time, at least [`MIN_LIFE`]: a
-/// car's spray stays where it was thrown while the car, and the cars
-/// behind it, drive on, so the cars ahead's old puffs stream back past
-/// the camera, each big on the screen. They cost most of the pass
-/// (shortening them to half took the pack's share of it from 0.086 to
-/// 0.028 ms on triple screens), so a thinned plume is a shorter one.
 pub fn shorter(share: f64) -> f64 {
     share.clamp(0.0, 1.0).powf(0.25).max(MIN_LIFE)
 }
-/// The shortest a thinned car's particles live, as a share of their kind's
-/// life.
 pub const MIN_LIFE: f64 = 0.5;
-/// The most a thinned car's particles are made denser.
 pub const MAX_DENSER: f64 = 2.0;
-/// ... and its mist: a big faint puff made much denser shows as a ball
-/// hanging over the track, not a haze.
 pub const MAX_DENSER_MIST: f64 = 1.3;
-/// A car more than [`BEHIND_SLACK`] behind the camera counts as this many
-/// times as far: its spray is out of view but for the mirrors.
 pub const BEHIND: f64 = 4.0;
-/// How far behind the camera [m] a car may be and still count as in view
-/// (a car alongside is, a wheel or two back).
 pub const BEHIND_SLACK: f64 = 4.0;
-/// Beyond this distance from the camera [m] (as counted with [`BEHIND`],
-/// times the preset's car detail) a car throws only mist, in a few big
-/// puffs: its spray would be a few pixels.
 pub const MIST_ONLY: f64 = 45.0;
-/// A car throwing mist only throws this share of its mist's particles,
-/// each this much bigger at birth [m].
 const FAR_MIST_SHARE: f64 = 0.25;
 const FAR_MIST_RADIUS: f64 = 0.7;
 
-/// One wheel as this frame's emission needs it.
 #[derive(Debug, Clone, Copy, Default)]
 struct WheelPlan {
     contact: Vec3,
     velocity: Vec3,
-    /// The tread's speed [m/s]: what it throws things off at.
     tread: f64,
-    /// Particles per second by kind.
     rate: [f64; 6],
 }
 
-/// What the car's four wheels throw: its tires' sizes and what it owes
-/// from frame to frame, fed its [`Snapshot`] each frame.
 #[derive(Debug, Clone)]
 pub struct CarEmitter {
-    /// Particles owed per wheel and kind: what the rates add up to, less
-    /// what was emitted (rates times a frame are fractions).
     owed: [[f64; 6]; 4],
-    /// Each tire's loaded radius [m] (FL, FR, RL, RR).
     radius: [f64; 4],
-    /// This frame's: per wheel, and the car's axes.
     wheels: [WheelPlan; 4],
     forward: Vec3,
     left: Vec3,
-    /// Mist only, in big puffs (far off).
     far: bool,
-    /// The plank's material lost as of the last frame [m^3] (None before
-    /// the first), and sparks owed this frame: where from, how fast.
     plank_seen: Option<f64>,
     sparks: f64,
     plank: crate::scene::PlankScrape,
@@ -196,24 +108,16 @@ impl CarEmitter {
         }
     }
 
-    /// Work out what the wheels of `s` throw now (mist only when `far`).
-    /// `track` None is the proving ground (paved); `water` the track's
-    /// wetness, 0 .. 1. Returns the particles that keeps alive, at full
-    /// rate: the car's demand on the budget.
     pub fn plan(&mut self, track: Option<&Track>, water: f64, s: &Snapshot, far: bool) -> f64 {
         self.forward = s.orientation.rotate(Vec3::X);
         self.left = s.orientation.rotate(Vec3::Y);
         self.far = far;
-        // Sparks: a grain each of what the skids lost since the last
-        // frame, if it was torn off fast enough to burn.
         let lost = s.plank.lost - self.plank_seen.unwrap_or(s.plank.lost);
         self.plank_seen = Some(s.plank.lost);
         let speed = s.plank.slide.length();
         if lost > 0.0 && !far {
             self.sparks = (self.sparks + lost / SPARK_GRAIN * smoothstep(SPARK_IGNITION[0], SPARK_IGNITION[1], speed)).min(MAX_SPARKS_PER_FRAME);
             self.plank = s.plank;
-            // They bounce on the road as drawn (its mesh can stand a few
-            // centimetres off the physics' surface).
             let drawn = track.and_then(|t| t.render_surface(s.plank.point + Vec3::Z * 0.3)).map_or(s.plank.point.z, |(z, _)| z);
             self.plank.point.z = drawn;
         }
@@ -237,9 +141,6 @@ impl CarEmitter {
         alive
     }
 
-    /// Emit `share` (0 .. 1) of what was planned over `dt` [s] into
-    /// `particles`, each standing in for the rest: [`denser`], [`bigger`],
-    /// [`shorter`] lived.
     pub fn emit(&mut self, particles: &mut ParticleSystem, dt: f64, share: f64) {
         let (opacity, grow) = (denser(share), bigger(share));
         let life = shorter(share);
@@ -258,8 +159,6 @@ impl CarEmitter {
                 }
                 self.owed[i][k] -= n;
                 let e = match kind {
-                    // Water off the back of the tread: up and out at a share
-                    // of its speed, stopped by the air within a few metres.
                     ParticleKind::Spray => Emission {
                         kind,
                         position: base + Vec3::Z * 0.08,
@@ -272,7 +171,6 @@ impl CarEmitter {
                         grow,
                         life,
                     },
-                    // Fine droplets hanging behind the tire, above it.
                     ParticleKind::Mist => Emission {
                         kind,
                         position: base + Vec3::Z * (1.1 * r) - along * 0.2,
@@ -297,7 +195,6 @@ impl CarEmitter {
                         grow,
                         life,
                     },
-                    // Stones off the tread: flung up and out, fast.
                     ParticleKind::Stone => Emission {
                         kind,
                         position: base + Vec3::Z * 0.08,
@@ -310,7 +207,6 @@ impl CarEmitter {
                         grow,
                         life,
                     },
-                    // Clippings and clods off the tread, flung up and back.
                     ParticleKind::Grass => Emission {
                         kind,
                         position: base + Vec3::Z * 0.1,
@@ -336,8 +232,6 @@ impl CarEmitter {
                         life,
                     },
                 };
-                // Spread along the way the wheel came this step, not in a
-                // bead at its end.
                 let count = n as usize;
                 for j in 0..count {
                     let back = v * (dt * (j as f64 + 0.5) / count as f64);
@@ -349,11 +243,6 @@ impl CarEmitter {
 }
 
 impl CarEmitter {
-    /// Throw the sparks owed (whole ones; the rest wait for the next
-    /// frame) over `dt` [s]: from where the skids touch, the grains leave
-    /// at a share of the skids' sliding speed (torn off between the skid's
-    /// speed and the road's), fanned out a little and bounced up off the
-    /// road, spread along the way the skids came.
     pub fn throw_sparks(&mut self, particles: &mut ParticleSystem, dt: f64) {
         let n = self.sparks.floor();
         if n < 1.0 {
@@ -382,24 +271,18 @@ impl CarEmitter {
     }
 }
 
-/// The particles the car's wheels throw, stepped on the simulation's
-/// clock, inside [`BUDGET`].
 #[derive(Debug, Clone)]
 pub struct WheelEffects {
     particles: ParticleSystem,
     car: CarEmitter,
-    /// [`MIST_ONLY`] at the preset's car detail [m].
     mist_only: f64,
-    /// Simulated time of the last update.
     last: Option<f64>,
     drawn: Vec<Particle>,
-    /// Most particles alive at once; most sparks among them (drawn).
     peak: usize,
     peak_sparks: usize,
 }
 
 impl WheelEffects {
-    /// A car with tires of `radius` [m] (FL, FR, RL, RR), at quality `q`.
     pub fn new(radius: [f64; 4], q: Quality) -> Self {
         Self {
             particles: ParticleSystem::new(),
@@ -412,11 +295,6 @@ impl WheelEffects {
         }
     }
 
-    /// Emit from where the wheels of `s` are and step everything on by the
-    /// simulated time since the last update (none if time stood still,
-    /// ran back or jumped: a reset or a seek). `track` None is the proving
-    /// ground (paved); `water` the track's wetness, 0 .. 1; `eye` and
-    /// `forward` where the camera is and looks (far off, mist only).
     pub fn update(&mut self, track: Option<&Track>, water: f64, s: &Snapshot, eye: Vec3, forward: Vec3) {
         let time = s.time;
         let dt = time - self.last.unwrap_or(time);
@@ -441,31 +319,25 @@ impl WheelEffects {
         self.peak = self.peak.max(self.particles.len());
     }
 
-    /// The particles to draw now.
     pub fn particles(&mut self) -> &[Particle] {
         self.particles.particles(&mut self.drawn);
         self.peak_sparks = self.peak_sparks.max(self.sparks());
         &self.drawn
     }
 
-    /// Sparks among the particles last drawn ([`Self::particles`]).
     pub fn sparks(&self) -> usize {
         self.drawn.iter().filter(|p| p.kind == ParticleKind::Spark).count()
     }
 
-    /// Sparks among the particles last drawn more than `behind` [m] behind
-    /// the CG of `s` (out from under it).
     pub fn sparks_behind(&self, s: &Snapshot, behind: f64) -> usize {
         let fwd = s.orientation.rotate(Vec3::X);
         self.drawn.iter().filter(|p| p.kind == ParticleKind::Spark && (p.position - s.position).dot(fwd) < -behind).count()
     }
 
-    /// Most sparks drawn at once so far.
     pub fn peak_sparks(&self) -> usize {
         self.peak_sparks
     }
 
-    /// Most particles alive at once so far.
     pub fn peak(&self) -> usize {
         self.peak
     }
@@ -491,24 +363,18 @@ mod tests {
 
     #[test]
     fn what_a_wheel_throws_follows_the_surface_water_speed_and_slide() {
-        // Standing still nothing, whatever the surface.
         for g in [Ground::Hard, Ground::Soft] {
             assert!(rates(g, 1.0, 0.0, 0.0, true).iter().all(|&r| r == 0.0));
         }
-        // A wet track at speed: spray and mist, the rears more; a dry one
-        // none.
         let wet = rates(Ground::Hard, 1.0, 40.0, 100.0, false);
         let wet_rear = rates(Ground::Hard, 1.0, 40.0, 100.0, true);
         assert!(wet[SPRAY] > 200.0 && wet[MIST] > 20.0 && wet_rear[SPRAY] > wet[SPRAY]);
         assert_eq!(rates(Ground::Hard, 0.0, 40.0, 100.0, false)[SPRAY], 0.0);
-        // Damp: less.
         assert!(rates(Ground::Hard, 0.3, 40.0, 100.0, false)[SPRAY] < 0.5 * wet[SPRAY]);
-        // Smoke only from a hard slide on a dry hard surface.
         assert_eq!(rates(Ground::Hard, 0.0, 30.0, 300.0, false)[SMOKE], 0.0);
         let lockup = rates(Ground::Hard, 0.0, 30.0, 2000.0, false);
         assert!(lockup[SMOKE] > 50.0 && lockup[DUST] == 0.0 && lockup[GRASS] == 0.0);
         assert_eq!(rates(Ground::Hard, 1.0, 30.0, 2000.0, false)[SMOKE], 0.0);
-        // Off the track: grass, and dust when it is dry; more sliding.
         let grass = rates(Ground::Soft, 0.0, 20.0, 0.0, false);
         let sliding = rates(Ground::Soft, 0.0, 20.0, 1500.0, false);
         assert!(grass[GRASS] > 20.0 && grass[DUST] > 20.0 && grass[SMOKE] == 0.0);
@@ -518,10 +384,7 @@ mod tests {
 
     #[test]
     fn the_budget_fits_the_cars_spray() {
-        // The car's wet spray (about 1700 alive at 40 m/s) fits whole,
-        // inside what the particle system holds.
         const { assert!(BUDGET > 2000.0 && BUDGET <= MAX_PARTICLES as f64) };
-        // A thinned car's particles: denser, within bounds.
         assert_eq!(denser(1.0), 1.0);
         assert!(denser(0.16) == 2.5f64.min(MAX_DENSER) && denser(0.001) == MAX_DENSER);
         assert!(shorter(1.0) == 1.0 && (shorter(0.6561) - 0.9).abs() < 1e-12 && shorter(0.001) == MIN_LIFE);
@@ -532,8 +395,6 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")
     }
 
-    /// A car at 40 m/s down the middle of `track` from station 60, its
-    /// wheels where they would be, at `time` [s] from 10 s.
     fn car_at(track: &Track, time: f64) -> Snapshot {
         let st = &track.stations()[60];
         let heading = st.tangent;
@@ -553,10 +414,6 @@ mod tests {
         s
     }
 
-    /// A car at 40 m/s down the middle of a wet track for a second: spray
-    /// fills the air behind and above its wheels, not ahead of them, and
-    /// it stays near the ground; a dry track: nothing. A jump in time (a
-    /// reset) clears them.
     #[test]
     fn spray_trails_a_car_on_a_wet_track() {
         let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
@@ -565,7 +422,6 @@ mod tests {
             let mut s = car_at(&track, 0.0);
             for k in 0..240 {
                 s = car_at(&track, f64::from(k) / 240.0);
-                // The chase camera's place.
                 let fwd = s.orientation.rotate(Vec3::X);
                 fx.update(Some(&track), water, &s, s.position - fwd * 5.0 + Vec3::Z * 1.5, fwd);
             }
@@ -584,22 +440,15 @@ mod tests {
         assert!(ps.iter().all(|p| p.position.z < s.position.z + 4.0 && p.position.z > s.position.z - 1.0));
         assert!(ps.iter().any(|p| p.kind == ParticleKind::Mist) && ps.iter().any(|p| p.kind == ParticleKind::Spray));
         assert!(wet.peak() >= ps.len());
-        // A reset: time jumps back.
         let mut back = s;
         back.time = 1.0;
         wet.update(Some(&track), 1.0, &back, back.position, fwd);
         assert!(wet.particles().is_empty());
     }
 
-    /// A car scraping its plank (APE-236) throws sparks: one per grain of
-    /// what the skids lose, glowing, from where they touch and trailing
-    /// the car; none when the plank loses nothing, none when it slides
-    /// too slowly to light the titanium, and none from a far car.
     #[test]
     fn a_scraping_plank_throws_sparks_by_what_it_loses() {
         let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
-        // 0.2 s of the car at 40 m/s; its plank losing `rate` [m^3/s]
-        // sliding at `slide` [m/s], seen from `eye` metres behind.
         let run = |rate: f64, slide: f64, back: f64| {
             let mut fx = WheelEffects::new([0.27; 4], Quality::High);
             let mut s = car_at(&track, 0.0);
@@ -615,7 +464,6 @@ mod tests {
             let sparks: Vec<Particle> = fx.particles().iter().filter(|p| p.kind == ParticleKind::Spark).copied().collect();
             (sparks, s, most)
         };
-        // 25 mm^3/s: a skid on 1 kN sliding at 50 m/s.
         let rate = 25e-9;
         let (sparks, s, most) = run(rate, 40.0, 5.0);
         let thrown = rate * 47.0 / 240.0 / SPARK_GRAIN;

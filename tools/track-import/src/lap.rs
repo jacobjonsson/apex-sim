@@ -1,30 +1,11 @@
-//! Finding the lap in OpenStreetMap ways: from the start/finish node and a
-//! layout hint, walk the connected raceway ways until they close the loop.
-//!
-//! The way through the start node (OpenStreetMap tags it
-//! `raceway=start-finish`) comes first, from its first node. From each
-//! way's last node the walk continues on any way that starts there (or,
-//! for a way not tagged `oneway=yes`, ends there; it is then driven
-//! backwards). Every simple loop back to the first way's first node is a
-//! candidate layout. Ways that cannot be part of a lap are left out first:
-//! pit lanes (`raceway=pit_lane` or `pitlane`, or "pit" in the name), disused, abandoned
-//! or `access=no` ways, unpaved surfaces, closed ways other than the
-//! first (a separate loop such as a rally stage) and the hint's `avoid`.
-//! Of the loops through every `via` way, `pick` chooses the shortest (the
-//! default) or the longest: at Brands Hatch, Indy is the shortest loop
-//! from the line and the GP circuit the longest.
-
 use crate::osm::Way;
 use serde::Deserialize;
 
-/// Which layout to take when several loops start at the line.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hint {
-    /// Ways the lap must use: names (`name` or `alt_name`, any case) or ids.
     #[serde(default)]
     pub via: Vec<String>,
-    /// Ways it must not use, the same way.
     #[serde(default)]
     pub avoid: Vec<String>,
     #[serde(default)]
@@ -39,31 +20,23 @@ pub enum Pick {
     Longest,
 }
 
-/// One way of the lap.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Leg {
     pub id: u64,
     pub name: String,
-    /// Driven from its last node to its first.
     pub reversed: bool,
 }
 
-/// The chosen loop.
 #[derive(Debug, Clone)]
 pub struct Lap {
     pub legs: Vec<Leg>,
-    /// (lat, lon) round the loop, without repeating the closing point.
     pub points: Vec<(f64, f64)>,
-    /// Approximate length [m].
     pub length: f64,
-    /// Every loop found that the hint allowed: (length [m], way names).
     pub candidates: Vec<(f64, String)>,
 }
 
-/// A loop: its ways, points and length [m].
 type Candidate = (Vec<Leg>, Vec<(f64, f64)>, f64);
 
-/// Most loops searched before giving up (a guard against huge networks).
 const MAX_LOOPS: usize = 10_000;
 
 fn name_of(w: &Way) -> String {
@@ -75,7 +48,6 @@ fn matches(w: &Way, key: &str) -> bool {
     key == w.id.to_string() || [w.tag("name"), w.tag("alt_name")].into_iter().flatten().any(|n| n.eq_ignore_ascii_case(key))
 }
 
-/// Why a way cannot be part of the lap, if it cannot.
 fn excluded(w: &Way, first: u64, hint: &Hint) -> Option<&'static str> {
     if w.id == first {
         return None;
@@ -85,9 +57,6 @@ fn excluded(w: &Way, first: u64, hint: &Hint) -> Option<&'static str> {
     if pit {
         Some("pit lane")
     } else if w.tag("disused") == Some("yes") || w.tag("abandoned") == Some("yes") || w.tag("historic").is_some() {
-        // Not `access=no`: on a circuit that means no public entry (all
-        // of Monza's lap is tagged so), not that it is out of use; its old
-        // banked oval is `historic=ruins`.
         Some("not in use")
     } else if unpaved {
         Some("unpaved")
@@ -100,14 +69,12 @@ fn excluded(w: &Way, first: u64, hint: &Hint) -> Option<&'static str> {
     }
 }
 
-/// Approximate distance [m] between two (lat, lon) points.
 fn metres(a: (f64, f64), b: (f64, f64)) -> f64 {
     let lat = (0.5 * (a.0 + b.0)).to_radians();
     let (dy, dx) = ((b.0 - a.0) * 111_195.0, (b.1 - a.1) * 111_195.0 * lat.cos());
     dx.hypot(dy)
 }
 
-/// The lap through `start_node` that `hint` describes.
 pub fn find(ways: &[Way], start_node: u64, hint: &Hint) -> Result<Lap, String> {
     for w in ways {
         if w.nodes.len() != w.points.len() {
@@ -118,7 +85,6 @@ pub fn find(ways: &[Way], start_node: u64, hint: &Hint) -> Result<Lap, String> {
     let first = match through.as_slice() {
         [] => return Err(format!("start node {start_node} is on none of the outline's ways")),
         [w] => *w,
-        // At a junction: the way that starts there.
         many => *many.iter().find(|w| w.nodes.first() == Some(&start_node)).ok_or(format!("start node {start_node} is on several ways ({:?}) but starts none", many.iter().map(|w| w.id).collect::<Vec<_>>()))?,
     };
     for v in &hint.via {
@@ -131,11 +97,9 @@ pub fn find(ways: &[Way], start_node: u64, hint: &Hint) -> Result<Lap, String> {
     let mut loops: Vec<Vec<(usize, bool)>> = Vec::new();
 
     if first.nodes.len() > 1 && first.nodes.first() == first.nodes.last() {
-        // The whole lap is one closed way.
         let k = usable.iter().position(|w| w.id == first.id).ok_or("start way not usable")?;
         loops.push(vec![(k, false)]);
     } else {
-        // Depth-first over simple paths: (way index, reversed).
         let k0 = usable.iter().position(|w| w.id == first.id).ok_or("start way not usable")?;
         let end = |(k, rev): (usize, bool)| if rev { usable[k].nodes[0] } else { *usable[k].nodes.last().unwrap_or(&0) };
         let begin = |(k, rev): (usize, bool)| if rev { *usable[k].nodes.last().unwrap_or(&0) } else { usable[k].nodes[0] };
@@ -188,8 +152,6 @@ pub fn find(ways: &[Way], start_node: u64, hint: &Hint) -> Result<Lap, String> {
             if rev {
                 p.reverse();
             }
-            // Each way's last point is the next one's first (or, for a
-            // single closed way, its own first).
             if l.len() > 1 || p.first() == p.last() {
                 p.pop();
             }
@@ -242,10 +204,6 @@ mod tests {
     use super::*;
     use crate::osm::parse;
 
-    /// The Brands Hatch network in miniature (same way ids, names, tags
-    /// and junctions; geometry made up): Indy and GP share the line, part
-    /// with a link at Surtees, and meet again at Clearways. The pit lane
-    /// joins Brabham Straight mid-way; the rally stage is a closed loop.
     const BRANDS: &str = r#"{"elements": [
       {"type":"way","id":25805012,"nodes":[148,766,158],"tags":{"name":"Brabham Straight","highway":"raceway","oneway":"yes"},"geometry":[{"lat":0.0,"lon":0.0},{"lat":0.0,"lon":0.001},{"lat":0.0,"lon":0.002}]},
       {"type":"way","id":25804653,"nodes":[158,42],"tags":{"name":"Paddock Hill","highway":"raceway","oneway":"yes"},"geometry":[{"lat":0.0,"lon":0.002},{"lat":-0.001,"lon":0.003}]},
@@ -278,7 +236,6 @@ mod tests {
         let indy = find(&ways, 766, &Hint::default()).unwrap();
         assert_eq!(ids(&indy), INDY);
         assert_eq!(indy.candidates.len(), 2, "{:?}", indy.candidates);
-        // Same points as chaining the hand-written list.
         assert_eq!(indy.points, crate::osm::chain(&ways, &INDY).unwrap());
         let via = Hint { via: vec!["mclaren".into()], ..Hint::default() };
         assert_eq!(ids(&find(&ways, 766, &via).unwrap()), INDY);
@@ -297,15 +254,11 @@ mod tests {
         let ways = parse(BRANDS).unwrap();
         assert!(find(&ways, 12345, &Hint::default()).unwrap_err().contains("none of"));
         assert!(find(&ways, 766, &Hint { via: vec!["Westfield".into()], ..Hint::default() }).unwrap_err().contains("Westfield"));
-        // The GP without its way back (as when the bbox cuts it off).
         let cut: Vec<Way> = ways.iter().filter(|w| w.id != 25805072).cloned().collect();
         let err = find(&cut, 766, &Hint { via: vec!["Pilgrims Drop".into()], ..Hint::default() }).unwrap_err();
         assert!(err.contains("no closed loop"), "{err}");
     }
 
-    /// Monza in miniature: the lap is `access=no` (no public entry) and
-    /// is found; the ruined oval (`historic=ruins`), which offers a longer
-    /// loop from the same straight, is not.
     #[test]
     fn closed_to_the_public_is_in_use_and_ruins_are_not() {
         let text = r#"{"elements": [

@@ -1,31 +1,3 @@
-//! A machine-wide lock on the GPU, so runs that measure it take turns.
-//!
-//! Several agents (and Jacob) work on this machine at once, and two
-//! `drive preview` or `bench` runs, or two `cargo test` runs of the
-//! renderer's GPU tests, sharing the one GPU skew each other's timings.
-//! [`acquire`] queues them: a Windows named mutex, waited on until the
-//! holder lets go. A holder that crashes or is killed releases it as it
-//! dies (the next waiter sees it abandoned and says so), so a dead run
-//! never leaves the GPU locked.
-//!
-//! The holder writes who it is (PID, label, command line, start time,
-//! directory) to a small file in the temp directory; a waiter prints it:
-//! `waiting for the GPU: held by PID 1234 (drive bench) since 12:03:41`.
-//!
-//! `drive`, a person at the wheel, never waits: the person comes first.
-//! It holds a second named object instead ([`DriveLive`]) and a lock
-//! holder watches for it, so a preview or bench that ran beside `drive`
-//! says its timings are unreliable ([`GpuLock::summary`]).
-//!
-//! `APEX_GPU_LOCK=0` skips the lock (the run still notes `drive`);
-//! `APEX_GPU_LOCK_TIMEOUT=SECONDS` gives up waiting after that long with
-//! an error naming the holder.
-//!
-//! The lock is per thread as well as per process (each [`acquire`] opens
-//! its own handle), so GPU tests running on the test harness's threads
-//! take turns too. Taking it again on a thread that holds it returns at
-//! once (`bench` holding it over the previews it runs).
-
 use std::cell::RefCell;
 use std::fs;
 use std::marker::PhantomData;
@@ -40,46 +12,32 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject};
 use windows::core::HSTRING;
 
-/// `APEX_GPU_LOCK=0` (or `off`, `false`, `no`) skips the lock.
 pub const SKIP_ENV: &str = "APEX_GPU_LOCK";
-/// `APEX_GPU_LOCK_TIMEOUT=SECONDS`: wait at most this long.
 pub const TIMEOUT_ENV: &str = "APEX_GPU_LOCK_TIMEOUT";
 
-/// How often a waiter wakes to check the holder and its timeout, and the
-/// lock's holder looks for `drive`.
 const POLL: Duration = Duration::from_millis(250);
 
-/// The kernel object names behind the lock: the machine's
-/// ([`Names::machine`]), or a test's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Names {
-    /// The GPU lock's mutex.
     pub gpu: String,
-    /// The object `drive` holds open while it runs.
     pub live: String,
 }
 
 impl Names {
-    /// The machine-wide names every apex-sim run uses (`Global\`: every
-    /// session on the machine).
     pub fn machine() -> Self {
         Self { gpu: r"Global\apex-sim-gpu".into(), live: r"Global\apex-sim-drive-live".into() }
     }
 
-    /// The holder's info file: `%TEMP%/apex-sim-gpu.holder.txt` for the
-    /// machine's lock.
     pub fn holder_file(&self) -> PathBuf {
         let stem: String = self.gpu.rsplit('\\').next().unwrap_or(&self.gpu).chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         std::env::temp_dir().join(format!("{stem}.holder.txt"))
     }
 }
 
-/// Who holds the lock, as its holder wrote it down.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Holder {
     pub pid: u32,
     pub label: String,
-    /// Local wall-clock time it took the lock, `HH:MM:SS`.
     pub since: String,
     pub command: String,
     pub dir: String,
@@ -109,34 +67,24 @@ impl Holder {
         Self::parse(&fs::read_to_string(names.holder_file()).ok()?)
     }
 
-    /// `PID 1234 (drive bench) since 12:03:41: <command> in <dir>`.
     pub fn describe(&self) -> String {
         format!("PID {} ({}) since {}: {} in {}", self.pid, self.label, self.since, self.command, self.dir)
     }
 }
 
-/// The GPU lock, held until dropped (the RAII guard [`acquire`] returns).
-/// It belongs to the thread that took it (a Windows mutex does), so it is
-/// not `Send`.
 #[derive(Debug)]
 pub struct GpuLock {
-    /// The mutex this guard took; `None` when nested in another guard on
-    /// this thread, or when the lock is skipped.
     mutex: Option<OwnedHandle>,
     names: Names,
     waited: Duration,
     held_since: Instant,
     skipped: bool,
-    /// The previous holder died holding it (and who it was, if known).
     abandoned_by: Option<Option<Holder>>,
-    /// `drive` was seen running while this run held the lock.
     drive_seen: Arc<AtomicBool>,
     watcher: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     _not_send: PhantomData<*const ()>,
 }
 
-/// One held lock on this thread: its names, the outer guard's wait and
-/// its `drive` flag (a nested guard reports them).
 struct Held {
     gpu: String,
     waited: Duration,
@@ -147,10 +95,6 @@ thread_local! {
     static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Takes the machine's GPU lock for `label` (e.g. `"drive bench"`),
-/// waiting for its holder, printing who that is and then how long it
-/// waited. `APEX_GPU_LOCK=0` skips it; `APEX_GPU_LOCK_TIMEOUT` bounds the
-/// wait.
 pub fn acquire(label: &str) -> Result<GpuLock, String> {
     let names = Names::machine();
     if skip_requested() {
@@ -164,24 +108,17 @@ pub fn acquire(label: &str) -> Result<GpuLock, String> {
     acquire_with(&names, label, timeout)
 }
 
-/// [`acquire`] for a GPU test: labelled with the test binary and the test
-/// (the harness names each test's thread), panicking when it cannot take
-/// the lock.
 pub fn for_test() -> GpuLock {
     let exe = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_default();
     let label = format!("test {exe} {}", thread::current().name().unwrap_or("?"));
     acquire(&label).unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Whether `APEX_GPU_LOCK` asks to skip the lock.
 fn skip_requested() -> bool {
     std::env::var(SKIP_ENV).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// Takes the lock named by `names`, waiting at most `timeout` (`None`:
-/// for as long as it takes). Ignores `APEX_GPU_LOCK`.
 pub fn acquire_with(names: &Names, label: &str, timeout: Option<Duration>) -> Result<GpuLock, String> {
-    // Already held on this thread: a nested guard that holds nothing.
     let outer = HELD.with(|h| h.borrow().iter().find(|held| held.gpu == names.gpu).map(|held| (held.waited, held.drive_seen.clone())));
     if let Some((waited, drive_seen)) = outer {
         return Ok(GpuLock { mutex: None, names: names.clone(), waited, held_since: Instant::now(), skipped: false, abandoned_by: None, drive_seen, watcher: None, _not_send: PhantomData });
@@ -218,8 +155,6 @@ pub fn acquire_with(names: &Names, label: &str, timeout: Option<Duration>) -> Re
         eprintln!("gpu lock: the previous holder exited without releasing it ({who}); taken over");
     }
     eprintln!("gpu lock: acquired at {} after waiting {:.1} s ({label})", local_time(true), waited.as_secs_f64());
-    // Who holds it now, for the next waiter's message. Not fatal: the
-    // lock works without it.
     let _ = fs::write(names.holder_file(), Holder::me(label).to_text());
     let mut lock = GpuLock { mutex: Some(mutex), names: names.clone(), waited, held_since: Instant::now(), skipped: false, abandoned_by, drive_seen: Arc::new(AtomicBool::new(false)), watcher: None, _not_send: PhantomData };
     lock.watch_for_drive();
@@ -234,8 +169,6 @@ impl GpuLock {
         lock
     }
 
-    /// Checks for `drive` now (warning at once) and then on a watcher
-    /// thread every 250 ms while the lock is held.
     fn watch_for_drive(&mut self) {
         let seen = self.drive_seen.clone();
         let names = self.names.clone();
@@ -258,30 +191,22 @@ impl GpuLock {
         }
     }
 
-    /// How long this run waited for the GPU (a nested guard: its outer
-    /// guard's wait).
     pub fn waited(&self) -> Duration {
         self.waited
     }
 
-    /// Whether `APEX_GPU_LOCK=0` skipped the lock.
     pub fn is_skipped(&self) -> bool {
         self.skipped
     }
 
-    /// Whether the previous holder died holding the lock.
     pub fn took_over_abandoned(&self) -> bool {
         self.abandoned_by.is_some()
     }
 
-    /// Whether `drive` ran at any time while the lock was held (checked
-    /// every 250 ms).
     pub fn drive_seen(&self) -> bool {
         self.drive_seen.load(Ordering::SeqCst)
     }
 
-    /// A line for a run's report: how long it waited for the GPU, and a
-    /// warning when `drive` ran beside it.
     pub fn summary(&self) -> String {
         let lock = if self.skipped { format!("skipped ({SKIP_ENV}=0)") } else { format!("waited {:.1} s for the GPU", self.waited.as_secs_f64()) };
         let drive = if self.drive_seen() { "; WARNING: `drive` ran during this run, GPU timings unreliable" } else { "" };
@@ -298,8 +223,6 @@ impl Drop for GpuLock {
         }
         let Some(mutex) = self.mutex.take() else { return };
         HELD.with(|h| h.borrow_mut().retain(|held| held.gpu != self.names.gpu));
-        // The info file goes before the mutex: the next holder writes its
-        // own after taking it.
         if Holder::read(&self.names).is_some_and(|h| h.pid == std::process::id()) {
             let _ = fs::remove_file(self.names.holder_file());
         }
@@ -308,20 +231,14 @@ impl Drop for GpuLock {
     }
 }
 
-/// `drive`'s mark that a person is driving: a named object held open
-/// while `drive` runs, never waited on. GPU lock holders look for it
-/// ([`drive_live`]). It goes when the process does, however it ends.
 #[derive(Debug)]
 pub struct DriveLive(Option<OwnedHandle>);
 
 impl DriveLive {
-    /// Marks `drive` as running until dropped. Never blocks and never
-    /// fails the caller: without the mark, benchmarks just cannot warn.
     pub fn hold() -> Self {
         Self::hold_with(&Names::machine())
     }
 
-    /// [`DriveLive::hold`] on `names.live`.
     pub fn hold_with(names: &Names) -> Self {
         match OwnedHandle::mutex(&names.live) {
             Ok(h) => Self(Some(h)),
@@ -332,23 +249,19 @@ impl DriveLive {
         }
     }
 
-    /// Whether the mark is up (false when it could not be made).
     pub fn is_marked(&self) -> bool {
         self.0.is_some()
     }
 }
 
-/// Whether `drive` is running on this machine.
 pub fn drive_live() -> bool {
     drive_live_with(&Names::machine())
 }
 
-/// Whether anything holds `names.live` open.
 pub fn drive_live_with(names: &Names) -> bool {
     OwnedHandle::exists(&names.live)
 }
 
-/// The local wall-clock time, `HH:MM:SS` (`.mmm` with `ms`).
 fn local_time(ms: bool) -> String {
     // SAFETY: no arguments; returns the time by value.
     let t = unsafe { GetLocalTime() };
@@ -356,28 +269,23 @@ fn local_time(ms: bool) -> String {
     if ms { format!("{hms}.{:03}", t.wMilliseconds) } else { hms }
 }
 
-/// What one wait on a mutex came to.
 enum Wait {
     Acquired,
-    /// Acquired; its last owner exited holding it.
     Abandoned,
     Busy,
     Failed(windows::core::Error),
 }
 
-/// A mutex handle, closed on drop.
 #[derive(Debug)]
 struct OwnedHandle(HANDLE);
 
 impl OwnedHandle {
-    /// Opens the named mutex, creating it unowned if it does not exist.
     fn mutex(name: &str) -> windows::core::Result<Self> {
         // SAFETY: default security, not owned, the name outlives the call;
         // the handle is ours to close.
         unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }.map(Self)
     }
 
-    /// Whether the named mutex exists (anything has it open).
     fn exists(name: &str) -> bool {
         // SAFETY: the name outlives the call; a handle opened is closed
         // on drop.
@@ -386,7 +294,6 @@ impl OwnedHandle {
                 drop(Self(h));
                 true
             }
-            // Open but not ours to open still means it is there.
             Err(e) => e.code() != ERROR_FILE_NOT_FOUND.to_hresult(),
         }
     }
@@ -401,7 +308,6 @@ impl OwnedHandle {
         }
     }
 
-    /// Releases the mutex (owned by this thread) and closes it.
     fn release(self) {
         // SAFETY: a valid handle; fails harmlessly if this thread does not
         // own it (then the mutex is abandoned when the thread exits).

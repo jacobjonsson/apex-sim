@@ -1,21 +1,5 @@
-//! The front end's inputs, from the keyboard and from the wheel.
-//!
-//! Keys come from the window as virtual-key codes. The wheel is read as a
-//! button mask and a hat (the D-pad on many rims): `WheelNav` turns each
-//! poll into the inputs pressed since the last one, repeating a held
-//! direction like a keyboard does. It sees only numbers, so a test can
-//! feed it a rim's presses without a device.
-//!
-//! Which wheel buttons do what: `[menu_buttons]` in config/controls.toml
-//! (`up`, `down`, `left`, `right`, `select`, `back`, and `page_up`,
-//! `page_down` for long lists: 0-based button numbers, as `drive
-//! calibrate-menu` writes them). Without it, the hat steers and the shift
-//! paddles step values (downshift left, upshift right); select and back
-//! then need the keyboard. Home and End are the keyboard's only.
-
 use serde::{Deserialize, Serialize};
 
-/// What the player asks of the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
     Up,
@@ -24,8 +8,6 @@ pub enum Input {
     Right,
     Select,
     Back,
-    /// A list's page up and down (a page: the rows it shows, less one),
-    /// and its first and last row.
     PageUp,
     PageDown,
     Home,
@@ -46,13 +28,11 @@ impl Input {
         Input::End,
     ];
 
-    /// Directions and pages repeat while held; the rest do not.
     fn repeats(self) -> bool {
         matches!(self, Input::Up | Input::Down | Input::Left | Input::Right | Input::PageUp | Input::PageDown)
     }
 }
 
-/// Windows virtual-key codes the menu answers to.
 pub mod vk {
     pub const BACKSPACE: u32 = 0x08;
     pub const ENTER: u32 = 0x0D;
@@ -68,7 +48,6 @@ pub mod vk {
     pub const DOWN: u32 = 0x28;
 }
 
-/// The input a key press means, if any.
 pub fn from_key(key: u32) -> Option<Input> {
     Some(match key {
         vk::UP => Input::Up,
@@ -85,7 +64,6 @@ pub fn from_key(key: u32) -> Option<Input> {
     })
 }
 
-/// Wheel buttons for the menu (`[menu_buttons]`), 0-based.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct MenuButtons {
@@ -100,8 +78,6 @@ pub struct MenuButtons {
 }
 
 impl MenuButtons {
-    /// The buttons to use: the configured ones, with the shift paddles
-    /// stepping values when left and right are not set.
     pub fn or_paddles(self, upshift: Option<u32>, downshift: Option<u32>) -> Self {
         Self { left: self.left.or(downshift), right: self.right.or(upshift), ..self }
     }
@@ -121,9 +97,6 @@ impl MenuButtons {
     }
 }
 
-/// The direction a hat points (DirectInput: hundredths of a degree
-/// clockwise from up; centred reads 0xFFFF in its low word). Diagonals
-/// go to the nearer axis, up and down winning a tie.
 pub fn hat_direction(pov: Option<u32>) -> Option<Input> {
     let v = pov?;
     if v & 0xFFFF == 0xFFFF || v >= 36_000 {
@@ -137,17 +110,12 @@ pub fn hat_direction(pov: Option<u32>) -> Option<Input> {
     })
 }
 
-/// Held this long [s], a direction starts repeating...
 const REPEAT_DELAY: f64 = 0.45;
-/// ...this often [s].
 const REPEAT_EVERY: f64 = 0.11;
 
-/// Wheel buttons and hat to menu inputs: presses, and repeats of a held
-/// direction.
 #[derive(Debug, Clone)]
 pub struct WheelNav {
     buttons: MenuButtons,
-    /// When each input was pressed or last repeated [s], while held.
     held: [Option<f64>; Input::ALL.len()],
 }
 
@@ -156,9 +124,6 @@ impl WheelNav {
         Self { buttons, held: [None; Input::ALL.len()] }
     }
 
-    /// Use `buttons` from now on (a calibration changed them), the wheel
-    /// as it is at `time` (`mask`, `pov`): what is held then counts as held
-    /// already, not as a press. Nothing changes if they are the same.
     pub fn set_buttons(&mut self, buttons: MenuButtons, mask: u128, pov: Option<u32>, time: f64) {
         if buttons != self.buttons {
             self.buttons = buttons;
@@ -166,8 +131,6 @@ impl WheelNav {
         }
     }
 
-    /// One poll at `time` [s]: the button mask and the hat. Returns the
-    /// inputs this poll gives, in `Input::ALL` order.
     pub fn update(&mut self, mask: u128, pov: Option<u32>, time: f64) -> Vec<Input> {
         let hat = hat_direction(pov);
         let mut out = Vec::new();
@@ -217,8 +180,6 @@ mod tests {
         assert_eq!(hat_direction(Some(13_500)), Some(Input::Down));
     }
 
-    /// A rim's presses, poll by poll at 100 Hz: each press counts once, a
-    /// held direction repeats after a pause, select never repeats.
     #[test]
     fn wheel_presses_give_inputs_once_and_held_directions_repeat() {
         let buttons = MenuButtons { select: Some(3), back: Some(7), ..MenuButtons::default() }.or_paddles(Some(12), Some(13));
@@ -235,32 +196,23 @@ mod tests {
             got
         };
         assert!(poll(&mut nav, 0, None, 0.1).is_empty());
-        // Select held a second: once.
         assert_eq!(poll(&mut nav, 1 << 3, None, 1.0), [Input::Select]);
         assert!(poll(&mut nav, 0, None, 0.05).is_empty());
-        // The upshift paddle tapped twice: right, right.
         let mut got = poll(&mut nav, 1 << 12, None, 0.05);
         got.extend(poll(&mut nav, 0, None, 0.05));
         got.extend(poll(&mut nav, 1 << 12, None, 0.05));
         assert_eq!(got, [Input::Right, Input::Right]);
         poll(&mut nav, 0, None, 0.05);
-        // The hat held down for a second: one at once, then a repeat every
-        // 0.11 s after 0.45 s (at 0.45, 0.56, 0.67, 0.78, 0.89).
         let held = poll(&mut nav, 0, Some(18_000), 1.0);
         assert!(held.iter().all(|i| *i == Input::Down));
         assert_eq!(held.len(), 6, "{held:?}");
-        // Back and a button the menu does not use.
         assert_eq!(poll(&mut nav, 1 << 7 | 1 << 40, Some(0xFFFF), 0.05), [Input::Back]);
-        // A page-down button held: a page at once, then repeats.
         let mut paged = WheelNav::new(MenuButtons { page_down: Some(5), ..MenuButtons::default() });
         assert_eq!(paged.update(1 << 5, None, 0.0), [Input::PageDown]);
         assert!(paged.update(1 << 5, None, 0.2).is_empty());
         assert_eq!(paged.update(1 << 5, None, 0.5), [Input::PageDown]);
-        // Without buttons configured the hat still works.
         let mut bare = WheelNav::new(MenuButtons::default());
         assert_eq!(bare.update(u128::MAX, Some(27_000), 0.0), [Input::Left]);
-        // Buttons calibrated while one is held: it is not a press until
-        // pressed again.
         let mut nav = WheelNav::new(MenuButtons::default());
         assert!(nav.update(1 << 9, None, 0.0).is_empty());
         nav.set_buttons(MenuButtons { select: Some(9), ..MenuButtons::default() }, 1 << 9, None, 0.01);

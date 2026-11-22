@@ -1,176 +1,72 @@
-//! `track-editor fetch TRACK` (`pipeline::fetch`): download the inputs a recipe describes.
-//!
-//! From the recipe's `bbox` (WGS84 south, west, north, east) it builds:
-//! - the terrain: the Environment Agency LIDAR Composite DTM 2022 (1 m)
-//!   from its WCS, as a GeoTIFF on the British National Grid. The grid box
-//!   is the bbox projected to the grid, grown by `dtm_margin` and rounded
-//!   out to whole 100 m;
-//! - the outline: an Overpass query for `highway=raceway` ways in the bbox;
-//! - the edges: an Overpass query for `landuse=grass` ways in the bbox;
-//! - the surface: the Environment Agency LIDAR Composite First Return DSM
-//!   (1 m; the tops of trees and roofs) over the same grid box as the
-//!   terrain, for the scenery (trees and building heights);
-//! - the features: an Overpass query for `barrier` and `building` ways in
-//!   the bbox (fences, guard rails, walls; building footprints);
-//! - with `intensity = true`: the Environment Agency's National LIDAR
-//!   Programme intensity tiles (5 x 5 km, 1 m, LZW GeoTIFF in a zip) that
-//!   cover the bbox, the latest survey of each, found through the survey
-//!   catalogue's search and unzipped with the system `tar` to
-//!   `intensity_<tile>_<year>.tif` (the year goes into the credits);
-//! - with `photo = true` (APE-316, the Netherlands; APE-416, France and
-//!   Rhineland-Palatinate): the terrain source's aerial photo (PDOK's,
-//!   IGN's, the LVermGeo's)
-//!   over the raceway ways' extent (from the outline, fetched first; the
-//!   bbox's grid box until it is), in JPEG tiles of at most 2500 pixels,
-//!   decoded and assembled into one RGB GeoTIFF (see `photo`);
-//! - with a `[far]` table (APE-130): the far land, a grid box kilometres
-//!   round the circuit, as the same DTM and DSM scaled down on the server
-//!   (the WCS scaling extension's `SCALESIZE`) to the table's cell (the
-//!   Environment Agency's, or AHN4's, APE-355; for any other source
-//!   Copernicus GLO-30's blocks round the box by HTTP Range, resampled
-//!   onto the track's grid, one grid for both, APE-418), and an Overpass query for
-//!   the land use (`landuse=*`; `natural=wood` and the coast's and dunes'
-//!   `natural` areas, beach, sand, heath, water...; ways and multipolygons)
-//!   and `barrier=hedge` ways over it. These answers
-//!   are capped at [`FAR_CAP`] x their estimate, so a server that ignored
-//!   the scaling (and sent the full 1 m grid) is cut off. With it, the
-//!   villages and roads (APE-154): an Overpass query for the building
-//!   footprints (geometry only, `out skel`) and the major roads (motorway,
-//!   trunk, primary, secondary and their links) over the same box, capped
-//!   alike. `--far` fetches only these.
-//!
-//! Rhineland-Palatinate's terrain comes as 1 km files named by tile and
-//! year, each found in the download folder's index first (`rlp`);
-//! Copernicus GLO-30 as cloud-optimised files read in part, by HTTP
-//! Range, and resampled onto the UTM grid (`copernicus`).
-//!
-//! A terrain source that serves rows of heights rather than a GeoTIFF
-
-//! (Wallonia's profile service, APE-199) is fetched in batches of rows
-//! and written as a GeoTIFF over the same grid box (see `profile`).
-//!
-//! It prints each file's name, URL and estimated size and asks before
-//! downloading anything (`--dry-run` only prints). Files already on disk
-//! are kept unless `--force`. Downloads go through the system `curl` (part
-//! of Windows 10 and later) with a generic User-Agent; busy answers (HTTP
-//! 429/502/503/504, timeouts, an Overpass runtime-error remark) are retried
-//! with exponential backoff. Each answer is checked (a readable GeoTIFF on
-//! EPSG:27700, Overpass JSON with elements) before it replaces the file.
-
 use crate::{geotiff, grid::Grid, json::Json, osm, photo, profile, terrain};
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Environment Agency WCS for the LIDAR Composite DTM 2022, 1 m.
 pub const WCS: &str = "https://environment.data.gov.uk/spatialdata/lidar-composite-digital-terrain-model-dtm-1m-2022/wcs";
 pub const COVERAGE: &str = "13787b9a-26a4-4775-8523-806d13af58fc__Lidar_Composite_Elevation_DTM_1m";
-/// Environment Agency WCS for the LIDAR Composite First Return DSM, 1 m.
 pub const DSM_WCS: &str = "https://environment.data.gov.uk/spatialdata/lidar-composite-digital-surface-model-first-return-dsm-1m/wcs";
 pub const DSM_COVERAGE: &str = "df4e3ec3-315e-48aa-aaaf-b5ae74d7b2bb__Lidar_Composite_Elevation_FZ_DSM_1m";
 pub const OVERPASS: &str = "https://overpass-api.de/api/interpreter";
-/// Environment Agency survey catalogue: which tiles of which products cover an area.
 pub const SURVEY_SEARCH: &str = "https://environment.data.gov.uk/backend/catalog/api/tiles/collections/survey/search";
 pub const INTENSITY_PRODUCT: &str = "national_lidar_programme_intensity";
-/// An intensity tile's zip is ~43 MB (Brands Hatch's TQ56se).
 const INTENSITY_ESTIMATE: u64 = 45_000_000;
-/// Deliberately generic: says what kind of client this is, nothing more.
 pub const USER_AGENT: &str = "track-import/0.1";
-/// A far-land download stops at this many times its estimate.
 pub const FAR_CAP: u64 = 3;
-/// Attempts per file, and the first wait between them (doubling after).
 pub const ATTEMPTS: u32 = 5;
 pub const FIRST_WAIT: Duration = Duration::from_secs(10);
 
-/// What a recipe says to fetch.
 #[derive(Debug, Clone)]
 pub struct Sources {
-    /// [south, west, north, east], WGS84 degrees.
     pub bbox: [f64; 4],
-    /// Who serves the terrain (and surface).
     pub terrain: terrain::Source,
-    /// Terrain beyond the bbox on each side [m].
     pub dtm_margin: f64,
     pub dtm: PathBuf,
     pub outline: PathBuf,
     pub edges: PathBuf,
-    /// The surface model (scenery heights).
     pub dsm: PathBuf,
-    /// Barriers and buildings (scenery).
     pub features: PathBuf,
-    /// Folder for the intensity tiles, when the recipe uses them.
     pub intensity: Option<PathBuf>,
-    /// The aerial photo's file, when the recipe uses it.
     pub photo: Option<PathBuf>,
-    /// The far land's inputs, when the recipe has a `[far]` table.
     pub far: Option<FarSources>,
 }
 
-/// The far land's inputs (APE-130).
 #[derive(Debug, Clone)]
 pub struct FarSources {
-    /// Who serves its grids (the recipe's terrain source).
     pub terrain: terrain::Source,
-    /// Box on the source's grid [e0, n0, e1, n1] [m].
     pub grid: [f64; 4],
-    /// Cell the WCS scales the grids down to [m].
     pub cell: f64,
     pub dtm: PathBuf,
     pub dsm: PathBuf,
     pub landuse: PathBuf,
-    /// Buildings and major roads (APE-154).
     pub built: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// A GeoTIFF on this grid.
     Terrain(Grid),
-    /// Overpass JSON that must hold ways (the raceway outline).
     Overpass,
-    /// Overpass JSON that may be empty (grass edges: some circuits map
-    /// none; the build then needs the recipe's `width`).
     OverpassMaybeEmpty,
-    /// A zip holding one GeoTIFF on the British National Grid (an intensity tile).
     Zip,
-    /// Terrain as rows of heights from Wallonia's profile service, over a
-    /// grid box [e0, n0, e1, n1] in whole metres, written as a GeoTIFF.
     Profiles { grid: Grid, area: [i32; 4] },
-    /// A tiled source's coverage over a grid box [e0, n0, e1, n1] in whole
-    /// metres, fetched tile by tile (`terrain::Source::tiles`: AHN4's,
-    /// IGN's) and assembled into one GeoTIFF; `fill`: its gaps filled (the
-    /// ground).
     Mosaic { source: terrain::Source, grid: Grid, area: [i32; 4], coverage: &'static str, fill: bool },
-    /// Copernicus GLO-30 over a grid box [e0, n0, e1, n1] in whole metres:
-    /// the cloud-optimised files' tiles that hold it, by HTTP Range,
-    /// resampled onto the grid and written as a GeoTIFF (`copernicus`).
     Ranges { grid: Grid, area: [i32; 4] },
-    /// The aerial photo on this grid, fetched in JPEG tiles over the box
-    /// round the raceway ways (`photo_box`) and assembled into an RGB
-    /// GeoTIFF.
     Photo(Grid),
-    /// One of its tiles: a JPEG.
     PhotoTile,
 }
 
-/// One file to download.
 #[derive(Debug, Clone)]
 pub struct Download {
     pub what: &'static str,
     pub kind: Kind,
     pub path: PathBuf,
     pub url: String,
-    /// Overpass query, sent as the form field `data` (POST); None: GET.
     pub query: Option<String>,
-    /// Rough size [bytes].
     pub estimate: u64,
     pub area: String,
-    /// Stop the transfer past this many bytes (curl `--max-filesize`).
     pub cap: Option<u64>,
 }
 
-/// Checks a bbox: finite, south < north, west < east, and inside the
-/// region the terrain source covers.
 pub fn check_bbox(terrain: terrain::Source, [s, w, n, e]: [f64; 4]) -> Result<(), String> {
     if ![s, w, n, e].iter().all(|v| v.is_finite()) || s >= n || w >= e {
         return Err(format!("bbox must be [south, west, north, east] with south < north and west < east, got {:?}", [s, w, n, e]));
@@ -185,9 +81,6 @@ pub fn check_bbox(terrain: terrain::Source, [s, w, n, e]: [f64; 4]) -> Result<()
     Ok(())
 }
 
-/// The grid box [e0, n0, e1, n1] holding the bbox (all four
-/// corners, as the grid is not aligned with lat/lon) plus `margin`,
-/// rounded out to 100 m.
 pub fn grid_box(grid: Grid, [s, w, n, e]: [f64; 4], margin: f64) -> [f64; 4] {
     let corners = [(s, w), (s, e), (n, w), (n, e)].map(|(lat, lon)| grid.to_grid(lat, lon));
     let lo = |f: fn(&(f64, f64)) -> f64| corners.iter().map(f).fold(f64::INFINITY, f64::min);
@@ -197,12 +90,10 @@ pub fn grid_box(grid: Grid, [s, w, n, e]: [f64; 4], margin: f64) -> [f64; 4] {
     [down(lo(|c| c.0)), down(lo(|c| c.1)), up(hi(|c| c.0)), up(hi(|c| c.1))]
 }
 
-/// WCS 2.0.1 GetCoverage for the DTM over a grid box, as a GeoTIFF.
 pub fn dtm_url(g: [f64; 4]) -> String {
     coverage_url(WCS, COVERAGE, g)
 }
 
-/// The same for the first-return surface model (DSM).
 pub fn dsm_url(g: [f64; 4]) -> String {
     coverage_url(DSM_WCS, DSM_COVERAGE, g)
 }
@@ -211,20 +102,15 @@ fn coverage_url(wcs: &str, coverage: &str, [e0, n0, e1, n1]: [f64; 4]) -> String
     format!("{wcs}?service=WCS&version=2.0.1&request=GetCoverage&CoverageId={coverage}&format=image/tiff&subset=E({e0:.0},{e1:.0})&subset=N({n0:.0},{n1:.0})")
 }
 
-/// The grid box's size in cells of `cell` [m].
 pub fn far_size(g: [f64; 4], cell: f64) -> (u64, u64) {
     (((g[2] - g[0]) / cell).round() as u64, ((g[3] - g[1]) / cell).round() as u64)
 }
 
-/// A coverage over a grid box scaled down on the server to `cell` [m]
-/// (WCS 2.0 scaling extension; GeoServer names the grid axes i and j).
 pub fn scaled_url(wcs: &str, coverage: &str, g: [f64; 4], cell: f64) -> String {
     let (w, h) = far_size(g, cell);
     format!("{}&SCALESIZE=i({w}),j({h})", coverage_url(wcs, coverage, g))
 }
 
-/// The WGS84 bbox [south, west, north, east] holding a grid box (all four
-/// corners, rounded out to 1e-4 degrees).
 pub fn grid_to_bbox(grid: Grid, [e0, n0, e1, n1]: [f64; 4]) -> [f64; 4] {
     let c = [(e0, n0), (e1, n0), (e0, n1), (e1, n1)].map(|(e, n)| grid.to_wgs84(e, n));
     let lo = |k: fn(&(f64, f64)) -> f64| (c.iter().map(k).fold(f64::INFINITY, f64::min) * 1e4).floor() / 1e4;
@@ -232,12 +118,8 @@ pub fn grid_to_bbox(grid: Grid, [e0, n0, e1, n1]: [f64; 4]) -> [f64; 4] {
     [lo(|p| p.0), lo(|p| p.1), hi(|p| p.0), hi(|p| p.1)]
 }
 
-/// The `natural` areas the far land draws (`far::classify`): woods, and
-/// the coast's and dunes' sand, heath, scrub and water (APE-355).
 pub const FAR_NATURAL: &str = "^(wood|water|beach|sand|dune|heath|scrub|grassland|wetland)$";
 
-/// The far land's use: land use, woods and the other natural areas (ways
-/// and multipolygons) and hedges, in the bbox.
 pub fn landuse_query(bbox: [f64; 4]) -> String {
     let b = overpass_bbox(bbox);
     format!(
@@ -245,9 +127,6 @@ pub fn landuse_query(bbox: [f64; 4]) -> String {
     )
 }
 
-/// The far land's villages and roads (APE-154): building footprints as
-/// bare geometry (`out skel geom`: no tags, the bulk of the answer), and
-/// the major roads with their tags (class, lanes, tunnels), in the bbox.
 pub fn built_query(bbox: [f64; 4]) -> String {
     let b = overpass_bbox(bbox);
     format!(
@@ -255,14 +134,6 @@ pub fn built_query(bbox: [f64; 4]) -> String {
     )
 }
 
-/// The far land's downloads. The scaled grids' sizes are the source's
-/// (`terrain::Source::far_coverage`); Overpass land use runs ~25-40
-/// KB/km^2 in Kent's farmland (5.6 MB over 154 km^2). The buildings run
-/// ~500 bytes each as bare geometry; at ~160 a km^2 (Kent's villages and
-/// Swanley's edge) about 80 KB/km^2. Where the far grids are Copernicus
-/// GLO-30's (APE-418, `terrain::Source::far_source`) one download, the
-/// blocks round the box by HTTP Range resampled onto the track's grid, is
-/// both the ground and the surface (`dtm`; `dsm` is not fetched).
 pub fn far_plan(f: &FarSources) -> Vec<Download> {
     let (w, h) = far_size(f.grid, f.cell);
     let source_grid = f.terrain.grid();
@@ -342,33 +213,24 @@ fn overpass_bbox([s, w, n, e]: [f64; 4]) -> String {
     format!("({s},{w},{n},{e})")
 }
 
-/// The raceway ways (the outline's candidates) in the bbox.
 pub fn outline_query(bbox: [f64; 4]) -> String {
     format!("[out:json][timeout:60];way[\"highway\"=\"raceway\"]{};out geom;", overpass_bbox(bbox))
 }
 
-/// The grass ways (the asphalt's mapped border) in the bbox.
 pub fn edges_query(bbox: [f64; 4]) -> String {
     format!("[out:json][timeout:90];way[\"landuse\"=\"grass\"]{};out geom;", overpass_bbox(bbox))
 }
 
-/// Barriers and buildings in the bbox (the scenery).
 pub fn features_query(bbox: [f64; 4]) -> String {
     let b = overpass_bbox(bbox);
     format!("[out:json][timeout:120];(way[\"barrier\"]{b};way[\"building\"]{b};);out geom;")
 }
 
-/// Area of a bbox [km^2] (small-area approximation).
 fn area_km2([s, w, n, e]: [f64; 4]) -> f64 {
     let lat = (0.5 * (s + n)).to_radians();
     (n - s) * 111.2 * (e - w) * 111.2 * lat.cos()
 }
 
-/// The downloads for a recipe. Size estimates: the terrain's from its
-/// source (`terrain`); Overpass answers scale roughly with area (Brands
-/// Hatch: ~60 KB/km^2 of raceway, ~180 KB/km^2 of grass and barriers), so
-/// those are rough. A source without a surface model leaves it out (the
-/// build then makes no scenery).
 pub fn plan(src: &Sources) -> Vec<Download> {
     let grid = src.terrain.grid();
     let g = src.terrain.align(grid_box(grid, src.bbox, src.dtm_margin));
@@ -457,8 +319,6 @@ pub fn plan(src: &Sources) -> Vec<Download> {
             cap: None,
         });
     }
-    // The barriers and buildings are only for the scenery, which needs
-    // the surface model.
     if src.terrain.dsm(g).is_none() {
         return p;
     }
@@ -475,24 +335,18 @@ pub fn plan(src: &Sources) -> Vec<Download> {
     p
 }
 
-/// The survey catalogue's search body: the bbox as a GeoJSON polygon.
 pub fn survey_aoi([s, w, n, e]: [f64; 4]) -> String {
     format!(r#"{{"type":"Polygon","coordinates":[[[{w},{s}],[{e},{s}],[{e},{n}],[{w},{n}],[{w},{s}]]]}}"#)
 }
 
-/// One intensity tile from the catalogue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tile {
-    /// Grid square, e.g. TQ5560 (its south-west corner in km).
     pub id: String,
-    /// Its name in the catalogue, e.g. TQ56se.
     pub label: String,
     pub year: String,
     pub uri: String,
 }
 
-/// The intensity tiles in a catalogue answer: the latest survey of each
-/// grid square, sorted by square.
 pub fn intensity_tiles(answer: &str) -> Result<Vec<Tile>, String> {
     let root = Json::parse(answer)?;
     let results = root.get("results").and_then(Json::as_array).ok_or("survey catalogue: no results list")?;
@@ -518,7 +372,6 @@ pub fn intensity_tiles(answer: &str) -> Result<Vec<Tile>, String> {
     Ok(tiles)
 }
 
-/// Downloads for the intensity tiles into `dir`.
 pub fn intensity_downloads(tiles: &[Tile], dir: &Path) -> Vec<Download> {
     tiles
         .iter()
@@ -535,7 +388,6 @@ pub fn intensity_downloads(tiles: &[Tile], dir: &Path) -> Vec<Download> {
         .collect()
 }
 
-/// Asks the survey catalogue which tiles cover the bbox (with backoff).
 fn survey_search(bbox: [f64; 4]) -> Result<String, String> {
     let mut answer = String::new();
     with_backoff(
@@ -568,7 +420,6 @@ fn survey_search(bbox: [f64; 4]) -> Result<String, String> {
     Ok(answer)
 }
 
-/// Unzips `zip` with the system `tar` and moves its one GeoTIFF, checked, to `to`.
 fn unzip_tiff(zip: &Path, to: &Path) -> Result<(), String> {
     let tmp = to.with_extension("unzip");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -607,24 +458,18 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
-/// What one attempt came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attempt {
     Ok,
-    /// Busy or a network hiccup: worth trying again later.
     Retry(String),
-    /// Will not get better by waiting.
     Fail(String),
 }
 
-/// Sorts a curl run: its exit code and the HTTP status it saw.
 pub fn classify(curl_exit: i32, http: u16) -> Attempt {
     match (curl_exit, http) {
         (0, 200..=299) => Attempt::Ok,
-        // couldn't resolve / connect, timed out, send/receive errors, empty reply
         (5..=7 | 28 | 52 | 55 | 56, _) => Attempt::Retry(format!("network error (curl exit {curl_exit})")),
         (_, 429 | 502..=504) => Attempt::Retry(format!("server busy (HTTP {http})")),
-        // --max-filesize: far more than expected (a far grid not scaled down)
         (63, _) => Attempt::Fail("larger than expected, stopped (curl --max-filesize)".into()),
         (0, _) => Attempt::Fail(format!("HTTP {http}")),
         (_, 0) => Attempt::Fail(format!("curl exit {curl_exit}")),
@@ -632,9 +477,6 @@ pub fn classify(curl_exit: i32, http: u16) -> Attempt {
     }
 }
 
-/// Checks a downloaded answer before it replaces the file. An Overpass
-/// runtime error (a timeout under load) comes back as HTTP 200 with a
-/// `remark`; that is retried.
 pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
     match kind {
         Kind::Terrain(grid) => match geotiff::Raster::read(bytes) {
@@ -645,10 +487,7 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
                 Attempt::Fail(format!("not a readable GeoTIFF ({e}); the server said: {head}"))
             }
         },
-        // Checked row by row as it comes (`profile::place`), or tile by
-        // tile (`fetch_mosaic`).
         Kind::Profiles { .. } | Kind::Mosaic { .. } | Kind::Ranges { .. } | Kind::Photo(_) => Attempt::Ok,
-        // Decoded as it is placed (`fetch_photo`); a WMS error is XML.
         Kind::PhotoTile if bytes.starts_with(&[0xFF, 0xD8]) => Attempt::Ok,
         Kind::PhotoTile => {
             let head = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();
@@ -677,8 +516,6 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
     }
 }
 
-/// Runs `attempt` up to `attempts` times, waiting `first`, 2x, 4x, ...
-/// between busy answers. `wait` does the waiting (a no-op in tests).
 pub fn with_backoff(
     attempts: u32,
     first: Duration,
@@ -700,8 +537,6 @@ pub fn with_backoff(
     Err("no attempts".into())
 }
 
-/// The curl arguments for one download into `out`; curl prints the HTTP
-/// status on stdout.
 pub fn curl_args(d: &Download, out: &Path) -> Vec<String> {
     let mut a: Vec<String> = ["--silent", "--show-error", "--location", "--connect-timeout", "30", "--max-time", "900", "--user-agent", USER_AGENT]
         .map(String::from)
@@ -721,7 +556,6 @@ fn curl_once(d: &Download, part: &Path) -> Attempt {
     curl_run(curl_args(d, part), d.kind, part)
 }
 
-/// Runs curl with `args` (which write to `part`) and checks the answer.
 fn curl_run(args: Vec<String>, kind: Kind, part: &Path) -> Attempt {
     let out = match std::process::Command::new("curl").args(args).output() {
         Ok(o) => o,
@@ -743,8 +577,6 @@ fn curl_run(args: Vec<String>, kind: Kind, part: &Path) -> Attempt {
     }
 }
 
-/// The curl arguments for one profile request: the lines from the file
-/// `lines` as `InputLineFeatures`, the other fields, the answer into `out`.
 pub fn profile_args(lines: &Path, out: &Path) -> Vec<String> {
     let mut a: Vec<String> = ["--silent", "--show-error", "--connect-timeout", "30", "--max-time", "600", "--user-agent", USER_AGENT].map(String::from).into();
     a.extend(["--output".into(), out.display().to_string(), "--write-out".into(), "%{http_code}".into()]);
@@ -756,9 +588,6 @@ pub fn profile_args(lines: &Path, out: &Path) -> Vec<String> {
     a
 }
 
-/// Fetches the terrain over grid box `g` as rows of heights, batch by
-/// batch (each retried like a download), and writes it to `part` as a
-/// GeoTIFF.
 fn fetch_profiles(grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
     let cell = profile::CELL;
     let (cols, rows) = profile::size(g, cell);
@@ -796,10 +625,6 @@ fn fetch_profiles(grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
     std::fs::write(part, r.write()).map_err(|e| format!("{}: {e}", part.display()))
 }
 
-/// Fetches a tiled coverage over grid box `g` tile by tile (each checked
-/// and retried like a download), assembles the tiles, fills the gaps when
-/// `fill` (the ground: no data under buildings and water), and writes it
-/// to `part` as a GeoTIFF.
 fn fetch_mosaic(source: terrain::Source, grid: Grid, g: [f64; 4], coverage: &'static str, fill: bool, part: &Path) -> Result<(), String> {
     let cell = source.tile_cell();
     let (cols, rows) = (((g[2] - g[0]) / cell).round() as usize, ((g[3] - g[1]) / cell).round() as usize);
@@ -808,8 +633,6 @@ fn fetch_mosaic(source: terrain::Source, grid: Grid, g: [f64; 4], coverage: &'st
     let tile_part = part.with_extension("tile");
     let mut total = 0;
     for (k, t) in tiles.iter().enumerate() {
-        // Rhineland-Palatinate's tiles are files named with their year:
-        // found in the download folder's index first.
         let url = if source == terrain::Source::RlpDgm1 {
             crate::rlp::resolve(coverage, t[0], t[1]).map_err(|e| format!("tile E {:.0}, N {:.0}: {e}", t[0], t[1]))?
         } else {
@@ -853,9 +676,6 @@ fn fetch_mosaic(source: terrain::Source, grid: Grid, g: [f64; 4], coverage: &'st
     std::fs::write(part, all.write()).map_err(|e| format!("{}: {e}", part.display()))
 }
 
-/// The aerial photo's box: round the raceway ways in the outline file, if
-/// it is on disk (it is fetched before the photo), else the bbox's grid
-/// box; and which it is.
 pub fn photo_box(src: &Sources) -> ([f64; 4], &'static str) {
     let grid = src.terrain.grid();
     let ways = std::fs::read(&src.outline).ok().and_then(|b| osm::parse(&String::from_utf8_lossy(&b)).ok()).unwrap_or_default();
@@ -866,9 +686,6 @@ pub fn photo_box(src: &Sources) -> ([f64; 4], &'static str) {
     }
 }
 
-/// Fetches the aerial photo over grid box `g` tile by tile (each checked
-/// and retried like a download), decodes and assembles the tiles, and
-/// writes the photo to `part` as an RGB GeoTIFF.
 fn fetch_photo(svc: photo::Service, grid: Grid, g: [f64; 4], part: &Path) -> Result<(), String> {
     let mut all = photo::blank(g, grid);
     let tiles = svc.tiles(g);
@@ -900,19 +717,14 @@ fn fetch_photo(svc: photo::Service, grid: Grid, g: [f64; 4], part: &Path) -> Res
     std::fs::write(part, all.write()).map_err(|e| format!("{}: {e}", part.display()))
 }
 
-/// Command-line options of `fetch`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
     pub dry_run: bool,
     pub force: bool,
-    /// Only the far land's files (`--far`).
     pub far_only: bool,
-    /// Download without asking (`--yes`: the downloads were OKed already).
     pub yes: bool,
 }
 
-/// Prints the plan, asks (unless `yes`), and downloads. `data` is the folder the paths
-/// are relative to, for display.
 pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std::error::Error>> {
     check_bbox(src.terrain, src.bbox)?;
     if !src.terrain.has_intensity() && src.intensity.is_some() {
@@ -950,8 +762,6 @@ pub fn run(src: &Sources, data: &Path, opts: Options) -> Result<(), Box<dyn std:
         println!("  size:   ~{} (estimate){}", human_size(d.estimate), d.cap.map_or(String::new(), |c| format!("; stops past {}", human_size(c))));
         println!("  action: {state}");
     }
-    // The far land's own grids' licence, where they are another source's
-    // (Copernicus GLO-30's, APE-418).
     let far_grids = src.far.as_ref().map(|_| src.terrain.far_source()).filter(|&f| f != src.terrain);
     let mut licences = Vec::new();
     if !(opts.far_only && far_grids.is_some()) {
@@ -1046,7 +856,6 @@ mod tests {
             let (e, n) = Grid::Osgb.to_grid(lat, lon);
             assert!(e - g[0] >= 600.0 && g[2] - e >= 600.0 && n - g[1] >= 600.0 && g[3] - n >= 600.0, "{g:?} {e} {n}");
         }
-        // Close to the tile Brands Hatch was imported from by hand.
         let hand = [556_400.0, 163_600.0, 558_500.0, 165_600.0];
         assert!(g.iter().zip(hand).all(|(a, b)| (a - b).abs() <= 200.0), "{g:?}");
     }
@@ -1068,11 +877,9 @@ mod tests {
         assert_eq!(p.len(), 5);
         assert_eq!(p[0].kind, Kind::Terrain(Grid::Osgb));
         assert!(p[0].query.is_none() && p[0].url.starts_with(WCS));
-        // ~2.1 x 2 km at ~5 B/pixel: about 20 MB.
         assert!((15_000_000..30_000_000).contains(&p[0].estimate), "{}", p[0].estimate);
         assert!(p[1].query.as_deref().unwrap().contains("raceway") && p[2].query.as_deref().unwrap().contains("grass"));
         assert!(p[1..3].iter().chain(&p[4..]).all(|d| d.url == OVERPASS && d.estimate < 2_000_000));
-        // The surface model over the same grid box as the terrain.
         assert_eq!(p[3].kind, Kind::Terrain(Grid::Osgb));
         assert_eq!(p[3].url, p[0].url.replace(WCS, DSM_WCS).replace(COVERAGE, DSM_COVERAGE));
         assert!(p[4].query.as_deref().unwrap().contains("barrier") && p[4].query.as_deref().unwrap().contains("building"));
@@ -1150,9 +957,6 @@ mod tests {
         assert_eq!((r, calls), (Err("404".into()), 1));
     }
 
-    /// The far land (APE-130): the Brands Hatch box at 10 m, two scaled
-    /// coverages of ~9.4 MB each, capped, and one Overpass query over the
-    /// box's lat/lon bounds.
     #[test]
     fn far_plan_scales_down_and_caps() {
         let f = FarSources {
@@ -1174,8 +978,6 @@ mod tests {
         assert_eq!(p[0].estimate, 1210 * 1200 * 13 / 2);
         let total: u64 = p[..3].iter().map(|d| d.estimate).sum();
         assert!(total < 25_000_000, "{total}");
-        // The villages and roads (APE-154): one more Overpass query over
-        // the same box, ~12 MB, capped like the rest.
         assert!((5_000_000..20_000_000).contains(&p[3].estimate), "{}", p[3].estimate);
         assert_eq!((p[3].url.as_str(), p[3].kind, p[3].area.as_str()), (OVERPASS, Kind::OverpassMaybeEmpty, p[2].area.as_str()));
         let q = p[3].query.as_deref().unwrap();
@@ -1186,7 +988,6 @@ mod tests {
         let a = curl_args(&p[0], Path::new("x.part"));
         assert!(a.windows(2).any(|w| w[0] == "--max-filesize" && w[1] == (FAR_CAP * p[0].estimate).to_string()));
         assert!(!curl_args(&plan(&sources())[0], Path::new("x.part")).iter().any(|s| s == "--max-filesize"));
-        // The lat/lon bounds hold every corner of the box.
         let b = grid_to_bbox(Grid::Osgb, f.grid);
         for (e, n) in [(551_400.0, 158_600.0), (563_500.0, 158_600.0), (551_400.0, 170_600.0), (563_500.0, 170_600.0)] {
             let (lat, lon) = Grid::Osgb.to_wgs84(e, n);
@@ -1200,10 +1001,6 @@ mod tests {
         assert!(matches!(classify(63, 200), Attempt::Fail(_)));
     }
 
-    /// Zandvoort's far land (APE-355): AHN4's ground and surface over a
-    /// 12 km box on RD New, scaled down on PDOK's server to 10 m (its axes
-    /// x and y), on the Dutch grid; the Overpass queries over the box's
-    /// lat/lon bounds, in the Netherlands.
     #[test]
     fn far_plan_from_ahn4() {
         let f = FarSources {
@@ -1223,17 +1020,12 @@ mod tests {
         );
         assert_eq!(p[1].url, p[0].url.replace("dtm_05m", "dsm_05m"));
         assert!(p[..2].iter().all(|d| d.kind == Kind::Terrain(Grid::Rd) && d.cap == Some(FAR_CAP * d.estimate)));
-        // 1200 x 1200 cells: the 3.5 MB it was, under the estimate.
         assert!((3_500_000..6_000_000).contains(&p[0].estimate), "{}", p[0].estimate);
         let b = grid_to_bbox(Grid::Rd, f.grid);
         assert!(check_bbox(terrain::Source::Ahn4, b).is_ok(), "{b:?}");
         assert!(p[2].area.contains(&format!("lat {}..{}", b[0], b[2])), "{}", p[2].area);
     }
 
-    /// Magny-Cours' far land (APE-418): IGN serves no coarse grids, so one
-    /// download of Copernicus GLO-30's blocks round the 12 km box (one 1024
-    /// px block of N46 E003), resampled onto UTM 31N, is its ground and
-    /// surface; then the Overpass queries.
     #[test]
     fn far_plan_from_copernicus() {
         let f = FarSources {
@@ -1254,9 +1046,6 @@ mod tests {
         assert!(check_bbox(f.terrain.far_source(), grid_to_bbox(Grid::Utm(31), f.grid)).is_ok());
     }
 
-    /// The photo (APE-316): one download over the box round the raceway
-    /// ways, or the bbox's grid box until the outline is on disk; a tile
-    /// answer must be a JPEG.
     #[test]
     fn plans_the_photo_round_the_raceway() {
         let dir = std::env::temp_dir().join(format!("track-import-photo-plan-{}", std::process::id()));

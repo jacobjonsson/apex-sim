@@ -1,24 +1,3 @@
-//! The base side of an A/B: a commit's tree, built once and cached.
-//!
-//! Each base is a plain copy of the commit's files (no `.git`), written
-//! with git's own `read-tree` / `checkout-index` through a private index,
-//! so the repository's index, branches and worktree list are never
-//! touched. It lives outside every checkout, in one cache per machine:
-//! `%LOCALAPPDATA%\apex-sim\ab\<sha10>` (or `APEX_AB_DIR`), shared by all
-//! worktrees, so `main` is built once however many agents compare
-//! against it, and the paths stay short (Windows' 260-character limit
-//! bit agent worktrees nested under `.claude/worktrees/` before). Its
-//! build goes to its own `target/` beside the tree; `.ab/` holds the
-//! markers: `sha` (the tree is complete), `built-<profile>.json` (the
-//! binaries, once built) and `last-used`.
-//!
-//! A tree never changes once written, so a built marker whose binaries
-//! still exist means up to date: no cargo at all on a cached run. Untracked
-//! data the working tree reads (`data/raw`: textures, HDRIs) is linked
-//! into the base as a directory junction, so both sides render with the
-//! same files. `--clean` removes every cached base; otherwise bases unused
-//! for two days are removed when more than four are cached.
-
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -26,13 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
-/// How many bases to keep before removing the least recently used.
 const KEEP: usize = 4;
-/// ... and only those unused for this long.
 const STALE: Duration = Duration::from_secs(2 * 24 * 3600);
 
-/// The cache's directory: `APEX_AB_DIR`, else `%LOCALAPPDATA%\apex-sim\ab`
-/// (`~/.cache/apex-sim/ab` elsewhere).
 pub(crate) fn cache_root() -> PathBuf {
     if let Some(d) = std::env::var_os("APEX_AB_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
@@ -46,7 +21,6 @@ pub(crate) fn cache_root() -> PathBuf {
     }
 }
 
-/// A base's directory name: the commit's first ten hex digits.
 pub(crate) fn dir_name(sha: &str) -> String {
     sha.chars().take(10).collect()
 }
@@ -60,7 +34,6 @@ fn git(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// `r` as a full commit sha.
 pub(crate) fn resolve(r: &str) -> Result<String, String> {
     if r.starts_with('-') {
         return Err(format!("{r:?} is not a git ref"));
@@ -71,11 +44,9 @@ pub(crate) fn resolve(r: &str) -> Result<String, String> {
         .ok_or_else(|| format!("no commit {r:?} here (a branch, tag or sha; `git fetch` it first if it is only on the remote)"))
 }
 
-/// A base's tree in the cache, written now unless it already was.
 #[derive(Debug, Clone)]
 pub(crate) struct Tree {
     pub(crate) dir: PathBuf,
-    /// Written by this run (else it was cached).
     pub(crate) fresh: bool,
 }
 
@@ -83,9 +54,6 @@ fn marker(dir: &Path, name: &str) -> PathBuf {
     dir.join(".ab").join(name)
 }
 
-/// The tree of commit `sha` under `root`, written there first if it is
-/// missing (into a temporary directory renamed into place when complete,
-/// so another run sharing the cache never sees half a tree).
 pub(crate) fn materialize(root: &Path, sha: &str) -> Result<Tree, String> {
     let dir = root.join(dir_name(sha));
     if fs::read_to_string(marker(&dir, "sha")).is_ok_and(|s| s.trim() == sha) {
@@ -93,7 +61,6 @@ pub(crate) fn materialize(root: &Path, sha: &str) -> Result<Tree, String> {
         return Ok(Tree { dir, fresh: false });
     }
     if dir.exists() {
-        // Half written (killed) or another commit with the same prefix.
         remove(&dir)?;
     }
     fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -107,14 +74,12 @@ pub(crate) fn materialize(root: &Path, sha: &str) -> Result<Tree, String> {
         let out = Command::new("git").env("GIT_INDEX_FILE", &index_s).args(args).stdin(Stdio::null()).output().map_err(|e| format!("cannot run git: {e}"))?;
         if out.status.success() { Ok(()) } else { Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())) }
     };
-    // A private index: the repository's own is not touched.
     run(&["read-tree", sha])?;
     run(&["--work-tree", &tmp_s, "checkout-index", "--all", "--force"])?;
     let _ = fs::remove_file(&index);
     fs::write(marker(&tmp, "sha"), format!("{sha}\n")).map_err(|e| e.to_string())?;
     touch(&tmp);
     if let Err(e) = fs::rename(&tmp, &dir) {
-        // Another run wrote it meanwhile: use theirs.
         let _ = remove(&tmp);
         if !fs::read_to_string(marker(&dir, "sha")).is_ok_and(|s| s.trim() == sha) {
             return Err(format!("cannot move the base tree into {}: {e}", dir.display()));
@@ -124,16 +89,12 @@ pub(crate) fn materialize(root: &Path, sha: &str) -> Result<Tree, String> {
     Ok(Tree { dir, fresh: true })
 }
 
-/// Marks a base as just used.
 fn touch(dir: &Path) {
     let _ = fs::write(marker(dir, "last-used"), "");
 }
 
-/// A built binary: package, binary name.
 pub(crate) type Bin = (&'static str, &'static str);
 
-/// The binaries of `profile` the marker lists, if every one in `bins` is
-/// there and exists.
 pub(crate) fn cached(dir: &Path, profile: &str, bins: &[Bin]) -> Option<BTreeMap<String, PathBuf>> {
     let text = fs::read_to_string(marker(dir, &format!("built-{profile}.json"))).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
@@ -157,7 +118,6 @@ fn record(dir: &Path, profile: &str, built: &BTreeMap<String, PathBuf>) {
     let _ = fs::write(path, serde_json::to_string_pretty(&v).unwrap_or_default());
 }
 
-/// Whether the tree at `dir` has package `pkg` (an older commit may not).
 pub(crate) fn has_package(dir: &Path, pkg: &str) -> bool {
     let wanted = format!("name = \"{pkg}\"");
     ["tools", "crates"].iter().any(|d| {
@@ -165,9 +125,6 @@ pub(crate) fn has_package(dir: &Path, pkg: &str) -> bool {
     })
 }
 
-/// `cargo build --profile PROFILE -p ...` in `dir`, its output into
-/// `log`; where each binary landed. `target`: a target directory of its
-/// own (the base's), else the checkout's.
 pub(crate) fn build(dir: &Path, target: Option<&Path>, profile: &str, bins: &[Bin], log: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
     let mut cmd = crate::cargo();
     cmd.current_dir(dir).args(["build", "--profile", profile, "--message-format=json-render-diagnostics"]);
@@ -201,8 +158,6 @@ pub(crate) fn build(dir: &Path, target: Option<&Path>, profile: &str, bins: &[Bi
     Ok(built)
 }
 
-/// The base's binaries: from the marker when built before, else built
-/// now (and recorded). True when this run built them.
 pub(crate) fn build_base(tree: &Tree, profile: &str, bins: &[Bin], log: &Path) -> Result<(BTreeMap<String, PathBuf>, bool), String> {
     if let Some(b) = cached(&tree.dir, profile, bins) {
         let _ = fs::write(log, "cached: built before, the tree has not changed\n");
@@ -213,9 +168,6 @@ pub(crate) fn build_base(tree: &Tree, profile: &str, bins: &[Bin], log: &Path) -
     Ok((built, true))
 }
 
-/// The untracked data the working tree's runs read (`data/raw`), linked
-/// into the base so both render with the same files; a link left from a
-/// tree that has none is removed.
 pub(crate) fn link_untracked(tree: &Path, now_root: &Path) -> Result<Option<String>, String> {
     let link = tree.join("data").join("raw");
     let target = now_root.join("data").join("raw");
@@ -227,14 +179,12 @@ pub(crate) fn link_untracked(tree: &Path, now_root: &Path) -> Result<Option<Stri
         }
         unlink(&link)?;
     } else if link.exists() {
-        // A real directory (the commit tracks data/raw): leave it.
         return Ok(None);
     }
     if !target.exists() {
         return Ok(None);
     }
     let made = if cfg!(windows) {
-        // A junction: no admin rights or developer mode needed.
         Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&target).stdout(Stdio::null()).stderr(Stdio::piped()).status().map(|s| s.success()).unwrap_or(false)
     } else {
         symlink_dir(&target, &link)
@@ -257,12 +207,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-/// Removes a link (junction or symlink), never what it points to.
 fn unlink(link: &Path) -> Result<(), String> {
     fs::remove_dir(link).or_else(|_| fs::remove_file(link)).map_err(|e| format!("cannot remove the link {}: {e}", link.display()))
 }
 
-/// Removes a base directory: its data link first, then the rest.
 fn remove(dir: &Path) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
@@ -274,7 +222,6 @@ fn remove(dir: &Path) -> Result<(), String> {
     fs::remove_dir_all(dir).map_err(|e| format!("cannot remove {}: {e}", dir.display()))
 }
 
-/// The bases in the cache: (directory name, time since last used).
 fn bases(root: &Path) -> Vec<(String, Duration)> {
     let now = SystemTime::now();
     fs::read_dir(root)
@@ -290,9 +237,6 @@ fn bases(root: &Path) -> Vec<(String, Duration)> {
         .collect()
 }
 
-/// Which bases to remove: past the `keep` most recently used (never
-/// `current`), those unused for longer than `stale`; and temporaries a
-/// killed run left (a day old).
 pub(crate) fn stale(entries: &[(String, Duration)], current: &str, keep: usize, stale: Duration) -> Vec<String> {
     let mut sorted: Vec<&(String, Duration)> = entries.iter().filter(|(n, _)| !n.contains(".tmp")).collect();
     sorted.sort_by_key(|(_, age)| *age);
@@ -301,13 +245,11 @@ pub(crate) fn stale(entries: &[(String, Duration)], current: &str, keep: usize, 
     out
 }
 
-/// Removes stale bases (see [`stale`]); what it removed.
 pub(crate) fn prune(root: &Path, current: &str) -> Vec<String> {
     let gone = stale(&bases(root), current, KEEP, STALE);
     gone.into_iter().filter(|n| remove(&root.join(n)).is_ok()).collect()
 }
 
-/// `--clean`: removes every cached base; what it removed (and failed to).
 pub(crate) fn clean(root: &Path) -> (Vec<String>, Vec<String>) {
     let (mut gone, mut failed) = (Vec::new(), Vec::new());
     for (name, _) in bases(root) {
@@ -339,10 +281,8 @@ mod tests {
         assert!(cached(&dir, "release", &bins).is_none());
         record(&dir, "release", &BTreeMap::from([("drive".to_string(), exe.clone())]));
         assert_eq!(cached(&dir, "release", &bins).unwrap()["drive"], exe);
-        // Another profile, or a binary not built yet: build.
         assert!(cached(&dir, "fast-release", &bins).is_none());
         assert!(cached(&dir, "release", &[("apex-drive", "drive"), ("apex-tire-rig", "tire-rig")]).is_none());
-        // The binary deleted: build again.
         fs::remove_file(&exe).unwrap();
         assert!(cached(&dir, "release", &bins).is_none());
         let _ = fs::remove_dir_all(&dir);
@@ -352,11 +292,9 @@ mod tests {
     fn the_least_recently_used_stale_bases_go() {
         let h = |n: u64| Duration::from_secs(n * 3600);
         let entries: Vec<(String, Duration)> = [("a", 1), ("b", 100), ("c", 2), ("d", 200), ("e", 3), ("f", 60), ("g.tmp9", 30)].iter().map(|(n, a)| (n.to_string(), h(*a))).collect();
-        // Keep 4 (a, c, e, f); of b and d, only those unused 2 days.
         let mut gone = stale(&entries, "zzz", 4, h(48));
         gone.sort();
         assert_eq!(gone, ["b", "d", "g.tmp9"]);
-        // Never the one in use.
         assert_eq!(stale(&entries, "d", 4, h(48)), ["b", "g.tmp9"]);
         assert_eq!(stale(&entries, "zzz", 4, h(500)), ["g.tmp9"]);
     }

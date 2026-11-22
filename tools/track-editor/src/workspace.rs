@@ -1,30 +1,16 @@
-//! What the editor works on: the tracks in the library and the recipes in
-//! `data/tracks/import/`, each with its built files (in `data/`, or a
-//! preview build in `out/track-editor/<id>/preview/`), its raw inputs
-//! (`data/<recipe raw>`), its edits and notes files (`data/tracks/edits/`).
-//!
-//! The track frame is the source grid shifted so the start line is at the
-//! origin (x east, y north, no rotation): [`Frame`] converts between them.
-
 use apex_track_import::grid::Grid;
 use apex_track_import::recipe::{Recipe, load_recipe};
 use std::path::{Path, PathBuf};
 
-/// Where the repository's data and output folders are.
 #[derive(Debug, Clone)]
 pub struct Workspace {
-    /// `data/`.
     pub data: PathBuf,
-    /// `out/`.
     pub out: PathBuf,
 }
 
-/// Which build of a track to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Build {
-    /// The track files in `data/`, as the sim loads them.
     Current,
-    /// The last preview build (`out/track-editor/<id>/preview/`).
     Preview,
 }
 
@@ -45,42 +31,27 @@ impl Build {
     }
 }
 
-/// One track the editor can open.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TrackInfo {
-    /// The library id, or the recipe's stem for a recipe not in the library.
     pub id: String,
     pub name: String,
-    /// Track file relative to `data/` (`tracks/zandvoort.toml`).
     pub file: String,
-    /// The recipe (`data/tracks/import/zandvoort.toml`), if it was imported.
     pub recipe: Option<String>,
-    /// The raw inputs' folder (`data/raw/zandvoort`), if there is a recipe.
     pub raw: Option<String>,
-    /// Whether the raw folder is there (a fresh worktree has none).
     pub has_raw: bool,
-    /// Whether the track file has been built.
     pub built: bool,
-    /// The source grid's EPSG code (28992 RD New, 27700 National Grid, 326xx UTM).
     pub epsg: Option<u32>,
     pub country: Option<String>,
     pub layout: Option<String>,
-    /// Whether a governed reference (`data/reference/*.toml`, the FF1600
-    /// envelope) pins the track file by its hash: applying a build then
-    /// needs review. Zandvoort's is; a new track's is not.
     pub frozen: bool,
 }
 
-/// Whether any reference in `data/reference/` names `data/<file>` as a
-/// frozen input (`"data/tracks/zandvoort.toml" = "<sha256>"`).
 pub fn frozen_in(references: &[String], file: &str) -> bool {
     let key = format!("\"data/{file}\"");
     references.iter().any(|t| t.contains(&key))
 }
 
 impl Workspace {
-    /// The repository's folders, found from the current directory upwards
-    /// (the folder holding `data/tracks/library.toml`).
     pub fn find() -> Result<Self, String> {
         let mut dir = std::env::current_dir().map_err(|e| e.to_string())?;
         loop {
@@ -93,29 +64,22 @@ impl Workspace {
         }
     }
 
-    /// The folders of a repository (or a test's copy) at `root`.
     pub fn at(root: &Path) -> Self {
         Self { data: root.join("data"), out: root.join("out") }
     }
 
-    /// The repository's root (the folder holding `data/`).
     pub fn root(&self) -> PathBuf {
         self.data.parent().unwrap_or(Path::new(".")).to_path_buf()
     }
 
-    /// The raw inputs' folder of a track, if it has a recipe.
     pub fn raw_dir(&self, t: &TrackInfo) -> Option<PathBuf> {
         t.raw.as_ref().map(|r| self.root().join(r))
     }
 
-    /// Where the editor keeps a track's preview build, job summaries and
-    /// the command line's renders (`out/track-editor/<id>/`).
     pub fn editor_dir(&self, id: &str) -> PathBuf {
         self.out.join("track-editor").join(id)
     }
 
-    /// The diagnostics folder of a build: `out/track-import/<stem>/` for
-    /// the current one, `diagnostics/` in the preview folder.
     pub fn diagnostics_dir(&self, t: &TrackInfo, build: Build) -> PathBuf {
         match build {
             Build::Current => {
@@ -126,7 +90,6 @@ impl Workspace {
         }
     }
 
-    /// The recipes in `data/tracks/import/`, by path.
     pub fn recipes(&self) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(self.data.join("tracks").join("import"))
             .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "toml")).collect())
@@ -135,7 +98,6 @@ impl Workspace {
         v
     }
 
-    /// Every track: the library's, then recipes not (yet) in it.
     pub fn tracks(&self) -> Vec<TrackInfo> {
         let library = apex_track::TrackLibrary::load(&self.data).map(|l| l.tracks).unwrap_or_default();
         let recipes: Vec<(PathBuf, Recipe)> = self.recipes().into_iter().filter_map(|p| load_recipe(&p.to_string_lossy()).ok().map(|r| (p, r))).collect();
@@ -175,7 +137,6 @@ impl Workspace {
         out
     }
 
-    /// The recipe of a track, parsed, and its path.
     pub fn recipe(&self, t: &TrackInfo) -> Result<(PathBuf, Recipe), String> {
         let rel = t.recipe.as_ref().ok_or_else(|| format!("{} has no import recipe", t.id))?;
         let path = self.data.parent().unwrap_or(Path::new(".")).join(rel);
@@ -183,13 +144,10 @@ impl Workspace {
         Ok((path, r))
     }
 
-    /// The folder a preview build of a track goes to.
     pub fn preview_dir(&self, id: &str) -> PathBuf {
         self.editor_dir(id).join("preview")
     }
 
-    /// The data folder and track file (relative to it) of a build, as
-    /// `Track::load` takes them.
     pub fn build_files(&self, t: &TrackInfo, build: Build) -> (PathBuf, String) {
         match build {
             Build::Current => (self.data.clone(), t.file.clone()),
@@ -200,13 +158,11 @@ impl Workspace {
         }
     }
 
-    /// The edits file of a track (`data/tracks/edits/<stem>.edits.toml`).
     pub fn edits_path(&self, t: &TrackInfo) -> Option<PathBuf> {
         let rel = t.recipe.as_ref()?;
         Some(apex_track_import::edits::path_for(&self.data.parent().unwrap_or(Path::new(".")).join(rel)))
     }
 
-    /// The notes file of a track (`data/tracks/edits/<stem>.notes.toml`).
     pub fn notes_path(&self, t: &TrackInfo) -> Option<PathBuf> {
         let edits = self.edits_path(t)?;
         let name = edits.file_name()?.to_string_lossy().replace(".edits.toml", ".notes.toml");
@@ -214,19 +170,13 @@ impl Workspace {
     }
 }
 
-/// Where a track frame sits on its source grid.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Frame {
-    /// The grid point at the track frame's origin: easting, northing [m],
-    /// and the height of z = 0 above the grid's datum [m].
     pub origin: [f64; 3],
     pub epsg: u32,
 }
 
 impl Frame {
-    /// Read from a built track: the scenery file's `[far] frame` (exact),
-    /// else the track file's header comment (`... at RD New E 97408.9, N
-    /// 489403.0; z up ... -0.82 m above NAP`).
     pub fn of_build(data_dir: &Path, track_file: &str, grid: Grid) -> Result<Self, String> {
         let track_path = data_dir.join(track_file);
         let scenery = track_path.with_file_name(format!("{}.scenery.toml", track_path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default()));
@@ -248,7 +198,6 @@ impl Frame {
     }
 }
 
-/// `frame = [e, n, z]` in a scenery file's `[far]` table.
 fn scenery_frame(text: &str) -> Option<[f64; 3]> {
     let far = text.split("\n[far]").nth(1)?;
     let line = far.lines().find(|l| l.trim_start().starts_with("frame"))?;
@@ -257,7 +206,6 @@ fn scenery_frame(text: &str) -> Option<[f64; 3]> {
     (v.len() == 3).then(|| [v[0], v[1], v[2]])
 }
 
-/// The track file header's frame line: `E <e>, N <n>; ... , <z> m above`.
 fn header_frame(text: &str) -> Option<[f64; 3]> {
     let line = text.lines().take(60).find(|l| l.starts_with("# Frame:") && l.contains(" E "))?;
     let after_e = line.split(" E ").nth(1)?;
@@ -279,7 +227,6 @@ mod tests {
         assert_eq!(header_frame(head), Some([97408.9, 489403.0, -0.82]));
     }
 
-    /// Zandvoort is in the library with its recipe, and its frame is on RD New.
     #[test]
     fn zandvoort_is_a_track_with_a_recipe() {
         let ws = Workspace { data: PathBuf::from("../../data"), out: PathBuf::from("../../out") };
@@ -290,7 +237,6 @@ mod tests {
         assert!((f.origin[0] - 97408.9).abs() < 0.1 && (f.origin[1] - 489403.0).abs() < 0.1, "{f:?}");
         assert!(ws.edits_path(&t).unwrap().ends_with("tracks/edits/zandvoort.edits.toml"));
         assert!(ws.notes_path(&t).unwrap().ends_with("tracks/edits/zandvoort.notes.toml"));
-        // The FF1600 envelope pins Zandvoort's files; Magny-Cours' are its own (APE-427).
         assert!(t.frozen);
         assert!(!ws.tracks().into_iter().find(|t| t.id == "magny_cours").unwrap().frozen);
     }

@@ -1,24 +1,11 @@
-//! The A/B's numbers: each run's metrics on the base and on the working
-//! tree, compared row by row, and the table they go out as.
-//!
-//! A metric is judged by its class: [`Class::Exact`] (lap and sector
-//! times, scenario checks, the rigs' printed numbers: deterministic, so
-//! any change is flagged), [`Class::Timing`] (fps, GPU, FFB, physics:
-//! flagged beyond the perf gate's noise tolerance, `perf::spec`) or
-//! [`Class::Info`] (shown, never flagged).
-
 use crate::perf::{self, Worse};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-/// How a metric is judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Class {
-    /// Deterministic: any change is flagged.
     Exact,
-    /// Timing: flagged beyond the perf gate's tolerance for it.
     Timing,
-    /// Shown, never flagged.
     Info,
 }
 
@@ -32,7 +19,6 @@ impl Class {
     }
 }
 
-/// A metric's value in one run.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum V {
     Num(f64),
@@ -56,7 +42,6 @@ impl V {
     }
 }
 
-/// Which build a value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Side {
     Base,
@@ -72,21 +57,16 @@ impl Side {
     }
 }
 
-/// One metric of a run: its samples on each side (one per repeat).
 #[derive(Debug, Clone)]
 pub(crate) struct Metric {
-    /// Unique within the run.
     pub(crate) name: String,
-    /// What the table shows (the name, unless a text line's).
     pub(crate) label: String,
     pub(crate) class: Class,
-    /// Shown in the table even when unchanged.
     pub(crate) key: bool,
     pub(crate) base: Vec<V>,
     pub(crate) now: Vec<V>,
 }
 
-/// One value for a [`Sheet`]: name, class, key, value.
 pub(crate) struct Entry {
     pub(crate) name: String,
     pub(crate) label: Option<String>,
@@ -103,7 +83,6 @@ pub(crate) fn text(name: impl Into<String>, class: Class, key: bool, s: impl Int
     Entry { name: name.into(), label: None, class, key, value: V::Text(s.into()) }
 }
 
-/// A run's metrics, in the order first seen.
 #[derive(Debug, Default)]
 pub(crate) struct Sheet {
     pub(crate) metrics: Vec<Metric>,
@@ -131,21 +110,15 @@ impl Sheet {
     }
 }
 
-/// How a row compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flag {
     Same,
-    /// An exact metric changed.
     Changed,
-    /// A timing metric moved, within its noise tolerance.
     Noise,
     Better,
     Worse,
-    /// Only the base has it.
     Gone,
-    /// Only the working tree has it.
     New,
-    /// Not judged.
     Info,
 }
 
@@ -180,8 +153,6 @@ impl Flag {
     }
 }
 
-/// A metric compared: each side's median (or its text), spread and the
-/// change.
 #[derive(Debug, Clone)]
 pub(crate) struct Row {
     pub(crate) name: String,
@@ -190,19 +161,15 @@ pub(crate) struct Row {
     pub(crate) key: bool,
     pub(crate) base: Option<V>,
     pub(crate) now: Option<V>,
-    /// min, max over the repeats (two or more samples).
     pub(crate) base_spread: Option<(f64, f64)>,
     pub(crate) now_spread: Option<(f64, f64)>,
     pub(crate) samples: (Vec<V>, Vec<V>),
     pub(crate) change: Option<f64>,
     pub(crate) change_pct: Option<f64>,
-    /// A timing metric's noise tolerance here (its unit).
     pub(crate) tolerance: Option<f64>,
     pub(crate) flag: Flag,
 }
 
-/// The value a side's samples stand for: the median of numbers, else the
-/// text (the distinct texts joined when the repeats disagree).
 fn typical(samples: &[V]) -> Option<V> {
     if samples.is_empty() {
         return None;
@@ -290,7 +257,6 @@ impl Row {
         }
     }
 
-    /// Shown in the Markdown table: a key metric, or one that moved.
     pub(crate) fn shown(&self) -> bool {
         self.key || !matches!(self.flag, Flag::Same | Flag::Info)
     }
@@ -316,13 +282,11 @@ impl Row {
         })
     }
 
-    /// The row's cells: metric, base, now, change, flag.
     fn cells(&self) -> [String; 5] {
         let value = |v: &Option<V>, spread: Option<(f64, f64)>, other: &Option<V>| match v {
             None => "-".to_string(),
             Some(V::Text(t)) => t.clone(),
             Some(V::Num(x)) => {
-                // Two values that print alike but differ: more digits.
                 let precise = matches!(other, Some(V::Num(o)) if o != x && fmt(*o) == fmt(*x));
                 let s = if precise { format!("{x:.6}") } else { fmt(*x) };
                 match spread {
@@ -346,8 +310,6 @@ impl Row {
     }
 }
 
-/// A number for the table: whole numbers plain, the rest to about four
-/// significant digits.
 pub(crate) fn fmt(x: f64) -> String {
     if !x.is_finite() {
         return x.to_string();
@@ -373,24 +335,19 @@ fn fmt_change(d: f64) -> String {
     if d > 0.0 { format!("+{s}") } else { s }
 }
 
-/// A Markdown table cell: no pipes or line breaks.
 fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace(['\n', '\r'], " ")
 }
 
-/// The Markdown table of `rows` (those [`Row::shown`], at most `max`), and
-/// how many it left out.
 pub(crate) fn table(rows: &[Row], max: usize) -> (String, usize) {
     let mut shown: Vec<&Row> = rows.iter().filter(|r| r.shown()).collect();
     if shown.len() > max {
-        // The flagged first, by size of change, then the key ones.
         shown.sort_by(|a, b| {
             let rank = |r: &Row| (!r.flag.flagged(), -(r.change_pct.map_or(f64::INFINITY, f64::abs)));
             let (ra, rb) = (rank(a), rank(b));
             ra.0.cmp(&rb.0).then(ra.1.total_cmp(&rb.1))
         });
         shown.truncate(max);
-        // Back in the run's order.
         shown.sort_by_key(|r| rows.iter().position(|x| x.name == r.name).unwrap_or(usize::MAX));
     }
     let left_out = rows.len() - shown.len();
@@ -405,9 +362,6 @@ pub(crate) fn table(rows: &[Row], max: usize) -> (String, usize) {
     (s, left_out)
 }
 
-// --- Numbers from the drive summaries -------------------------------------
-
-/// `drive lap --summary`: lap and sector times, validity, the checks.
 pub(crate) fn lap_entries(d: &Value) -> Vec<Entry> {
     let mut out = vec![text("pass", Class::Exact, true, pass_text(d))];
     if let Some(t) = d["track"].as_str() {
@@ -419,8 +373,6 @@ pub(crate) fn lap_entries(d: &Value) -> Vec<Entry> {
     }
     let sessions = d["sessions"].as_array().cloned().unwrap_or_default();
     for (k, s) in sessions.iter().enumerate() {
-        // One session; a base from before APE-386 may have had
-        // qualifying first.
         let p = match (sessions.len(), s["qualifying"].as_bool()) {
             (1, _) => String::new(),
             (_, Some(true)) => "qualifying ".into(),
@@ -463,13 +415,8 @@ fn pass_text(d: &Value) -> String {
     }
 }
 
-/// The preview's numbers the table always shows.
 const PREVIEW_KEYS: [&str; 8] = ["fps", "gpu_frame_mean_ms", "gpu_frame_p99_ms", "set_torque_to_write_p99_ms", "input_to_force_write_p99_ms", "physics_busy_p99_us", "cpu_render_p50_ms", "audio_underruns"];
 
-/// One rendered run's timing (`drive preview`'s `preview`): the gate's
-/// numbers (`perf::run_metrics`, the perf preview's and the bench's
-/// together), plus input -> photon, the render thread's p99 and the FFB
-/// thread's late ticks.
 pub(crate) fn render_entries(prefix: &str, r: &Value, bench: bool) -> Vec<Entry> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
@@ -483,7 +430,6 @@ pub(crate) fn render_entries(prefix: &str, r: &Value, bench: bool) -> Vec<Entry>
         seen.push(k);
     }
     if bench && let Some(fps) = r["fps"].as_f64() {
-        // The bench's fps swings 5 to 29 % between runs (perf.rs).
         out.push(num(format!("{prefix}fps"), Class::Info, false, fps));
     }
     let mut add = |k: &str, v: &Value, class: Class| {
@@ -503,14 +449,12 @@ pub(crate) fn render_entries(prefix: &str, r: &Value, bench: bool) -> Vec<Entry>
     out
 }
 
-/// `drive preview --summary`.
 pub(crate) fn preview_entries(d: &Value) -> Vec<Entry> {
     let mut out = vec![text("pass", Class::Info, true, pass_text(d))];
     out.extend(render_entries("preview.", &d["preview"], false));
     out
 }
 
-/// `drive bench --summary`: each sky and preset.
 pub(crate) fn bench_entries(d: &Value) -> Vec<Entry> {
     let mut out = vec![text("pass", Class::Info, true, pass_text(d))];
     for r in d["runs"].as_array().into_iter().flatten() {
@@ -524,8 +468,6 @@ pub(crate) fn bench_entries(d: &Value) -> Vec<Entry> {
     out
 }
 
-/// The perf previews of `cargo xtask verify --perf`, named as its gate
-/// names them (`perf.*`).
 pub(crate) fn perf_entries(d: &Value) -> Vec<Entry> {
     let runs = perf::Runs { previews: vec![d.clone()], bench: None };
     runs.metrics()
@@ -537,9 +479,6 @@ pub(crate) fn perf_entries(d: &Value) -> Vec<Entry> {
         .collect()
 }
 
-/// `drive scenario`'s summary.jsonl: per scenario and seed, the result,
-/// each check, the marks and the key numbers (and car-to-car contacts
-/// from a base before APE-386).
 pub(crate) fn scenario_entries(jsonl: &str) -> Vec<Entry> {
     let mut out = Vec::new();
     for line in jsonl.lines().filter(|l| !l.trim().is_empty()) {
@@ -575,7 +514,6 @@ pub(crate) fn scenario_entries(jsonl: &str) -> Vec<Entry> {
                 }
             }
         }
-        // A spec's assertions' numbers (APE-333).
         if let Some(metrics) = r["metrics"].as_object() {
             for (m, v) in metrics {
                 if let Some(v) = v.as_f64() {
@@ -593,16 +531,8 @@ pub(crate) fn scenario_entries(jsonl: &str) -> Vec<Entry> {
     out
 }
 
-// --- Numbers from printed output --------------------------------------------
-
-/// Lines that time the run or name its files rather than measure the
-/// physics: never compared.
 const TIMING_WORDS: [&str; 12] = [" us per", "cost per", "elapsed", "took", "gpu lock", "summary:", "traces:", "replay:", "waited", "compiling", "finished", "running `"];
 
-/// Whether the number at `span` of `line` is wall-clock time: `simulated
-/// in 5.26 s`, `planned in 405 ms`, `33x real time`, `wall 3.1 s`. Shown,
-/// never flagged; the line's other numbers still count. (A bare `in 50
-/// ms` is simulated time in the rigs: compared.)
 fn wall_clock(line: &str, (a, b): (usize, usize)) -> bool {
     let before = line[..a].to_lowercase();
     let after = line[b..].to_lowercase();
@@ -611,10 +541,6 @@ fn wall_clock(line: &str, (a, b): (usize, usize)) -> bool {
     (unit && timed) || after.starts_with("x real") || after.starts_with(" s wall") || after.starts_with(" ms wall")
 }
 
-/// A line's numbers and its template (each number replaced by `#`).
-/// A number starts at a digit (or a sign or point before one) that does
-/// not continue a word: `p99`, `c0`, `APE-218` and `ff1600` have none,
-/// `0-100 km/h` has 0 and 100, `-8.57` is negative.
 pub(crate) fn split_numbers(line: &str) -> (String, Vec<f64>, Vec<(usize, usize)>) {
     let b = line.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -627,8 +553,6 @@ pub(crate) fn split_numbers(line: &str) -> (String, Vec<f64>, Vec<(usize, usize)
         if (b[j] == b'-' || b[j] == b'+') && !word(prev) && prev != b')' && prev != b'.' && (digit_at(j + 1) || (j + 2 < b.len() && b[j + 1] == b'.' && digit_at(j + 2))) {
             j += 1;
         }
-        // After a hyphen: `0-100` is two numbers, `APE-218` a name.
-        // After a point: `v1.2` continues a name, `20..114` is a range.
         let decimal = prev == b'.' && i >= 2 && b[i - 2].is_ascii_alphanumeric();
         let hyphenated = prev == b'-' && i >= 2 && b[i - 2].is_ascii_alphabetic();
         let starts = if j == i { digit_at(i) && !word(prev) && !decimal && !hyphenated } else { true };
@@ -667,8 +591,6 @@ pub(crate) fn split_numbers(line: &str) -> (String, Vec<f64>, Vec<(usize, usize)
     (template, nums, spans)
 }
 
-/// Whether a line has a word (four letters or more in a row): a heading
-/// or a labelled line, not a table row of numbers and units.
 fn has_word(template: &str) -> bool {
     let mut run = 0;
     template.chars().any(|c| {
@@ -677,12 +599,9 @@ fn has_word(template: &str) -> bool {
     })
 }
 
-/// A printed line, ready to match: where it was, its template, numbers.
 #[derive(Debug, Clone)]
 struct Line {
     text: String,
-    /// The last heading above it (a line with words), for a table row's
-    /// label.
     heading: String,
     template: String,
     nums: Vec<f64>,
@@ -712,9 +631,6 @@ fn lines(log: &str) -> Vec<(String, Line)> {
     out
 }
 
-/// The label for number `k` of a line: the line with that number in
-/// brackets, spaces collapsed, cut to about 90 characters around it; a
-/// row of bare numbers gets its heading in front.
 fn number_label(l: &Line, k: usize) -> String {
     let (a, b) = l.spans[k];
     let marked = format!("{}[{}]{}", &l.text[..a], &l.text[a..b], &l.text[b..]);
@@ -736,10 +652,6 @@ fn number_label(l: &Line, k: usize) -> String {
     }
 }
 
-/// Every number a run printed, matched to the other side's by its line's
-/// template and that template's occurrence: entries for a [`Sheet`]
-/// (`class`: Exact for deterministic tools, Info for timed runs), and
-/// the lines only this side printed.
 pub(crate) fn text_entries(log: &str, class: Class) -> (Vec<Entry>, Vec<(String, String)>) {
     let mut out = Vec::new();
     let mut keys = Vec::new();
@@ -753,8 +665,6 @@ pub(crate) fn text_entries(log: &str, class: Class) -> (Vec<Entry>, Vec<(String,
     (out, keys)
 }
 
-/// The lines one side printed that the other did not (by template and
-/// occurrence): (only in base, only in now).
 pub(crate) fn unmatched(base: &[(String, String)], now: &[(String, String)]) -> (Vec<String>, Vec<String>) {
     let has = |set: &[(String, String)], k: &str| set.iter().any(|(x, _)| x == k);
     let only = |a: &[(String, String)], b: &[(String, String)]| a.iter().filter(|(k, _)| !has(b, k)).map(|(_, t)| t.trim().to_string()).collect::<Vec<_>>();
@@ -782,7 +692,6 @@ mod tests {
         let r = sheet(Class::Exact, "lap 1 time [s]", &[81.234], &[81.2341]);
         assert_eq!(r.flag, Flag::Changed);
         assert!(r.flag.flagged());
-        // Printed alike, so both with more digits.
         let c = r.cells();
         assert_eq!((c[1].as_str(), c[2].as_str()), ("81.234000", "81.234100"));
         assert_eq!(sheet(Class::Info, "real-time factor", &[20.0], &[25.0]).flag, Flag::Info);
@@ -790,16 +699,13 @@ mod tests {
 
     #[test]
     fn timing_metrics_use_the_gates_tolerances() {
-        // GPU frame mean: +10 %, floor 0.03 ms.
         let r = sheet(Class::Timing, "preview.gpu_frame_mean_ms", &[2.0], &[2.15]);
         assert_eq!(r.flag, Flag::Noise);
         assert_eq!(r.tolerance, Some(0.2));
         assert_eq!(sheet(Class::Timing, "preview.gpu_frame_mean_ms", &[2.0], &[2.3]).flag, Flag::Worse);
         assert_eq!(sheet(Class::Timing, "preview.gpu_frame_mean_ms", &[2.0], &[1.7]).flag, Flag::Better);
-        // fps gets worse downwards.
         assert_eq!(sheet(Class::Timing, "perf.fps", &[240.0], &[200.0]).flag, Flag::Worse);
         assert_eq!(sheet(Class::Timing, "perf.fps", &[200.0], &[240.0]).flag, Flag::Better);
-        // Medians of the repeats, with their spread.
         let r = sheet(Class::Timing, "perf.fps", &[230.0, 240.0, 100.0], &[239.0, 238.0, 240.0]);
         assert_eq!(r.base, Some(V::Num(230.0)));
         assert_eq!(r.base_spread, Some((100.0, 240.0)));

@@ -1,19 +1,3 @@
-//! A small baseline JPEG decoder (ITU T.81, APE-316): what PDOK's aerial
-//! photo service sends (it serves JPEG only). Sequential DCT with Huffman
-//! coding, 8-bit samples (SOF0, and SOF1 which is the same with more
-//! tables), one component (grey) or three (YCbCr, JFIF), any sampling
-//! factors (PDOK's are 4:2:0), restart intervals, one scan or one per
-//! component. Progressive, lossless, arithmetic-coded and 12-bit files are
-//! refused.
-//!
-//! It follows libjpeg's defaults where they show in the pixels: chroma is
-//! upsampled with its "fancy" triangle filter (2x across, 2x across and
-//! down) and converted to RGB with its fixed-point coefficients; the IDCT
-//! is a separable one in floating point (libjpeg's integer one agrees to a
-//! level or so). Huffman codes are read through a 9-bit table, longer ones
-//! code length by code length.
-
-/// A decoded image: `rgb` row by row from the top-left, 3 bytes a pixel.
 #[derive(Debug, Clone)]
 pub struct Image {
     pub width: usize,
@@ -21,22 +5,16 @@ pub struct Image {
     pub rgb: Vec<u8>,
 }
 
-/// Zigzag position -> natural (row-major) position in the 8 x 8 block.
 const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15,
     23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// Bits of the fast Huffman lookup.
 const FAST: u32 = 9;
 
-/// One Huffman table (T.81 annex C), with a lookup on the next `FAST` bits.
 #[derive(Clone)]
 struct Huffman {
-    /// Indexed by the next FAST bits: (code length << 8) | value, 0 when the
-    /// code is longer.
     fast: Vec<u16>,
-    /// Largest code of each length (-1: none), and where its values start.
     maxcode: [i32; 17],
     mincode: [i32; 17],
     valptr: [usize; 17],
@@ -77,15 +55,11 @@ impl Huffman {
     }
 }
 
-/// The entropy-coded bits, most significant first, with the stuffed zero
-/// after each 0xFF dropped. At a marker it feeds zeros and stops there.
 struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
-    /// Bits left-aligned at bit 63.
     acc: u64,
     count: u32,
-    /// A marker (or the end) was reached: `pos` is at it.
     at_marker: bool,
 }
 
@@ -150,7 +124,6 @@ impl Bits<'_> {
         Err("JPEG: bad Huffman code".into())
     }
 
-    /// A coefficient of `s` bits (T.81 F.2.2.1, EXTEND).
     fn extend(&mut self, s: u8) -> i32 {
         if s == 0 {
             return 0;
@@ -159,7 +132,6 @@ impl Bits<'_> {
         if v < 1 << (s - 1) { v - (1 << s) + 1 } else { v }
     }
 
-    /// Past a restart marker: the buffered bits dropped, the marker skipped.
     fn restart(&mut self) -> Result<(), String> {
         self.acc = 0;
         self.count = 0;
@@ -175,21 +147,18 @@ impl Bits<'_> {
     }
 }
 
-/// A frame component and its decoded plane (padded to whole MCUs).
 #[derive(Clone)]
 struct Component {
     id: u8,
     h: usize,
     v: usize,
     quant: usize,
-    /// Plane width (a multiple of 8) and rows; samples.
     stride: usize,
     rows: usize,
     plane: Vec<u8>,
     dc_pred: i32,
 }
 
-/// cos table for the IDCT: `IDCT[x][u]` = C(u) / 2 cos((2x + 1) u pi / 16).
 fn idct_table() -> [[f32; 8]; 8] {
     let mut t = [[0.0f32; 8]; 8];
     for (x, row) in t.iter_mut().enumerate() {
@@ -201,8 +170,6 @@ fn idct_table() -> [[f32; 8]; 8] {
     t
 }
 
-/// The 8 x 8 inverse DCT of `coef` (natural order, dequantized), level
-/// shifted and clamped into `out` at `stride`.
 fn idct(coef: &[i32; 64], table: &[[f32; 8]; 8], out: &mut [u8], stride: usize) {
     if coef[1..].iter().all(|&c| c == 0) {
         let v = (coef[0] as f32 / 8.0 + 128.0).round().clamp(0.0, 255.0) as u8;
@@ -211,7 +178,6 @@ fn idct(coef: &[i32; 64], table: &[[f32; 8]; 8], out: &mut [u8], stride: usize) 
         }
         return;
     }
-    // Rows (along u for each v), then columns.
     let mut tmp = [0.0f32; 64];
     for v in 0..8 {
         let row = &coef[v * 8..v * 8 + 8];
@@ -234,7 +200,6 @@ fn u16_at(b: &[u8], at: usize) -> Result<usize, String> {
     b.get(at..at + 2).map(|s| usize::from(s[0]) << 8 | usize::from(s[1])).ok_or_else(|| "JPEG: ends inside a segment".to_string())
 }
 
-/// Decodes a baseline JPEG into RGB (a grey image's three bytes equal).
 pub fn decode(b: &[u8]) -> Result<Image, String> {
     if !b.starts_with(&[0xFF, 0xD8]) {
         return Err("not a JPEG file (no SOI marker)".into());
@@ -249,7 +214,6 @@ pub fn decode(b: &[u8]) -> Result<Image, String> {
     let table = idct_table();
     let mut pos = 2;
     loop {
-        // Skip fill bytes before a marker.
         while b.get(pos) == Some(&0xFF) && b.get(pos + 1) == Some(&0xFF) {
             pos += 1;
         }
@@ -258,7 +222,7 @@ pub fn decode(b: &[u8]) -> Result<Image, String> {
         };
         pos += 2;
         if marker == 0xD9 {
-            break; // EOI
+            break;
         }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
             continue;
@@ -267,7 +231,6 @@ pub fn decode(b: &[u8]) -> Result<Image, String> {
         let seg = b.get(pos + 2..pos + len).ok_or("JPEG: segment runs past the end")?;
         match marker {
             0xDB => {
-                // Quantization tables: precision (0: 8-bit, 1: 16-bit) and id.
                 let mut k = 0;
                 while k < seg.len() {
                     let (p, id) = (seg[k] >> 4, usize::from(seg[k] & 15));
@@ -315,7 +278,6 @@ pub fn decode(b: &[u8]) -> Result<Image, String> {
                     comps.push(Component { id: c[0], h, v, quant: usize::from(c[2]), stride: 0, rows: 0, plane: Vec::new(), dc_pred: 0 });
                 }
                 if n == 1 {
-                    // One component: its sampling factors do not matter.
                     comps[0].h = 1;
                     comps[0].v = 1;
                 }
@@ -352,7 +314,7 @@ pub fn decode(b: &[u8]) -> Result<Image, String> {
                 pos = end;
                 continue;
             }
-            _ => {} // APPn, COM and the rest: skipped
+            _ => {}
         }
         pos += len;
     }
@@ -362,8 +324,6 @@ pub fn decode(b: &[u8]) -> Result<Image, String> {
     Ok(to_rgb(&comps, width, height, hmax, vmax))
 }
 
-/// Decodes one scan starting at `start`; returns where its data ends (the
-/// next marker).
 #[allow(clippy::too_many_arguments)]
 fn scan(
     b: &[u8],
@@ -379,8 +339,6 @@ fn scan(
     for c in comps.iter_mut() {
         c.dc_pred = 0;
     }
-    // Interleaved: MCUs of h x v blocks of each component. One component:
-    // its own blocks, one at a time, over its own (unpadded) size.
     let single = in_scan.len() == 1;
     let (mcux, mcuy) = if single {
         let c = &comps[in_scan[0].0];
@@ -437,7 +395,6 @@ fn scan(
             }
         }
     }
-    // The data ends at the next marker other than a restart.
     let mut p = bits.pos;
     while p + 1 < b.len() && !(b[p] == 0xFF && b[p + 1] != 0x00 && !(0xD0..=0xD7).contains(&b[p + 1])) {
         p += 1;
@@ -445,9 +402,6 @@ fn scan(
     Ok(p)
 }
 
-/// Each component brought up to full size (libjpeg's fancy upsampling for
-/// 2x across, and 2x across and down; the nearest sample otherwise) and
-/// converted to RGB.
 fn to_rgb(comps: &[Component], width: usize, height: usize, hmax: usize, vmax: usize) -> Image {
     let full: Vec<Vec<u8>> = comps
         .iter()
@@ -486,7 +440,6 @@ fn to_rgb(comps: &[Component], width: usize, height: usize, hmax: usize, vmax: u
         }
         return Image { width, height, rgb };
     }
-    // libjpeg's YCbCr -> RGB, in 16-bit fixed point.
     let fix = |x: f64| (x * 65536.0 + 0.5) as i32;
     let half = 1 << 15;
     for k in 0..width * height {
@@ -505,13 +458,6 @@ fn to_rgb(comps: &[Component], width: usize, height: usize, hmax: usize, vmax: u
 mod tests {
     use super::*;
 
-    /// A real 40 x 60 tile of PDOK's 2024 aerial photo (layer
-    /// `2024_orthoHR`, 0.1 m pixels, RD New E 97 627..97 631, N 489 294..489
-    /// 300: across the north edge of Zandvoort's main straight), as the WMS
-    /// serves it: baseline, 4:2:0, optimized Huffman tables. The known values
-    /// are what Windows' own decoder (GDI+) gives: a column from the verge
-    /// over the white line onto the asphalt, and the last row (the image's
-    /// size is not a whole number of 16-pixel MCUs).
     #[test]
     fn decodes_a_real_pdok_tile() {
         const COL20: [[u8; 3]; 60] = [
@@ -538,8 +484,6 @@ mod tests {
         for (got, want) in (0..60).map(|y| (px(20, y), COL20[y])).chain((0..40).map(|x| (px(x, 59), ROW59[x]))) {
             for c in 0..3 {
                 let d = u32::from(got[c].abs_diff(want[c]));
-                // libjpeg's integer IDCT and ours (floating point) differ by
-                // a level now and then.
                 assert!(d <= 2, "{got:?} vs {want:?}");
                 sum += d;
                 n += 1;
@@ -548,11 +492,6 @@ mod tests {
         assert!(f64::from(sum) / f64::from(n) < 0.1, "mean difference {}", f64::from(sum) / f64::from(n));
     }
 
-    /// A small baseline encoder, to round-trip what PDOK does not send:
-    /// grey, 4:4:4 and 4:2:2, restart intervals, 16-bit quantization tables
-    /// and Huffman codes longer than the fast lookup. Its Huffman tables
-    /// give the 12 DC categories 4-bit codes, the first 100 AC symbols 8-bit
-    /// and the other 62 12-bit ones.
     struct Encoder {
         out: Vec<u8>,
         acc: u32,
@@ -596,7 +535,6 @@ mod tests {
         s
     }
 
-    /// (code, length) of each symbol of a table.
     fn codes(counts: &[u8; 16], values: &[u8]) -> std::collections::HashMap<u8, (u32, u32)> {
         let (mut map, mut code, mut k) = (std::collections::HashMap::new(), 0u32, 0);
         for len in 1..=16u32 {
@@ -614,10 +552,8 @@ mod tests {
         32 - v.unsigned_abs().leading_zeros()
     }
 
-    /// One plane: sampling factors and samples at its own size.
     type Plane = (usize, usize, Vec<u8>);
 
-    /// Planes, restart interval and quantizer to a baseline JPEG.
     fn encode(width: usize, height: usize, comps: &[Plane], restart: usize, q: u16) -> Vec<u8> {
         let mut dc_counts = [0u8; 16];
         dc_counts[3] = 12;
@@ -628,7 +564,6 @@ mod tests {
         let ac_values = ac_symbols();
         let (dc_codes, ac_codes) = (codes(&dc_counts, &dc_values), codes(&ac_counts, &ac_values));
         let mut e = Encoder { out: vec![0xFF, 0xD8], acc: 0, n: 0 };
-        // A 16-bit table (precision 1).
         let mut dqt = vec![0x10u8];
         for _ in 0..64 {
             dqt.extend(q.to_be_bytes());
@@ -678,7 +613,6 @@ mod tests {
                     for bx in 0..h {
                         let (x0, y0) = ((mx * h + bx) * 8, (my * v + by) * 8);
                         let s = |x: usize, y: usize| f32::from(plane[(y0 + y).min(ch - 1) * cw + (x0 + x).min(cw - 1)]) - 128.0;
-                        // Forward DCT: the transpose of the inverse's table.
                         let mut f = [0i32; 64];
                         for vv in 0..8 {
                             for u in 0..8 {
@@ -728,7 +662,6 @@ mod tests {
         e.out
     }
 
-    /// Smooth samples with some texture, 0..255.
     fn pattern(w: usize, h: usize, a: f32) -> Vec<u8> {
         (0..h).flat_map(|y| (0..w).map(move |x| (128.0 + 90.0 * ((x as f32 * a).sin() * (y as f32 * 0.3 + a).cos())) as u8)).collect()
     }
@@ -738,8 +671,6 @@ mod tests {
         [y + 1.402 * cr, y - 0.344_14 * cb - 0.714_14 * cr, y + 1.772 * cb].map(|v| v.round().clamp(0.0, 255.0) as i32)
     }
 
-    /// Within a level of the source in grey; in colour a level of luma
-    /// and chroma each, which red and blue get 1.4 and 1.8 times of.
     fn assert_rgb(img: &Image, want: impl Fn(usize) -> [i32; 3], tolerance: i32, what: &str) {
         for k in 0..img.width * img.height {
             let (got, want) = (&img.rgb[3 * k..3 * k + 3], want(k));
@@ -749,22 +680,17 @@ mod tests {
 
     #[test]
     fn round_trips_grey_444_and_422_with_restarts() {
-        // Grey, 21 x 13, a restart every 2 blocks, near lossless (q = 1).
         let grey = pattern(21, 13, 0.4);
         let img = decode(&encode(21, 13, &[(1, 1, grey.clone())], 2, 1)).unwrap();
         assert_eq!((img.width, img.height), (21, 13));
         assert_rgb(&img, |k| [i32::from(grey[k]); 3], 1, "grey");
-        // YCbCr 4:4:4, 19 x 11, no restarts.
         let (y, cb, cr) = (pattern(19, 11, 0.5), pattern(19, 11, 0.2), pattern(19, 11, 0.1));
         let img = decode(&encode(19, 11, &[(1, 1, y.clone()), (1, 1, cb.clone()), (1, 1, cr.clone())], 0, 1)).unwrap();
         assert_rgb(&img, |k| rgb_of(y[k], cb[k], cr[k]), 3, "4:4:4");
-        // 4:2:2 (two luma blocks across a 16 x 8 MCU), 35 x 9, a restart
-        // every 3 MCUs, flat chroma: the luma lands where it belongs.
         let y = pattern(35, 9, 0.3);
         let flat = |v: u8| vec![v; 18 * 9];
         let img = decode(&encode(35, 9, &[(2, 1, y.clone()), (1, 1, flat(100)), (1, 1, flat(150))], 3, 1)).unwrap();
         assert_rgb(&img, |k| rgb_of(y[k], 100, 150), 3, "4:2:2");
-        // Coarser quantization still decodes close to the source.
         let img = decode(&encode(21, 13, &[(1, 1, grey.clone())], 0, 4)).unwrap();
         let mean = grey.iter().enumerate().map(|(k, &g)| f64::from(img.rgb[3 * k].abs_diff(g))).sum::<f64>() / grey.len() as f64;
         assert!(mean < 2.0, "mean error {mean}");
@@ -774,12 +700,10 @@ mod tests {
     fn refuses_what_it_cannot_read() {
         assert!(decode(b"GIF89a").unwrap_err().contains("not a JPEG"));
         let real = include_bytes!("../testdata/pdok_2024_40x60.jpg");
-        // The same file marked progressive (SOF2).
         let mut p = real.to_vec();
         let sof = p.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
         p[sof + 1] = 0xC2;
         assert!(decode(&p).unwrap_err().contains("baseline"));
-        // Cut short anywhere: an error, never a panic.
         for cut in (0..real.len()).step_by(7) {
             assert!(decode(&real[..cut]).is_err(), "cut at {cut}");
         }

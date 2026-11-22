@@ -1,50 +1,34 @@
-//! A small HTTP/1.1 server on `std::net`: one thread per connection, one
-//! request per connection (`Connection: close`), bodies by
-//! `Content-Length`. Enough for a local tool talking to one browser and a
-//! few command-line clients; it listens on the loopback address only.
-//!
-//! Server-sent events (`text/event-stream`) are a [`Response::Stream`]: the
-//! handler gets the socket and writes events until the client goes.
-
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
-/// A parsed request.
 #[derive(Debug)]
 pub struct Request {
     pub method: String,
-    /// The path without the query, percent-decoded.
     pub path: String,
     pub query: BTreeMap<String, String>,
     pub body: Vec<u8>,
 }
 
 impl Request {
-    /// A query parameter.
     pub fn param(&self, key: &str) -> Option<&str> {
         self.query.get(key).map(String::as_str)
     }
 
-    /// The path's segments (`/api/track/zandvoort` -> `["api", "track", "zandvoort"]`).
     pub fn segments(&self) -> Vec<&str> {
         self.path.split('/').filter(|s| !s.is_empty()).collect()
     }
 
-    /// The body as JSON.
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, Response> {
         serde_json::from_slice(&self.body).map_err(|e| Response::error(400, &format!("bad JSON: {e}")))
     }
 }
 
-/// Writes server-sent events to one client until it goes away.
 pub type Streamer = Box<dyn FnOnce(&mut dyn Write) + Send>;
 
-/// What a handler answers.
 pub enum Response {
     Full { status: u16, content_type: String, body: Vec<u8>, headers: Vec<(String, String)> },
-    /// `text/event-stream`: the closure writes `data: ...\n\n` events.
     Stream(Streamer),
 }
 
@@ -69,7 +53,6 @@ impl Response {
         }
     }
 
-    /// An error as JSON: `{"error": "..."}`.
     pub fn error(status: u16, message: &str) -> Self {
         let body = serde_json::json!({ "error": message });
         Self::bytes(status, "application/json", body.to_string().into_bytes())
@@ -79,7 +62,6 @@ impl Response {
         Self::error(404, "not found")
     }
 
-    /// Add a header.
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
         if let Self::Full { headers, .. } = &mut self {
             headers.push((name.into(), value.into()));
@@ -88,7 +70,6 @@ impl Response {
     }
 }
 
-/// The content type for a file name's extension.
 pub fn content_type(name: &str) -> &'static str {
     match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
         Some("html") => "text/html; charset=utf-8",
@@ -106,10 +87,8 @@ pub fn content_type(name: &str) -> &'static str {
     }
 }
 
-/// Largest request body accepted [bytes].
 const MAX_BODY: usize = 64 << 20;
 
-/// Serve `handler` on `addr` (e.g. `127.0.0.1:8417`) until the process ends.
 pub fn serve<H>(addr: &str, handler: H) -> std::io::Result<()>
 where
     H: Fn(Request) -> Response + Send + Sync + 'static,
@@ -181,7 +160,6 @@ fn read_request(stream: &TcpStream) -> Result<Option<Request>, String> {
     Ok(Some(Request { method, path: decode(path), query, body }))
 }
 
-/// Percent-decoding (and `+` as a space).
 pub fn decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -256,7 +234,6 @@ mod tests {
         assert_eq!(decode("%zz"), "%zz");
     }
 
-    /// A request and its answer over a real socket.
     #[test]
     fn serves_a_request() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

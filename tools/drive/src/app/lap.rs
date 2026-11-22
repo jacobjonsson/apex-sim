@@ -1,5 +1,3 @@
-//! `drive lap`: headless robot laps and their per-lap report.
-
 use crate::autopilot::Plan;
 use crate::hud;
 use crate::laps::{self, wheel_contacts};
@@ -18,11 +16,6 @@ use super::step_meter::StepMeter;
 use super::summary::{LapSession, ThermalLap};
 use super::venue::{Robot, Venue, format_lap, marshal_robot, save_replay, surface_text};
 
-/// The robot drives `laps` timed laps headless, as fast as the CPU
-/// allows: a check that the track and car work together.
-/// The floor over a run (cars with an aero map or a plank, APE-211):
-/// lowest ride heights, measured over the ground and against the axle
-/// line; plank contact (touchdowns, time on it, peak force).
 #[derive(Default)]
 struct FloorWatch {
     lowest: Option<[f64; 4]>,
@@ -69,10 +62,6 @@ impl FloorWatch {
     }
 }
 
-/// What the plank's skids wore since `start` (each skid's wear then
-/// [m]), front to back [um], and the deepest against the car file's
-/// limit, with how many more of `per` (laps, runs) reach it at this
-/// rate (APE-236); None for a car whose plank does not wear.
 fn plank_wear_text(car: &Car, start: &[f64], per: &str) -> Option<String> {
     let plank = car.definition().params.plank.as_ref()?;
     plank.wear_depth_per_n_m()?;
@@ -82,7 +71,6 @@ fn plank_wear_text(car: &Car, start: &[f64], per: &str) -> Option<String> {
     let most = now.iter().zip(start.iter().chain(std::iter::repeat(&0.0))).map(|(n, s)| n - s).fold(0.0, f64::max);
     let limit = match plank.wear_limit_mm.map(|l| l * 1e-3) {
         Some(l) if deepest > l => format!(" of {:.1} mm allowed: OVER THE LIMIT", l * 1e3),
-        // How long the plank lasts at this rate (a lap's, or the run's).
         Some(l) if most > 0.0 => format!(" of {:.1} mm allowed, reached in {:.0} more {per} at this rate", l * 1e3, (l - deepest) / most),
         Some(l) => format!(" of {:.1} mm allowed", l * 1e3),
         None => String::new(),
@@ -97,15 +85,11 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     let planning = Instant::now();
     let mut pilot = robot.pilot(venue);
     let planning = planning.elapsed().as_secs_f64();
-    // The lateral g its plan is at, for the car as weighed (APE-438).
     let pace_g = pilot.plan().map(|p| p.grip.lateral / GRAVITY);
     let mut barriers = venue.barriers();
     let mut marshal = crate::marshal::Marshal::default();
-    // Largest distance from the line the robot follows once the first
-    // lap is done (lap 1 includes joining the line from the start) [m].
     let mut worst_line: f64 = 0.0;
     let mut tires = TireLapStats::default();
-    // The rim torque per lap (APE-371).
     let mut steering = SteeringWatch::new(1.0 / f64::from(PHYSICS_HZ), FfbConfig::default().ramp_in.as_secs_f64());
     let mut steering_laps: Vec<SteeringLap> = Vec::new();
     let mut thermal_laps: Vec<ThermalLap> = Vec::new();
@@ -113,11 +97,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     let dt = 1.0 / f64::from(PHYSICS_HZ);
     let mut out = CarOutput::default();
     let mut worst_offset: f64 = 0.0;
-    // Closest the car came to all four tires off (most-inside tire's
-    // distance past the edge; negative = inside), per lap and overall.
     let (mut lap_margin, mut margin) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    // Furthest any one tire went past the edge (inside of its tread;
-    // negative = every tire stayed on the track) [m].
     let mut outermost = f64::NEG_INFINITY;
     let mut hint = None;
     let mut floor = FloorWatch::default();
@@ -158,7 +138,6 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     if venue.tires.cold_engine {
         println!("  engine: cold, off, at {:.0} degC; per lap the oil and coolant temperature as it ends", a.air - ZERO_CELSIUS);
     }
-    // When the engine first ran, and its oil reached the thermostat [s].
     let (mut engine_ran, mut engine_warm) = (None, None);
     println!("  per lap: mean tire surface / carcass temperature [degC], mean hot pressure [kPa], mean / lowest thermal grip; front | rear");
     println!("           mean heat a tire takes (slip into the surface + into the carcass + rolling) and loses (air from the surface + from the carcass + road + rim)");
@@ -168,12 +147,8 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             if venue.tires.warm_brakes { "warm" } else { "at ambient" }
         );
     }
-    // Fuel aboard as the lap began [kg] (APE-189).
     let mut lap_fuel = car.fuel();
     let limit = 600.0 * laps as f64;
-    // The step as the meter sees it (APE-318): the barriers, the marshal,
-    // the robot, the tape and the car; this tool's statistics below are
-    // not in it.
     let mut meter = StepMeter::on_this_thread();
     while timer.laps.len() < laps {
         meter.begin();
@@ -281,25 +256,13 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     Ok(())
 }
 
-/// Tire temperatures, pressures and thermal grip averaged over a lap
-/// (per axle) for `drive lap`.
 #[derive(Debug, Default)]
 struct TireLapStats {
     steps: f64,
-    /// Per axle: surface, carcass, gas pressure, grip sums; lowest grip.
     sums: [[f64; 4]; 2],
-    /// Per axle, a tire's mean heat flows summed over the steps [W]
-    /// (APE-383): slip into the surface, slip into the carcass, rolling;
-    /// to the air from the surface, from the carcass, to the road, to the
-    /// rim.
     heat: [[f64; 7]; 2],
     lowest: [f64; 2],
-    /// Per axle (APE-188): disc temperature sum, hottest and coolest
-    /// disc [K], lowest pad friction relative to the window's; None for
-    /// constant-friction brakes.
     brakes: Option<BrakeLapStats>,
-    /// Each plank skid's wear at the lap's start [m] (APE-236; empty
-    /// without a plank).
     plank_at_start: Vec<f64>,
 }
 
@@ -309,10 +272,6 @@ struct BrakeLapStats {
     hottest: [f64; 2],
     coolest: [f64; 2],
     friction: [f64; 2],
-    /// Per axle (APE-222): hottest pad and caliper [K], longest pedal
-    /// travel [share of the stroke], the most worn pad's friction
-    /// material at the lap's start [m] and the energy through each
-    /// of the axle's brakes [J].
     pad_hottest: [f64; 2],
     caliper_hottest: [f64; 2],
     travel: [f64; 2],
@@ -324,7 +283,6 @@ impl TireLapStats {
     fn add(&mut self, car: &Car, out: &CarOutput) {
         if self.steps == 0.0 {
             self.lowest = [f64::INFINITY; 2];
-            // Before this step's wear: near enough.
             self.plank_at_start = car.plank_wear().to_vec();
         }
         self.steps += 1.0;
@@ -352,7 +310,6 @@ impl TireLapStats {
                 pad_hottest: [f64::NEG_INFINITY; 2],
                 caliper_hottest: [f64::NEG_INFINITY; 2],
                 travel: [0.0; 2],
-                // Before this step's wear: near enough.
                 pads_at_start: car.pad_thickness(),
                 energy: [0.0; 2],
             });
@@ -366,7 +323,6 @@ impl TireLapStats {
                 b.caliper_hottest[axle] = b.caliper_hottest[axle].max(t.caliper);
                 b.travel[axle] = b.travel[axle].max(c.pedal_travel);
                 b.energy[axle] += 0.5 * c.power / f64::from(PHYSICS_HZ);
-                // Only where the brake is in use.
                 if c.capacity > 0.0 {
                     b.friction[axle] = b.friction[axle].min(c.friction);
                 }
@@ -374,8 +330,6 @@ impl TireLapStats {
         }
     }
 
-    /// The lap's summary, for the console and `--summary`; starts the
-    /// next lap. `car` as the lap ends.
     fn take(&mut self, car: &Car) -> (String, ThermalLap) {
         let n = self.steps.max(1.0);
         let c = |k: f64| k - ZERO_CELSIUS;

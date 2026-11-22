@@ -1,35 +1,14 @@
-//! `drive scenario`: named headless scenarios with per-car event traces,
-//! run in parallel (`crate::scenario`). No window, no GPU, no devices.
-//!
-//!   drive scenario list                  the scenarios, checks, parameters
-//!   drive scenario NAME[,NAME..] | all   run them (in code, and the quick
-//!                                        specs in data/scenarios/*.toml)
-//!   drive scenario long                  the long-run suite (APE-335:
-//!                                        the specs with suite = "long")
-//!   drive scenario --file SPEC.toml      run a spec from anywhere
-//!       --seeds N      seeds 1..=N (default 1)
-//!       --seed K       seed K alone
-//!       --jobs N       worker threads (default: every core)
-//!       --trace PATH   traces under PATH/<name>/<seed>.trace (default
-//!                      out/scenario); one run: PATH may be a file
-//!       --inject K@N   break car 0 before step N (nan, spin, sink, skew):
-//!                      the invariants check must catch it (APE-334)
-//!       --set K=V      a parameter (repeatable; `list` shows the keys;
-//!                      a spec takes any number in its file by its path)
-
 use crate::scenario::{self, runner};
 use std::path::PathBuf;
 use super::AnyResult;
 use super::cli::parsed;
 
-/// What `drive scenario` was asked for.
 #[derive(Debug, Clone)]
 pub(crate) enum Action {
     List,
     Run(runner::Batch),
 }
 
-/// `drive scenario ...` (the arguments after `scenario`).
 pub(crate) fn parse(args: &[String]) -> Result<Action, String> {
     let mut names: Option<&str> = None;
     let mut seeds: Vec<u64> = vec![1];
@@ -91,7 +70,6 @@ pub(crate) fn parse(args: &[String]) -> Result<Action, String> {
     Ok(Action::Run(runner::Batch { scenarios, seeds, jobs, set, trace, data, files, inject }))
 }
 
-/// Run what was asked: Err when a run failed its checks.
 pub(crate) fn command(action: &Action) -> AnyResult<()> {
     match action {
         Action::List => {

@@ -1,17 +1,12 @@
-//! Small DSP building blocks, all `f32`, all deterministic.
-
-// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
 #![deny(clippy::disallowed_types)]
 
 use std::f32::consts::{PI, TAU};
 
-/// White noise in [-1, 1) from a xorshift64* generator (deterministic).
 #[derive(Debug, Clone)]
 pub struct Noise(u64);
 
 impl Noise {
     pub fn new(seed: u64) -> Self {
-        // Zero is a fixed point of xorshift.
         Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
 
@@ -24,18 +19,15 @@ impl Noise {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// Uniform in [0, 1).
     pub fn unit(&mut self) -> f32 {
         (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    /// Uniform in [-1, 1).
     pub fn sample(&mut self) -> f32 {
         self.unit() * 2.0 - 1.0
     }
 }
 
-/// One-pole low-pass.
 #[derive(Debug, Clone, Default)]
 pub struct OnePole {
     a: f32,
@@ -54,7 +46,6 @@ impl OnePole {
     }
 }
 
-/// Band-pass biquad (RBJ, 0 dB peak gain), transposed direct form II.
 #[derive(Debug, Clone, Default)]
 pub struct Bandpass {
     b0: f32,
@@ -72,7 +63,6 @@ impl Bandpass {
         f
     }
 
-    /// Retune (keeps the state, so sweeping is click-free).
     pub fn set(&mut self, centre: f32, q: f32, sample_rate: f32) {
         let w = TAU * centre.clamp(10.0, 0.45 * sample_rate) / sample_rate;
         let alpha = w.sin() / (2.0 * q.max(0.1));
@@ -86,13 +76,11 @@ impl Bandpass {
     pub fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
         self.z1 = -self.a1 * y + self.z2;
-        // b1 is zero for a band-pass.
         self.z2 = self.b2 * x - self.a2 * y;
         y
     }
 }
 
-/// DC blocker (one-pole high-pass at ~10 Hz).
 #[derive(Debug, Clone, Default)]
 pub struct DcBlock {
     x1: f32,
@@ -108,12 +96,10 @@ impl DcBlock {
     }
 }
 
-/// Phase accumulator in [0, 1).
 #[derive(Debug, Clone, Default)]
 pub struct Phase(pub f32);
 
 impl Phase {
-    /// Advance by `freq` Hz; true when the phase wrapped.
     pub fn advance(&mut self, freq: f32, sample_rate: f32) -> bool {
         self.0 += (freq / sample_rate).max(0.0);
         if self.0 >= 1.0 {
@@ -128,13 +114,11 @@ impl Phase {
         (TAU * self.0).sin()
     }
 
-    /// Band-limited enough for low frequencies: a saw softened by a sine.
     pub fn saw(&self) -> f32 {
         2.0 * self.0 - 1.0
     }
 }
 
-/// Decaying envelope: `trigger` sets it, each sample multiplies it down.
 #[derive(Debug, Clone, Default)]
 pub struct Decay {
     pub level: f32,
@@ -142,7 +126,6 @@ pub struct Decay {
 }
 
 impl Decay {
-    /// Retrigger with `level` and a time constant [s].
     pub fn trigger(&mut self, level: f32, tau: f32, sample_rate: f32) {
         self.level = self.level.max(level);
         self.k = (-1.0 / (tau.max(1e-4) * sample_rate)).exp();
@@ -158,13 +141,11 @@ impl Decay {
     }
 }
 
-/// Smooth step from 0 at `e0` to 1 at `e1`.
 pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Equal-power pan: -1 left, +1 right; returns (left, right) gains.
 pub fn pan(position: f32) -> (f32, f32) {
     let a = (position.clamp(-1.0, 1.0) + 1.0) * PI / 4.0;
     (a.cos(), a.sin())

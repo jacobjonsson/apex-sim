@@ -1,59 +1,10 @@
-//! Measurement provenance (APE-412): the build's `stations.csv` in the
-//! diagnostics folder, one row per 1 m station of the lap from the start
-//! line, saying where each number came from before it was smoothed, so the
-//! track editor (its findings, `track-editor findings`) and an agent can
-//! tell a measured edge from one interpolated over a gap.
-//!
-//! ```text
-//! s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked,limit,z_measured,bank_measured,z,bank,elevation
-//! ```
-//!
-//! - `s`: distance along the built centreline from the start line [m]
-//!   (the track file's own s differs by centimetres: match rows to its
-//!   stations by `E`, `N`);
-//! - `E`, `N`: the station's centre on the source grid [m];
-//! - per side (`left`, `right`, in the direction of travel):
-//!   - `src`: where the edge came from: `photo` (the aerial photo's
-//!     asphalt-ness band), `intensity` (LiDAR intensity), `grass` (the
-//!     mapped grass), `hand` (an `[[edge]]` of the edits file), `filled`
-//!     (nothing found: interpolated over the gap) or `none` (nothing found
-//!     on that side anywhere on the lap);
-//!   - `raw`: the edge as measured, its distance along the search ray from
-//!     the search's base point [m] (empty where nothing was found);
-//!   - `off`: that measured point's distance from the final centreline,
-//!     outwards [m] (empty where nothing was found);
-//!   - `half`: the final, smoothed half-width [m] (level, as seen from
-//!     above): `off - half` is what the smoothing moved the edge;
-//! - `shift`: the centre shift applied (positive left) [m];
-//! - `fit_rms`: the surface plane fit's RMS residual [m];
-//! - `refit`: 1 where that fit was redone without outlying ground;
-//! - `despiked`: 1 where the height and bank were bridged over a spike;
-//! - `limit`: the limits that held the width or the centre there, joined by
-//!   `+` (empty: none): `band_max` / `band_min` (the measured width held to
-//!   the typical + 3.5 m / - 1.5 m), `shift` (the measured centre shift held
-//!   to 3 m), `bend` (the hairpin cap, an outer edge not found), `fold`
-//!   (the same cap where hand edges set the width, the inside giving way
-//!   first), `hand_min` (hand edges closer than the narrowest width). On
-//!   the stations a hand edge sets, `band_*` is only the measured side's
-//!   half band and `shift` does not act (APE-422);
-//! - `z_measured`, `bank_measured`: the height (in the terrain's own
-//!   vertical datum [m], what an elevation edit's `set` gives) and bank
-//!   [deg] as measured and smoothed; `z`, `bank`: as built, after the
-//!   elevation edits (APE-424);
-//! - `elevation`: the elevation edits that changed the station, joined by
-//!   `+` (empty: none).
-
 use crate::build::{Built, EdgeFrom};
 use std::fmt::Write as _;
 
-/// The file's name in the diagnostics folder.
 pub const FILE: &str = "stations.csv";
 
-/// The header line.
 pub const HEADER: &str = "s,E,N,left_src,left_raw,left_off,left_half,right_src,right_raw,right_off,right_half,shift,fit_rms,refit,despiked,limit,z_measured,bank_measured,z,bank,elevation";
 
-/// The edge source's name for a side: the band by what it is (`what`: the
-/// build's `edges_what`), `none` for a side never found anywhere.
 fn source_name(from: EdgeFrom, what: &str, side_found: bool) -> &'static str {
     match from {
         EdgeFrom::Band if what.contains("photo") => "photo",
@@ -65,7 +16,6 @@ fn source_name(from: EdgeFrom, what: &str, side_found: bool) -> &'static str {
     }
 }
 
-/// `stations.csv` for a build.
 pub fn csv(built: &Built) -> String {
     let p = &built.provenance;
     let found: [bool; 2] = std::array::from_fn(|side| p.source.iter().any(|s| s[side] != EdgeFrom::Filled));
@@ -144,9 +94,6 @@ mod tests {
         }
     }
 
-    /// One row a station; each side's source by name (the band by what it
-    /// is), empty raw values where nothing was found, `none` for a side
-    /// never found.
     #[test]
     fn writes_one_row_a_station() {
         use EdgeFrom::*;

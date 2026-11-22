@@ -1,46 +1,3 @@
-//! The far land's meshes (APE-101): the fields, hedgerows and woods
-//! `apex_track::horizon` places beyond the track's own ground, as low
-//! meshes on its made-up hills that the aerial perspective fades into the
-//! haze.
-//!
-//! - The ground: each field a 4 x 4 grid on the hills (shared edges are
-//!   split alike, so neighbours meet without cracks), grass or crop by the
-//!   season; a strip over the heightmap's faded rim, a little under the
-//!   fields where they overlap it.
-//! - Hedgerows: a rounded bank of leaves along the field edge, swelling
-//!   into a crown where a tree stands in it; finely shaped up to
-//!   [`LAND_NEAR`] from their patch, coarse beyond.
-//! - Woods: a canopy over the whole field, its edge dropping to the
-//!   ground.
-//!
-//! Batched by look in [`LAND_PATCH`] squares; none of it casts shadows:
-//! the ground's coarse caster ([`ground_caster`]) stands in for its hills.
-//!
-//! Measured far land (APE-130, `Horizon::measured`) is drawn from its
-//! samples instead, in patches of [`MEASURED_PATCH`] samples (960 m):
-//!
-//! - The ground: the samples' triangles, coloured by their land use (grass,
-//!   crops by the season, woodland floor, orchards, towns, quarries,
-//!   water), every sample up to [`LAND_NEAR`] from the patch and every
-//!   [`MEASURED_COARSE`]th beyond, with a skirt [`SKIRT`] deep round each
-//!   patch over the cracks where the two levels meet. Cells inside the
-//!   track's own measured ground are left out, and the vertices of those
-//!   that reach into it move onto its edge.
-//! - Woods: the measured canopy where it stands in masses
-//!   (`Measured::woods`), a hazy crown over each sample (APE-153), outside
-//!   the track's own scenery.
-//! - Hedgerows: the mapped hedges and the lines of trees the canopy shows
-//!   outside them, as above, without trees, a haze.
-//! - Trees (`Horizon::trees`, APE-153): those in the hedges, mapped or not,
-//!   and those alone in the fields, each as a circuit tree from mid range
-//!   out (`scenery::add_far_tree`).
-//! - Villages and roads: the mapped buildings and major roads
-//!   ([`crate::villages`], APE-154).
-//! - Water (APE-355): the cells whose corners are all water as water
-//!   (`Look::Water`: the sky mirrored at a low angle), the sea's in runs
-//!   along each row; the sea beyond the grid, a quad over each of
-//!   `Measured::sea_beyond`'s rectangles.
-
 use crate::scenery::{BARE, Batches, Look, Range, Season, Species, add_far_tree, f32x3, foliage_tone, in_leaf, lump, needles, push, rand};
 use apex_core::math::Vec3;
 use apex_render::mesh::Mesh;
@@ -49,19 +6,13 @@ use apex_track::far::LandUse;
 use apex_track::horizon::{Field, Hedgerow, Horizon, Land, Measured};
 use apex_track::scenery::Tree;
 
-/// The far land is batched in squares this wide [m].
 const LAND_PATCH: f64 = 1000.0;
-/// Hedgerows keep their shape up to this far from their patch's centre [m].
 pub const LAND_NEAR: f64 = 2500.0;
-/// Each field's ground is split this many times each way.
 const FIELD_SPLIT: usize = 4;
-/// The rim's strip: about this fine [m], this far under the fields [m],
-/// reaching this far past the core's edge under them [m].
 const RIM_STEP: f64 = 25.0;
 const RIM_DROP: f64 = 0.15;
 const RIM_OVERLAP: f64 = 15.0;
 
-/// The far land's meshes for `horizon`, as they look in `season`.
 pub fn far_land(horizon: &Horizon, terrain: &apex_track::Terrain, season: Season) -> Vec<StaticMesh> {
     if let Some(m) = &horizon.measured {
         return measured_land(horizon, m, terrain, season);
@@ -78,9 +29,6 @@ pub fn far_land(horizon: &Horizon, terrain: &apex_track::Terrain, season: Season
     b.into_static()
 }
 
-/// The ground's shadow caster (`apex_track::caster`, APE-144): the
-/// track's terrain and the far land round it, a little under them, drawn
-/// only into the sun's outer cascades.
 pub fn ground_caster(track: &apex_track::Track, horizon: &Horizon) -> Vec<StaticMesh> {
     use apex_render::MeshVertex;
     apex_track::caster::ground_caster(track, horizon)
@@ -95,7 +43,6 @@ pub fn ground_caster(track: &apex_track::Track, horizon: &Horizon) -> Vec<Static
         .collect()
 }
 
-/// The far land's ground and its unit normal at (x, y).
 fn ground(h: &Horizon, x: f64, y: f64) -> (f64, Vec3) {
     let e = 4.0;
     let gx = (h.height(x + e, y) - h.height(x - e, y)) / (2.0 * e);
@@ -103,28 +50,22 @@ fn ground(h: &Horizon, x: f64, y: f64) -> (f64, Vec3) {
     (h.height(x, y), Vec3::new(-gx, -gy, 1.0).try_normalize().unwrap_or(Vec3::Z))
 }
 
-/// Grass in `season`, a little different per `seed`.
 fn pasture(seed: u32, season: Season) -> [f64; 3] {
     let v = 0.85 + 0.3 * rand(seed, 1);
     let winter = 0.6 * (1.0 - season.leaf());
-    // The verges' olive (`apex_track`'s grass, APE-193), a little duller in
-    // winter.
     let g = [0.068 + 0.006 * winter, 0.092 - 0.014 * winter, 0.026 + 0.005 * winter];
     g.map(|c| c * v)
 }
 
-/// The ground's colour in a field.
 fn field_color(f: &Field, season: Season) -> [f32; 3] {
     land_color(f.land, f.seed, season).map(|x| x as f32)
 }
 
-/// The ground's colour on `land`, a little different per `seed`.
 fn land_color(land: Land, seed: u32, season: Season) -> [f64; 3] {
     match land {
         Land::Pasture => pasture(seed, season),
         Land::Wood => [0.03, 0.045, 0.02],
         Land::Arable => {
-            // Each field a little ahead of or behind the next.
             let own = Season { day: (season.day + 30.0 * (rand(seed, 2) - 0.5)).rem_euclid(365.0) };
             let (green, ripe) = own.crop();
             let soil = [0.052, 0.047, 0.04];
@@ -139,9 +80,6 @@ fn land_color(land: Land, seed: u32, season: Season) -> [f64; 3] {
     }
 }
 
-/// A grid over a quadrilateral (corners counter-clockwise from above) at
-/// parameters `us` x `us`, lying on the far land `lift(u, v, ground)` above
-/// it. Counter-clockwise from above.
 fn quad_grid(h: &Horizon, corners: &[[f64; 2]; 4], us: &[f64], color: [f32; 3], lift: &dyn Fn(f64, f64) -> f64) -> Mesh {
     let mut m = Mesh::new();
     let at = |u: f64, v: f64| -> [f64; 2] {
@@ -159,7 +97,6 @@ fn quad_grid(h: &Horizon, corners: &[[f64; 2]; 4], us: &[f64], color: [f32; 3], 
     let p = |i: usize, j: usize| points[j.min(n - 1) * n + i.min(n - 1)];
     for j in 0..n {
         for i in 0..n {
-            // The normal from the neighbours (one-sided at the edges).
             let du = p(i + 1, j) - p(i.saturating_sub(1), j);
             let dv = p(i, j + 1) - p(i, j.saturating_sub(1));
             let normal = du.cross(dv).try_normalize().unwrap_or(Vec3::Z);
@@ -185,8 +122,6 @@ fn field(b: &mut Batches, h: &Horizon, f: &Field, season: Season) {
     let at = centre_of(&f.corners);
     b.add(Look::Land, Range::All, at, &quad_grid(h, &f.corners, &us, field_color(f, season), &|_, _| 0.0));
     if f.land == Land::Wood {
-        // The canopy: its edge on the ground, a few metres in at full
-        // height, which varies tree by tree.
         let us = [0.0, 0.035, 0.2, 0.4, 0.6, 0.8, 0.965, 1.0];
         let top = 13.0 + 8.0 * rand(f.seed, 7);
         let lift = |u: f64, v: f64| {
@@ -202,8 +137,6 @@ fn field(b: &mut Batches, h: &Horizon, f: &Field, season: Season) {
     }
 }
 
-/// The strip over the heightmap's faded rim: four rectangles round
-/// `inner`, reaching a little past `core` (under the fields).
 fn rim(b: &mut Batches, h: &Horizon, season: Season) {
     let (i, c) = (h.inner, h.core);
     if i == c {
@@ -218,7 +151,6 @@ fn rim(b: &mut Batches, h: &Horizon, season: Season) {
     ];
     let color = pasture(7, season).map(|x| x as f32);
     for r in rects {
-        // In pieces of about LAND_PATCH / 4, each into its own patch.
         let pieces = |lo: f64, hi: f64| ((hi - lo) / (0.25 * LAND_PATCH)).ceil().max(1.0) as usize;
         let (px, py) = (pieces(r[0], r[2]), pieces(r[1], r[3]));
         for jy in 0..py {
@@ -249,12 +181,6 @@ fn rim(b: &mut Batches, h: &Horizon, season: Season) {
     }
 }
 
-/// A hedgerow: a rounded bank of leaves along its edge, swelling into the
-/// crown of each tree standing in it. `fine`: sampled every few metres
-/// with a five-point section; else coarse, three points, at the trees.
-/// `hazy` (the measured far land's, APE-153): drawn as a haze
-/// (`Look::Haze`), dense leaves in leaf, dense twigs bare, its top ragged
-/// (solid, a bare hedge was a brown plank).
 fn hedgerow(b: &mut Batches, h: &Horizon, g: &Hedgerow, season: Season, fine: bool, hazy: bool) {
     let d = Vec3::new(g.to[0] - g.from[0], g.to[1] - g.from[1], 0.0);
     let len = d.length();
@@ -272,7 +198,6 @@ fn hedgerow(b: &mut Batches, h: &Horizon, g: &Hedgerow, season: Season, fine: bo
     }
     at.sort_by(f64::total_cmp);
     at.dedup_by(|a, b| (*a - *b).abs() < 0.5);
-    // Height above the ground and half width along it.
     let shape = |s: f64| -> (f64, f64) {
         let (mut top, mut half) = (g.height, 1.0 + 0.2 * g.height);
         for &(t, height, crown) in &g.trees {
@@ -294,7 +219,6 @@ fn hedgerow(b: &mut Batches, h: &Horizon, g: &Hedgerow, season: Season, fine: bo
         let (top, half) = shape(s);
         for (j, q) in section.iter().enumerate() {
             let pos = p + left * (q[0] * half) + Vec3::Z * (z - 0.5 + q[1] * (top + 0.5));
-            // Outward across the bank (the sides lean out a little).
             let normal = (left * q[0] + Vec3::Z * (0.4 + q[1])).try_normalize().unwrap_or(Vec3::Z);
             let shade = if j == 0 || j + 1 == k { 0.75 } else { 1.0 };
             push(&mut m, pos, normal, tone.map(|c| c * shade));
@@ -304,7 +228,6 @@ fn hedgerow(b: &mut Batches, h: &Horizon, g: &Hedgerow, season: Season, fine: bo
         for j in 0..k as u32 - 1 {
             let k = k as u32;
             let (a, b2, c, d) = (i * k + j, i * k + j + 1, (i + 1) * k + j + 1, (i + 1) * k + j);
-            // Wound to face out of the bank.
             let (pa, pb, pc) = (vertex(&m, a), vertex(&m, b2), vertex(&m, c));
             let n = vertex_normal(&m, a) + vertex_normal(&m, c);
             if (pb - pa).cross(pc - pa).dot(n) >= 0.0 {
@@ -314,8 +237,6 @@ fn hedgerow(b: &mut Batches, h: &Horizon, g: &Hedgerow, season: Season, fine: bo
             }
         }
     }
-    // Each end rounded off to a point a little beyond it, half the bank's
-    // height (open, the bank showed hollow end on: APE-129).
     for (first, out) in [(0u32, -dir), ((at.len() - 1) as u32 * k as u32, dir)] {
         let s = if first == 0 { 0.0 } else { len };
         let p = Vec3::new(g.from[0], g.from[1], 0.0) + dir * s;
@@ -336,7 +257,6 @@ fn hedgerow(b: &mut Batches, h: &Horizon, g: &Hedgerow, season: Season, fine: bo
     let mid = Vec3::new(0.5 * (g.from[0] + g.to[0]), 0.5 * (g.from[1] + g.to[1]), 0.0);
     let range = if fine { Range::LandNear } else { Range::LandFar };
     if hazy {
-        // Twigs as dense as needles: a hedge is thick with them.
         let m = if season.leaf() < BARE { needles(m) } else { in_leaf(m) };
         b.add(Look::Haze, range, mid, &m);
     } else {
@@ -354,36 +274,15 @@ fn vertex_normal(m: &Mesh, i: u32) -> Vec3 {
     Vec3::new(f64::from(n[0]), f64::from(n[1]), f64::from(n[2]))
 }
 
-// ---- measured far land (APE-130) ----
-
-/// Measured far land is batched in patches this many samples wide (960 m
-/// at 20 m).
 pub(crate) const MEASURED_PATCH: usize = 48;
-/// Its far level of detail keeps every this many samples (80 m).
 pub(crate) const MEASURED_COARSE: usize = 4;
-/// Each patch's edge hangs a skirt this far down [m]: where a near patch
-/// meets a far one, their edges differ between the far one's vertices.
 pub(crate) const SKIRT: f64 = 8.0;
-/// A wood's crowns: their tops this many times the canopy's height (a
-/// sample's canopy is the mean over its trees, under their tops), each
-/// this many times as wide as the samples it stands for (overlapping its
-/// neighbours') when they are `WOOD_FULL` [m] tall or more (lower, down
-/// to 0.6 times as wide), this many sides round; and the share of the
-/// woods in stands of conifers.
 const WOOD_TOP: f64 = 1.1;
 const WOOD_CROWN: f64 = 0.65;
 const WOOD_FULL: f64 = 14.0;
 const WOOD_SEGMENTS: usize = 6;
 const WOOD_CONIFERS: f64 = 0.08;
 
-/// A measured field's crop in `season` (APE-160): each field one of an
-/// English rotation's crops, a little ahead of or behind the next, through
-/// its year. Winter wheat (green from spring, gold from July, stubble after
-/// the harvest, drilled again in the autumn), winter barley (gold three
-/// weeks sooner), oilseed rape (yellow in flower in late April and May) or
-/// a spring crop (beet, potatoes, maize: ploughed soil until the rows close
-/// in early summer). So arable land reads as a patchwork in June too, not
-/// as grass (one crop curve for all of it was green as the pasture then).
 fn crop(seed: u32, season: Season) -> [f64; 3] {
     use crate::scenery::smooth;
     let d = season.day + 20.0 * (rand(seed, 2) - 0.5);
@@ -393,7 +292,6 @@ fn crop(seed: u32, season: Season) -> [f64; 3] {
     let gold = [0.17, 0.14, 0.065];
     let kind = rand(seed, 5);
     let color = if kind < 0.55 {
-        // Winter cereals: barley ripens and is cut sooner.
         let early = if kind < 0.4 { 0.0 } else { 25.0 };
         let leaf = [0.04, 0.1, 0.028];
         let cover = 0.35 + 0.65 * smooth(60.0, 125.0, d) - 0.65 * smooth(205.0 - early, 215.0 - early, d);
@@ -403,8 +301,6 @@ fn crop(seed: u32, season: Season) -> [f64; 3] {
         let cut = smooth(218.0 - early, 226.0 - early, d) * (1.0 - smooth(255.0, 270.0, d));
         mix(mix(green, gold, ripe * (1.0 - smooth(218.0 - early, 226.0 - early, d))), stubble, cut)
     } else if kind < 0.7 {
-        // Oilseed rape: dark green over the winter, yellow in flower, its
-        // pods ripening brown, cut in July.
         let leaf = [0.035, 0.09, 0.025];
         let flower = smooth(100.0, 112.0, d) * (1.0 - smooth(132.0, 148.0, d));
         let pods = smooth(150.0, 195.0, d);
@@ -413,8 +309,6 @@ fn crop(seed: u32, season: Season) -> [f64; 3] {
         let c = mix(mix(soil, leaf, 0.6 * sown + 0.4 * smooth(60.0, 110.0, d)), [0.32, 0.27, 0.02], flower);
         mix(mix(c, [0.1, 0.09, 0.05], pods), stubble, cut)
     } else {
-        // Spring crops: ploughed soil until their rows close in summer,
-        // lifted in the autumn.
         let leaf = [0.035, 0.085, 0.02];
         let cover = smooth(125.0, 190.0, d) * (1.0 - smooth(285.0, 305.0, d));
         mix([0.06, 0.05, 0.04], leaf, cover)
@@ -423,59 +317,37 @@ fn crop(seed: u32, season: Season) -> [f64; 3] {
     color.map(|c| c * v)
 }
 
-/// The ground's colour on measured land.
 fn use_color(use_: LandUse, tone: u8, season: Season) -> [f64; 3] {
     let seed = (u32::from(tone) + 1).wrapping_mul(0x9E37_79B9) ^ (use_ as u32).wrapping_mul(0x85EB_CA6B);
     let mix = |a: [f64; 3], b: [f64; 3], t: f64| -> [f64; 3] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t) };
     match use_ {
         LandUse::Pasture | LandUse::Unmapped => land_color(Land::Pasture, seed, season),
         LandUse::Arable => crop(seed, season),
-        // Bare, the floor of a wood is last year's leaves (APE-153: seen
-        // through the twigs).
         LandUse::Wood => mix(land_color(Land::Wood, seed, season), [0.05, 0.04, 0.028], 1.0 - season.leaf()),
         LandUse::Orchard => mix(land_color(Land::Pasture, seed, season), land_color(Land::Wood, seed, season), 0.5),
-        // Roofs, roads and gardens.
         LandUse::Built => mix([0.065, 0.062, 0.058], pasture(seed, season), 0.35).map(|c| c * (0.9 + 0.2 * rand(seed, 4))),
         LandUse::Bare => [0.12, 0.11, 0.09],
-        // The North Sea's own colour under its reflection (APE-355): a
-        // grey green, dark.
         LandUse::Water => WATER,
-        // Dry dune sand (APE-355), pale.
         LandUse::Sand => [0.26, 0.235, 0.175].map(|c| c * (0.92 + 0.16 * rand(seed, 4))),
-        // The dunes' grassland and heath, and their scrub (APE-361): a
-        // mosaic, as the 2024 aerial photo shows OpenStreetMap's scrub
-        // round the circuit (track-import's cover.txt): marram grass 72 %,
-        // bare sand 14 %, scrub 9 %, lawn 5 %, in the near ground's tones
-        // (APE-359, `shaders.hlsl`'s DUNE_*); the heath and grassland as
-        // much sand, less scrub.
         LandUse::Dune => dune_mosaic([0.14, 0.76, 0.05, 0.05]).map(|c| c * (0.9 + 0.2 * rand(seed, 4))),
         LandUse::Scrub => dune_mosaic([0.14, 0.72, 0.09, 0.05]).map(|c| c * (0.88 + 0.24 * rand(seed, 4))),
     }
 }
 
-/// The near ground's cover tones [linear albedo] (APE-359): dune sand,
-/// marram grass, scrub, and the lawn (the track's terrain colour).
 const DUNE_TONES: [[f64; 3]; 4] = [[0.26, 0.235, 0.175], [0.095, 0.095, 0.05], [0.03, 0.04, 0.016], [0.066, 0.09, 0.026]];
 
-/// The dunes' mosaic's colour: shares of sand, marram grass, scrub and
-/// lawn.
 fn dune_mosaic(share: [f64; 4]) -> [f64; 3] {
     std::array::from_fn(|k| (0..4).map(|q| share[q] * DUNE_TONES[q][k]).sum())
 }
 
-/// Water's colour under the sky's reflection (APE-355).
 const WATER: [f64; 3] = [0.018, 0.03, 0.032];
 
-/// The lattice of a patch's level of detail: every `step` samples from
-/// `lo` to `hi`, `hi` always in.
 fn lattice(lo: usize, hi: usize, step: usize) -> Vec<usize> {
     let mut v: Vec<usize> = (lo..hi).step_by(step).collect();
     v.push(hi);
     v
 }
 
-/// The measured far land's meshes: the ground in patches, each in two
-/// levels of detail, its woods' canopy, and the hedgerows.
 fn measured_land(h: &Horizon, m: &Measured, terrain: &apex_track::Terrain, season: Season) -> Vec<StaticMesh> {
     let l = &m.land;
     let mut b = Batches::new(MEASURED_PATCH as f64 * l.cell, season);
@@ -496,14 +368,11 @@ fn measured_land(h: &Horizon, m: &Measured, terrain: &apex_track::Terrain, seaso
     for t in &h.trees {
         add_far_tree(&mut b, t, season, Range::LandNear, Range::LandFar);
     }
-    // Its villages and roads (APE-154).
     crate::villages::villages(&mut b, h, m, terrain);
     sea_beyond(&mut b, m);
     b.into_static()
 }
 
-/// The sea beyond the grid (APE-355, `Measured::sea_beyond`): a level
-/// quad over each of its rectangles, to the haze.
 fn sea_beyond(b: &mut Batches, m: &Measured) {
     let Some(z) = m.land.sea.map(f64::from) else { return };
     for r in m.sea_beyond() {
@@ -520,23 +389,17 @@ fn inside(r: &[f64; 4], p: [f64; 2]) -> bool {
     p[0] > r[0] && p[0] < r[2] && p[1] > r[1] && p[1] < r[3]
 }
 
-/// One patch's ground and canopy at one level of detail: the samples at
-/// `is` x `js`.
 #[allow(clippy::too_many_arguments)]
 fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: &[usize], step: usize, range: Range, season: Season) {
     let l = &m.land;
     let (nx, ny) = (is.len(), js.len());
     let pos = |a: usize, c: usize| l.position(is[a], js[c]);
-    // Cells left out: wholly inside `inner` (the track's own ground).
     let drawn = |a: usize, c: usize| [(a, c), (a + 1, c), (a + 1, c + 1), (a, c + 1)].iter().any(|&(x, y)| !inside(&h.inner, pos(x, y)));
-    // A vertex inside `inner` (of a cell that is drawn) moves onto its
-    // edge, so the land meets the track's ground there.
     let place = |a: usize, c: usize| -> [f64; 2] {
         let p = pos(a, c);
         if inside(&h.inner, p) { apex_track::horizon::nearest_edge(&h.inner, p[0], p[1]).0 } else { p }
     };
     let z_at = |i: isize, j: isize| m.z[l.index(i.clamp(0, l.cols as isize - 1) as usize, j.clamp(0, l.rows as isize - 1) as usize)];
-    // Averages over the samples a vertex stands for (its step's block).
     let half = (step / 2) as isize;
     let block = |a: usize, c: usize| {
         let (i, j) = (is[a] as isize, js[c] as isize);
@@ -553,7 +416,6 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
         Vec3::new(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.0)
     };
 
-    // The ground.
     let mut g = Mesh::new();
     let mut points = Vec::with_capacity(nx * ny);
     for (c, a) in (0..ny).flat_map(|c| (0..nx).map(move |a| (c, a))) {
@@ -569,9 +431,6 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
         push(&mut g, at, normal(is[a] as isize, js[c] as isize, &|_, _| 0.0), color.map(|x| x as f32));
     }
     let w = nx as u32;
-    // Water (APE-355): a cell whose four corners are water is drawn as
-    // water, not ground; a run of them along a row all at the sea's level
-    // as one quad.
     let water = |a: usize, c: usize| [(a, c), (a + 1, c), (a + 1, c + 1), (a, c + 1)].iter().all(|&(x, y)| l.land_use(is[x], js[y]).0 == LandUse::Water);
     let sea = |a: usize, c: usize| [(a, c), (a + 1, c), (a + 1, c + 1), (a, c + 1)].iter().all(|&(x, y)| l.is_sea(is[x], js[y]));
     let mut wm = Mesh::new();
@@ -584,8 +443,6 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
                 continue;
             }
             if water(a, c) {
-                // Its run along the row: sea cells while they last, else
-                // the one cell.
                 let mut end = a + 1;
                 if sea(a, c) {
                     while end < nx - 1 && drawn(end, c) && sea(end, c) {
@@ -608,9 +465,6 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
             a += 1;
         }
     }
-    // Skirts along the patch's edges, under drawn cells, seen from
-    // either side.
-    // (from, to, the cell inside) for each step along the edges.
     type Edge = ((usize, usize), (usize, usize), (usize, usize));
     let edges: Vec<Edge> = (0..nx - 1)
         .flat_map(|a| [((a, 0), (a + 1, 0), (a, 0)), ((a, ny - 1), (a + 1, ny - 1), (a, ny - 2))])
@@ -635,22 +489,7 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
         b.add(Look::Water, range, centre, &wm);
     }
 
-    // The woods (APE-153): a hazy crown over each lattice vertex under
-    // trees, as wide as the samples it stands for and a little more (the
-    // crowns run into each other), jittered off the lattice, its top
-    // [`WOOD_TOP`] times the canopy's height over the ground and its foot
-    // near the ground, so a wood's edge is leaves (or twigs) down to the
-    // ground. Hazes as the far trees of the circuit are (`Look::Haze`): in
-    // leaf dense, ragged at their rims, so a wood's top is a rough line of
-    // crowns; bare, a see-through cloud of twigs, denser where the eye
-    // passes through more crowns. (They were columns 20 m square, blocky
-    // from 300 m out, solid brown in winter.) A stand of conifers here and
-    // there, needles. A patch draws the crowns of its vertices but the last
-    // row and column (the next patch's first), save at the grid's edge.
     let (cols, rows) = (l.cols as isize, l.rows as isize);
-    // The woods over the samples a vertex at sample (i, j) stands for: as
-    // measured, or far out the mean of the trees in its block where they
-    // cover a quarter of it.
     let tall = |i: isize, j: isize| -> f64 {
         if i < 0 || j < 0 || i >= cols || j >= rows {
             return 0.0;
@@ -690,7 +529,6 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
             let seed = (u32::from(tone) + 1).wrapping_mul(0x2545_F491) ^ (u as u32);
             let own = seed ^ ((ii as u32) << 12) ^ jj as u32;
             let r = |salt: u32| rand(own, salt);
-            // Stands of conifers, about 80 m across.
             let conifer = rand(((ii / 4) as u32).wrapping_mul(0x9E37_79B9) ^ (jj / 4) as u32, 13) < WOOD_CONIFERS;
             let tree = Tree { base: Vec3::ZERO, height: 15.0, crown: 5.0, conifer, seed };
             let species = if conifer {
@@ -701,17 +539,11 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
                 Species::Beech
             };
             let (tone_rgb, _) = foliage_tone(&tree, species, season);
-            // Crowns in light and shade: each a little different.
             let vary = (0.7 + 0.35 * r(11)) as f32;
             let color = tone_rgb.map(|v| v * vary);
             let at = Vec3::new(x + 0.5 * span * (r(14) - 0.5), y + 0.5 * span * (r(15) - 0.5), 0.0);
             let top = WOOD_TOP * t * (0.92 + 0.16 * r(16));
-            // Low woods (scrub, thick hedges) narrower: as wide, they were
-            // flat lozenges.
             let across = span * WOOD_CROWN * (top / WOOD_FULL).clamp(0.6, 1.0) * (0.88 + 0.24 * r(17));
-            // Its top over the ground at its middle, its foot near the
-            // lowest ground under it (on a slope a crown the height of the
-            // canopy over its middle left a gap under its downhill side).
             let ground = h.height(at.x, at.y);
             let low = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)].iter().fold(ground, |lo, &(dx, dy)| lo.min(h.height(at.x + 0.8 * across * dx, at.y + 0.8 * across * dy)));
             let (crest, foot) = (ground + top, low + 0.04 * top);
@@ -733,11 +565,6 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
     }
 }
 
-/// A crown of a wood (`Look::Haze`): a lump `radii` about `centre`, a
-/// little uneven, its normals the unit sphere's it is stretched from, so
-/// the haze's chord through it (n.v) is the ellipsoid's own looked at level
-/// or from above (its true normals, tilted up on a flattened crown, made
-/// its sides thin).
 fn wood_crown(centre: Vec3, radii: Vec3, seed: u32, color: [f32; 3]) -> Mesh {
     let mut m = lump(WOOD_SEGMENTS, centre, radii, 0.15, seed, (centre, 0.0), color);
     for v in &mut m.vertices {
@@ -747,7 +574,6 @@ fn wood_crown(centre: Vec3, radii: Vec3, seed: u32, color: [f32; 3]) -> Mesh {
     m
 }
 
-/// A lattice vertex's index (column, row) in a patch `nx` wide.
 fn c_index((a, c): (usize, usize), nx: usize) -> u32 {
     (c * nx + a) as u32
 }
@@ -758,7 +584,6 @@ mod tests {
     use crate::scenery::Look;
     use std::path::Path;
 
-    /// A digest of meshes: origins, ranges, flags, vertices and indices.
     fn digest(meshes: &[StaticMesh]) -> u64 {
         let mut d = apex_core::digest::Fnv64::new();
         for m in meshes {
@@ -778,15 +603,6 @@ mod tests {
         d.finish()
     }
 
-    /// Measured far land (APE-130): the ground lies on the far land's
-    /// surface (its skirts `SKIRT` under it; its roads, APE-154, lifted
-    /// over the ground of their level), near and far levels both there,
-    /// the hedgerows and the hazy crowns of its woods and trees (APE-153)
-    /// on the ground, no taller than the LiDAR's tallest trees; none of it
-    /// casts a shadow; its water (APE-355) on the far land's ground, and
-    /// where the grid reaches the sea, the sea beyond it at its level. Over
-    /// every library track with a `.far` file: Zandvoort's (APE-355),
-    /// Magny-Cours' and the Nurburgring's (APE-418).
     #[test]
     fn measured_far_land_lies_on_its_ground() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
@@ -822,10 +638,8 @@ mod tests {
                 let e = measured.extent();
                 for v in &m.vertices {
                     let (x, y, z) = at(v);
-                    // (On the grid's edge, within the vertices' rounding.)
                     let g = h.height(x.clamp(e[0], e[2]), y.clamp(e[1], e[3]));
                     let road = crate::villages::drawn_ground(&h, measured, track.terrain(), level, x, y) + crate::villages::ROAD_LIFT[usize::from(level)];
-                    // A bridge's road (APE-160) over it.
                     let bridge = || measured.land.roads.iter().filter(|r| !r.deck.is_empty()).any(|r| r.line.iter().any(|p| (p[0] - x).hypot(p[1] - y) < r.width + 6.0)) && z > road - 0.02;
                     assert!(
                         (z - g).abs() < 0.02 || (z + SKIRT - g).abs() < 0.02 || (z - road).abs() < 0.02 || bridge(),
@@ -834,18 +648,12 @@ mod tests {
                 }
             } else if m.material == haze && m.draw_range == [0.0, LAND_NEAR] {
                 for v in &m.vertices {
-                    // Hedgerows and crowns: a hedge bank's foot or a wood's
-                    // crown under the ground on a slope's uphill side at
-                    // most (they reach the ground on the downhill side),
-                    // their tops under the tallest trees.
                     let (x, y, z) = at(v);
                     let g = h.height(x, y);
                     assert!(z >= g - 25.0 && z <= g + 50.0, "haze at ({x:.0}, {y:.0}) {z:.2}, the far land {g:.2}");
                     hazes += 1;
                 }
             } else if m.material == water {
-                // Water (APE-355): on the far land's ground, or beyond the
-                // grid at the sea's level.
                 let e = measured.extent();
                 for v in &m.vertices {
                     let (x, y, z) = at(v);
@@ -858,35 +666,20 @@ mod tests {
                     }
                 }
             } else if m.material != haze {
-                // Nothing else but the trees' trunks and the villages.
                 assert!(m.material == Look::FarBark.material(season) || m.material == Look::Village.material(season), "{:?}", m.material);
             }
         }
         eprintln!("{} meshes, {near} near and {far} far ground patches, {hazes} near haze vertices, {triangles} triangles; {wet} water vertices on the far land, {beyond} beyond it ({} rectangles of sea)", meshes.len(), measured.sea_beyond().len());
         assert!(near > 100 && far > 100 && hazes > 100_000);
-        // Where the grid reaches the sea, it runs on beyond (APE-355).
         assert_eq!(measured.land.sea.is_some(), wet > 0 && beyond > 0, "{wet} water vertices, {beyond} beyond the grid");
     }
 
-    /// Without measured far land (APE-130), the procedural far land's
-    /// meshes and its shadow caster do not change by accident, in June
-    /// and January (digests taken on Zandvoort when it became the only
-    /// track, APE-314; the old tracks' had held since APE-130, changing
-    /// only with the pit lanes, APE-100 and APE-243, and run-off,
-    /// APE-296). The caster follows the track's verges: it changed with
-    /// Zandvoort's measured kerbs (APE-354), whose wide strips move them,
-    /// with its run-off zones (APE-356), which take them out, and with the
-    /// cross-section profile (APE-358), which raises or lowers them by the
-    /// asphalt edge's height off the plane, and with the verge's taper to
-    /// the pit lane where it joins the lap (APE-347), and with the banked
-    /// asphalt's width laid along the bank (APE-366).
     #[test]
     fn procedural_far_land_meshes_are_unchanged() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let (file, want) = ("tracks/zandvoort.toml", [0xd856_8b63_c605_8405u64, 0xd468_8122_eac8_66c8, 0xeec7_f111_2066_7137]);
         let track = apex_track::Track::load(&data, file).unwrap();
         let mut scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
-        // The procedural far land, also once a measured one is added.
         scenery.far = None;
         let h = Horizon::build(&track, &scenery);
         let got = [digest(&far_land(&h, track.terrain(), Season { day: 172.0 })), digest(&far_land(&h, track.terrain(), Season { day: 15.0 })), digest(&ground_caster(&track, &h))];

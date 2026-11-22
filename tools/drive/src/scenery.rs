@@ -1,26 +1,3 @@
-//! Circuit scenery for the renderer: meshes for what `apex_track::scenery`
-//! places around a track (barriers, buildings, grandstands, the pits, the
-//! start gantry, marshal posts, braking boards, trees), and the start
-//! lights, which change from frame to frame.
-//!
-//! Everything that never moves is baked into static meshes, batched by
-//! material and by 120 m square patches, so the renderer culls a patch at
-//! a time (per view on triple screens) and draws each batch in one call.
-//! Trees (APE-101) take their crown's shape from their kind ([`Species`]:
-//! oak, beech, ash, spruce, pine, three shapes each, [`Crown`]) and their
-//! colour from the season ([`Season`]: fresh in May, turned in October,
-//! bare twigs in winter). They come in three levels of detail per patch:
-//! up close the trunk and branches, a solid core of the crown's masses and
-//! leaf cards round it ([`leaf_cards`], `Detail::Leaves`: cut to leaves in
-//! the shader, so the sky shows between them and the silhouette breaks up);
-//! further out a haze the size of the crown, solid through the middle,
-//! ragged at the rim (APE-151: a lump showed six-sided against the sky),
-//! coarser in the distance. A bare broadleaf in winter and a pine are a
-//! see-through haze from mid range out (APE-147), a pine with a few cards
-//! on top, where the crown meets the sky. Each patch
-//! switches as a whole at its distance range (APE-102). Beyond the track's
-//! own ground, the far land ([`crate::horizon`]).
-
 use apex_core::math::{Quat, Vec3};
 use apex_render::mesh::{Mesh, cuboid, lathe, sphere, tube};
 use apex_render::{Camera, Detail, Material, MeshId, MeshInstance, MeshVertex, StaticMesh};
@@ -30,73 +7,34 @@ use apex_track::scenery::{Barrier, BarrierKind, Block, BrakeBoard, Building, Gan
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 
-/// Side of the square patches static scenery is batched in [m].
 const PATCH: f64 = 120.0;
-/// Trees: the detailed level (lobes and leaf cards) up to this far from a
-/// patch's centre, one lump with a few big cards up to the next, a coarse
-/// lump beyond [m]. Past ~150 m a leaf is under a pixel and the cards draw
-/// their mean cover, so the near level's detail no longer shows.
 const TREE_NEAR: f64 = 160.0;
 const TREE_FAR: f64 = 700.0;
-/// A leaf's and a needle cluster's length on the cards [m].
 const LEAF: f32 = 0.2;
 const NEEDLE: f32 = 0.16;
-/// A twig's length on a bare broadleaf's cards [m], and how few leaves
-/// ([`Season::leaf`]) leave a broadleaf bare: its crown its limbs and twigs.
 const TWIG: f32 = 0.2;
 pub(crate) const BARE: f64 = 0.3;
-/// Tyre walls as stacks up to this far, a plain band beyond [m].
 const TYRE_NEAR: f64 = 260.0;
 
-/// How a batch is shaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Look {
-    /// Vertex colours on a rough dielectric: concrete, buildings, tyres,
-    /// boards, seats, bark.
     Matte,
-    /// Galvanised steel: guard rails, posts, the gantry's frame.
     Steel,
-    /// The trees: the solid masses of the crowns (inside the cards, up
-    /// close), shaded as leaves in the cards' pattern (APE-129), the
-    /// conifers' as needles, and the trunks and branches (each marked by
-    /// its uv: [`needles`], [`bark`]). Up close (`Crown`) their rims are
-    /// cut to leaves.
     Foliage,
     Crown,
-    /// A bare broadleaf's or a pine's crown from mid range out: a haze of
-    /// twigs or needles on a lump the size of the crown, thinning to
-    /// nothing at its rim (APE-147: drawn solid, the lumps were dark six-
-    /// sided lollipops on the skyline). No shadow: [`Look::CrownShadow`].
     Haze,
-    /// The solid stand-in that casts a hazy crown's shadow (the lump the
-    /// haze replaced), never seen.
     CrownShadow,
-    /// A far tree's trunk and boughs (APE-153): as [`Look::Foliage`], but
-    /// casting no shadow, as nothing in the far land does.
     FarBark,
-    /// Leaf cards round the crowns (see-through between the leaves).
     Leaves,
-    /// The conifers' cards: needles.
     Needles,
-    /// Chain-link fabric (see-through, no shadow).
     Fence,
-    /// The pit lane's asphalt.
     Asphalt,
-    /// The far land's ground: grass (and crops) by vertex colour, no
-    /// shadow (it lies beyond the shadow map).
     Land,
-    /// The far land's hedgerows and woods: leaves, no shadow.
     Canopy,
-    /// The far land's buildings (APE-154): vertex colours on a rough
-    /// dielectric, as `Matte`, no shadow.
     Village,
-    /// The far land's water (APE-355): the sea and lakes, vertex colours (the
-    /// water's own, dark) on a smooth dielectric that mirrors the sky at a
-    /// low angle, no shadow.
     Water,
 }
 
-/// The far land's water's roughness (APE-355).
 const WATER_ROUGHNESS: f32 = 0.18;
 
 impl Look {
@@ -108,8 +46,6 @@ impl Look {
             Look::Crown => Material { detail_params: [1.0, 0.0, LEAF], ..Look::Canopy.material(season) },
             Look::Haze => Material { detail_params: [2.0, 0.0, LEAF], ..Look::Canopy.material(season) },
             Look::CrownShadow | Look::FarBark => Look::Foliage.material(season),
-            // Bare in winter: twigs, joined up (APE-129); thinning leaves
-            // either side of it.
             Look::Leaves if season.leaf() < BARE => Material::twigs(1.0, TWIG),
             Look::Leaves => Material::leaves((0.45 + 0.5 * season.leaf()) as f32, false, LEAF),
             Look::Needles => Material::leaves(0.95, true, NEEDLE),
@@ -118,8 +54,6 @@ impl Look {
             Look::Land => Material::glossy([1.0; 3], 0.95).with_detail(Detail::Grass),
             Look::Canopy => Material::glossy([1.0; 3], 0.8).with_detail(Detail::Foliage),
             Look::Village => Look::Matte.material(season),
-            // Rippled: the sun's glitter spread, the sky's reflection
-            // blurred a little.
             Look::Water => Material::glossy([1.0; 3], WATER_ROUGHNESS),
         }
     }
@@ -133,17 +67,14 @@ impl Look {
     }
 }
 
-/// A level of detail: drawn over this range of camera distance [m].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Range {
     All,
     Near,
     Mid,
     Far,
-    /// Tyre walls: stacks near, a band far.
     TyreNear,
     TyreFar,
-    /// The far land's hedgerows: finely shaped near, coarse far.
     LandNear,
     LandFar,
 }
@@ -163,21 +94,17 @@ impl Range {
     }
 }
 
-/// Geometry gathered per (look, patch, range), in the track frame.
 pub(crate) struct Batches {
     map: HashMap<(Look, i64, i64, Range), Mesh>,
-    /// The patches' side [m].
     patch: f64,
     season: Season,
 }
 
 impl Batches {
-    /// Batches in square patches `patch` [m] across, shaded for `season`.
     pub(crate) fn new(patch: f64, season: Season) -> Self {
         Self { map: HashMap::new(), patch, season }
     }
 
-    /// Adds `mesh` (track-frame coordinates) to the patch holding `at`.
     pub(crate) fn add(&mut self, look: Look, range: Range, at: Vec3, mesh: &Mesh) {
         let key = (look, (at.x / self.patch).floor() as i64, (at.y / self.patch).floor() as i64, range);
         self.map.entry(key).or_default().append(mesh);
@@ -221,48 +148,35 @@ impl Batches {
     }
 }
 
-/// The scenery as the renderer takes it.
 pub struct SceneryMeshes {
-    /// Upload once with `Renderer::add_static_mesh`.
     pub statics: Vec<StaticMesh>,
-    /// The start lights: where each lamp is and which way it faces.
     pub lamps: Vec<Lamp>,
     pub scenery: Scenery,
-    /// The far land round it (its meshes are in `statics`).
     pub horizon: Horizon,
-    /// Triangles in the statics (all levels of detail).
     pub triangles: usize,
 }
 
-/// One start light.
 #[derive(Debug, Clone, Copy)]
 pub struct Lamp {
     pub position: Vec3,
     pub orientation: Quat,
-    /// Which column (0..5, left to right as the grid sees them); green
-    /// lamps are column 5.
     pub column: usize,
     pub green: bool,
 }
 
 impl Lamp {
-    /// Whether this lamp is on.
     pub fn lit(&self, lights: StartLights) -> bool {
         if self.green { lights.green } else { self.column < lights.reds }
     }
 }
 
-/// What the start lights show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StartLights {
-    /// Red columns lit, 0..=5, from the left.
     pub reds: usize,
     pub green: bool,
 }
 
 impl StartLights {
-    /// The start sequence at `t` seconds after it began: a red column
-    /// more every second, all five held for 1.5 s, then out (the start).
     pub fn sequence(t: f64) -> Self {
         if t < 0.0 {
             return Self::default();
@@ -273,11 +187,7 @@ impl StartLights {
 }
 
 impl SceneryMeshes {
-    /// Builds the meshes for `scenery` around `track`, the trees as they
-    /// are in `season`.
     pub fn build(track: &Track, mut scenery: Scenery, season: Season) -> Self {
-        // The far land round it all, laid over the heightmap's faded rim:
-        // what stands in the rim is lifted onto it.
         let horizon = Horizon::build(track, &scenery);
         for t in &mut scenery.trees {
             t.base.z = horizon.ground(t.base.z, t.base.x, t.base.y);
@@ -310,10 +220,6 @@ impl SceneryMeshes {
         for board in &scenery.brake_boards {
             add_brake_board(&mut b, board);
         }
-        // The trees nearest the track first, each one's cards on its track
-        // side first: the eye is on the track, so a patch's cards are
-        // drawn roughly front to back and the depth test spares many of
-        // those behind (APE-129).
         let st = track.stations();
         let mut trees: Vec<(&Tree, f64, Vec3)> = scenery
             .trees
@@ -335,18 +241,14 @@ impl SceneryMeshes {
         Self { statics, lamps, scenery, horizon, triangles }
     }
 
-    /// The lamp mesh (a lens facing +x), for `Renderer::add_mesh`.
     pub fn lamp_mesh() -> Mesh {
         tube(Vec3::ZERO, Vec3::new(0.05, 0.0, 0.0), 0.11, 12)
     }
 
-    /// The start lights as mesh instances.
     pub fn light_instances(&self, lamp: MeshId, lights: StartLights, out: &mut Vec<MeshInstance>) {
         for l in &self.lamps {
             let lit = l.lit(lights);
             let material = match (lit, l.green) {
-                // Bright; lamps keep their colour through the tone curve
-                // however bright (APE-99).
                 (true, false) => Material::emissive([1.6, 0.02, 0.005]),
                 (true, true) => Material::emissive([0.02, 1.2, 0.08]),
                 (false, false) => Material::glossy([0.06, 0.008, 0.006], 0.25),
@@ -356,16 +258,12 @@ impl SceneryMeshes {
         }
     }
 
-    /// Whether the line from `from` to `to` passes clear of every tree but
-    /// tree `skip` (each a column as wide as its crown, a little more, up
-    /// to its top) and of the buildings.
     fn clear_view(&self, from: Vec3, to: Vec3, skip: usize) -> bool {
         let d = to - from;
         let flat = d.x * d.x + d.y * d.y;
         if flat < 1.0 {
             return true;
         }
-        // Where along the line (0 .. 1) a point comes closest, and how close.
         let near = |p: Vec3| {
             let s = (((p.x - from.x) * d.x + (p.y - from.y) * d.y) / flat).clamp(0.0, 1.0);
             (s, (from.x + s * d.x - p.x).hypot(from.y + s * d.y - p.y))
@@ -386,7 +284,6 @@ impl SceneryMeshes {
             })
     }
 
-    /// Cameras for the preview's scenery shots: (name, camera).
     pub fn cameras(&self, track: &Track, fov: f64) -> Vec<(&'static str, Camera)> {
         let mut out = Vec::new();
         let look = |from: Vec3, at: Vec3| {
@@ -398,13 +295,11 @@ impl SceneryMeshes {
             }
         };
         let st = track.stations();
-        // From the grid at the lights.
         if let Some(g) = &self.scenery.gantry {
             let (x, y, _) = track.start_position();
             let z = apex_track::scenery::ground_height(track, x, y);
             out.push(("preview_scenery_gantry.png", look(Vec3::new(x, y, z + 1.0), g.centre + Vec3::Z * (g.clearance + 0.5))));
         }
-        // The pits from across the straight, above the barrier.
         if let Some(p) = &self.scenery.pits {
             let mid = p.lane[p.lane.len() / 2];
             let s = st[track.locate(mid[0], None).index];
@@ -412,7 +307,6 @@ impl SceneryMeshes {
             let from = s.centre + across * (s.half_width + 6.0) - s.tangent * 45.0 + Vec3::Z * 6.0;
             out.push(("preview_scenery_pits.png", look(from, mid[1] + Vec3::Z * 2.0)));
         }
-        // A tight bend's barriers from the verge before it.
         if let Some(tyres) = self.scenery.barriers.iter().filter(|b| b.kind == BarrierKind::TyreWall).max_by_key(|b| b.points.len()) {
             let at = tyres.points[tyres.points.len() / 2];
             let loc = track.locate(at, None);
@@ -420,12 +314,9 @@ impl SceneryMeshes {
             let from = back.centre + Vec3::Z * 1.6;
             out.push(("preview_scenery_bend.png", look(from, at + Vec3::Z * 0.8)));
         }
-        // The circuit from high above the start, along the straight.
         let s0 = st[0];
         let from = s0.centre - s0.tangent * 120.0 + Vec3::Z * 70.0;
         out.push(("preview_scenery_overview.png", look(from, s0.centre + s0.tangent * 250.0)));
-        // A tall tree up close from the track, its crown against the sky
-        // (zoomed in: the leaves at the crown's edge, APE-101).
         let tall = self.scenery.trees.iter().filter_map(|t| {
             let loc = track.locate(t.base, None);
             let s = st[loc.index];
@@ -437,12 +328,6 @@ impl SceneryMeshes {
             c.vertical_fov = 0.6 * fov;
             out.push(("preview_scenery_trees.png", c));
         }
-        // A conifer up close (APE-134): a spruce if there is one, else a
-        // pine, nearest and tallest with nothing in the way, its crown's
-        // upper part filling the frame (the cone, the needles on it). Of
-        // those, the one with the most of its frame clear (APE-138): lines
-        // through the frame's edges and corners to a little beyond the
-        // tree, so no neighbour's crown stands at the sides.
         let conifer = self.scenery.trees.iter().enumerate().filter_map(|(k, t)| {
             if !t.conifer || t.height < 8.0 {
                 return None;
@@ -456,7 +341,6 @@ impl SceneryMeshes {
                 return None;
             }
             let mut c = look(from, at);
-            // From 0.4 of the height to over the top.
             let angle = |z: f64| (z - from.z).atan2((t.base.x - from.x).hypot(t.base.y - from.y));
             c.vertical_fov = (1.15 * (angle(t.base.z + 1.05 * t.height) - angle(t.base.z + 0.4 * t.height))).clamp(0.2 * fov, 0.8 * fov);
             let (ahead, left, up) = (c.orientation.rotate(Vec3::X), c.orientation.rotate(Vec3::Y), c.orientation.rotate(Vec3::Z));
@@ -476,9 +360,6 @@ impl SceneryMeshes {
         if let Some((c, _)) = best {
             out.push(("preview_scenery_conifer.png", c));
         }
-        // Out over the far land from the part of the lap nearest the edge of
-        // the track's own ground, from 40 m over the track (above the trees
-        // at the ground's edge).
         let core = self.horizon.core;
         let margin = |s: &&apex_track::Station| (s.centre.x - core[0]).min(core[2] - s.centre.x).min(s.centre.y - core[1]).min(core[3] - s.centre.y);
         if let Some(s) = st.iter().min_by(|a, b| margin(a).total_cmp(&margin(b))) {
@@ -494,14 +375,6 @@ impl SceneryMeshes {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shapes.
-
-/// A closed solid swept along a polyline: `profile` is a closed polygon,
-/// counter-clockwise in (across, up) as seen from ahead (across = to the
-/// left of the path, up = +z, kept vertical), each of its edges coloured
-/// by `color(edge)`. Flat-shaded across the profile, smooth along the
-/// path; the ends are capped.
 fn sweep(path: &[Vec3], profile: &[[f64; 2]], color: &dyn Fn(usize) -> [f32; 3]) -> Mesh {
     let mut m = Mesh::new();
     if path.len() < 2 || profile.len() < 3 {
@@ -538,7 +411,6 @@ fn sweep(path: &[Vec3], profile: &[[f64; 2]], color: &dyn Fn(usize) -> [f32; 3])
             m.indices.extend([a0, a1, b1, a0, b1, b0]);
         }
     }
-    // Caps.
     let tris = triangulate(profile);
     for (end, i, sign) in [(false, 0, -1.0), (true, path.len() - 1, 1.0)] {
         let base = m.vertices.len() as u32;
@@ -562,7 +434,6 @@ pub(crate) fn f32x3(v: Vec3) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]
 }
 
-/// Ear-clipping triangulation of a simple counter-clockwise polygon.
 fn triangulate(poly: &[[f64; 2]]) -> Vec<[usize; 3]> {
     let mut idx: Vec<usize> = (0..poly.len()).collect();
     let mut out = Vec::new();
@@ -576,7 +447,7 @@ fn triangulate(poly: &[[f64; 2]]) -> Vec<[usize; 3]> {
             let (i0, i1, i2) = (idx[(k + n - 1) % n], idx[k], idx[(k + 1) % n]);
             let (a, b, c) = (poly[i0], poly[i1], poly[i2]);
             if cross(a, b, c) <= 1e-12 {
-                continue; // reflex or flat
+                continue;
             }
             let inside = idx.iter().any(|&j| {
                 j != i0 && j != i1 && j != i2 && {
@@ -593,7 +464,6 @@ fn triangulate(poly: &[[f64; 2]]) -> Vec<[usize; 3]> {
             break;
         }
         if !clipped {
-            // Not simple (or all flat): fan the rest.
             break;
         }
     }
@@ -603,8 +473,6 @@ fn triangulate(poly: &[[f64; 2]]) -> Vec<[usize; 3]> {
     out
 }
 
-/// A box posed in the track frame: centre, yaw about z, size (x along
-/// the yaw's direction).
 fn block(centre: Vec3, yaw: f64, size: Vec3, color: [f32; 3]) -> Mesh {
     cuboid(size).with_color(color).transformed(Quat::from_axis_angle(Vec3::Z, yaw), centre)
 }
@@ -613,7 +481,6 @@ fn yaw_of(v: Vec3) -> f64 {
     v.y.atan2(v.x)
 }
 
-/// Random 0..1 from a seed and a salt.
 pub(crate) fn rand(seed: u32, salt: u32) -> f64 {
     let mut h = u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(salt).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h ^= h >> 29;
@@ -627,15 +494,10 @@ const TYRE: [f32; 3] = [0.018, 0.018, 0.02];
 const WHITE: [f32; 3] = [0.62, 0.62, 0.6];
 const DARK: [f32; 3] = [0.03, 0.03, 0.035];
 
-// ---------------------------------------------------------------------------
-// Barriers.
-
 fn length_of(points: &[Vec3]) -> f64 {
     points.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum()
 }
 
-/// Points every `step` along a polyline (and its end), with the direction
-/// there.
 fn along(points: &[Vec3], step: f64, offset: f64) -> Vec<(Vec3, Vec3)> {
     let mut out = Vec::new();
     let mut next = offset;
@@ -657,7 +519,6 @@ fn along(points: &[Vec3], step: f64, offset: f64) -> Vec<(Vec3, Vec3)> {
     out
 }
 
-/// Lifted by `dz`.
 fn raised(points: &[Vec3], dz: f64) -> Vec<Vec3> {
     points.iter().map(|p| *p + Vec3::Z * dz).collect()
 }
@@ -667,7 +528,6 @@ fn add_barrier(b: &mut Batches, barrier: &Barrier) {
     if pts.len() < 2 || length_of(pts) < 0.5 {
         return;
     }
-    // Long barriers go in pieces, so each lands in its own patch.
     let mut start = 0;
     while start + 1 < pts.len() {
         let mut end = start + 1;
@@ -687,7 +547,6 @@ fn add_barrier_piece(b: &mut Batches, kind: BarrierKind, pts: &[Vec3], first: bo
     let skip_first = usize::from(!first);
     match kind {
         BarrierKind::GuardRail => {
-            // Two W-section steel beams on posts every 2 m.
             let beam: Vec<[f64; 2]> = vec![
                 [-0.03, 0.0], [0.0, 0.0], [0.035, 0.06], [0.035, 0.1], [0.0, 0.16], [0.035, 0.22], [0.035, 0.26], [0.0, 0.32],
                 [-0.03, 0.32], [-0.03, 0.0],
@@ -703,7 +562,6 @@ fn add_barrier_piece(b: &mut Batches, kind: BarrierKind, pts: &[Vec3], first: bo
             }
         }
         BarrierKind::TyreWall => {
-            // Stacks of four tyres in two rows, near; a dark band far.
             let mut profile = vec![[0.0, -0.05]];
             for k in 0..4 {
                 let z = 0.24 * f64::from(k);
@@ -739,8 +597,6 @@ fn add_barrier_piece(b: &mut Batches, kind: BarrierKind, pts: &[Vec3], first: bo
     }
 }
 
-/// A debris fence `height` tall on `pts`: posts every 4 m, a top rail and
-/// the chain-link fabric.
 fn add_fence(b: &mut Batches, at: Vec3, pts: &[Vec3], height: f64, first: bool) {
     for (p, _) in along(pts, 4.0, 0.0).into_iter().skip(usize::from(!first)) {
         b.add(Look::Steel, Range::All, at, &tube(p - Vec3::Z * 0.3, p + Vec3::Z * height, 0.045, 6));
@@ -750,8 +606,6 @@ fn add_fence(b: &mut Batches, at: Vec3, pts: &[Vec3], height: f64, first: bool) 
     add_fabric(b, at, pts, 0.0, height - 0.05);
 }
 
-/// Fence fabric from `z0` to `z1` above a polyline: one strip of quads,
-/// uv = (distance along, height) [m] for the shader's diamond mesh.
 fn add_fabric(b: &mut Batches, at: Vec3, pts: &[Vec3], z0: f64, z1: f64) {
     let mut m = Mesh::new();
     let mut s = 0.0;
@@ -774,11 +628,6 @@ fn add_fabric(b: &mut Batches, at: Vec3, pts: &[Vec3], z0: f64, z1: f64) {
     b.add(Look::Fence, Range::All, at, &m);
 }
 
-// ---------------------------------------------------------------------------
-// Buildings.
-
-/// A closed prism over a counter-clockwise footprint from `z0` to `z1`:
-/// walls `wall`, the roof `roof`.
 fn prism(footprint: &[[f64; 2]], z0: f64, z1: f64, wall: [f32; 3], roof: [f32; 3]) -> Mesh {
     let mut m = Mesh::new();
     let n = footprint.len();
@@ -821,9 +670,6 @@ fn add_building(b: &mut Batches, building: &Building) {
         add_pit_building(b, building, centre);
         return;
     }
-    // Big sheds: grey cladding; small ones: brick or render; one traced
-    // on the photo (APE-359): its roof's colour there, its walls a little
-    // darker.
     let (wall, roof) = if let Some(c) = building.colour {
         let roof = photo_albedo(c);
         (roof.map(|v| v * 0.85), roof)
@@ -835,16 +681,12 @@ fn add_building(b: &mut Batches, building: &Building) {
         ([0.55, 0.53, 0.48], [0.07, 0.07, 0.08])
     };
     b.add(Look::Matte, Range::All, centre, &prism(fp, building.base - 0.5, building.top, wall, roof));
-    // A parapet line under the roof edge on the bigger ones.
     if area > 150.0 {
         let band = prism(&grown(fp, 0.08), building.top - 0.5, building.top - 0.3, [0.12, 0.12, 0.13], roof);
         b.add(Look::Matte, Range::All, centre, &band);
     }
 }
 
-/// Pit building (APE-359): white walls under a pale roof, its fronts on
-/// the pit lane ([`Building::garages`]) a row of garage doors under a
-/// dark band, the glazed floor above them.
 fn add_pit_building(b: &mut Batches, building: &Building, centre: Vec3) {
     let fp = &building.footprint;
     let (z0, z1) = (building.base, building.top);
@@ -856,12 +698,10 @@ fn add_pit_building(b: &mut Batches, building: &Building, centre: Vec3) {
         let along = Vec3::new(c[0] - a[0], c[1] - a[1], 0.0);
         let len = along.length();
         let Some(u) = along.try_normalize() else { continue };
-        // Outward: right of the counter-clockwise edge.
         let out = Vec3::new(u.y, -u.x, 0.0);
         let yaw = yaw_of(u);
         let ground = |t: f64| Vec3::new(a[0], a[1], z0) + u * t + out * 0.04;
         let mid = ground(0.5 * len);
-        // Doors 4.4 m wide, 3.4 m high, a 1.2 m pier between.
         let doors = ((len - 1.2) / 5.6).floor().max(0.0) as usize;
         let margin = 0.5 * (len - doors as f64 * 5.6 + 1.2);
         for d in 0..doors {
@@ -870,7 +710,6 @@ fn add_pit_building(b: &mut Batches, building: &Building, centre: Vec3) {
         }
         let height = z1 - z0;
         if height > 5.5 {
-            // The band over the doors, and the glazing of the floor above.
             b.add(Look::Matte, Range::All, mid, &block(ground(0.5 * len) + Vec3::Z * 3.9, yaw, Vec3::new(len, 0.08, 0.7), [0.03, 0.09, 0.26]));
             let glass = (4.6, height - 0.9);
             if glass.1 > glass.0 + 0.8 {
@@ -883,7 +722,6 @@ fn add_pit_building(b: &mut Batches, building: &Building, centre: Vec3) {
 const PIT_WHITE: [f32; 3] = [0.6, 0.6, 0.58];
 const GARAGE_DOOR: [f32; 3] = [0.1, 0.105, 0.11];
 
-/// A counter-clockwise polygon pushed out by `d` (vertex normals).
 fn grown(fp: &[[f64; 2]], d: f64) -> Vec<[f64; 2]> {
     let n = fp.len();
     (0..n)
@@ -902,8 +740,6 @@ fn grown(fp: &[[f64; 2]], d: f64) -> Vec<[f64; 2]> {
         .collect()
 }
 
-/// The frame of a block: along (x), back (y, away from the track), up,
-/// right-handed (along flipped if it was not).
 fn frame(block: &Block) -> (Vec3, Vec3) {
     let along = if block.along.cross(block.back).z < 0.0 { -block.along } else { block.along };
     (along, block.back)
@@ -918,7 +754,6 @@ fn add_grandstand(b: &mut Batches, stand: &Block) {
     let half = 0.5 * stand.length;
     let (a, z0) = (stand.front, stand.front.z);
     let path = [a - along * half, a + along * half];
-    // Stepped seating in profile (back, up), counter-clockwise from ahead.
     let depth = stand.depth;
     let rows = ((depth - 1.6) / 0.85).floor().max(1.0) as usize;
     let d = |k: usize| 1.0 + (depth - 1.0) * k as f64 / rows as f64;
@@ -934,12 +769,10 @@ fn add_grandstand(b: &mut Batches, stand: &Block) {
     let seat_colours = [[0.02f32, 0.06, 0.22], [0.25, 0.03, 0.03], [0.5, 0.5, 0.48]];
     let seat = seat_colours[(stand.front.x.abs() as usize / 7) % seat_colours.len()];
     let seating = sweep(&path.map(|p| Vec3::new(p.x, p.y, z0)), &profile, &|e| {
-        // Horizontal edges going left (from the back): the seat rows.
         let (p, q) = (profile[e], profile[(e + 1) % profile.len()]);
         if (p[1] - q[1]).abs() < 1e-9 && q[0] < p[0] && p[1] > 1.0 { seat } else { CONCRETE }
     });
     b.add(Look::Matte, Range::All, a, &seating);
-    // Back wall above the top row, side walls, roof on columns.
     let top = z0 + stand.height;
     let wall_from = z0 + z(rows - 1);
     let back_wall = block(a + back * (depth - 0.15) + Vec3::Z * (0.5 * (wall_from + top) - z0), yaw_of(along), Vec3::new(stand.length, 0.3, top - wall_from), CONCRETE);
@@ -958,10 +791,6 @@ fn add_grandstand(b: &mut Batches, stand: &Block) {
     }
 }
 
-/// An open stand, as those put up for a race (APE-359): rows of seats in
-/// bays between light stair aisles, on a raking frame clad in dark sheeting
-/// at the back and the ends, a fascia at the front; the seats in the colour
-/// the aerial photo shows, else a dark blue.
 fn add_open_stand(b: &mut Batches, stand: &Block) {
     let (along, _) = frame(stand);
     let a = stand.front;
@@ -969,14 +798,11 @@ fn add_open_stand(b: &mut Batches, stand: &Block) {
     let depth = stand.depth;
     let rows = ((depth - 1.0) / OPEN_ROW).floor().max(1.0) as usize;
     let d = |k: usize| 1.0 + (depth - 1.0) * k as f64 / rows as f64;
-    // The front row over the fascia; the back rail on top of the last.
     let rail = 1.1;
     let front = (stand.height - rail - 0.4 * rows as f64).clamp(1.0, 2.5);
     let rise = ((stand.height - rail - front) / (rows - 1).max(1) as f64).clamp(0.15, 0.6);
     let z = |k: usize| front + rise * k as f64;
     let top = z(rows - 1) + rail;
-    // (back, up), counter-clockwise from ahead: the base (edge 0, also the
-    // ends' colour), the back up to the rail, the rows down to the front.
     let mut profile = vec![[0.0, -0.5], [depth, -0.5], [depth, top]];
     for k in (0..rows).rev() {
         profile.push([d(k + 1) - 0.15, z(k)]);
@@ -984,8 +810,6 @@ fn add_open_stand(b: &mut Batches, stand: &Block) {
     }
     profile.push([0.0, front]);
     let seat = stand.colour.map_or([0.02, 0.05, 0.18], photo_albedo);
-    // Edges: 0 the base, 1 the back, 2 the rail's inner face, then each
-    // row's tread and the riser below it, the front walkway, the fascia.
     let edge_kind = |e: usize| match e {
         0 | 1 => Part::Frame,
         _ if e == 2 * rows + 3 => Part::Fascia,
@@ -1012,7 +836,6 @@ fn add_open_stand(b: &mut Batches, stand: &Block) {
     }
 }
 
-/// The parts of an open stand's profile.
 #[derive(Clone, Copy)]
 enum Part {
     Frame,
@@ -1022,8 +845,6 @@ enum Part {
     Fascia,
 }
 
-/// An open stand's rows [m], its bays between aisles [m] and the aisles'
-/// width [m]; its frame's cladding, front fascia and aisles' colours.
 const OPEN_ROW: f64 = 0.8;
 const OPEN_BAY: f64 = 16.0;
 const OPEN_AISLE: f64 = 1.4;
@@ -1031,9 +852,6 @@ const OPEN_FRAME: [f32; 3] = [0.045, 0.048, 0.052];
 const OPEN_FASCIA: [f32; 3] = [0.035, 0.045, 0.085];
 const OPEN_AISLE_COLOUR: [f32; 3] = [0.42, 0.42, 0.4];
 
-/// An albedo from the aerial photo's colour of it (sRGB): linear, scaled as
-/// the photo's lawn (about (101, 122, 81)) is to the sim's grass (APE-359:
-/// the photo is hazy and bright).
 fn photo_albedo(c: [u8; 3]) -> [f32; 3] {
     c.map(|v| (srgb_to_linear(v) * PHOTO_TO_ALBEDO).clamp(0.015, 0.6))
 }
@@ -1052,9 +870,6 @@ fn add_pits(b: &mut Batches, pits: &Pits) {
     add_garages(b, pits);
 }
 
-/// The scenery's own pit lane (a track without one of its own): asphalt
-/// cross-sections, a white line along the track side. A track's pit lane
-/// is drawn with its surface (`scene::track_meshes`).
 fn add_pit_lane(b: &mut Batches, pits: &Pits) {
     let mut lane = Mesh::new();
     let mut line = Mesh::new();
@@ -1067,7 +882,6 @@ fn add_pit_lane(b: &mut Batches, pits: &Pits) {
             line.vertices.push(MeshVertex { position: f32x3(p + Vec3::Z * 0.004), normal: [0.0, 0.0, 1.0], color: [0.7; 3], uv: [1.0e4, i as f32 * 2.0] });
         }
     }
-    // Winding: counter-clockwise from above whichever side the pits are on.
     let flip = pits.side == apex_track::scenery::Side::Left;
     for i in 0..pits.lane.len() as u32 - 1 {
         let (a0, a1, b0, b1) = (2 * i, 2 * i + 1, 2 * i + 2, 2 * i + 3);
@@ -1085,7 +899,6 @@ fn add_garages(b: &mut Batches, pits: &Pits) {
         let (along, back) = frame(g);
         let yaw = yaw_of(along);
         let a = g.front;
-        // The building, its roof, and a door per garage.
         b.add(Look::Matte, Range::All, a, &block(a + back * (0.5 * g.depth) + Vec3::Z * (0.5 * g.height - 0.25), yaw, Vec3::new(g.length, g.depth, g.height + 0.5), WHITE));
         b.add(Look::Matte, Range::All, a, &block(a + back * (0.5 * g.depth - 0.8) + Vec3::Z * (g.height + 0.15), yaw, Vec3::new(g.length + 0.8, g.depth + 1.6, 0.3), [0.2, 0.21, 0.22]));
         b.add(Look::Matte, Range::All, a, &block(a - back * 0.05 + Vec3::Z * (g.height - 0.6), yaw, Vec3::new(g.length, 0.1, 0.8), [0.03, 0.12, 0.35]));
@@ -1098,7 +911,6 @@ fn add_garages(b: &mut Batches, pits: &Pits) {
     }
 }
 
-/// The gantry's frame and light panel; returns the lamps.
 fn add_gantry(b: &mut Batches, g: &Gantry, track: &Track) -> Vec<Lamp> {
     let yaw = yaw_of(g.forward);
     let top = g.clearance + 1.0;
@@ -1113,14 +925,11 @@ fn add_gantry(b: &mut Batches, g: &Gantry, track: &Track) -> Vec<Lamp> {
     let beam_z = g.centre.z + g.clearance + 0.5;
     let span = 2.0 * g.half_span + 0.45;
     b.add(Look::Steel, Range::All, g.centre, &block(Vec3::new(g.centre.x, g.centre.y, beam_z), yaw, Vec3::new(0.6, span, 1.0), [1.0; 3]));
-    // The panel hangs from the beam's grid side, the lamps on its face.
     let panel_c = g.centre - g.forward * 0.45 + Vec3::Z * (g.clearance + 0.05);
     b.add(Look::Matte, Range::All, g.centre, &block(panel_c, yaw, Vec3::new(0.3, 3.3, 1.05), DARK));
     let facing = -g.forward;
     let orientation = Quat::from_axis_angle(Vec3::Z, yaw_of(facing));
     let mut lamps = Vec::new();
-    // Five red columns of two (left to right as the grid sees them: the
-    // grid looks along `forward`, so its left is `left`), a green pair.
     for column in 0..6 {
         let x = 1.25 - 0.5 * column as f64;
         for row in [0.22, -0.22] {
@@ -1152,7 +961,6 @@ fn add_brake_board(b: &mut Batches, board: &BrakeBoard) {
     }
     let centre = p + Vec3::Z * 1.0 - f * 0.06;
     b.add(Look::Matte, Range::All, p, &block(centre, yaw, Vec3::new(0.05, 1.2, 1.0), WHITE));
-    // Bars across the face, top down.
     let n = usize::from(board.bars);
     for k in 0..n {
         let z = 0.3 - 0.6 * (k as f64 + 0.5) / 3.0;
@@ -1160,13 +968,6 @@ fn add_brake_board(b: &mut Batches, board: &BrakeBoard) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Trees.
-
-/// A lump: a sphere of radius 1 scaled to `radii`, its surface pushed in
-/// and out by up to `wobble` (direction-based, so seams stay shut), its
-/// normals bent by `bend` towards pointing out from the crown's centre
-/// (soft, rounded light).
 pub(crate) fn lump(segments: usize, centre: Vec3, radii: Vec3, wobble: f64, seed: u32, (crown_centre, bend): (Vec3, f64), color: [f32; 3]) -> Mesh {
     let mut m = sphere(1.0, segments);
     let lobes = lobes(seed);
@@ -1185,7 +986,6 @@ pub(crate) fn lump(segments: usize, centre: Vec3, radii: Vec3, wobble: f64, seed
     m
 }
 
-/// Smooth-ish noise over directions (four random lobes), 0..1.
 fn dir_noise(d: Vec3, lobes: &[Vec3; 4]) -> f64 {
     let s: f64 = lobes.iter().map(|a| (0.5 + 0.5 * d.dot(*a)).powi(3)).sum();
     (s / 2.0).min(1.0)
@@ -1198,24 +998,18 @@ fn lobes(seed: u32) -> [Vec3; 4] {
     })
 }
 
-/// The time of year as the trees and fields show it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Season {
-    /// Days since 1 January as the northern hemisphere has it (south of
-    /// the equator, half a year on), 0 .. 365.
     pub day: f64,
 }
 
 impl Default for Season {
-    /// Midsummer.
     fn default() -> Self {
         Self { day: 171.0 }
     }
 }
 
 impl Season {
-    /// The season on `month`-`day` at `latitude_deg` (south: the other
-    /// half of the year).
     pub fn new(month: u32, day: u32, latitude_deg: f64) -> Self {
         const BEFORE: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
         let d = f64::from(BEFORE[(month.clamp(1, 12) - 1) as usize] + day.clamp(1, 31) - 1);
@@ -1223,29 +1017,20 @@ impl Season {
         Self { day: d }
     }
 
-    /// Leaves on the broadleaves, 0 (bare) .. 1: out from mid April to
-    /// late May, falling from late October to the end of November (an
-    /// English year).
     pub fn leaf(&self) -> f64 {
         let d = self.day;
         smooth(105.0, 145.0, d) * (1.0 - smooth(298.0, 332.0, d))
     }
 
-    /// How fresh (light, yellow-green) the new leaves are, 0 .. 1: May.
     pub fn fresh(&self) -> f64 {
         let d = self.day;
         smooth(110.0, 132.0, d) * (1.0 - smooth(140.0, 168.0, d))
     }
 
-    /// How far the leaves have turned, 0 (green) .. 1 (brown): from late
-    /// September through October.
     pub fn turn(&self) -> f64 {
         smooth(262.0, 312.0, self.day)
     }
 
-    /// What the arable fields show: how green their crop is, 0 (bare
-    /// soil, ploughed) .. 1, and how ripe, 0 .. 1 (gold in July and
-    /// August; stubble, then the plough, after the harvest).
     pub fn crop(&self) -> (f64, f64) {
         let d = self.day;
         let green = smooth(60.0, 120.0, d) * (1.0 - smooth(185.0, 215.0, d)) + 0.35 * smooth(300.0, 345.0, d) + 0.35 * (1.0 - smooth(20.0, 60.0, d));
@@ -1254,33 +1039,21 @@ impl Season {
     }
 }
 
-/// 0 at `a`, 1 at `b`, smooth between.
 pub fn smooth(a: f64, b: f64, x: f64) -> f64 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Kinds of tree, by the shape of their crown (APE-101).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Species {
-    /// Broad and spreading, the crown low and wide, in big flattish
-    /// masses: oak (and sweet chestnut, field maple).
     Oak,
-    /// Dense, a smooth dome or egg: beech (lime, sycamore, hornbeam).
     Beech,
-    /// Open and airy, branches sweeping up into loose clumps: ash
-    /// (birch, alder).
     Ash,
-    /// A cone to the top: spruce, fir.
     Spruce,
-    /// A tall bare trunk and an irregular flat-topped crown: Scots pine.
     Pine,
 }
 
 impl Species {
-    /// The tree's kind: a conifer is a spruce or a pine; a broadleaf an oak
-    /// the likelier the wider its crown for its height, else a beech or an
-    /// ash.
     pub fn of(t: &Tree) -> Self {
         let r = rand(t.seed, 101);
         if t.conifer {
@@ -1301,9 +1074,6 @@ impl Species {
     }
 }
 
-/// One mass of leaves in a crown: an ellipsoid [m], from the tree's base.
-/// A spruce's is a cone instead: from `centre` up `radii.z`, `radii.x`
-/// across at its foot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lobe {
     pub centre: Vec3,
@@ -1311,30 +1081,23 @@ pub struct Lobe {
 }
 
 impl Lobe {
-    /// How far into this ellipsoid `p` is: < 1 inside, 1 on its surface.
     fn depth(&self, p: Vec3) -> f64 {
         let d = p - self.centre;
         Vec3::new(d.x / self.radii.x, d.y / self.radii.y, d.z / self.radii.z).length()
     }
 }
 
-/// A tree's crown: its masses of leaves and how its trunk reaches them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Crown {
     pub species: Species,
-    /// Which of the species' shapes, 0 .. 3.
     pub variant: u32,
     pub lobes: Vec<Lobe>,
-    /// The trunk, up to [m] above the base, and its radius [m].
     pub trunk_top: f64,
     pub trunk_radius: f64,
-    /// The whole crown as one ellipsoid (from the base).
     pub hull: Lobe,
 }
 
 impl Crown {
-    /// The crown of tree `t`: one of three shapes per species, picked by
-    /// its seed, sized to its measured height and crown radius.
     pub fn of(t: &Tree) -> Self {
         let species = Species::of(t);
         let r = |salt: u32| rand(t.seed, salt);
@@ -1343,9 +1106,6 @@ impl Crown {
         let big = t.crown.max(0.8);
         let trunk_radius = (0.03 * h).clamp(0.12, 0.45);
         let mut lobes = Vec::new();
-        // `n` lobes round `c`, `out` of the crown's radius `rad` from its
-        // axis, each `size` of it across and `flat` as tall, up to `rise`
-        // of the crown's half height `rz` up or down, shifted by `lean`.
         let ring = |lobes: &mut Vec<Lobe>, c: Vec3, (rad, rz): (f64, f64), n: u32, (out, size, flat, rise): (f64, f64, f64, f64), lean: Vec3| {
             for k in 0..n {
                 let a = TAU * (f64::from(k) / f64::from(n) + 0.25 * r(110 + k));
@@ -1362,16 +1122,11 @@ impl Crown {
                     Species::Beech => 0.18 + 0.1 * r(6),
                     _ => 0.32 + 0.1 * r(6),
                 };
-                // The crown no taller than 1.4 times its width (in a wood
-                // the trunks below it show), no flatter than 0.6.
                 let rz = (0.5 * h * (1.0 - base_share)).min(1.4 * big).max(0.6 * big);
                 let c = Vec3::Z * (h - rz);
                 let size = (big, rz);
                 let lean = Vec3::new(r(7) - 0.5, r(8) - 0.5, 0.0) * (0.25 * big);
                 match (species, variant) {
-                    // Oaks: a broad dome of flattish masses; lopsided, in
-                    // two big ones; open, the masses apart with sky
-                    // between.
                     (Species::Oak, 0) => {
                         lobes.push(Lobe { centre: c, radii: Vec3::new(0.7 * big, 0.7 * big, 0.75 * rz) });
                         ring(&mut lobes, c, size, 6, (0.48, 0.5, 0.8, 0.7), Vec3::ZERO);
@@ -1385,7 +1140,6 @@ impl Crown {
                         lobes.push(Lobe { centre: c - Vec3::Z * (0.2 * rz), radii: Vec3::new(0.45 * big, 0.45 * big, 0.5 * rz) });
                         ring(&mut lobes, c, size, 5, (0.6, 0.42, 0.8, 0.9), Vec3::ZERO);
                     }
-                    // Beeches: an egg; a taller one, a dome on top.
                     (Species::Beech, 0) => {
                         lobes.push(Lobe { centre: c, radii: Vec3::new(0.82 * big, 0.82 * big, 0.85 * rz) });
                         ring(&mut lobes, c, size, 4, (0.35, 0.52, 1.1, 0.6), Vec3::ZERO);
@@ -1395,7 +1149,6 @@ impl Crown {
                         lobes.push(Lobe { centre: c + Vec3::Z * (0.45 * rz) + lean * 0.5, radii: Vec3::new(0.55 * big, 0.55 * big, 0.5 * rz) });
                         ring(&mut lobes, c, size, 3, (0.4, 0.5, 1.1, 0.5), Vec3::ZERO);
                     }
-                    // Ash: loose clumps on upswept branches, a vase.
                     (_, v) => {
                         lobes.push(Lobe { centre: c + Vec3::Z * (0.25 * rz), radii: Vec3::new(0.4 * big, 0.4 * big, 0.45 * rz) });
                         ring(&mut lobes, c + Vec3::Z * (0.1 * rz), size, if v == 0 { 5 } else { 4 }, (0.6, 0.4, 1.1, 0.8), lean);
@@ -1404,8 +1157,6 @@ impl Crown {
                 (h - rz, Lobe { centre: c, radii: Vec3::new(0.95 * big, 0.95 * big, rz) })
             }
             Species::Spruce => {
-                // A cone from low on the trunk to the top: narrow, broad,
-                // or in two tiers.
                 let rad = big.min(0.35 * h);
                 let base = h * (0.08 + 0.1 * r(4));
                 let across = if variant == 0 { 0.75 } else { 1.0 };
@@ -1417,8 +1168,6 @@ impl Crown {
                 (base + 0.5, Lobe { centre: Vec3::Z * (0.5 * (base + h)), radii: Vec3::new(0.7 * rad * across, 0.7 * rad * across, 0.5 * (h - base)) })
             }
             Species::Pine => {
-                // Bare up to 0.55 .. 0.7 of the height, then a few flat
-                // masses, the top flattened.
                 let base = h * (0.55 + 0.15 * r(4));
                 let rz = 0.5 * (h - base);
                 let c = Vec3::Z * (base + rz);
@@ -1431,31 +1180,19 @@ impl Crown {
         Self { species, variant, lobes, trunk_top, trunk_radius, hull }
     }
 
-    /// Whether `p` (from the base) is deep inside a lobe other than
-    /// `skip`: a leaf card there would never be seen.
     fn buried(&self, p: Vec3, skip: usize) -> bool {
         self.species != Species::Spruce && self.lobes.iter().enumerate().any(|(k, l)| k != skip && l.depth(p) < 0.7)
     }
 }
 
-/// How a crown's leaf cards are laid.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cards {
-    /// About this many.
     pub count: usize,
-    /// About this half size [m].
     pub half: f64,
-    /// This share of the way from a lobe's centre to its surface (and up
-    /// to a quarter more).
     pub out: f64,
-    /// Only on the upper half of the lobes: where a crown meets the sky.
     pub upper: bool,
 }
 
-/// Leaf cards round a crown standing at `base`: spread over the lobes by
-/// their surface, each facing the eye in the shader (`Detail::Leaves`) and
-/// turned at random, lit by the crown's outward normal there (bent towards
-/// the lobe's own), darker deeper in the crown and lower down.
 pub fn leaf_cards(crown: &Crown, base: Vec3, seed: u32, cards: Cards, color: [f32; 3]) -> Mesh {
     let Cards { count, half, out, upper } = cards;
     let mut m = Mesh::new();
@@ -1470,15 +1207,12 @@ pub fn leaf_cards(crown: &Crown, base: Vec3, seed: u32, cards: Cards, color: [f3
             salt += 7;
             let r = |i: u32| rand(seed, salt + i);
             let (p, normal) = if cone {
-                // On the cone: some way up it, the radius there.
                 let f = r(0).powf(0.8);
                 let a = TAU * r(1);
                 let rad = lobe.radii.x * (1.0 - f) * (out + 0.2 * r(2));
                 let p = lobe.centre + Vec3::new(a.cos() * rad, a.sin() * rad, f * lobe.radii.z * 0.95);
                 (p, Vec3::new(a.cos(), a.sin(), lobe.radii.x / lobe.radii.z).try_normalize().unwrap_or(Vec3::Z))
             } else {
-                // A direction on the sphere, more up than down (the
-                // underside is in shade and seen less).
                 let z = if upper { r(0).sqrt() } else { 2.0 * r(0).powf(0.85) - 1.0 };
                 let a = TAU * r(1);
                 let ring = (1.0 - z * z).max(0.0).sqrt();
@@ -1509,8 +1243,6 @@ pub fn leaf_cards(crown: &Crown, base: Vec3, seed: u32, cards: Cards, color: [f3
     m
 }
 
-/// A tree's leaves in a season: their colour, and how fully they clothe
-/// the crown, 0 .. 1 (a broadleaf in winter is bare twigs: little).
 pub fn foliage_tone(t: &Tree, species: Species, season: Season) -> ([f32; 3], f64) {
     let r = |salt: u32| rand(t.seed, salt);
     let mix = |c: &mut [f64; 3], to: [f64; 3], w: f64| {
@@ -1520,7 +1252,6 @@ pub fn foliage_tone(t: &Tree, species: Species, season: Season) -> ([f32; 3], f6
     };
     if species.conifer() {
         let mut g = [0.024 + 0.008 * r(1), 0.052 + 0.012 * r(2), 0.026 + 0.006 * r(3)];
-        // A little duller and browner in winter.
         mix(&mut g, [0.03, 0.04, 0.024], 0.5 * (1.0 - season.leaf()));
         return (g.map(|c| c as f32), 1.0);
     }
@@ -1530,7 +1261,6 @@ pub fn foliage_tone(t: &Tree, species: Species, season: Season) -> ([f32; 3], f6
         _ => [0.06 + 0.03 * r(1), 0.11 + 0.04 * r(2), 0.03 + 0.015 * r(3)],
     };
     mix(&mut c, [0.1, 0.16, 0.035], 0.7 * season.fresh());
-    // Autumn: each tree at its own pace, each kind its own colour.
     let turn = (season.turn() * (0.7 + 0.6 * r(4))).min(1.0);
     let autumn = match species {
         Species::Beech => [0.2, 0.075, 0.018],
@@ -1544,7 +1274,6 @@ pub fn foliage_tone(t: &Tree, species: Species, season: Season) -> ([f32; 3], f6
     (c.map(|c| c as f32), open * (0.3 + 0.7 * leaf))
 }
 
-/// Bare twigs and branches, seen together.
 const TWIGS: [f32; 3] = [0.05, 0.043, 0.036];
 const BARK: [f32; 3] = [0.05, 0.042, 0.035];
 
@@ -1556,11 +1285,8 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     let leaves = if species.conifer() { Look::Needles } else { Look::Leaves };
     let leafy = |m: Mesh| if species.conifer() { needles(m) } else { m };
     let trunk = |top: f64, segments: usize| bark(tube(base - Vec3::Z * 0.3, base + Vec3::Z * top, crown.trunk_radius, segments));
-    // The core is leaves too, seen deeper in: a little darker.
     let core_color = color.map(|c| c * 0.8);
     if species == Species::Spruce {
-        // Near: the trunk, the tiered cores inside the needles, cards on
-        // them; mid: one cone and a few big cards; far: a coarse cone.
         let lobe = crown.lobes[0];
         let mut near = trunk(crown.trunk_top, 6);
         for l in &crown.lobes {
@@ -1577,12 +1303,6 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
         b.add(Look::Foliage, Range::Far, base, &far);
         return;
     }
-    // Broadleaves and pines: near, the trunk and branches, a solid core of
-    // the lobes shrunk inside cards of leaves; from mid range out a haze of
-    // leaves the size of the crown (APE-151). Bare in winter (APE-129): no
-    // core, the limbs out into the crown and cards of twigs through it, the
-    // sky between; from mid range out a haze of twigs (APE-147), as a
-    // pine's needles.
     let hull = crown.hull;
     let bare = !species.conifer() && season.leaf() < BARE;
     let core = 0.55 + 0.17 * density;
@@ -1602,10 +1322,6 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     b.add(Look::Crown, Range::Near, base, &near);
     let mean_lobe = crown.lobes.iter().map(|l| 0.5 * (l.radii.x + l.radii.z)).sum::<f64>() / crown.lobes.len() as f64;
     let cards = if bare {
-        // Through the crown, not on it: nothing solid fills it. As
-        // big as the leaves' (APE-142: at half a lobe the twigs hung
-        // well past the limbs, and nearly every pixel of a near winter
-        // crown is several cards deep, none of them hiding the next).
         Cards { count: (5.0 * crown.lobes.len() as f64).clamp(14.0, 36.0) as usize, half: (0.4 * mean_lobe).clamp(0.6, 1.6), out: 0.55, upper: false }
     } else {
         Cards { count: (8.0 * crown.lobes.len() as f64 * density).clamp(14.0, 48.0) as usize, half: (0.4 * mean_lobe).clamp(0.5, 1.6), out: 0.8, upper: false }
@@ -1614,15 +1330,6 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     let mid_core = if bare { 0.45 } else { core + 0.05 };
     let mid_trunk = trunk(hull.centre.z - 0.4 * hull.radii.z, 4);
     let mid = leafy(lump(7, base + hull.centre, hull.radii * mid_core, 0.1, t.seed, (base + hull.centre, 0.3), core_color));
-    // A haze of twigs, needles or leaves the size of the crown (APE-147: a
-    // bare broadleaf and a pine; APE-151: a broadleaf in leaf too, its
-    // haze dense, solid in the middle and ragged at the rim, where the
-    // lump showed six-sided against the sky), the lump it replaced casting
-    // its shadow (the shadow map has no see-through crowns). A bare crown's boughs show through its haze; drawn as the
-    // trunks are (lit per pixel, they are few pixels; in the haze's mesh,
-    // lit at its vertices, they were most of its vertices). In leaf, the
-    // haze is the crown's leaves and its core further in together: between
-    // their colours.
     let haze = |segments: usize| {
         if bare || species.conifer() {
             leafy(haze_lump(segments, base, &crown, t.seed, color))
@@ -1633,26 +1340,14 @@ fn add_tree(b: &mut Batches, t: &Tree, season: Season, toward: Vec3) {
     b.add(Look::Haze, Range::Mid, base, &haze(8));
     b.add(Look::CrownShadow, Range::Mid, base, &mid);
     b.add(Look::Foliage, Range::Mid, base, &if bare { limbs(&crown, base, t.seed, false) } else { mid_trunk });
-    // A pine's few big cards on top, where the crown meets the sky. A
-    // broadleaf, none: its haze is the twigs (APE-147; its six twig cards
-    // were two thirds of a January scene's leaf pixels before APE-142
-    // shrank them) or the leaves, ragged at the rim (APE-151: its four
-    // cards stood out above it, paler, as puffs on the skyline).
     if species.conifer() {
         let whole = Crown { lobes: vec![Lobe { centre: hull.centre, radii: hull.radii * 0.9 }], ..crown.clone() };
         let cards = Cards { count: 4, half: (0.3 * hull.radii.x).clamp(0.6, 2.0), out: 0.92, upper: true };
         b.add(leaves, Range::Mid, base, &leaf_cards(&whole, base, t.seed, cards, color));
     }
-    // Far off a coarser haze (APE-151: in leaf a solid five-sided lump,
-    // pointed diamonds in rows along the far woods).
     b.add(Look::Haze, Range::Far, base, &haze(6));
 }
 
-/// A tree of the measured far land (APE-153) as a circuit tree is from mid
-/// range out ([`add_tree`]): over `near` its crown a haze of twigs, needles
-/// or leaves on eight sides, and its trunk (bare, its trunk and boughs);
-/// over `far` the haze on six. None of it casts a shadow, as nothing in the
-/// far land does.
 pub(crate) fn add_far_tree(b: &mut Batches, t: &Tree, season: Season, near: Range, far: Range) {
     let crown = Crown::of(t);
     let species = crown.species;
@@ -1675,29 +1370,13 @@ pub(crate) fn add_far_tree(b: &mut Batches, t: &Tree, season: Season, near: Rang
     b.add(Look::Haze, far, base, &haze(6));
 }
 
-/// The lump a hazy crown is drawn on (`Look::Haze`), `segments` round: the
-/// crown's hull, a little smaller (its rim is all but clear, and every
-/// pixel of it is shaded) and a little uneven, its normals the hull's own
-/// (the shader takes n.v for the chord through it, nothing at the rim).
 fn haze_lump(segments: usize, base: Vec3, crown: &Crown, seed: u32, color: [f32; 3]) -> Mesh {
     let hull = crown.hull;
     lump(segments, base + hull.centre, hull.radii * HAZE_SIZE, 0.1, seed, (base + hull.centre, 0.0), color)
 }
 
-/// A hazy crown's lump, of the hull.
 const HAZE_SIZE: f64 = 0.88;
 
-/// A spruce's solid core up close (APE-138), inside a cone of needle cards
-/// `radius` wide at its foot and `height` tall: a cone out to 0.75 of the
-/// cards' radius all the way up (APE-129 had 0.6 at the foot, less higher
-/// up, and it hardly showed), its underside a shallow cone (no flat disc
-/// under an upper tier). Its sides lit as facing out and a little down,
-/// as the needles hang on a spruce's drooping branches, not up the cone's
-/// slope: the crown's shading cuts a mass to needles where it faces away
-/// from the eye (its rim, `ps_crown`), and from under the crown, looking
-/// up it from the track, a slope facing up was all rim and the core all
-/// but vanished. Open at the tip (a ring, not a point whose normal, up,
-/// would turn the whole side's). 10 sides, 30 triangles.
 fn spruce_core(radius: f64, height: f64) -> Mesh {
     const REACH: f64 = 0.75;
     const DOWN: f64 = 0.25;
@@ -1712,23 +1391,10 @@ fn spruce_core(radius: f64, height: f64) -> Mesh {
     m
 }
 
-/// A bare crown's limbs (APE-134), three levels of them, each tapering to
-/// a point and bent: from the trunk's top a bough out through each lobe
-/// (rising, then arching), from along it branches out to the lobe's
-/// surface, more up than down, and from along each of those three twigs
-/// on out of it, either side by turns, about half the branch's length
-/// (APE-138: two of a third, they hardly showed; the branches three
-/// sided to pay for the third). The trunk with them,
-/// tapering on up into the crown instead of stopping blunt where the
-/// boughs leave it: beeches and ashes carry it up near the top, an oak a
-/// short way. About as many triangles as the straight, blunt tubes they
-/// replace (APE-129). Without `branches`, only the trunk and the boughs,
-/// fewer sided: a hazy crown's from mid range (APE-147).
 fn limbs(crown: &Crown, base: Vec3, seed: u32, branches: bool) -> Mesh {
     let mut m = Mesh::new();
     let hull = crown.hull;
     let r0 = crown.trunk_radius;
-    // A quadratic Bézier from `a` to `b` through `c`, and its point at `t`.
     let bezier = |a: Vec3, c: Vec3, b: Vec3, t: f64| a * ((1.0 - t) * (1.0 - t)) + c * (2.0 * t * (1.0 - t)) + b * (t * t);
     let top = base + Vec3::Z * crown.trunk_top;
     let lead = if matches!(crown.species, Species::Beech | Species::Ash) { Vec3::new(0.0, 0.0, 1.4) } else { Vec3::new(0.0, 0.0, 0.5) };
@@ -1741,8 +1407,6 @@ fn limbs(crown: &Crown, base: Vec3, seed: u32, branches: bool) -> Mesh {
         let k = k as u32;
         let r = |salt: u32| rand(seed, 400 + 32 * k + salt);
         let from = base + Vec3::Z * (crown.trunk_top - 0.3 * hull.radii.z * r(0));
-        // The bough runs out into its lobe, rising off the trunk and
-        // arching over, a little to one side.
         let to = base + l.centre + Vec3::new(r(1) - 0.5, r(2) - 0.5, 0.2) * l.radii.x * 0.6;
         let reach = to - from;
         let len = reach.length();
@@ -1755,7 +1419,6 @@ fn limbs(crown: &Crown, base: Vec3, seed: u32, branches: bool) -> Mesh {
         let rb = r0 * (0.4 + 0.15 * r(5));
         m.append(&limb(&bough, rb, 0.85, if branches { 5 } else { 3 }));
         for j in 0..if branches { 3 } else { 0 } {
-            // From along the bough, out to the lobe's surface.
             let t = 0.35 + 0.18 * f64::from(j) + 0.1 * r(6 + j);
             let root = bezier(from, bend, to, t);
             let a = TAU * (f64::from(j) / 3.0 + 0.3 * r(9 + j));
@@ -1767,12 +1430,10 @@ fn limbs(crown: &Crown, base: Vec3, seed: u32, branches: bool) -> Mesh {
             if sl < 0.3 {
                 continue;
             }
-            // Sagging under their weight, the tips turned up again.
             let kink = root + span * 0.5 - Vec3::Z * (sl * 0.1 * r(18 + j)) + Vec3::Z.cross(span).try_normalize().unwrap_or(Vec3::X) * (sl * 0.15 * (r(21 + j) - 0.5));
             let rr = rb * (1.0 - 0.85 * t) * 0.85;
             m.append(&limb(&[root, kink, tip], rr, 0.85, 3));
             for i in 0..3u32 {
-                // Twigs off the branch, splaying out of it and up.
                 let along = 0.3 + 0.2 * f64::from(i) + 0.08 * r(24 + i);
                 let (p, dir) = if along < 0.5 {
                     (root + (kink - root) * (2.0 * along), kink - root)
@@ -1789,9 +1450,6 @@ fn limbs(crown: &Crown, base: Vec3, seed: u32, branches: bool) -> Mesh {
     bark(m)
 }
 
-/// A limb along `path`: round, `sides` about, `radius` at its root,
-/// tapering to a point at its tip. Open at the root (inside the limb it
-/// grows from); the rings turned along the path without twisting.
 fn limb(path: &[Vec3], radius: f64, taper: f64, sides: usize) -> Mesh {
     let mut m = Mesh::new();
     let n = path.len();
@@ -1839,8 +1497,6 @@ fn limb(path: &[Vec3], radius: f64, taper: f64, sides: usize) -> Mesh {
     m
 }
 
-/// Leaf cards (four vertices, two triangles each) reordered so those
-/// furthest `toward` (horizontal, unit) come first.
 fn front_first(m: Mesh, toward: Vec3) -> Mesh {
     let quads = m.vertices.len() / 4;
     let ahead = |q: usize| {
@@ -1858,8 +1514,6 @@ fn front_first(m: Mesh, toward: Vec3) -> Mesh {
     out
 }
 
-/// A conifer's crown: its uv marks it needles for the foliage it is
-/// batched with (`Detail::Foliage` maps needles on it, not leaves).
 pub(crate) fn needles(mut m: Mesh) -> Mesh {
     for v in &mut m.vertices {
         v.uv = [0.0, 1.0];
@@ -1867,10 +1521,6 @@ pub(crate) fn needles(mut m: Mesh) -> Mesh {
     m
 }
 
-/// A tree's trunk or branch: bark coloured, its uv marking it bark for the
-/// foliage it is batched with (`Detail::Foliage` shades it plain).
-/// A broadleaf's crown in leaf as a haze (`Look::Haze`), its uv.y 2: dense
-/// leaves, not twigs (APE-151).
 pub(crate) fn in_leaf(mut m: Mesh) -> Mesh {
     for v in &mut m.vertices {
         v.uv = [0.0, 2.0];
@@ -1901,8 +1551,6 @@ mod tests {
         assert!(m.min_normal_agreement() > 0.0, "normals outward");
     }
 
-    /// How long the scenery takes to place and build, in summer and in
-    /// winter (bare limbs, APE-134) (run with --ignored --nocapture).
     #[test]
     #[ignore]
     fn build_timing() {
@@ -1917,20 +1565,13 @@ mod tests {
         }
     }
 
-    /// The levels of detail of every patch share its origin and their
-    /// ranges tile [0, inf) with no overlap (the renderer measures the
-    /// range from the origin: APE-102).
     #[test]
     fn levels_of_detail_tile_each_patch() {
         let file = "tracks/zandvoort.toml";
         let track = Track::load(&data(), file).unwrap();
         let built = SceneryMeshes::build(&track, Scenery::load(&data(), file, &track).unwrap(), Season::default());
         let mut patches: HashMap<(u64, u64, String), Vec<[f64; 2]>> = HashMap::new();
-        // Meshes drawn at every distance are not levels of anything, nor
-        // are the shadows' stand-ins (never seen).
         for m in built.statics.iter().filter(|m| m.draw_range != [0.0, f64::INFINITY] && !m.shadow_only) {
-            // A crown up close is the same foliage as further out, only
-            // its rim cut to leaves; a haze is too, only see-through.
             let mut material = m.material;
             if material.detail == Detail::Foliage {
                 material.detail_params[0] = 0.0;
@@ -1941,18 +1582,9 @@ mod tests {
         }
         let mut layered = 0;
         for (key, ranges) in patches.iter_mut() {
-            // A level may be drawn in two looks (a pine's haze beside a
-            // broadleaf's lump).
             ranges.sort_by(|a, b| a[0].total_cmp(&b[0]));
             ranges.dedup();
             assert_eq!(ranges[0][0], 0.0, "{ranges:?}");
-            // Leaf cards stop where the far level's plain lump takes over;
-            // the far land's smallest buildings (APE-154) far out, and its
-            // ponds under the far level's 80 m cells (APE-355: ground
-            // there).
-            // So are the far land's sparse woods (crowns under a quarter of
-            // the far level's 80 m blocks, APE-153): a patch of scattered
-            // dune scrub has only near ones (APE-355).
             let water = format!("{:?}", Look::Water.material(Season::default()));
             let sparse = ranges.as_slice() == [[0.0, crate::horizon::LAND_NEAR]] && key.2.contains("Foliage");
             if !key.2.contains("Leaves") && !key.2.starts_with("village") && !key.2.ends_with(&water) && !sparse {
@@ -1971,7 +1603,6 @@ mod tests {
         let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 1.0, 0.2), Vec3::new(9.0, 4.0, 0.3)];
         let wall = [[-0.15, 0.0], [0.15, 0.0], [0.15, 1.0], [-0.15, 1.0]];
         closed(&sweep(&path, &wall, &|_| [1.0; 3]));
-        // A concave (W) section and an L-shaped building.
         let w = [[-0.03, 0.0], [0.0, 0.0], [0.035, 0.06], [0.035, 0.1], [0.0, 0.16], [0.035, 0.22], [0.035, 0.26], [0.0, 0.32], [-0.03, 0.32]];
         closed(&sweep(&path, &w, &|_| [1.0; 3]));
         let l = [[0.0, 0.0], [10.0, 0.0], [10.0, 4.0], [4.0, 4.0], [4.0, 9.0], [0.0, 9.0]];
@@ -1981,9 +1612,6 @@ mod tests {
         assert_eq!(triangulate(&l).len(), 4);
     }
 
-    /// An open stand (APE-359): closed bays rising row by row from the
-    /// fascia to its back rail at the stand's height, with no roof; the
-    /// seats in the photo's colour (linear, dimmed), the aisles light.
     #[test]
     fn an_open_stand_rakes_up_to_its_height() {
         let stand = Block {
@@ -2014,8 +1642,6 @@ mod tests {
         assert!(whole.signed_volume() > 0.0);
     }
 
-    /// Every piece of every library track's scenery builds into closed
-    /// meshes where it should, and the start lights light up in order.
     #[test]
     fn scenery_meshes_for_zandvoort() {
         let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
@@ -2025,8 +1651,6 @@ mod tests {
         assert_eq!(built.lamps.len(), 12);
         for m in &built.statics {
             assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
-            // The far land's patches are bigger; the sea beyond its grid
-            // (APE-355) runs on 40 km, level (a few mm in f32 there).
             let patch = if m.cast_shadows { PATCH } else { 1000.0 } as f32;
             let reach = if m.material == Look::Water.material(Season::default()) { (apex_track::horizon::SEA_REACH + 15_000.0) as f32 } else { 2.0 * patch + 100.0 };
             assert!(m.vertices.iter().all(|v| v.position[..2].iter().all(|c| c.abs() < reach)), "relative to the patch");
@@ -2034,8 +1658,6 @@ mod tests {
         assert!(built.triangles > 50_000, "{}", built.triangles);
         let lit: Vec<&Lamp> = built.lamps.iter().filter(|l| l.lit(StartLights { reds: 3, green: false })).collect();
         assert_eq!(lit.len(), 6, "three columns of two");
-        // The lit ones are the grid's left three: furthest to the left
-        // of the direction of travel.
         let g = built.scenery.gantry.unwrap();
         let x = |l: &Lamp| (l.position - g.centre).dot(g.left);
         let lowest_lit = lit.iter().map(|l| x(l)).fold(f64::MAX, f64::min);
@@ -2050,10 +1672,6 @@ mod tests {
         Tree { base: Vec3::new(10.0, -20.0, 3.0), height, crown, conifer, seed }
     }
 
-    /// Every species comes in all three shapes; each crown stays within
-    /// the measured tree (its top at the tree's height, as wide as the
-    /// measured crown, give or take its lobes' bulge), its lobes above the
-    /// ground and inside its hull's reach; wide trees are mostly oaks.
     #[test]
     fn crowns_come_in_a_few_shapes_per_species() {
         let mut seen = HashMap::new();
@@ -2065,7 +1683,6 @@ mod tests {
             *seen.entry((c.species, c.variant)).or_insert(0) += 1;
             assert_eq!(c.species.conifer(), t.conifer);
             assert!(!c.lobes.is_empty() && c.trunk_radius > 0.0 && c.trunk_top > 0.0 && c.trunk_top < h);
-            // An ellipsoid's top and a cone's tip alike.
             let top = c.lobes.iter().map(|l| l.centre.z + l.radii.z).fold(0.0, f64::max);
             assert!(top > 0.75 * h && top < 1.2 * h, "{c:?}: top {top:.1} of {h:.1}");
             let wide = c.lobes.iter().map(|l| l.centre.x.hypot(l.centre.y) + l.radii.x).fold(0.0, f64::max);
@@ -2077,7 +1694,6 @@ mod tests {
         }
         for species in [Species::Oak, Species::Beech, Species::Ash, Species::Spruce, Species::Pine] {
             for variant in 0..3 {
-                // Beeches have two shapes (an egg, a taller egg).
                 let expected = !(species == Species::Beech && variant == 2) || seen.contains_key(&(species, variant));
                 assert!(!expected || seen.get(&(species, variant)).is_some_and(|&n| n > 10), "{species:?} {variant}: {seen:?}");
             }
@@ -2085,9 +1701,6 @@ mod tests {
         assert!(oaks_wide > 100, "{oaks_wide} wide oaks");
     }
 
-    /// A bare broadleaf's limbs (APE-134): each tapers to a point (a limb
-    /// is thinnest at its tip), all of them inside the crown's reach, at
-    /// no more than ~100 triangles a lobe; a limb faces out.
     #[test]
     fn bare_limbs_taper_and_stay_cheap() {
         let path = [Vec3::ZERO, Vec3::new(1.0, 0.2, 1.0), Vec3::new(3.0, 0.0, 1.5)];
@@ -2113,14 +1726,12 @@ mod tests {
             let m = limbs(&crown, t.base, t.seed, true);
             let tris = m.indices.len() / 3;
             assert!(tris > 40 * crown.lobes.len() && tris <= 100 * crown.lobes.len(), "{tris} for {} lobes", crown.lobes.len());
-            // The trunk and boughs alone, a hazy crown's from mid range.
             let boughs = limbs(&crown, t.base, t.seed, false).indices.len() / 3;
             assert!(boughs <= 16 * crown.lobes.len() + 30, "{boughs} for {} lobes", crown.lobes.len());
             let h = crown.hull;
             for v in &m.vertices {
                 assert_eq!(v.uv, [1.0, 0.0], "bark");
                 let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2])) - t.base;
-                // The trunk below the boughs aside.
                 if p.z < crown.trunk_top - 0.3 * h.radii.z - 0.01 {
                     assert!(p.x.hypot(p.y) < 1.2 * crown.trunk_radius, "{p:?}");
                     continue;
@@ -2131,11 +1742,6 @@ mod tests {
         }
     }
 
-    /// A spruce's core (APE-138): 30 triangles, out to 0.75 of the cards'
-    /// cone and no further, and from under the crown (12 m out, a metre
-    /// below its foot, looking up at 0.4 .. 0.9 of its height) the side
-    /// facing the eye faces it well enough that the crown's shading keeps
-    /// it solid (its rim cut starts at 0.7), where a plain cone's did not.
     #[test]
     fn a_spruce_core_stays_solid_from_under_the_crown() {
         let (radius, height) = (2.4, 16.0);
@@ -2147,8 +1753,6 @@ mod tests {
         }
         let eye = Vec3::new(12.0, 0.0, -1.0);
         let facing = |m: &Mesh| {
-            // The side's normal nearest the eye (the bottom's faces down),
-            // against the way to the eye from 0.4 .. 0.9 of the height.
             let side = m.vertices.iter().filter(|v| v.position[0] > 0.0 && v.position[1].abs() < 1e-3).max_by(|a, b| a.normal[2].total_cmp(&b.normal[2])).unwrap();
             let n = Vec3::new(f64::from(side.normal[0]), f64::from(side.normal[1]), f64::from(side.normal[2]));
             (4..=9)
@@ -2164,10 +1768,6 @@ mod tests {
         assert!(facing(&plain) < 0.7, "plain cone {:.2}", facing(&plain));
     }
 
-    /// Leaf cards: four vertices a card sharing its centre, their uv the
-    /// corners of a square about it (turned), about as many as asked for,
-    /// on the crown's surface (not buried in another lobe), lit from
-    /// outward, and darker deeper in.
     #[test]
     fn leaf_cards_wrap_the_crown() {
         for (seed, conifer) in [(7u32, false), (99, false), (1234, true), (31337, false)] {
@@ -2200,18 +1800,8 @@ mod tests {
         }
     }
 
-    /// The year: bare broadleaves in winter, fresh leaves in May, full in
-    /// summer, turned in late October; ripe crops in August; the southern
-    /// hemisphere half a year on. A winter broadleaf is twigs (brown-grey,
-    /// sparse), a winter conifer still green.
     #[test]
     fn far_crowns_are_a_haze() {
-        // APE-147: from mid range out a bare broadleaf's crown and a
-        // pine's are a see-through haze as big as the crown, never a solid
-        // lump (dark six-sided lollipops on the skyline); the lump they
-        // replace still casts their shadow, never seen. APE-151: a
-        // broadleaf in leaf too, a haze of leaves (uv.y 2); twigs' and
-        // needles' are 0 and 1.
         let meshes = |t: &Tree, season: Season| {
             let mut b = Batches::new(PATCH, season);
             add_tree(&mut b, t, season, Vec3::X);
@@ -2222,7 +1812,6 @@ mod tests {
         let pine = (0..).map(|s| tree(s, 15.0, 4.0, true)).find(|t| Species::of(t) == Species::Pine).unwrap();
         let far_off = |m: &&StaticMesh| m.draw_range[0] > 0.0 && m.material.detail == Detail::Foliage && !m.shadow_only;
         let hazy = |m: &&StaticMesh| m.material.detail_params[0] > 1.5;
-        // Crown, not only trunk (bark's uv x is 1).
         let crown = |m: &&StaticMesh| m.vertices.iter().any(|v| v.uv[0] < 0.5);
         for (t, season, kind) in [(&oak, winter, 0.0), (&pine, winter, 1.0), (&pine, summer, 1.0), (&oak, summer, 2.0)] {
             let all = meshes(t, season);
@@ -2231,7 +1820,6 @@ mod tests {
             assert_eq!(haze.iter().map(|m| m.draw_range).collect::<Vec<_>>(), [Range::Mid.metres(), Range::Far.metres()]);
             assert!(haze.iter().all(|m| !m.cast_shadows));
             assert!(haze.iter().all(|m| m.vertices.iter().all(|v| v.uv == [0.0, kind])), "twigs, needles or leaves");
-            // As wide as the crown.
             let xs = haze[0].vertices.iter().map(|v| f64::from(v.position[0]));
             let (lo, hi) = xs.fold((f64::MAX, f64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
             let hull = Crown::of(t).hull;
@@ -2263,11 +1851,6 @@ mod tests {
         assert!(beech[0] > beech[1], "copper in autumn: {beech:?}");
     }
 
-    /// The far land comes with the scenery: its ground and hedgerows cast
-    /// no shadow, lie on or above the plane beyond (z = 0 for Zandvoort's
-    /// made-up far land; a measured one's lies under all of it, APE-130;
-    /// its patches' skirts hang a little under), and the trees in the
-    /// heightmap's faded rim stand on it (not buried under it).
     #[test]
     fn far_land_comes_with_the_scenery() {
         let file = "tracks/zandvoort.toml";

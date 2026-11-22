@@ -1,8 +1,3 @@
-//! Strip charts as overlay rectangles: one strip per channel, stacked,
-//! newest data at the right edge. Each pixel column is drawn as a bar from
-//! the column's minimum to its maximum (joined to its neighbours), so a
-//! one-sample spike is never lost however many samples share a pixel.
-
 use crate::store::{Store, Streams};
 use apex_render::Overlay;
 
@@ -13,9 +8,7 @@ const ZERO: [f32; 4] = [0.12, 0.12, 0.13, 1.0];
 const TEXT: [f32; 4] = [0.75, 0.75, 0.75, 1.0];
 const DIM: [f32; 4] = [0.30, 0.30, 0.32, 1.0];
 const WARN: [f32; 4] = [0.9, 0.25, 0.05, 1.0];
-/// Behind labels, so a trace running under one does not hide it.
 const LABEL_BACK: [f32; 4] = [0.018, 0.020, 0.025, 0.8];
-/// Trace colours, cycled per strip (linear RGB).
 const TRACES: [[f32; 4]; 6] = [
     [0.05, 0.45, 1.0, 1.0],
     [1.0, 0.35, 0.02, 1.0],
@@ -25,15 +18,12 @@ const TRACES: [[f32; 4]; 6] = [
     [0.05, 0.7, 0.75, 1.0],
 ];
 
-/// What the status line says besides the store's counters.
 #[derive(Debug, Clone, Copy)]
 pub struct Status<'a> {
     pub listening: &'a str,
     pub paused: bool,
 }
 
-/// Compact number: about four significant digits, no exponent for the
-/// ranges telemetry carries.
 pub fn format_value(v: f64) -> String {
     if !v.is_finite() {
         return "-".into();
@@ -50,8 +40,6 @@ pub fn format_value(v: f64) -> String {
     }
 }
 
-/// The vertical scale for a strip: the visible range padded by 5 %,
-/// widened around a flat line so it still draws mid-strip.
 pub fn scale(range: Option<(f64, f64)>) -> (f64, f64) {
     match range {
         None => (-1.0, 1.0),
@@ -66,8 +54,6 @@ pub fn scale(range: Option<(f64, f64)>) -> (f64, f64) {
     }
 }
 
-/// Draw the whole window: status line on top, then one strip per selected
-/// (lane, channel). Each strip's time axis ends at its own lane's newest row.
 pub fn draw(o: &mut Overlay, streams: &Streams, selected: &[(usize, usize)], status: Status, width: f32, height: f32) {
     let store = streams.primary();
     let px = (height / 540.0).clamp(1.0, 3.0).round();
@@ -75,7 +61,6 @@ pub fn draw(o: &mut Overlay, streams: &Streams, selected: &[(usize, usize)], sta
     let margin = 4.0 * px;
     o.rect(0.0, 0.0, width, height, BACKGROUND);
 
-    // Status line.
     let mut x = margin;
     let header = match store.session() {
         None => format!("WAITING FOR TELEMETRY ON {}", status.listening),
@@ -122,7 +107,6 @@ pub fn draw(o: &mut Overlay, streams: &Streams, selected: &[(usize, usize)], sta
 #[allow(clippy::too_many_arguments)]
 fn draw_strip(o: &mut Overlay, store: &Store, ch: usize, color: [f32; 4], x: f32, y: f32, w: f32, h: f32, px: f32) {
     o.rect(x, y, w, h, STRIP);
-    // Vertical grid: one line per second, moving with the data.
     if let Some(t_end) = store.latest_time() {
         let t0 = t_end - store.window;
         let mut t = t0.ceil();
@@ -138,7 +122,6 @@ fn draw_strip(o: &mut Overlay, store: &Store, ch: usize, color: [f32; 4], x: f32
         o.rect(x, to_y(0.0).floor(), w, 1.0, ZERO);
     }
 
-    // Trace: one bar per column (2 px wide on wide windows).
     let col_w = if w > 1200.0 { 2.0 } else { 1.0 };
     let n = (w / col_w) as usize;
     let mut prev: Option<(f32, f32)> = None;
@@ -148,7 +131,6 @@ fn draw_strip(o: &mut Overlay, store: &Store, ch: usize, color: [f32; 4], x: f32
             continue;
         };
         let (mut top, mut bottom) = (to_y(vmax), to_y(vmin));
-        // Join to the previous column so steep edges stay continuous.
         if let Some((pt, pb)) = prev {
             top = top.min(pb);
             bottom = bottom.max(pt);
@@ -159,7 +141,6 @@ fn draw_strip(o: &mut Overlay, store: &Store, ch: usize, color: [f32; 4], x: f32
         o.rect(x + i as f32 * col_w, top, col_w, (bottom - top).max(px), color);
     }
 
-    // Labels: name and unit, latest value; scale at the corners.
     let c = &store.channels()[ch];
     let m = 3.0 * px;
     let name = format!("{} [{}]", c.name, c.unit);
@@ -173,8 +154,6 @@ fn draw_strip(o: &mut Overlay, store: &Store, ch: usize, color: [f32; 4], x: f32
     back(o, x + m, y + m, label_w);
     back(o, x + w - m - Overlay::text_width(&hi_s, px), y + m, Overlay::text_width(&hi_s, px));
     back(o, x + w - m - Overlay::text_width(&lo_s, px), y + h - m - 7.0 * px, Overlay::text_width(&lo_s, px));
-    // A colour swatch, then the name in plain text (keeps the trace's
-    // colour for the trace alone).
     o.rect(x + m, y + m, 7.0 * px, 7.0 * px, color);
     let mut lx = x + m + 10.0 * px;
     lx += o.text(lx, y + m, px, &name, TEXT);
@@ -212,7 +191,6 @@ mod tests {
     fn trace_spans_the_strip_and_keeps_the_spike() {
         let mut st = Store::new(1.0);
         st.ingest(Message::Schema { session: 1, lane: 0, rate_hz: 1000.0, channels: vec![Channel::new("x", "N m")] });
-        // 1 s ramp from -1 to 1, with a spike to 3 at 0.5 s.
         let seqs: Vec<u64> = (0..=1000).collect();
         let values = seqs.iter().map(|&s| if s == 500 { 3.0 } else { s as f64 / 500.0 - 1.0 }).collect();
         st.ingest(Message::Rows { session: 1, lane: 0, width: 1, seqs, values });
@@ -221,30 +199,25 @@ mod tests {
         draw_strip(&mut o, &st, 0, TRACES[0], x, y, w, h, 1.0);
         let trace: Vec<_> = o.rects().iter().filter(|r| r.color == TRACES[0] && r.w == 1.0 && r.x < w).collect();
         assert!(trace.len() >= 499, "one bar per column, got {}", trace.len());
-        // The spike reaches the top of the scale (3 + 5 % padding of 4).
         let (lo, hi) = scale(Some((-1.0, 3.0)));
         let spike_top = y + h - ((3.0 - lo) / (hi - lo)) as f32 * h;
         let top = trace.iter().map(|r| r.y).fold(f32::MAX, f32::min);
         assert!((top - spike_top).abs() < 1.0, "{top} vs {spike_top}");
-        // The ramp starts at the bottom left and ends at the right.
         let first = trace.iter().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
         let last = trace.iter().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
         assert!(first.x < 2.0 && last.x > w - 2.0);
         assert!(first.y + first.h > last.y + last.h, "rises left to right");
-        // Everything stays inside the strip.
         assert!(o.rects().iter().all(|r| r.y >= y - 0.01 && r.y + r.h <= y + h + 0.01));
     }
 
     #[test]
     fn full_window_fits_the_renderer_budget() {
-        // 30 channels at 1 kHz, six strips on a 2560 x 1440 window.
         let names: Vec<Channel> = (0..30).map(|i| Channel::new(format!("ch_{i}"), "-")).collect();
         let mut st = Streams::new(10.0);
         st.ingest(Message::Schema { session: 1, lane: 0, rate_hz: 1000.0, channels: names });
         let seqs: Vec<u64> = (0..10_000).collect();
         let values = seqs.iter().flat_map(|&s| (0..30).map(move |c| ((s + c) as f64 * 0.37).sin())).collect();
         st.ingest(Message::Rows { session: 1, lane: 0, width: 30, seqs: seqs.clone(), values });
-        // Plus the FFB lane, two of whose channels are plotted.
         let ffb: Vec<Channel> = (0..10).map(|i| Channel::new(format!("ffb_{i}"), "-")).collect();
         st.ingest(Message::Schema { session: 1, lane: 1, rate_hz: 1000.0, channels: ffb });
         let values = seqs.iter().flat_map(|&s| (0..10).map(move |c| ((s + c) as f64 * 0.11).cos())).collect();
@@ -252,7 +225,6 @@ mod tests {
         let mut o = Overlay::new();
         let selected = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 1), (1, 2)];
         draw(&mut o, &st, &selected, Status { listening: "x", paused: false }, 2560.0, 1440.0);
-        // apex-render draws at most 16384 overlay rectangles.
         assert!(o.rects().len() < 16_384, "{} rects", o.rects().len());
     }
 }

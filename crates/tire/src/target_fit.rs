@@ -1,44 +1,10 @@
-//! Fitting the brush to a tire's `[targets]` (APE-198), or to its Magic
-//! Formula when it has none (`brush_fit::fit`).
-//!
-//! Sequential, not a global optimiser: each target pins one parameter
-//! (given the others), and the passes repeat because they interact. The
-//! mapping, in the order of a pass:
-//!
-//! | target                         | parameter                                     |
-//! |--------------------------------|-----------------------------------------------|
-//! | `working_range_c` (centre), else `warm_up_c` | the law's `glass_temperature_c` (the window moves with T_g) |
-//! | `mu_loss_per_doubling`, else the fall of `peak_mu_y` over its loads | the law's `pressure_sensitivity` n in (p / p_ref)^-n |
-//! | `peak_mu_y`, `peak_mu_x`       | `friction_y`, `friction_x` (mu, or the law's scale) |
-//! | `trail`                        | `patch_length_factor` (trail grows with a)     |
-//! | `cornering_stiffness`, `slip_stiffness` | `stiffness_y` / `_x` (c_p) and, over 2+ loads, `bending_stiffness_y` / `_x`: the APE-195 stiffness law fitted to them, as from the MF's Ky, Kx |
-//! | else `peak_slip_angle_deg`, `peak_slip_ratio` | the same, from the slip stiffness each peak slip implies (C ~ 3 mu Fz / slip, repeated, bounded) |
-//! | `camber_thrust_per_deg`        | `camber_factor` (thrust linear in it)          |
-//! | `relaxation_length_y`          | `structure.lateral_carcass_stiffness`: suggested, set only with `fit_carcass = true` |
-//! | `locked_mu`, the width of `working_range_c` | none: checked only. Constant mu: locked mu is mu_x; with a law its speed curve sets it (APE-207), and its shape the window's width |
-//!
-//! Peak slip pins the stiffness only where the peak is full sliding: a
-//! constant-mu brush, or a law whose mu falls with sliding speed there. A
-//! law whose mu still rises (the FF1600's, APE-168: a flat top, the peak at
-//! the sliding speed where its mu peaks) places the peak itself, whatever
-//! the stiffness; give `cornering_stiffness` / `slip_stiffness` then, and
-//! the peak slips are checked only.
-//!
-//! Not pinned by any target, kept from the file's `[brush]` (or defaults
-//! for a tire without one): `elements`, `pressure_exponent`, the share of
-//! the linear modes (twist, stretch) in the stiffness's saturation, and the
-//! friction law's shape. A tire without `[brush]` starts from its MF fit
-//! when it has an MF, else from [`default_brush`].
-
 use crate::brush::Brush;
 use crate::brush_fit::{self, AxisStiffness};
 use crate::friction::FrictionLaw;
 use crate::targets::{self, brush_peak, LoadTarget, Targets, TuningTire};
 
-/// Most passes over the targets (until no parameter moves by 1e-3).
 const MAX_PASSES: usize = 12;
 
-/// No parameter of `b` moved by more than 1e-3 (relative; T_g 0.05 K) from `a`.
 fn settled(a: &Brush, b: &Brush) -> bool {
     let close = |x: f64, y: f64| (x - y).abs() <= 1e-3 * x.abs().max(1e-12);
     let opt = |x: Option<f64>, y: Option<f64>| x.is_some() == y.is_some() && close(x.unwrap_or(0.0), y.unwrap_or(0.0));
@@ -52,22 +18,15 @@ fn settled(a: &Brush, b: &Brush) -> bool {
         && [(a.stretch_stiffness, b.stretch_stiffness), (a.twist_stiffness, b.twist_stiffness), (a.bending_stiffness_x, b.bending_stiffness_x), (a.bending_stiffness_y, b.bending_stiffness_y)].iter().all(|&(x, y)| opt(x, y))
 }
 
-/// A fitted brush and how it was fitted.
 #[derive(Debug, Clone)]
 pub struct Fitted {
     pub brush: Brush,
-    /// The lateral carcass stiffness the relaxation-length targets ask for
-    /// [N/m] (none: no such target, or none reachable).
     pub lateral_carcass_stiffness: Option<f64>,
-    /// The target asked the fit to set it (`fit_carcass`); otherwise it is
-    /// a suggestion and `[structure]` stays as it is.
     pub carcass_fitted: bool,
-    /// Which target set which parameter, one line each.
     pub mapping: Vec<String>,
 }
 
 impl Fitted {
-    /// `t` with the fitted carcass stiffness, if the targets asked for it.
     pub fn tire(&self, t: &TuningTire) -> TuningTire {
         let mut out = t.clone();
         if let (true, Some(k)) = (self.carcass_fitted, self.lateral_carcass_stiffness) {
@@ -77,11 +36,6 @@ impl Fitted {
     }
 }
 
-/// The start of a tire with no `[brush]` and no MF: 30 cells, the
-/// geometric patch, a pressure exponent of 3 and the base modes of the
-/// FF1600 fit (APE-195: linear share 0.1 in x, 0.2 in y, no bending until
-/// two loads pin it), a stiffness of 25 Fz0 per unit slip, mu 1, and the
-/// friction law given alone, if any.
 pub fn default_brush(t: &TuningTire) -> Brush {
     let mut b = Brush {
         elements: t.elements.unwrap_or(30),
@@ -107,8 +61,6 @@ pub fn default_brush(t: &TuningTire) -> Brush {
     b
 }
 
-/// Fit the brush of `t` to its targets, or to its Magic Formula over 0.5
-/// to `max_load_factor` x Fz0 when it has none (module docs).
 pub fn fit(t: &TuningTire, max_load_factor: f64) -> Result<Fitted, String> {
     let Some(targets) = t.targets.as_ref().filter(|tg| !tg.is_empty()) else {
         let tire = t.tire.as_ref().ok_or("the tire has no [targets] and no Magic Formula to fit the brush to")?;
@@ -145,16 +97,11 @@ pub fn fit(t: &TuningTire, max_load_factor: f64) -> Result<Fitted, String> {
     Ok(Fitted { brush: b, lateral_carcass_stiffness: k, carcass_fitted, mapping })
 }
 
-/// Geometric mean of `ratios`, 1 when empty.
 fn geometric_mean(ratios: impl Iterator<Item = f64>) -> f64 {
     let logs: Vec<f64> = ratios.map(f64::ln).collect();
     if logs.is_empty() { 1.0 } else { (logs.iter().sum::<f64>() / logs.len() as f64).exp() }
 }
 
-/// T_g: the centre of the working range on the target's (else the warm-up
-/// temperature on its target). The WLF shift moves the whole window with
-/// T_g, so the offset is added to it; the mu scale is recalibrated each time
-/// (the flash temperature depends on it).
 fn window(t: &TuningTire, b: &mut Brush, tg: &Targets) {
     let Some(mut law) = b.friction else { return };
     if tg.working_range_c.is_none() && tg.warm_up_c.is_none() {
@@ -172,15 +119,12 @@ fn window(t: &TuningTire, b: &mut Brush, tg: &Targets) {
         if off.abs() < 0.05 {
             break;
         }
-        // Keep T_g below the reference temperature (the law's validity).
         law.glass_temperature_c = (law.glass_temperature_c + off).min(law.reference_temperature_c - 1.0);
         b.friction = Some(law);
         scale_friction(t, b, tg);
     }
 }
 
-/// The friction law's pressure sensitivity to the loss per doubling, then
-/// the mu scale to the peak mu.
 fn friction(t: &TuningTire, b: &mut Brush, tg: &Targets) {
     if let (Some(law), Some((lo, hi, want))) = (b.friction, loss_target(tg)) {
         let loss = |n: f64| {
@@ -188,7 +132,6 @@ fn friction(t: &TuningTire, b: &mut Brush, tg: &Targets) {
             let mu = |fz: f64| brush_peak(t, &trial, fz, true).1 / fz;
             targets::loss_per_doubling(lo, mu(lo), hi, mu(hi)) - want
         };
-        // Secant (the loss is close to linear in n), keeping the best n.
         let n0 = law.pressure_sensitivity;
         let e0 = loss(n0);
         let mut best = (n0, e0);
@@ -213,8 +156,6 @@ fn friction(t: &TuningTire, b: &mut Brush, tg: &Targets) {
     scale_friction(t, b, tg);
 }
 
-/// The loss per doubling wanted: (low load, high load, loss), from its
-/// target or else from the peak mu_y targets' lowest and highest loads.
 fn loss_target(tg: &Targets) -> Option<(f64, f64, f64)> {
     if let Some(l) = &tg.mu_loss_per_doubling {
         return Some((l.loads[0], l.loads[1], l.value));
@@ -224,8 +165,6 @@ fn loss_target(tg: &Targets) -> Option<(f64, f64, f64)> {
     (hi.load > lo.load).then(|| (lo.load, hi.load, targets::loss_per_doubling(lo.load, lo.value, hi.load, hi.value)))
 }
 
-/// mu_x, mu_y so the peak mu meets its targets (geometric mean over their
-/// loads); iterated with a law, whose flash heating depends on the scale.
 fn scale_friction(t: &TuningTire, b: &mut Brush, tg: &Targets) {
     for _ in 0..6 {
         let ratio = |list: &[LoadTarget], b: &Brush, lateral: bool| geometric_mean(list.iter().map(|e| e.value * e.load / brush_peak(t, b, e.load, lateral).1));
@@ -238,7 +177,6 @@ fn scale_friction(t: &TuningTire, b: &mut Brush, tg: &Targets) {
     }
 }
 
-/// The patch length factor to the trail: trail grows about as a.
 fn patch(t: &TuningTire, b: &mut Brush, tg: &Targets) {
     for _ in 0..4 {
         let r = geometric_mean(tg.trail.iter().map(|e| e.value / targets::brush_trail(t, b, e.load)));
@@ -249,15 +187,6 @@ fn patch(t: &TuningTire, b: &mut Brush, tg: &Targets) {
     }
 }
 
-/// One axis's stiffness (0: x, 1: y). From `slip_stiffness` /
-/// `cornering_stiffness` when given: the APE-195 stiffness law fitted to
-/// them. Else from `peak_slip_ratio` / `peak_slip_angle_deg`: the peak sits
-/// near full sliding, theoretical slip ~ 3 mu Fz / C, so each target
-/// implies the slip stiffness C' times (brush's slip / target slip); the
-/// law is fitted to those, and repeated while the peak slips improve. The
-/// linear mode's share at Fz0 is `start`'s; the bending's too unless two
-/// loads or more pin it. Without targets the axis keeps `start`'s slip
-/// stiffness over load (its c_p and modes follow a change of the patch).
 fn stiffness(t: &TuningTire, b: &mut Brush, tg: &Targets, axis: usize, start: &Brush) {
     let fz0 = t.nominal_load;
     let [beta_l0, beta_b0] = start.shape_compliance(t.half_length(start, fz0))[axis];
@@ -285,13 +214,10 @@ fn stiffness(t: &TuningTire, b: &mut Brush, tg: &Targets, axis: usize, start: &B
         brush_fit::set_axis(b, axis, s);
         return;
     }
-    // Theoretical slip (brush module docs) of a target value.
     let theoretical = |v: f64| if axis == 1 { v.to_radians().tan() } else { v / (1.0 + v) };
     let mut loads: Vec<f64> = list.iter().map(|e| e.load).collect();
     loads.sort_by(f64::total_cmp);
     loads.dedup();
-    // The worst relative error of the peak slips, and the slip stiffness
-    // each implies.
     let measure = |b: &Brush| {
         let mut implied: Vec<(f64, f64)> = Vec::new();
         let mut worst: f64 = 0.0;
@@ -299,8 +225,6 @@ fn stiffness(t: &TuningTire, b: &mut Brush, tg: &Targets, axis: usize, start: &B
             let slip = brush_peak(t, b, e.load, axis == 1).0;
             let now = if axis == 1 { slip.tan() } else { slip / (1.0 + slip) };
             let c = b.effective_slip_stiffness(t.half_length(b, e.load))[axis];
-            // Bounded: with a friction law whose mu still rises with the
-            // sliding speed past full sliding, the law, not C, places the peak.
             implied.push((e.load, c * (now / theoretical(e.value)).clamp(0.8, 1.25)));
             worst = worst.max((now / theoretical(e.value) - 1.0).abs());
         }
@@ -316,7 +240,6 @@ fn stiffness(t: &TuningTire, b: &mut Brush, tg: &Targets, axis: usize, start: &B
         let target = |fz: f64| log_interpolate(&implied, fz);
         let a = |fz: f64| t.half_length(&best, fz);
         let s = if loads.len() == 1 {
-            // One load pins the level only: the saturation stays start's.
             brush_fit::stiffness_with(&target, &a, fz0, &loads, best.elements, beta_l0, beta_b0)
         } else {
             brush_fit::fit_stiffness(&target, &a, fz0, &loads, best.elements, beta_l0)
@@ -325,7 +248,6 @@ fn stiffness(t: &TuningTire, b: &mut Brush, tg: &Targets, axis: usize, start: &B
         brush_fit::set_axis(&mut trial, axis, s);
         let (error, next) = measure(&trial);
         if error >= best_error {
-            // No better: the law, not the stiffness, holds the peak there.
             break;
         }
         (best_error, implied, best) = (error, next, trial);
@@ -341,16 +263,11 @@ fn current_axis(b: &Brush, axis: usize) -> AxisStiffness {
     }
 }
 
-/// Interpolation in log-log in a table of (x, y), x ascending, held at the
-/// ends.
 fn log_interpolate(table: &[(f64, f64)], x: f64) -> f64 {
     let logs: Vec<(f64, f64)> = table.iter().map(|p| (p.0.ln(), p.1.ln())).collect();
     brush_fit::interpolate(&logs, x.ln()).exp()
 }
 
-/// The camber factor to the camber thrust: linear in it while the patch
-/// adheres, so from a small factor's thrust, then corrected for the
-/// trailing cells' sliding.
 fn camber(t: &TuningTire, b: &mut Brush, tg: &Targets) {
     if tg.camber_thrust_per_deg.is_empty() {
         return;
@@ -367,10 +284,6 @@ fn camber(t: &TuningTire, b: &mut Brush, tg: &Targets) {
     }
 }
 
-/// The lateral carcass stiffness the relaxation-length targets ask for:
-/// sigma = sigma(rigid carcass) + C' / k, so k = C' / (sigma - sigma_rigid)
-/// per target, the geometric mean over them. Whether the targets let the
-/// fit set it.
 fn carcass(t: &TuningTire, b: &Brush, tg: &Targets) -> (Option<f64>, bool) {
     let mut rigid = t.clone();
     rigid.structure.lateral_carcass_stiffness = f64::INFINITY;
@@ -386,7 +299,6 @@ fn carcass(t: &TuningTire, b: &Brush, tg: &Targets) -> (Option<f64>, bool) {
     (k, k.is_some() && tg.relaxation_length_y.iter().any(|e| e.fit_carcass))
 }
 
-/// One line per target kind present: the parameter it set and its value.
 fn mapping(t: &TuningTire, b: &Brush, tg: &Targets, k: Option<f64>, carcass_fitted: bool) -> Vec<String> {
     let mut m = Vec::new();
     let n = |l: usize| format!("{l} load{}", if l == 1 { "" } else { "s" });
@@ -460,9 +372,6 @@ mod tests {
     use crate::targets::report;
     use crate::tire::Tire;
 
-    /// A tire defined by nothing but its patch geometry, structure and
-    /// targets: no Magic Formula, no [brush]. Values picked to differ from
-    /// the FF1600's (a stiffer, grippier, heavier-loaded tire).
     const TARGET_ONLY: &str = r#"
 nominal_load = 2000.0
 unloaded_radius = 0.28
@@ -494,9 +403,6 @@ camber_thrust_per_deg = [{ load = 2000.0, value = 6.0, tolerance = 0.3, source =
 locked_mu = [{ load = 2000.0, value = 1.6, tolerance = 0.02, source = "synthetic: constant mu, mu_x" }]
 "#;
 
-    /// A new tire tuned from its targets alone: the file parses without a
-    /// Magic Formula or a [brush], the fit sets every parameter a target
-    /// pins, and the fitted brush passes the report.
     #[test]
     fn a_tire_is_tuned_from_targets_alone() {
         let t = TuningTire::from_toml_str(TARGET_ONLY).unwrap();
@@ -506,18 +412,13 @@ locked_mu = [{ load = 2000.0, value = 1.6, tolerance = 0.02, source = "synthetic
         let tuned = fitted.tire(&t);
         let r = report(&tuned, &fitted.brush, t.targets.as_ref().unwrap());
         assert!(r.passed(), "{}\n{}", fitted.mapping.join("\n"), r.to_text());
-        // Two loads or more pin the stiffness's saturation: the bending.
         assert!(fitted.brush.bending_stiffness_x.is_some() && fitted.brush.bending_stiffness_y.is_some());
-        // The carcass suggestion is kept out of [structure] without fit_carcass.
         let asked = TuningTire::from_toml_str(&TARGET_ONLY.replace(", fit_carcass = true", "")).unwrap();
         let suggested = fit(&asked, 2.0).unwrap();
         assert!(!suggested.carcass_fitted && suggested.lateral_carcass_stiffness.is_some());
         assert_eq!(suggested.tire(&asked).structure.lateral_carcass_stiffness, 150000.0);
     }
 
-    /// The FF1600 front cut down to what a new tire would have: its patch
-    /// geometry, `[structure]`, the friction law's shape alone (T_g 20 K
-    /// off, no pressure term) and its `[targets]`; no MF, no brush geometry.
     fn ff1600_front_from_targets() -> TuningTire {
         let file: toml::Table = include_str!("../../../data/tires/ff1600_front_placeholder.toml").parse().unwrap();
         let mut law = file["brush"]["friction"].as_table().unwrap().clone();
@@ -532,14 +433,6 @@ locked_mu = [{ load = 2000.0, value = 1.6, tolerance = 0.02, source = "synthetic
         TuningTire::from_toml_str(&cut.to_string()).unwrap()
     }
 
-    /// The FF1600 front's targets are enough to tune its brush from scratch,
-    /// friction law included: every target passes and the fit lands on the
-    /// file's brush (fitted to the MF, APE-195 / APE-168) within 2 %, the
-    /// bending within 5 % (measured 2.8 %: the targets are the MF's Ky, not
-    /// the brush's own), T_g within 0.5 K; the pressure exponent stays the
-    /// default 3 (the file's 2.85: no target pins it).
-    /// About 5 s in a release build, minutes in debug: `cargo test
-    /// --release -p apex-tire`.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "slow in debug builds: run with --release")]
     fn the_ff1600_front_is_tuned_from_its_targets() {
@@ -567,13 +460,10 @@ locked_mu = [{ load = 2000.0, value = 1.6, tolerance = 0.02, source = "synthetic
         assert!((law.pressure_sensitivity - file_law.pressure_sensitivity).abs() < 0.02);
     }
 
-    /// Unknown keys and Magic Formula sections: a target-only file is
-    /// checked as strictly as a full one.
     #[test]
     fn target_only_files_are_checked() {
         assert!(TuningTire::from_toml_str(&TARGET_ONLY.replace("[structure]", "[structur]")).is_err());
         assert!(TuningTire::from_toml_str(&format!("{TARGET_ONLY}\n[thermal]\n")).is_err());
-        // An MF section makes it a full tire file, which then needs all of them.
         assert!(TuningTire::from_toml_str(&format!("{TARGET_ONLY}\n[lateral]\npcy1 = 1.4\n")).is_err());
     }
 }

@@ -1,79 +1,23 @@
-//! Procedural surface textures, generated on the CPU once (like the sky):
-//! asphalt, concrete (the kerbs' base), grass, soil and gravel, and a layer of
-//! large-scale noise that breaks up their repetition.
-//!
-//! Two texture arrays with one layer per surface ([`Layer`]), square, with
-//! a full mip chain:
-//! - **albedo**: linear colour stored as sRGB, alpha = perceptual
-//!   roughness;
-//! - **detail**: x and y of the surface normal (z up; x and y along the
-//!   world's x and y, since the shaders map these textures from above),
-//!   paint coverage (asphalt: how much of a painted line's paint is left;
-//!   concrete: the kerb's), and cavity (dark between stones and blades).
-//!   Its extra last layer ([`MACRO_LAYER`]) holds four independent smooth
-//!   noises, sampled over tens of metres.
-//!
-//! Every layer tiles seamlessly: all the noise lattices wrap at the tile.
-//! The shaders scale albedo by the vertex colour over the layer's mean
-//! ([`SurfaceTextures::means`]), so the textures add detail and variation
-//! while the track's colours keep their tone.
-//!
-//! Mips are 2x2 box averages, colour averaged in linear light. Where the
-//! detail normals of a texel's footprint disagree their average is shorter
-//! than 1, and that lost variation goes into the roughness (Toksvig), so
-//! far-away stone tops do not sparkle and the asphalt keeps its sheen
-//! instead of turning into a mirror.
-//!
-//! The GPU gets the albedo block-compressed ([`SurfaceTextures::albedo_bc`],
-//! `bc.rs`), encoded from the finished mips: BC3, sRGB colour with the
-//! roughness in its alpha block, a quarter of RGBA8's memory. The detail
-//! stays RGBA8: its four independent channels would take two BC5 arrays
-//! (normal xy; paint and cavity), and so a third texture fetch per layer,
-//! which cost the scene pass more than the bandwidth it saved (`drive
-//! bench`, high, procedural: scene 0.715 ms all RGBA8, 0.805 ms with the
-//! detail split into BC5, 0.705 ms with the albedo alone in BC3).
-//!
-//! Photo-scanned texture sets ([`ScannedSet`]: albedo, normal, roughness,
-//! ambient occlusion, height, decoded from their files) can take a layer's
-//! place ([`SurfaceTextures::with_sets`]): they go through the same mips,
-//! Toksvig and seam-hiding in the shaders, at their own tile size. What a
-//! scan has no notion of stays procedural: the paint coverage (a line's
-//! paint worn off the scanned stones' tops, the kerbs' chips and scuffs).
-//! Without sets the textures are exactly the procedural ones.
-
 use crate::bc::{self, BlockFormat};
 use crate::png::Image;
 use std::sync::OnceLock;
 
-/// Texels along each side of mip 0.
 pub const TEXTURE_SIZE: usize = 512;
 
-/// The densest the grass and soil are sampled at [texels/m]: the
-/// procedural grass's (512 texels over 2 m).
 pub const GROUND_TEXELS_PER_M: f64 = 256.0;
 
-/// The surfaces, in array order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layer {
-    /// Worn asphalt: dark binder round grey stones (aggregate up to ~14
-    /// mm), their tops polished smoother by the tires. Detail paint
-    /// coverage: a painted line on it, worn off the stone tops.
     Asphalt = 0,
-    /// Fine-grained concrete with pits: the kerbs' base. Detail paint
-    /// coverage: the kerb paint, chipped and scuffed.
     Concrete = 1,
-    /// Mown grass seen from above: short blades over darker thatch.
     Grass = 2,
-    /// Bare earth with pebbles.
     Soil = 3,
-    /// A gravel trap: loose rounded stones (5-16 mm), dark gaps between.
     Gravel = 4,
 }
 
 impl Layer {
     pub const ALL: [Layer; 5] = [Layer::Asphalt, Layer::Concrete, Layer::Grass, Layer::Soil, Layer::Gravel];
 
-    /// The layer's name in texture manifests.
     pub fn name(self) -> &'static str {
         match self {
             Layer::Asphalt => "asphalt",
@@ -88,10 +32,6 @@ impl Layer {
         Self::ALL.into_iter().find(|l| l.name() == name)
     }
 
-    /// The ground one tile covers [m] (the shaders get these through the
-    /// frame constants). A divisor of 200 m, so the patterns stay
-    /// continuous where the shaders' world coordinates wrap (they are
-    /// taken modulo 1000 m, and rotated by a 3-4-5 triangle).
     pub fn tile(self) -> f64 {
         match self {
             Layer::Asphalt | Layer::Gravel => 1.0,
@@ -100,24 +40,17 @@ impl Layer {
     }
 }
 
-/// Number of surface layers.
 pub const LAYERS: usize = Layer::ALL.len();
 
-/// The detail array's layer of large-scale noise.
 pub const MACRO_LAYER: usize = LAYERS;
 
-/// The ground the macro noise tiles over [m] (a divisor of 200).
 pub const MACRO_TILE: f64 = 200.0;
 
-/// Texel colour: 4 bytes.
 pub type Rgba8 = [u8; 4];
 
-/// A square texture array: every layer with its full mip chain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextureArray {
-    /// Texels along each side of mip 0.
     pub size: usize,
-    /// Per layer, per mip (mip 0 first, down to 1 x 1): texels row by row.
     pub layers: Vec<Vec<Vec<Rgba8>>>,
 }
 
@@ -126,21 +59,15 @@ impl TextureArray {
         self.layers.first().map_or(0, Vec::len)
     }
 
-    /// Bytes of every layer's mips.
     pub fn bytes(&self) -> usize {
         self.layers.iter().flatten().map(|m| 4 * m.len()).sum()
     }
 }
 
-/// A square texture array block-compressed: every layer with its full mip
-/// chain, each mip's 4 x 4 blocks row by row (a mip smaller than a block
-/// takes one).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockArray {
     pub format: BlockFormat,
-    /// Texels along each side of mip 0.
     pub size: usize,
-    /// Per layer, per mip (mip 0 first, down to 1 x 1): the blocks.
     pub layers: Vec<Vec<Vec<u8>>>,
 }
 
@@ -155,8 +82,6 @@ impl BlockArray {
 }
 
 impl BlockArray {
-    /// The array's layers as BC3, every mip of a layer on a thread of its
-    /// own.
     pub fn bc3(array: &TextureArray) -> Self {
         let layers = std::thread::scope(|s| {
             let jobs: Vec<_> = array
@@ -170,25 +95,16 @@ impl BlockArray {
     }
 }
 
-/// The surface textures (see the module docs).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurfaceTextures {
-    /// sRGB albedo, roughness in alpha: one layer per [`Layer`].
     pub albedo: TextureArray,
-    /// Normal xy, paint coverage, cavity: one layer per [`Layer`], then
-    /// the macro noise.
     pub detail: TextureArray,
-    /// The albedo as the GPU gets it: BC3.
     pub albedo_bc: BlockArray,
-    /// Mean linear albedo (rgb) and roughness (a) of each layer's mip 0.
     pub means: [[f32; 4]; LAYERS],
-    /// The ground each layer's tile covers [m]: [`Layer::tile`], or a
-    /// scanned set's own.
     pub tiles: [f64; LAYERS],
 }
 
 impl SurfaceTextures {
-    /// Every layer at `size` texels (a power of two) per side.
     pub fn generate(size: usize) -> Self {
         assert!(size.is_power_of_two() && size >= 4, "texture size {size}");
         let (surfaces, macro_noise) = std::thread::scope(|s| {
@@ -200,9 +116,6 @@ impl SurfaceTextures {
         Self::assemble(size, &surfaces, macro_noise, Layer::ALL.map(Layer::tile))
     }
 
-    /// The textures with scanned sets in place of their layers, at `size`
-    /// texels per side (a power of two; [`scanned_size`] picks one), the
-    /// other layers procedural. No sets: exactly [`Self::generate`].
     pub fn with_sets(size: usize, sets: &[ScannedSet]) -> Result<Self, String> {
         assert!(size.is_power_of_two() && size >= 4, "texture size {size}");
         for (k, set) in sets.iter().enumerate() {
@@ -253,47 +166,24 @@ impl SurfaceTextures {
         Self { albedo, detail, albedo_bc, means, tiles }
     }
 
-    /// How much the shaders widen the grass and soil's gradients, so they
-    /// are sampled at no more than [`GROUND_TEXELS_PER_M`] (1 for the
-    /// procedural textures). A scanned lawn at 1024 texels over 1.25 m
-    /// would otherwise be read at three times the procedural grass's
-    /// density over most of the screen, for detail too fine to see from
-    /// the car: with the stand-in sets the scene pass took 5.8 % longer
-    /// than procedural (`drive bench`, high), 3.4 % with this cap.
-    ///
-    /// The soil takes it everywhere; the grass only from some 20 m out
-    /// (`fetch_layer` in shaders.hlsl). Nearer, where a pixel covers less
-    /// than a texel at [`GROUND_TEXELS_PER_M`], it is read at its own
-    /// resolution, and in between the widening grows with the pixel's
-    /// footprint: with the full cap the verge next to the car came out
-    /// as blurred as a 6 mm texel against the procedural grass's 4 mm
-    /// grain (APE-149).
     pub fn ground_gradient_scale(&self) -> f32 {
         let densest = [Layer::Grass, Layer::Soil].map(|l| self.albedo.size as f64 / self.tiles[l as usize]).into_iter().fold(0.0, f64::max);
         (densest / GROUND_TEXELS_PER_M).max(1.0) as f32
     }
 
-    /// The textures at [`TEXTURE_SIZE`], generated on first use and kept for
-    /// the rest of the process (every renderer shares them).
     pub fn shared() -> &'static Self {
         static TEXTURES: OnceLock<SurfaceTextures> = OnceLock::new();
         TEXTURES.get_or_init(|| Self::generate(TEXTURE_SIZE))
     }
 }
 
-/// One layer before encoding, row by row.
 struct Surface {
-    /// Linear RGB.
     albedo: Vec<[f32; 3]>,
     roughness: Vec<f32>,
-    /// Height above the mean surface [m] (for the normals).
     height: Vec<f32>,
     paint: Vec<f32>,
     cavity: Vec<f32>,
-    /// Size of a texel [m].
     texel: f64,
-    /// Unit normals as given (a scanned normal map) instead of from the
-    /// heights.
     normals: Option<Vec<[f32; 3]>>,
 }
 
@@ -311,8 +201,6 @@ impl Surface {
         }
     }
 
-    /// Unit normals: as given, or from the height field (central
-    /// differences, wrapping).
     fn normals(&self, size: usize) -> Vec<[f32; 3]> {
         if let Some(n) = &self.normals {
             return n.clone();
@@ -330,13 +218,8 @@ impl Surface {
         out
     }
 
-    /// The albedo and detail mip chains, with the normals' lost variation
-    /// folded into the roughness of the smaller mips.
     fn encode_mips(&self, size: usize) -> (Vec<Vec<Rgba8>>, Vec<Vec<Rgba8>>) {
         let normals = self.normals(size);
-        // Everything that is averaged, per texel: linear rgb, roughness
-        // squared squared (GGX alpha^2, which is what adds), the unnormalised
-        // normal, paint, cavity.
         type Texel = [f32; 9];
         let level0: Vec<Texel> = (0..size * size)
             .map(|i| {
@@ -354,7 +237,6 @@ impl Surface {
                     .iter()
                     .map(|t| {
                         let len = (t[4] * t[4] + t[5] * t[5] + t[6] * t[6]).sqrt().clamp(1e-3, 1.0);
-                        // Toksvig: the normals' spread widens the lobe.
                         let alpha2 = t[3] + (1.0 - len) / len;
                         let r = alpha2.clamp(0.0, 1.0).powf(0.25);
                         [srgb8(t[0]), srgb8(t[1]), srgb8(t[2]), unorm8(r)]
@@ -380,7 +262,6 @@ impl Surface {
     }
 }
 
-/// 2x2 box average of a `side` x `side` level.
 pub(crate) fn downsample<const N: usize>(level: &[[f32; N]], side: usize) -> Vec<[f32; N]> {
     let half = side / 2;
     let mut out = Vec::with_capacity(half * half);
@@ -397,7 +278,6 @@ pub(crate) fn downsample<const N: usize>(level: &[[f32; N]], side: usize) -> Vec
     out
 }
 
-/// Mips of plain data, encoded texel by texel.
 fn mip_chain(size: usize, texels: Vec<[f32; 4]>, encode: impl Fn([f32; 4]) -> Rgba8) -> Vec<Vec<Rgba8>> {
     let mut out = Vec::new();
     let (mut level, mut side) = (texels, size);
@@ -416,7 +296,6 @@ pub(crate) fn unorm8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// -1..1 stored as 0..255 (decoded as `v * 2 - 1`).
 fn snorm8(v: f32) -> u8 {
     unorm8(0.5 * v + 0.5)
 }
@@ -427,7 +306,6 @@ pub(crate) fn srgb8(linear: f32) -> u8 {
     unorm8(s)
 }
 
-/// Linear value of an sRGB-encoded byte.
 pub fn srgb_to_linear(v: u8) -> f32 {
     let s = f32::from(v) / 255.0;
     if s <= 0.040_45 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
@@ -443,7 +321,6 @@ fn generate_layer(layer: Layer, size: usize) -> Surface {
     }
 }
 
-/// Texel centres in tile coordinates (0..1), row by row.
 fn texels(size: usize) -> impl Iterator<Item = (usize, f64, f64)> {
     (0..size * size).map(move |i| (i, ((i % size) as f64 + 0.5) / size as f64, ((i / size) as f64 + 0.5) / size as f64))
 }
@@ -464,14 +341,12 @@ fn f32x3(c: [f64; 3]) -> [f32; 3] {
 fn asphalt(size: usize) -> Surface {
     let mut s = Surface::new(size, Layer::Asphalt.tile());
     for (i, u, v) in texels(size) {
-        // Stones ~11 mm apart, binder in the gaps between them.
         let w = worley(u, v, 90, 1);
         let edge = w.f2 - w.f1;
         let gap = 0.10 + 0.10 * value_noise(u * 40.0, v * 40.0, 40, 2);
         let stone = smoothstep(gap, gap + 0.16, edge);
         let dome = ((edge - gap) / 0.5).clamp(0.0, 1.0).sqrt();
         let (r, r2, r3) = (unit(w.id, 3), unit(w.id, 4), unit(w.id, 5));
-        // Fine sand in the binder.
         let f = worley(u, v, 300, 6);
         let fines = smoothstep(0.12, 0.3, f.f2 - f.f1) * (1.0 - stone);
         s.height[i] = (0.0012 * stone * (0.4 + 0.6 * dome) * (0.6 + 0.4 * r) + 0.0002 * fines) as f32;
@@ -483,8 +358,6 @@ fn asphalt(size: usize) -> Surface {
         let polish = stone * dome;
         s.roughness[i] = (0.92 + (0.62 + 0.12 * r - 0.92) * polish) as f32;
         s.cavity[i] = (0.5 + 0.5 * stone.max(0.4 * fines)) as f32;
-        // A painted line: worn through on the highest stone tops in
-        // patches, and thinner in places.
         let wear = fbm(u, v, 6, 3, 9);
         let thin = fbm(u, v, 16, 3, 10);
         let worn_top = smoothstep(0.45, 0.75, polish) * smoothstep(0.35, 0.6, wear);
@@ -504,8 +377,6 @@ fn concrete(size: usize) -> Surface {
         s.albedo[i] = f32x3([base, base * 0.98, base * 0.94]);
         s.roughness[i] = (0.76 + 0.12 * fbm(u, v, 8, 3, 15)) as f32;
         s.cavity[i] = (1.0 - 0.45 * pit) as f32;
-        // Kerb paint: chips knocked out, and patches scuffed thin by tires.
-        // Chips: irregular (their edge wanders with noise), varied in size.
         let c = worley(u, v, 48, 16);
         let size = 0.12 + 0.25 * unit(c.id, 19);
         let ragged = c.f1 + 0.25 * (fbm(u, v, 96, 3, 20) - 0.5);
@@ -518,15 +389,12 @@ fn concrete(size: usize) -> Surface {
 
 fn grass(size: usize) -> Surface {
     let mut s = Surface::new(size, Layer::Grass.tile());
-    // Thatch: dead grass and soil showing between the blades.
     for (i, u, v) in texels(size) {
         let t = 0.7 + 0.6 * fbm(u, v, 24, 4, 21);
         s.albedo[i] = f32x3([0.045 * t, 0.042 * t, 0.018 * t]);
         s.roughness[i] = 1.0;
         s.cavity[i] = 0.45;
     }
-    // Blades from above: short strokes, each higher towards its tip, drawn
-    // over whatever is lower. ~4 cm long at 2 m per tile.
     let mut rng = Rng(0x5eed_6a55);
     let blades = size * size / 5;
     let max_height = 0.003;
@@ -538,7 +406,7 @@ fn grass(size: usize) -> Surface {
         let top = max_height * (0.5 + 0.5 * rng.next());
         let shade = rng.next();
         let colour = if rng.next() < 0.07 {
-            [0.13, 0.13, 0.04] // dry, yellowed
+            [0.13, 0.13, 0.04]
         } else {
             lerp3([0.025, 0.075, 0.012], [0.085, 0.16, 0.03], shade)
         };
@@ -551,14 +419,12 @@ fn grass(size: usize) -> Surface {
             let h = (top * (0.3 + 0.7 * t)) as f32;
             if h > s.height[i] {
                 s.height[i] = h;
-                // Tips catch more light: a little lighter.
                 s.albedo[i] = f32x3(colour.map(|c| c * (0.85 + 0.3 * t)));
                 s.roughness[i] = 0.88;
                 s.cavity[i] = (0.55 + 0.45 * f64::from(h) / max_height) as f32;
             }
         }
     }
-    // Clumps: patches a little denser and darker, others paler.
     for (i, u, v) in texels(size) {
         let k = (0.85 + 0.3 * fbm(u, v, 5, 3, 22)) as f32;
         s.albedo[i] = s.albedo[i].map(|c| c * k);
@@ -583,17 +449,10 @@ fn soil(size: usize) -> Surface {
     s
 }
 
-/// A gravel trap's bed: loose rounded stones, the larger ~18 mm apart with
-/// smaller ones in the gaps between, no binder: the gaps are shadow. Each
-/// stone its own shade of buff (in brightness only: a block of four
-/// colours along a line, as BC3 keeps, holds that and not hue too; the
-/// shaders vary the tint over metres), dusty, so rough even on top.
 fn gravel(size: usize) -> Surface {
     let mut s = Surface::new(size, Layer::Gravel.tile());
     let pick = |r: f64| [0.42, 0.37, 0.28].map(|c| c * (0.75 + 0.6 * r * r));
     for (i, u, v) in texels(size) {
-        // Stones: rounded (a dome from their edge), the gaps between their
-        // cells a few millimetres wide, wandering with noise.
         let stone_at = |w: &Worley, gap: f64| {
             let edge = w.f2 - w.f1;
             (smoothstep(gap, gap + 0.12, edge), ((edge - gap) / 0.45).clamp(0.0, 1.0).sqrt())
@@ -603,7 +462,6 @@ fn gravel(size: usize) -> Surface {
         let gap = 0.12 + 0.12 * value_noise(u * 50.0, v * 50.0, 50, 53);
         let (b, b_dome) = stone_at(&big, gap);
         let (sm, s_dome) = stone_at(&small, 0.2);
-        // A small stone shows only where no big one lies, lower down.
         let small_here = sm * (1.0 - b);
         let stone = b.max(0.85 * small_here);
         let (id, dome, lift) = if b >= small_here { (big.id, b_dome, 1.0) } else { (small.id, s_dome, 0.5) };
@@ -611,7 +469,6 @@ fn gravel(size: usize) -> Surface {
         s.height[i] = (0.005 * lift * stone * (0.35 + 0.65 * dome) * (0.7 + 0.3 * r2)) as f32;
         let tone = 0.8 + 0.3 * r2;
         let colour = pick(r).map(|c| c * tone * (0.85 + 0.15 * dome));
-        // Dust and fines in the gaps, in shadow.
         let gap_colour = [0.42, 0.37, 0.28].map(|c| c * 0.17 * (0.8 + 0.4 * fbm(u, v, 32, 3, 56)));
         s.albedo[i] = f32x3(lerp3(gap_colour, colour, stone));
         s.roughness[i] = (1.0 - 0.22 * stone * dome) as f32;
@@ -620,7 +477,6 @@ fn gravel(size: usize) -> Surface {
     s
 }
 
-/// Four independent smooth noises (each 0..1 over the layer).
 fn macro_layer(size: usize) -> Vec<[f32; 4]> {
     let mut out: Vec<[f32; 4]> = texels(size).map(|(_, u, v)| std::array::from_fn(|k| fbm(u, v, 4, 5, 40 + k as u64) as f32)).collect();
     for k in 0..4 {
@@ -632,59 +488,27 @@ fn macro_layer(size: usize) -> Vec<[f32; 4]> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Photo-scanned texture sets.
-
-/// Largest texture side scanned sets are kept at (larger images are
-/// filtered down): 2048 texels over a 2 m tile is 1 mm a texel.
 pub const MAX_SCANNED_SIZE: usize = 2048;
 
-/// Which way a normal map's green channel points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormalY {
-    /// Up the image: OpenGL's convention (Poly Haven's `nor_gl`,
-    /// ambientCG's `NormalGL`).
     OpenGl,
-    /// Down the image: Direct3D's (`nor_dx`, `NormalDX`).
     DirectX,
 }
 
-/// A photo-scanned texture set for one layer, its images as decoded.
-///
-/// The image is laid on the ground with its columns along world x and its
-/// rows along world y (the shaders' uv; from above, north up, it shows
-/// upside down, which no ground scan minds): so a normal map's red is
-/// world x and its green world y, or -y for [`NormalY::OpenGl`], whose
-/// green points up the image, towards row 0.
 #[derive(Debug, Clone)]
 pub struct ScannedSet {
     pub layer: Layer,
-    /// The ground the image covers [m]: a divisor of 200 m, as
-    /// [`Layer::tile`] (a scan's own size is rounded to one).
     pub tile: f64,
-    /// Colour, sRGB-encoded (RGB; any alpha is ignored).
     pub albedo: Image,
-    /// Tangent-space normals: red x, green y (see `normal_y`), blue out of
-    /// the surface, 0 .. 1 for -1 .. 1.
     pub normal: Option<Image>,
     pub normal_y: NormalY,
-    /// Perceptual roughness (the first channel).
     pub roughness: Option<Image>,
-    /// Ambient occlusion: how much sky light reaches the texel (the first
-    /// channel). Becomes the layer's cavity.
     pub ao: Option<Image>,
-    /// Height, 0 lowest .. 1 highest (the first channel): the cavity when
-    /// there is no AO, the normals when there is no normal map, and where
-    /// a line's paint wears through on asphalt (the highest stones).
     pub height: Option<Image>,
-    /// Albedo variation broader than this [m] is taken out (0: none). A
-    /// scan's uneven light and its blotches repeat with every tile, and
-    /// that is what gives the tiling away; the shaders' macro noise varies
-    /// the surface over tens of metres instead.
     pub flatten: f64,
 }
 
-/// Relief assumed when normals come from a height map alone [m].
 const HEIGHT_RELIEF: f64 = 0.003;
 
 impl ScannedSet {
@@ -709,7 +533,6 @@ impl ScannedSet {
         Ok(())
     }
 
-    /// The layer at `size` x `size` texels.
     fn surface(&self, size: usize) -> Surface {
         let mut s = Surface::new(size, self.tile);
         let n = size * size;
@@ -754,14 +577,11 @@ impl ScannedSet {
     }
 }
 
-/// The nearest tile size that divides 200 m [m].
 pub fn nearest_tile(metres: f64) -> f64 {
     let k = (200.0 / metres.max(1e-3)).round().max(1.0);
     200.0 / k
 }
 
-/// The texture side for `sets`: their largest image's, up to a power of
-/// two, at least [`TEXTURE_SIZE`] and at most [`MAX_SCANNED_SIZE`].
 pub fn scanned_size(sets: &[ScannedSet]) -> usize {
     let side = sets.iter().map(|s| s.albedo.width.max(s.albedo.height)).max().unwrap_or(TEXTURE_SIZE);
     side.next_power_of_two().clamp(TEXTURE_SIZE, MAX_SCANNED_SIZE)
@@ -776,9 +596,6 @@ fn mean_roughness(layer: Layer) -> f32 {
     s.roughness.iter().sum::<f32>() / s.roughness.len() as f32
 }
 
-/// The image at `size` x `size`, each pixel mapped by `map` (its samples,
-/// 0..1) first: box-filtered down where the image is larger, bilinear
-/// (wrapping) where it is smaller.
 fn fit(img: &Image, size: usize, map: impl Fn([f32; 4]) -> [f32; 4]) -> Vec<[f32; 4]> {
     let src: Vec<[f32; 4]> = (0..img.width * img.height)
         .map(|i| {
@@ -787,7 +604,6 @@ fn fit(img: &Image, size: usize, map: impl Fn([f32; 4]) -> [f32; 4]) -> Vec<[f32
         })
         .collect();
     let (wx, wy) = (axis_weights(img.width, size), axis_weights(img.height, size));
-    // Along x, then y.
     let mut rows = vec![[0.0f32; 4]; size * img.height];
     for y in 0..img.height {
         for (x, w) in wx.iter().enumerate() {
@@ -813,8 +629,6 @@ fn weighted<'a>(taps: impl Iterator<Item = (&'a [f32; 4], f32)>) -> [f32; 4] {
     t
 }
 
-/// Per output texel along an axis of `n` source texels: the source texels
-/// and their weights.
 fn axis_weights(n: usize, size: usize) -> Vec<Vec<(usize, f32)>> {
     (0..size)
         .map(|i| {
@@ -832,9 +646,6 @@ fn axis_weights(n: usize, size: usize) -> Vec<Vec<(usize, f32)>> {
         .collect()
 }
 
-/// Divide the colour by its luminance blurred over `radius` texels (three
-/// wrapping box blurs, about a Gaussian), times the mean: the broad
-/// variation goes, the fine stays, the mean is kept.
 fn flatten(albedo: &mut [[f32; 3]], size: usize, radius: usize) {
     let lum: Vec<f32> = albedo.iter().map(|c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).collect();
     let mean = lum.iter().sum::<f32>() / lum.len() as f32;
@@ -848,7 +659,6 @@ fn flatten(albedo: &mut [[f32; 3]], size: usize, radius: usize) {
     }
 }
 
-/// Mean over (2 radius + 1)^2 texels, wrapping (running sums).
 fn box_blur(v: &[f32], size: usize, radius: usize) -> Vec<f32> {
     let pass = |v: &[f32], at: &dyn Fn(usize, usize) -> usize| {
         let mut out = vec![0.0f32; v.len()];
@@ -866,9 +676,6 @@ fn box_blur(v: &[f32], size: usize, radius: usize) -> Vec<f32> {
     pass(&h, &|line, i| i * size + line)
 }
 
-/// A painted line on scanned asphalt: as the procedural one, worn through
-/// on the highest stones (the top tenth to third of the heights), in
-/// patches, and thinner in places.
 fn asphalt_paint(height: &[f32], size: usize) -> Vec<f32> {
     let mut sorted = height.to_vec();
     sorted.sort_by(f32::total_cmp);
@@ -885,18 +692,10 @@ fn asphalt_paint(height: &[f32], size: usize) -> Vec<f32> {
         .collect()
 }
 
-/// A stand-in for a scanned set, made from the procedural layer: its maps
-/// as 8-bit RGBA images (`size` x `size`, row by row), as a set's files
-/// would hold them, for exercising the loader without downloads. The
-/// layer is repeated to cover `tile` at about its own scale, and the
-/// albedo gets broad blotches (+-35 % over half the image) as a photo
-/// scan has: [`ScannedSet::flatten`] should take them out again.
 #[derive(Debug, Clone)]
 pub struct StandIn {
     pub size: usize,
-    /// sRGB colour.
     pub albedo: Vec<u8>,
-    /// Tangent-space normal, green as `normal_y` says.
     pub normal: Vec<u8>,
     pub roughness: Vec<u8>,
     pub ao: Vec<u8>,
@@ -931,10 +730,6 @@ pub fn stand_in(layer: Layer, tile: f64, size: usize, normal_y: NormalY) -> Stan
     out
 }
 
-// ---------------------------------------------------------------------------
-// Tileable noise. Coordinates are in tile units (0..1); `period` lattice
-// cells span the tile, and lattice indices wrap at it.
-
 fn hash(x: i64, y: i64, seed: u64) -> u64 {
     let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ seed.wrapping_mul(0x1656_67B1_9E37_79F9);
     h ^= h >> 33;
@@ -944,7 +739,6 @@ fn hash(x: i64, y: i64, seed: u64) -> u64 {
     h ^ (h >> 33)
 }
 
-/// A uniform number in [0, 1) from an id.
 fn unit(id: u64, seed: u64) -> f64 {
     (hash(id as i64, 0, seed) >> 11) as f64 / (1u64 << 53) as f64
 }
@@ -953,8 +747,6 @@ fn lattice(x: i64, y: i64, period: i64, seed: u64) -> f64 {
     (hash(x.rem_euclid(period), y.rem_euclid(period), seed) >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Value noise in [0, 1] at lattice coordinates (x, y), wrapping at
-/// `period` cells (quintic fade: smooth slope across cell edges).
 fn value_noise(x: f64, y: f64, period: i64, seed: u64) -> f64 {
     let (x0, y0) = (x.floor(), y.floor());
     let (fx, fy) = (x - x0, y - y0);
@@ -967,8 +759,6 @@ fn value_noise(x: f64, y: f64, period: i64, seed: u64) -> f64 {
     top + (bottom - top) * sy
 }
 
-/// Fractal sum of `octaves` value noises, `period` cells across the tile
-/// for the first and twice as many for each next one, in [0, 1].
 fn fbm(u: f64, v: f64, period: i64, octaves: u32, seed: u64) -> f64 {
     let (mut sum, mut total, mut amp, mut p) = (0.0, 0.0, 1.0, period);
     for k in 0..octaves {
@@ -980,8 +770,6 @@ fn fbm(u: f64, v: f64, period: i64, octaves: u32, seed: u64) -> f64 {
     sum / total
 }
 
-/// Distances to the nearest and second-nearest of one jittered point per
-/// cell [cell sizes], and the nearest one's id.
 #[derive(Debug, Clone, Copy)]
 struct Worley {
     f1: f64,
@@ -1012,7 +800,6 @@ fn worley(u: f64, v: f64, period: i64, seed: u64) -> Worley {
     best
 }
 
-/// A small deterministic generator (xorshift64*), uniform in [0, 1).
 struct Rng(u64);
 
 impl Rng {
@@ -1059,8 +846,6 @@ mod tests {
         assert_eq!(SurfaceTextures::generate(64), SurfaceTextures::generate(64));
     }
 
-    /// Across the wrap the texels differ no more than neighbouring columns
-    /// (and rows) inside the tile do: no seam where the tile repeats.
     #[test]
     fn layers_tile_without_seams() {
         let t = textures();
@@ -1094,9 +879,6 @@ mod tests {
         }
     }
 
-    /// The surfaces look like what they are: dark asphalt with lighter
-    /// stones, mostly painted lines and kerbs, green grass, brown soil,
-    /// buff gravel: light stones with dark gaps between them.
     #[test]
     fn surfaces_have_plausible_albedo_roughness_and_paint() {
         let t = textures();
@@ -1116,13 +898,10 @@ mod tests {
         let lum: Vec<f64> = g.iter().map(|&p| luminance(p)).collect();
         let gaps = lum.iter().filter(|&&l| l < 0.1).count() as f64 / lum.len() as f64;
         assert!((0.05..0.35).contains(&gaps), "gravel gap share {gaps}");
-        // Asphalt texels: the stones are lighter than the binder, and a
-        // good part of the surface.
         let a = &t.albedo.layers[Layer::Asphalt as usize][0];
         let lum: Vec<f64> = a.iter().map(|&p| luminance(p)).collect();
         let light = lum.iter().filter(|&&l| l > 0.06).count() as f64 / lum.len() as f64;
         assert!((0.25..0.75).contains(&light), "stone share {light}");
-        // Paint left on lines and kerbs: mostly, not all.
         let paint = |layer: Layer| {
             let d = &t.detail.layers[layer as usize][0];
             d.iter().map(|p| f64::from(p[2]) / 255.0).sum::<f64>() / d.len() as f64
@@ -1131,8 +910,6 @@ mod tests {
         assert!((0.7..0.95).contains(&paint(Layer::Concrete)), "kerb paint {}", paint(Layer::Concrete));
     }
 
-    /// Small mips are rougher where the detail normals disagree (Toksvig),
-    /// never smoother.
     #[test]
     fn small_mips_take_the_normals_spread_into_roughness() {
         let t = textures();
@@ -1141,7 +918,6 @@ mod tests {
         let (r0, r4) = (mean_r(&layer[0]), mean_r(&layer[4]));
         assert!(r4 > r0 + 0.01, "mip 0 {r0:.3}, mip 4 {r4:.3}");
         assert!(r4 <= 1.0);
-        // The 1 x 1 mip keeps the layer's mean colour (averaged in linear).
         let last = layer.last().unwrap()[0];
         let lin = srgb_to_linear(last[0]);
         assert!((lin - t.means[0][0]).abs() < 0.01, "{lin} vs {}", t.means[0][0]);
@@ -1157,7 +933,6 @@ mod tests {
             let step = m.windows(2).map(|w| (i32::from(w[0][c]) - i32::from(w[1][c])).abs()).max().unwrap();
             assert!(step < 40, "channel {c} jumps by {step}");
         }
-        // The channels are independent.
         let corr = {
             let n = m.len() as f64;
             let mean = |c: usize| m.iter().map(|p| f64::from(p[c])).sum::<f64>() / n;
@@ -1169,7 +944,6 @@ mod tests {
         assert!(corr.abs() < 0.3, "correlation {corr}");
     }
 
-    /// A stand-in's maps through PNG files and back, as a set.
     fn round_trip(layer: Layer, tile: f64, size: usize, written: NormalY, read: NormalY, flatten: f64) -> ScannedSet {
         let s = stand_in(layer, tile, size, written);
         let png = |rgba: &[u8]| crate::png::decode_png(&crate::png::encode_png(size as u32, size as u32, rgba)).unwrap();
@@ -1186,8 +960,6 @@ mod tests {
         }
     }
 
-    /// No sets: the procedural textures exactly, so a checkout without the
-    /// downloaded files looks as it did.
     #[test]
     fn without_sets_the_textures_are_the_procedural_ones() {
         assert_eq!(&SurfaceTextures::with_sets(256, &[]).unwrap(), textures());
@@ -1195,9 +967,6 @@ mod tests {
         assert_eq!(textures().ground_gradient_scale(), 1.0);
     }
 
-    /// A stand-in made from the procedural asphalt at its own tile reads
-    /// back as that layer: the same normals (to 8 bits), roughness, mean
-    /// colour; the other layers untouched; the set's tile in `tiles`.
     #[test]
     fn a_stand_in_reads_back_as_its_procedural_layer() {
         let size = 64;
@@ -1216,15 +985,11 @@ mod tests {
         assert_eq!(t.albedo.layers[1..], p.albedo.layers[1..]);
         assert_eq!(t.detail.layers[1..], p.detail.layers[1..]);
         assert_eq!(t.tiles, [1.0, 2.0, 2.0, 2.0, 1.0]);
-        // The blotches are in the stand-in, about the same mean.
         assert!((t.means[0][1] / p.means[0][1] - 1.0).abs() < 0.1, "{:?} vs {:?}", t.means[0], p.means[0]);
-        // Paint is worn off the high stones only, mostly left.
         let paint = got.paint.iter().sum::<f32>() / got.paint.len() as f32;
         assert!((0.7..0.97).contains(&paint), "paint {paint}");
     }
 
-    /// Green up the image (OpenGL) is towards row 0, which is world -y;
-    /// read with the wrong convention the y tilt flips.
     #[test]
     fn normal_maps_follow_their_convention() {
         let size = 32;
@@ -1234,7 +999,6 @@ mod tests {
         for ((a, b), c) in gl.iter().zip(&dx).zip(&wrong) {
             assert!((a[1] - b[1]).abs() < 0.02 && (a[1] + c[1]).abs() < 0.02, "{a:?} {b:?} {c:?}");
         }
-        // One texel tilted up the image: its normal leans to world -y.
         let mut img = Image { width: 4, height: 4, channels: 3, samples: vec![32768; 48] };
         for p in img.samples.chunks_mut(3) {
             p[1] = 49151;
@@ -1245,8 +1009,6 @@ mod tests {
         assert!(n.iter().all(|n| n[1] < -0.4 && n[0].abs() < 0.01), "{:?}", n[0]);
     }
 
-    /// Flattening takes out the stand-in's broad blotches, keeping the
-    /// mean and the fine grain.
     #[test]
     fn flattening_removes_broad_variation() {
         let size = 128;
@@ -1280,30 +1042,21 @@ mod tests {
         assert_eq!(scanned_size(&[wide(8192)]), MAX_SCANNED_SIZE);
     }
 
-    /// Fitting an image: a 2:1 box down, a wrapping bilinear up.
     #[test]
     fn images_fit_the_texture_size() {
         let img = Image { width: 4, height: 2, channels: 1, samples: vec![0, 65535, 0, 65535, 65535, 65535, 0, 0] };
         let down = fit(&img, 2, |p| p);
         assert_eq!(down.iter().map(|t| t[0]).collect::<Vec<_>>(), [0.5, 0.5, 1.0, 0.0]);
         let up = fit(&img, 8, |p| p);
-        // The corner texel mixes in the far column and row (wrapping):
-        // x 0.25 col 3 + 0.75 col 0, y 0.375 row 1 + 0.625 row 0.
         assert!((up[0][0] - 0.4375).abs() < 1e-6, "{}", up[0][0]);
         assert!(up.iter().all(|t| (0.0..=1.0).contains(&t[0])));
     }
 
-    /// The compressed albedo: every layer and mip, decoding close to the
-    /// texels (colour within 6 of 255 rms: the asphalt's and the grass's
-    /// colour changes from texel to texel, more than a block's line of
-    /// four colours holds), a quarter of the memory.
     #[test]
     fn compressed_albedo_decodes_close_to_the_texels() {
         let t = textures();
         let c = &t.albedo_bc;
         assert_eq!((c.format, c.layers.len(), c.mips()), (BlockFormat::Bc3, LAYERS, 9));
-        // But for the 2 x 2 and 1 x 1 mips, a whole block each: 108 bytes
-        // more per layer than a quarter.
         assert_eq!(4 * c.bytes(), t.albedo.bytes() + LAYERS * 108);
         let rms = |pairs: &mut dyn Iterator<Item = (u8, u8)>| {
             let (sum, n) = pairs.fold((0.0, 0.0), |(s, n), (a, b)| (s + (f64::from(a) - f64::from(b)).powi(2), n + 1.0));
@@ -1316,8 +1069,6 @@ mod tests {
                 let rough = rms(&mut mip.iter().zip(&back).map(|(a, b)| (a[3], b[3])));
                 assert!(colour < 6.0 && rough < 3.0, "albedo layer {k} mip {m}: colour rms {colour:.2}, roughness rms {rough:.2}");
             }
-            // The tone the shaders divide by is kept: the mean colour
-            // through the compression.
             let back = bc::decode_bc3(&c.layers[k][0], 256);
             let mean = back.iter().map(|p| f64::from(srgb_to_linear(p[1]))).sum::<f64>() / back.len() as f64;
             assert!((mean / f64::from(t.means[k][1]) - 1.0).abs() < 0.02, "layer {k}: {mean} vs {}", t.means[k][1]);

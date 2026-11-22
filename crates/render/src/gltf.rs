@@ -1,42 +1,8 @@
-//! A glTF 2.0 reader (APE-192): binary `.glb` files as Blender's exporter
-//! writes them, with no dependency (the header through `json.rs`, the
-//! images through `png.rs` and `jpeg.rs`). What a car model needs:
-//!
-//! - **nodes**: names, the hierarchy, and each node's pose (translation,
-//!   rotation, scale, or a matrix);
-//! - **meshes**: triangle primitives with positions, normals, the first
-//!   set of texture coordinates and vertex colours, indexed or not, from
-//!   any of glTF's component types (floats, or integers normalised as the
-//!   accessor says), interleaved or not; one [`Mesh`] per primitive;
-//! - **materials**: glTF's metallic-roughness model (base colour,
-//!   metalness and roughness, normal, occlusion and emissive images and
-//!   factors), `alphaMode`, `doubleSided`, and the extensions Blender
-//!   writes for its Principled BSDF: `KHR_materials_emissive_strength`,
-//!   `KHR_materials_clearcoat`, `KHR_materials_transmission`;
-//! - **images** embedded in the binary chunk, PNG or JPEG, decoded.
-//!
-//! Not read: animations, skins, morph targets, cameras, lights, sparse
-//! accessors, other primitive modes than triangles, texture coordinate
-//! sets past the first, samplers (wrapping is the renderer's), and
-//! buffers or images in files of their own (a `.glb` holds everything).
-//!
-//! **Axes.** glTF is +y up; the sim is z up (x forward, y left, z up,
-//! docs/CONVENTIONS.md). Everything is converted on reading by the
-//! rotation Blender's exporter undoes: sim (x, y, z) = glTF (x, -z, y).
-//! A model built in Blender in the sim's axes and exported with "+Y up"
-//! (the default) so reads back in the axes it was built in. Lengths stay
-//! in metres.
-//!
-//! Winding: glTF's front faces are counter-clockwise, as the renderer's;
-//! a node mirrored by a negative scale has its triangles turned over so
-//! they still face out.
-
 use crate::json::Json;
 use crate::png::{Image, decode_png};
 use crate::{Mesh, MeshVertex, decode_jpeg};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
 
-/// A whole file: every node (with its meshes), material and image.
 #[derive(Debug, Clone, Default)]
 pub struct Gltf {
     pub nodes: Vec<Node>,
@@ -44,28 +10,20 @@ pub struct Gltf {
     pub images: Vec<Image>,
 }
 
-/// A node of the scene. Its primitives are in its own frame.
 #[derive(Debug, Clone)]
 pub struct Node {
     pub name: String,
     pub parent: Option<usize>,
-    /// Pose in the parent's frame (sim axes).
     pub local: Affine,
     pub primitives: Vec<Primitive>,
 }
 
-/// A triangle mesh and the material it is drawn with.
 #[derive(Debug, Clone)]
 pub struct Primitive {
-    /// Positions and normals in the node's frame (sim axes), texture
-    /// coordinates as glTF's (u right, v down the image), vertex colours
-    /// (white without any).
     pub mesh: Mesh,
-    /// Index into [`Gltf::materials`]; None: glTF's default material.
     pub material: Option<usize>,
 }
 
-/// A linear map and a translation: a node's pose, scale and all.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Affine {
     pub linear: Mat3,
@@ -79,18 +37,15 @@ impl Affine {
         self.linear.mul_vec(p) + self.translation
     }
 
-    /// `self` after `inner`: `inner` given in `self`'s frame.
     pub fn then(&self, inner: &Affine) -> Affine {
         Affine { linear: self.linear.mul_mat(&inner.linear), translation: self.transform_point(inner.translation) }
     }
 
-    /// The map back (None if it squashes space flat).
     pub fn inverse(&self) -> Option<Affine> {
         let det = self.determinant();
         if det.abs() < 1e-30 {
             return None;
         }
-        // The inverse's columns are the cofactor rows over the determinant.
         let [a, b, c] = self.linear.rows;
         let linear = Mat3::from_rows(b.cross(c) / det, c.cross(a) / det, a.cross(b) / det).transpose();
         Some(Affine { linear, translation: -linear.mul_vec(self.translation) })
@@ -101,8 +56,6 @@ impl Affine {
         a.dot(b.cross(c))
     }
 
-    /// The pose without scale: the rotation of the map's columns made
-    /// orthonormal (Gram-Schmidt from x), and the translation.
     pub fn rigid(&self) -> Transform {
         let x = self.linear.column(0).try_normalize().unwrap_or(Vec3::X);
         let y0 = self.linear.column(1);
@@ -112,63 +65,46 @@ impl Affine {
         Transform::new(self.translation, Quat::from_mat3(&m))
     }
 
-    /// The inverse transpose of the linear part, for normals.
     fn normal_matrix(&self) -> Mat3 {
         let [a, b, c] = self.linear.rows;
         let det = a.dot(b.cross(c));
         if det.abs() < 1e-30 {
             return Mat3::IDENTITY;
         }
-        // Rows of the inverse transpose: the cofactors over the determinant.
         Mat3::from_rows(b.cross(c) / det, c.cross(a) / det, a.cross(b) / det)
     }
 }
 
-/// How a material's alpha is used (glTF `alphaMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum AlphaMode {
-    /// Alpha ignored: fully opaque.
     #[default]
     Opaque,
-    /// Opaque where alpha is at least the cutoff, else not drawn.
     Mask(f32),
-    /// Blended over what is behind.
     Blend,
 }
 
-/// A material as the file gives it (factors linear, images by index into
-/// [`Gltf::images`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GltfMaterial {
     pub name: String,
-    /// Linear RGBA, multiplying the base colour image's.
     pub base_color: [f32; 4],
     pub base_color_texture: Option<usize>,
     pub metallic: f32,
     pub roughness: f32,
-    /// Roughness in green, metalness in blue (linear).
     pub metallic_roughness_texture: Option<usize>,
-    /// Tangent-space normals, +y up the image.
     pub normal_texture: Option<usize>,
     pub normal_scale: f32,
-    /// Occlusion in red (linear).
     pub occlusion_texture: Option<usize>,
     pub occlusion_strength: f32,
-    /// Emitted light, linear RGB: the factor times the emissive strength
-    /// extension's.
     pub emissive: [f32; 3],
     pub emissive_texture: Option<usize>,
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
-    /// `KHR_materials_clearcoat`: its strength and roughness factors.
     pub clearcoat: f32,
     pub clearcoat_roughness: f32,
-    /// `KHR_materials_transmission`: how much light passes (glass).
     pub transmission: f32,
 }
 
 impl Default for GltfMaterial {
-    /// glTF's defaults.
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -192,20 +128,17 @@ impl Default for GltfMaterial {
     }
 }
 
-/// glTF (x, y, z) to the sim's axes.
 fn axes(v: [f64; 3]) -> Vec3 {
     Vec3::new(v[0], -v[2], v[1])
 }
 
-/// A glTF-axes linear map in the sim's axes: C m C^T.
 fn axes_mat(m: [[f64; 3]; 3]) -> Mat3 {
-    // C maps (x, y, z) to (x, -z, y): its rows pick x, -z and y.
     let c = Mat3::from_rows(Vec3::X, -Vec3::Z, Vec3::Y);
     let m = Mat3::from_rows(Vec3::new(m[0][0], m[0][1], m[0][2]), Vec3::new(m[1][0], m[1][1], m[1][2]), Vec3::new(m[2][0], m[2][1], m[2][2]));
     c.mul_mat(&m).mul_mat(&c.transpose())
 }
 
-const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
+const GLB_MAGIC: u32 = 0x4654_6C67;
 const CHUNK_JSON: u32 = 0x4E4F_534A;
 const CHUNK_BIN: u32 = 0x004E_4942;
 
@@ -214,14 +147,11 @@ fn u32_at(b: &[u8], i: usize) -> Result<u32, String> {
 }
 
 impl Gltf {
-    /// Read a `.glb` file.
     pub fn load(path: &std::path::Path) -> Result<Gltf, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
         Gltf::parse_glb(&bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Read a `.glb` file's bytes: the JSON chunk and the binary chunk
-    /// its buffer 0 lives in.
     pub fn parse_glb(b: &[u8]) -> Result<Gltf, String> {
         if u32_at(b, 0)? != GLB_MAGIC {
             return Err("glTF: not a .glb file (no glTF magic)".into());
@@ -284,7 +214,6 @@ impl Gltf {
                 nodes[c].parent = Some(k);
             }
         }
-        // No cycles: every chain of parents ends.
         for k in 0..nodes.len() {
             let (mut p, mut steps) = (nodes[k].parent, 0);
             while let Some(q) = p {
@@ -298,12 +227,10 @@ impl Gltf {
         Ok(Gltf { nodes, materials, images })
     }
 
-    /// The first node called `name`.
     pub fn find(&self, name: &str) -> Option<usize> {
         self.nodes.iter().position(|n| n.name == name)
     }
 
-    /// Node `k`'s pose in the scene (its parents' poses applied).
     pub fn world(&self, k: usize) -> Affine {
         let n = &self.nodes[k];
         match n.parent {
@@ -312,9 +239,6 @@ impl Gltf {
         }
     }
 
-    /// Node `k`'s primitives mapped by `frame` (its [`Self::world`] for
-    /// the scene, [`Affine::IDENTITY`] for its own frame): normals by the
-    /// inverse transpose, the triangles turned over if `frame` mirrors.
     pub fn primitives_in(&self, k: usize, frame: &Affine) -> Vec<Primitive> {
         let nm = frame.normal_matrix();
         let flip = frame.determinant() < 0.0;
@@ -348,33 +272,26 @@ fn f32x3(v: Vec3) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]
 }
 
-/// A node's pose in its parent's frame, sim axes.
 fn node_pose(n: &Json) -> Result<Affine, String> {
     if let Some(m) = n.get("matrix") {
         let m = m.as_f64s::<16>().ok_or("glTF: a node's matrix is not 16 numbers")?;
-        // Column-major: element (row r, column c) at 4c + r.
         let lin = std::array::from_fn(|r| std::array::from_fn(|c| m[4 * c + r]));
         return Ok(Affine { linear: axes_mat(lin), translation: axes([m[12], m[13], m[14]]) });
     }
     let t = n.get("translation").map(|v| v.as_f64s::<3>().ok_or("glTF: bad translation")).transpose()?.unwrap_or([0.0; 3]);
     let r = n.get("rotation").map(|v| v.as_f64s::<4>().ok_or("glTF: bad rotation")).transpose()?.unwrap_or([0.0, 0.0, 0.0, 1.0]);
     let s = n.get("scale").map(|v| v.as_f64s::<3>().ok_or("glTF: bad scale")).transpose()?.unwrap_or([1.0; 3]);
-    // glTF's quaternion is (x, y, z, w); in the sim's axes its vector part
-    // turns with the axes.
     let v = axes([r[0], r[1], r[2]]);
     let q = Quat { w: r[3], x: v.x, y: v.y, z: v.z }.try_normalized().unwrap_or(Quat::IDENTITY);
-    // Scale along the node's own axes: glTF's y is the sim's z.
     let scale = Mat3::diagonal(Vec3::new(s[0], s[2], s[1]));
     Ok(Affine { linear: q.to_mat3().mul_mat(&scale), translation: axes(t) })
 }
 
-/// The file being read.
 struct File<'a> {
     j: &'a Json,
     bin: &'a [u8],
 }
 
-/// Where an accessor's elements are.
 struct Accessor<'a> {
     data: &'a [u8],
     count: usize,
@@ -385,8 +302,6 @@ struct Accessor<'a> {
 }
 
 impl Accessor<'_> {
-    /// Component `c` of element `i`, as f64 (normalised integers to -1..1
-    /// or 0..1 if the accessor says so).
     fn get(&self, i: usize, c: usize) -> f64 {
         let size = component_size(self.component);
         let at = i * self.stride + c * size;
@@ -415,8 +330,6 @@ fn component_size(c: u32) -> usize {
     }
 }
 
-/// The glTF texture `info` refers to, as an image index; an error for a
-/// second set of texture coordinates (only the first is read).
 fn texture(f: &File, info: Option<&Json>) -> Result<Option<usize>, String> {
     let Some(info) = info else { return Ok(None) };
     if info.get("texCoord").and_then(Json::as_usize).unwrap_or(0) != 0 {
@@ -575,10 +488,6 @@ impl File<'_> {
     }
 }
 
-/// `image` resampled to `size` x `size` texels, each channel 0..1 as it
-/// is stored (sRGB colour stays sRGB): halved by 2 x 2 boxes while it is
-/// at least twice as large, then filtered bilinearly between texel
-/// centres. Grey images fill red, green and blue; a missing alpha is 1.
 pub fn resample(image: &Image, size: usize) -> Vec<[f32; 4]> {
     let (mut w, mut h) = (image.width.max(1), image.height.max(1));
     let mut px: Vec<[f32; 4]> = (0..w * h)
@@ -638,7 +547,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::encode_png;
 
-    /// A minimal .glb writer for the tests: `json` with `bin` as buffer 0.
     pub(crate) fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
         let mut j = json.as_bytes().to_vec();
         while !j.len().is_multiple_of(4) {
@@ -665,8 +573,6 @@ pub(crate) mod tests {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
 
-    /// One triangle in glTF's axes (y up): a quad's half on the ground
-    /// facing up, with texture coordinates, u16 indices and a 2 x 2 PNG.
     fn triangle_file(node_extra: &str) -> Vec<u8> {
         let pos = f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0]);
         let nrm = f32s(&[0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
@@ -709,13 +615,11 @@ pub(crate) mod tests {
         let k = g.find("part").unwrap();
         assert_eq!(g.nodes[k].parent, g.find("car"));
         let p = &g.nodes[k].primitives[0];
-        // glTF's -z is the sim's +y, its +y the sim's +z.
         assert_eq!(p.mesh.vertices[2].position, [0.0, 1.0, 0.0]);
         assert_eq!(p.mesh.vertices[0].normal, [0.0, 0.0, 1.0]);
         assert_eq!(p.mesh.vertices[1].uv, [1.0, 1.0]);
         assert_eq!(p.mesh.vertices[0].color, [1.0; 3]);
         assert_eq!(p.mesh.indices, vec![0, 1, 2]);
-        // Counter-clockwise seen from above, the way the normal points.
         assert!(p.mesh.min_normal_agreement() > 0.99);
         let m = &g.materials[p.material.unwrap()];
         assert_eq!((m.name.as_str(), m.metallic, m.roughness, m.base_color_texture), ("paint", 0.25, 0.75, Some(0)));
@@ -728,31 +632,23 @@ pub(crate) mod tests {
 
     #[test]
     fn poses_nodes_in_the_sims_axes() {
-        // Turned a quarter about glTF's y (up): the sim's z. Moved 2 m along
-        // glTF's -z: the sim's +y. Mirrored along its own x.
         let s = std::f64::consts::FRAC_1_SQRT_2;
         let g = Gltf::parse_glb(&triangle_file(&format!(r#","rotation":[0,{s},0,{s}],"translation":[0,0,-2],"scale":[-1,1,1]"#))).unwrap();
         let k = g.find("part").unwrap();
         let w = g.world(k);
         let close = |a: Vec3, b: Vec3| (a - b).length() < 1e-9;
         assert!(close(w.translation, Vec3::new(0.0, 2.0, 0.0)));
-        // The node's x (mirrored) turned a quarter left about z: -y.
         assert!(close(w.linear.mul_vec(Vec3::X), Vec3::new(0.0, -1.0, 0.0)));
         assert!(w.determinant() < 0.0);
-        // Mirrored, the triangle is turned over and still faces its normal.
         let p = &g.primitives_in(k, &w)[0];
         assert_eq!(p.mesh.indices, vec![0, 2, 1]);
         assert!(p.mesh.min_normal_agreement() > 0.99);
-        // glTF's (1, 0, 0): mirrored to -x, turned to -y, moved 2 m along y.
         assert!((vec3(p.mesh.vertices[1].position) - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-6);
-        // A matrix gives the same pose as the same translation, and the
-        // pose without scale of an unmirrored turn is that turn.
         let g2 = Gltf::parse_glb(&triangle_file(r#","matrix":[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,-2,1]"#)).unwrap();
         assert!(close(g2.world(g2.find("part").unwrap()).translation, Vec3::new(0.0, 2.0, 0.0)));
         let g3 = Gltf::parse_glb(&triangle_file(&format!(r#","rotation":[0,{s},0,{s}],"scale":[2,2,2]"#))).unwrap();
         let rigid = g3.world(g3.find("part").unwrap()).rigid();
         assert!(close(rigid.rotation.rotate(Vec3::X), Vec3::Y) && close(rigid.rotation.rotate(Vec3::Z), Vec3::Z));
-        // The inverse undoes it, mirror and all.
         let back = w.inverse().unwrap().then(&w);
         for v in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(0.3, -2.0, 5.0)] {
             assert!(close(back.transform_point(v), v));
@@ -763,7 +659,6 @@ pub(crate) mod tests {
     fn refuses_what_it_cannot_read() {
         assert!(Gltf::parse_glb(b"not a glb file").is_err());
         let ok = triangle_file("");
-        // Cut short: the binary chunk is gone, so the accessors fail.
         let cut = &ok[..ok.len() - 200];
         assert!(Gltf::parse_glb(cut).is_err());
         for bad in [
@@ -788,7 +683,6 @@ pub(crate) mod tests {
         }
         let big = resample(&Image { width: 2, height: 1, channels: 3, samples: vec![0, 0, 0, 65535, 65535, 65535] }, 4);
         assert_eq!(big.len(), 16);
-        // Left to right from dark to light, the ends as they were.
         assert!(big[0][0] == 0.0 && big[3][0] == 1.0 && big[1][0] < big[2][0]);
     }
 }

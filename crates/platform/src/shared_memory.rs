@@ -1,10 +1,3 @@
-//! Named shared memory that other programs can read: a page-file-backed
-//! file mapping (`CreateFileMappingW`) mapped writable into this process.
-//!
-//! The drive tool publishes its dash telemetry this way (see
-//! `tools/drive/src/dash.rs`): wheel and dash software (SimPro Manager,
-//! SimHub) open the mapping by name and read it.
-
 use std::ffi::c_void;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
@@ -13,9 +6,6 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::HSTRING;
 
-/// A named, writable shared-memory block of a fixed size. It exists for as
-/// long as this or any other process keeps it open, and starts zeroed when
-/// this process creates it.
 #[derive(Debug)]
 pub struct SharedMemory {
     mapping: HANDLE,
@@ -29,9 +19,6 @@ pub struct SharedMemory {
 unsafe impl Send for SharedMemory {}
 
 impl SharedMemory {
-    /// Creates (or opens, if it exists already) the mapping `name`, e.g.
-    /// `Local\acpmf_physics`, and maps its first `len` bytes. Fails if an
-    /// existing mapping of that name is smaller than `len`.
     pub fn create(name: &str, len: usize) -> windows::core::Result<Self> {
         let size = len as u64;
         // SAFETY: INVALID_HANDLE_VALUE asks for page-file backing; the name is
@@ -63,7 +50,6 @@ impl SharedMemory {
         Ok(Self { mapping, view: view.Value.cast(), len, existed })
     }
 
-    /// Size of the mapped block [bytes].
     pub fn len(&self) -> usize {
         self.len
     }
@@ -72,14 +58,10 @@ impl SharedMemory {
         self.len == 0
     }
 
-    /// Whether the mapping existed before (another process had it open).
     pub fn existed(&self) -> bool {
         self.existed
     }
 
-    /// Copies `bytes` to the start of the block. Panics if they don't fit.
-    /// Readers in other processes may see a write half done; the formats we
-    /// publish carry a packet counter for that.
     pub fn write(&mut self, bytes: &[u8]) {
         assert!(bytes.len() <= self.len, "{} bytes into a {}-byte shared block", bytes.len(), self.len);
         // SAFETY: the view is valid and writable for `self.len` bytes while
@@ -102,7 +84,6 @@ impl Drop for SharedMemory {
 mod tests {
     use super::*;
 
-    /// A second mapping of the same name sees what the first wrote.
     #[test]
     fn a_second_mapping_reads_what_the_first_wrote() {
         let name = format!("Local\\apex_sim_shm_test_{}", std::process::id());

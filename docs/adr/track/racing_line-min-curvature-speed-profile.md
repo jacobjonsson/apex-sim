@@ -1,0 +1,71 @@
+# The robot's line is a minimum-curvature line and its speeds a two-pass profile on per-axle friction ellipses
+
+- Status: accepted
+- Code: `crates/track/src/racing_line.rs` (`RacingLine::minimum_curvature`, `solve_min_curvature`, `RacingLine::speed_profile`, `GripLimits`, `AxleGrip`, `MIN_LOAD`)
+- Issues: APE-215, APE-232, APE-442
+
+## Context
+
+The robot driver needs a line round any track and the speed it can carry
+along it, from the car's grip, power and drag, on hills and banking.
+
+## Decision
+
+**Line.** One lateral offset per centreline station, chosen to minimise
+the sum of squared second differences of the horizontal line points (the
+discrete integral of curvature squared), every offset inside the band
+`[-w, w]` (the station's half width less an inset):
+
+```text
+minimise sum_j |p[j-1] - 2 p[j] + p[j+1]|^2,  p[j] = centre[j] + off[j] left[j],  |off[j]| <= w[j]
+```
+
+A convex quadratic programme with box constraints, solved by projected
+successive over-relaxation, coarse to fine (32, 16, 8, 4, 2 m grids, then
+the stations), so the long wavelengths Gauss-Seidel is slow on are
+settled on the coarse grids. Minimum curvature is not minimum time (it
+ignores where the car is power-limited), but it is the usual first
+approximation and robust; `minimum_time` (APE-232) refines it.
+
+**Speed.** The highest speed each point allows on a friction ellipse
+(lateral grip against the line's curvature), then a forward pass
+(traction and engine power, less drag) and a backward pass (braking plus
+drag), each limited by the lateral grip the curvature already uses.
+Twice round the lap so the passes wrap.
+
+**Hills and banking.** Grade takes `g sin(grade)` off the forward pass
+(uphill) and adds it to braking. The tires are pressed down by
+`g cos(grade) + v^2 k_v` (k_v > 0 in a dip, < 0 over a crest), so every
+grip limit scales with that load over `g`; the load never drops below
+`MIN_LOAD` = 5 %. Banking into the corner adds `g sin(bank)` of lateral
+grip, banking away takes it off. Over a short crest the body's momentum
+lifts it off its springs, so the tires unload `crest` times more than the
+quasi-static `v^2 k_v` says.
+
+**Axles** (APE-215). Each axle carries its share of the weight (pressed
+down or lifted by the hills) plus its own downforce, which grows with
+speed as the car squats (`downforce v^2 (1 + growth v^2)`). An axle's
+grip is its load times the tires' friction at that load:
+
+```text
+friction(load) = 1 + sensitivity (load - 1)   (times static; sensitivity < 0 for real tires)
+```
+
+so doubling the load less than doubles the grip. Cornering takes each
+axle's share of the lateral force (the weight's), so the axle with the
+least grip for its share sets the limit. Accelerating moves
+`transfer a / g` of the weight from the front axle to the rear, braking
+the other way; each axle's ellipse takes its lateral share first, and
+what is left drives (the driven axles) or brakes, and neither may leave
+an axle without the grip for its lateral share.
+
+**Brake balance** (APE-442). With `brake_front` set, the front axle's
+share of the braking force is fixed by the brakes' balance; an axle
+whose ellipse has little left after its lateral share (the rear,
+unloaded by braking, into a corner) limits the braking. None: the axles
+share it as their grip allows, an ideal balance no car's brakes give.
+
+## Consequences
+
+The profile is a prediction the robot plans with, not the car's physics;
+its grip parameters are set by the caller (`drive`).

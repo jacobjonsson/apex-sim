@@ -1,28 +1,8 @@
-//! A car's texture atlas (APE-183): where each painted part's image lies
-//! in it, which point of the car each texel shows, and the drawing tools
-//! the livery is painted with (`livery::car_textures`).
-//!
-//! Every part comes with texture coordinates in metres over its surface
-//! (`mesh::loft` and `mesh::lathe` give them: along and round), so a
-//! [`Layout`] packs the parts' rectangles into one square image at one
-//! density (texels per metre) and maps each part's coordinates into its
-//! rectangle. [`bake`] then draws the parts into the atlas, storing for
-//! each texel the point of the car it shows and the surface's normal there,
-//! and spreads them a few texels past each part's edge (the gutter), so the
-//! coarser mips never mix two parts' paint. With that, the livery is
-//! painted in the car's own coordinates (a stripe so wide along the top, a
-//! number centred here on the sidepod) and never by placing things in the
-//! image by hand: a model whose layout changes, or one made in Blender with
-//! its own, paints the same.
-
 use apex_render::font;
 use apex_render::Mesh;
 
-/// Texels left round each part's rectangle, filled with its edges' paint.
 pub const GUTTER: usize = 8;
 
-/// One part's rectangle in the atlas [texels], and the corner of the
-/// part's own coordinates [m] it starts at.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Region {
     pub x: usize,
@@ -32,8 +12,6 @@ pub struct Region {
     pub lo: [f64; 2],
 }
 
-/// Where each part lies in a square atlas `size` texels across, at
-/// `density` texels per metre.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
     pub size: usize,
@@ -42,9 +20,6 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The parts' rectangles (each the range of its coordinates [m], lo
-    /// and hi) packed into an atlas `size` texels across: in rows, tallest
-    /// first, at the highest density up to `max_density` that fits.
     pub fn pack(extents: &[([f64; 2], [f64; 2])], size: usize, max_density: f64) -> Layout {
         let mut density = max_density;
         loop {
@@ -56,7 +31,6 @@ impl Layout {
         }
     }
 
-    /// Part `region`'s coordinates [m] in the atlas (0..1, v down).
     pub fn to_atlas(&self, region: usize, uv: [f32; 2]) -> [f32; 2] {
         let r = &self.regions[region];
         let s = self.size as f64;
@@ -65,8 +39,6 @@ impl Layout {
         [(x / s) as f32, (y / s) as f32]
     }
 
-    /// `mesh` (part `region`'s, its coordinates in metres) with them
-    /// mapped into the atlas.
     pub fn map(&self, region: usize, mesh: &Mesh) -> Mesh {
         let mut m = mesh.clone();
         for v in &mut m.vertices {
@@ -75,7 +47,6 @@ impl Layout {
         m
     }
 
-    /// Texel (x, y)'s centre in its part's coordinates [m].
     pub fn part_uv(&self, region: usize, x: usize, y: usize) -> [f64; 2] {
         let r = &self.regions[region];
         let g = GUTTER as f64;
@@ -83,7 +54,6 @@ impl Layout {
     }
 }
 
-/// The range of `mesh`'s texture coordinates: lo, hi.
 pub fn uv_extent(mesh: &Mesh) -> ([f64; 2], [f64; 2]) {
     mesh.vertices.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), v| {
         let (u, w) = (f64::from(v.uv[0]), f64::from(v.uv[1]));
@@ -91,8 +61,6 @@ pub fn uv_extent(mesh: &Mesh) -> ([f64; 2], [f64; 2]) {
     })
 }
 
-/// Shelf packing: rectangles in rows, tallest first, each row as tall as
-/// its first; None when they overflow `size`.
 fn shelves(extents: &[([f64; 2], [f64; 2])], size: usize, density: f64) -> Option<Vec<Region>> {
     let dims: Vec<(usize, usize)> = extents
         .iter()
@@ -124,12 +92,8 @@ fn shelves(extents: &[([f64; 2], [f64; 2])], size: usize, density: f64) -> Optio
     Some(regions)
 }
 
-/// No part at this texel.
 pub const EMPTY: u16 = u16::MAX;
 
-/// What each texel of the atlas shows: its part (an index into the
-/// layout's regions, [`EMPTY`] for none), the point of the car (the part
-/// mesh's frame) and the surface's unit normal there.
 #[derive(Debug, Clone)]
 pub struct Bake {
     pub size: usize,
@@ -138,10 +102,6 @@ pub struct Bake {
     pub nrm: Vec<[f32; 3]>,
 }
 
-/// Draw `parts` (each its region and its mesh, coordinates already in the
-/// atlas: [`Layout::map`]) into a `layout.size` atlas, a texel taking the
-/// part, point and normal at its centre; then spread each part [`GUTTER`]
-/// texels out over the empty texels round it.
 pub fn bake(layout: &Layout, parts: &[(usize, &Mesh)]) -> Bake {
     let n = layout.size;
     let mut b = Bake { size: n, part: vec![EMPTY; n * n], pos: vec![[0.0; 3]; n * n], nrm: vec![[0.0; 3]; n * n] };
@@ -199,31 +159,21 @@ fn unit(v: [f32; 3]) -> [f32; 3] {
     if l > 1e-12 { v.map(|c| c / l) } else { [0.0, 0.0, 1.0] }
 }
 
-/// How much of a texel `d` [m] inside an edge covers (negative: outside),
-/// over an edge `aa` [m] wide (about a texel).
 pub fn coverage(d: f64, aa: f64) -> f64 {
     (0.5 + d / aa).clamp(0.0, 1.0)
 }
 
-/// Strokes of text in a plane: segments (and their ends' round caps), each
-/// `half` [m] either side, in coordinates [m] with the text's middle at the
-/// origin, x along it and y up.
 #[derive(Debug, Clone)]
 pub struct Strokes {
     pub segments: Vec<([f64; 2], [f64; 2])>,
     pub half: f64,
-    /// The strokes' extent, lo and hi, caps included.
     pub lo: [f64; 2],
     pub hi: [f64; 2],
 }
 
 impl Strokes {
-    /// `text` in the front end's stroke font, `height` [m] its capitals'
-    /// height (strokes included), `weight` its stroke over that height
-    /// (`font::BOLD`, ...), centred on the origin.
     pub fn text(text: &str, height: f64, weight: f64) -> Strokes {
         let glyphs: Vec<(f32, Vec<Vec<[f32; 2]>>)> = text.chars().map(|c| font::glyph_paths(c, 0.2).unwrap_or((6.0, Vec::new()))).collect();
-        // In glyph units: a tenth of the capitals' height.
         let stroke = weight * 10.0;
         let width: f64 = glyphs.iter().map(|g| f64::from(g.0)).sum::<f64>() + (glyphs.len().max(1) as f64 - 1.0) * (stroke + f64::from(font::LETTER_GAP)) + stroke;
         let unit = height / (10.0 + stroke);
@@ -245,12 +195,10 @@ impl Strokes {
         Strokes { segments, half, lo: [-0.5 * width * unit, -0.5 * height], hi: [0.5 * width * unit, 0.5 * height] }
     }
 
-    /// The text's width [m].
     pub fn width(&self) -> f64 {
         self.hi[0] - self.lo[0]
     }
 
-    /// How far inside the strokes `p` is [m] (negative: outside).
     pub fn inside(&self, p: [f64; 2]) -> f64 {
         if p[0] < self.lo[0] - self.half || p[0] > self.hi[0] + self.half || p[1] < self.lo[1] - self.half || p[1] > self.hi[1] + self.half {
             return -self.half.max(1e-3);
@@ -260,8 +208,6 @@ impl Strokes {
     }
 }
 
-/// A repeatable pseudo-random value in 0..1 for integer cell (`x`, `y`)
-/// and `seed`.
 pub fn hash(x: i64, y: i64, seed: u32) -> f64 {
     let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ u64::from(seed).wrapping_mul(0x1656_67B1_9E37_79F9);
     h ^= h >> 31;
@@ -270,7 +216,6 @@ pub fn hash(x: i64, y: i64, seed: u32) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Smooth value noise in 0..1 over cells one unit across.
 pub fn noise(p: [f64; 2], seed: u32) -> f64 {
     let (ix, iy) = (p[0].floor(), p[1].floor());
     let (fx, fy) = (p[0] - ix, p[1] - iy);
@@ -281,7 +226,6 @@ pub fn noise(p: [f64; 2], seed: u32) -> f64 {
     a + (b - a) * sy
 }
 
-/// Distance from `p` to the segment from `a` to `b`.
 pub fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len2 = dx * dx + dy * dy;
@@ -307,7 +251,6 @@ mod tests {
                 assert!(apart, "{a:?} overlaps {b:?}");
             }
         }
-        // A part's corners land a gutter inside its rectangle.
         let r = l.regions[0];
         let [x, y] = l.to_atlas(0, [0.0, -1.0]);
         assert!(((x * 1024.0) as usize).abs_diff(r.x + GUTTER) <= 1 && ((y * 1024.0) as usize).abs_diff(r.y + GUTTER) <= 1);
@@ -317,12 +260,9 @@ mod tests {
 
     #[test]
     fn bake_finds_each_texels_point_and_fills_the_gutter() {
-        // A unit cube's faces laid side by side in a 64 texel atlas: one
-        // region each, uv from its x and z.
         let mut cube = cuboid(Vec3::new(1.0, 1.0, 1.0));
         cube.vertices.retain(|_| true);
         let mut face = Mesh::new();
-        // The cube's -y face (normal (0, -1, 0)): its own uv [m].
         for t in cube.indices.as_chunks::<3>().0 {
             let v = [0, 1, 2].map(|k| cube.vertices[t[k] as usize]);
             if v.iter().all(|v| v.normal[1] < -0.9) {
@@ -338,13 +278,11 @@ mod tests {
         let mapped = l.map(0, &face);
         let b = bake(&l, &[(0, &mapped)]);
         let r = l.regions[0];
-        // The middle texel: the face's centre, facing -y.
         let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
         let k = cy * 64 + cx;
         assert_eq!(b.part[k], 0);
         assert!(b.pos[k][1] + 0.5 < 1e-4 && b.pos[k][0].abs() < 0.05 && b.pos[k][2].abs() < 0.05, "{:?}", b.pos[k]);
         assert!(b.nrm[k][1] < -0.99);
-        // Every texel of the region, gutter included, is the part's.
         for y in r.y..r.y + r.h {
             for x in r.x..r.x + r.w {
                 assert_eq!(b.part[y * 64 + x], 0, "texel {x}, {y} empty");
@@ -352,8 +290,6 @@ mod tests {
         }
     }
 
-    /// What painting and packing a car's images costs: `cargo test
-    /// --release -p apex-drive skin_cost -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn skin_cost() {
@@ -375,7 +311,6 @@ mod tests {
     fn text_strokes_cover_their_letters_and_nothing_far_off() {
         let s = Strokes::text("1", 0.1, f64::from(font::BOLD));
         assert!((s.hi[1] - s.lo[1] - 0.1).abs() < 1e-9);
-        // A "1" is a vertical stroke through the middle.
         assert!(s.inside([0.0, 0.0]) > 0.0 || s.segments.iter().any(|&(a, b)| segment_distance([a[0], 0.0], a, b) < s.half));
         assert!(s.inside([0.2, 0.2]) < 0.0);
         let wide = Strokes::text("88", 0.1, f64::from(font::BOLD));

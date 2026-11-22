@@ -1,12 +1,3 @@
-//! DirectInput 8: game controller enumeration, axis input and constant-force
-//! force feedback.
-//!
-//! Force feedback is driven as a single, infinitely long constant-force
-//! effect whose magnitude we rewrite every tick. All the force *shaping*
-//! (rack force, damping, kerbs) happens in our own code; the wheelbase is
-//! only asked to output a torque. This is the approach the serious sims take
-//! and it keeps the feel under our control, not the driver's.
-
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -21,26 +12,17 @@ use windows::core::{BOOL, GUID, Interface, w};
 pub use windows::core::Error;
 pub type Result<T> = windows::core::Result<T>;
 
-/// Axis values are normalised to this range on the device (-MAX..=MAX).
 const AXIS_MAX: i32 = 32767;
 const AXIS_COUNT: usize = 8;
-/// DirectInput's maximum (DIJOYSTATE2). Wheelbases expose many: the Alpha
-/// EVO reports 116, and paddles are not necessarily among the first 32.
 pub const BUTTON_COUNT: usize = 128;
-/// Required by the DirectInput data format API and absent from the crate.
 const DIDFT_OPTIONAL: u32 = 0x8000_0000;
 
-/// DirectInput's predefined property IDs are small integers smuggled through
-/// a `*const GUID` (`MAKEDIPROP`). The `windows` crate exposes them as GUID
-/// *values*, so taking their address would pass the wrong thing.
 fn diprop(id: usize) -> *const GUID {
     std::ptr::without_provenance(id)
 }
 const DIPROP_RANGE_ID: usize = 4;
 const DIPROP_AUTOCENTER_ID: usize = 9;
 
-/// Our device data format: 8 axes, 128 buttons, then the first hat (POV).
-/// Layout must match the object table built in [`set_data_format`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct RawState {
@@ -55,21 +37,14 @@ impl Default for RawState {
     }
 }
 
-/// A hat at rest reads 0xFFFF in its low word (DirectInput).
 const CENTRED_POV: u32 = 0xFFFF_FFFF;
 
-/// Names of the 8 axis slots, in data-format order.
 pub const AXIS_NAMES: [&str; AXIS_COUNT] = ["X", "Y", "Z", "Rx", "Ry", "Rz", "Slider0", "Slider1"];
 
-/// One sample of device input.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InputState {
-    /// Normalised -1..=1. Axes the device does not have read 0.
     pub axes: [f64; AXIS_COUNT],
     pub buttons: [bool; BUTTON_COUNT],
-    /// The first hat switch (a D-pad on many rims), in hundredths of a
-    /// degree clockwise from up; None when it is centred or the device has
-    /// none.
     pub pov: Option<u32>,
 }
 
@@ -80,7 +55,6 @@ impl Default for InputState {
 }
 
 impl InputState {
-    /// Buttons as a bit mask: bit i set = button i held.
     pub fn button_mask(&self) -> u128 {
         self.buttons.iter().enumerate().fold(0u128, |m, (i, &b)| m | (u128::from(b) << i))
     }
@@ -97,26 +71,18 @@ pub struct DeviceInfo {
 pub struct Capabilities {
     pub axes: u32,
     pub buttons: u32,
-    /// Hat switches (POVs).
     pub povs: u32,
     pub force_feedback: bool,
-    /// Device-reported FFB sample period [us] (0 = unknown).
     pub ff_sample_period_us: u32,
-    /// Device-reported FFB minimum time resolution [us] (0 = unknown).
     pub ff_min_time_resolution_us: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// Read input alongside other applications. No force feedback.
     Shared,
-    /// Exclusive access, required by DirectInput for force feedback.
-    /// Works in the background (no window focus needed).
     ExclusiveForceFeedback,
 }
 
-/// A hidden top-level window. DirectInput requires one for cooperative
-/// levels even when the app has no visible UI (or renders elsewhere).
 #[derive(Debug)]
 struct HiddenWindow(HWND);
 
@@ -171,7 +137,6 @@ impl DirectInput {
         Ok(Self { di, window: Rc::new(HiddenWindow::new()?) })
     }
 
-    /// Attached game controllers (wheels, pedals, shifters, button boxes).
     pub fn devices(&self) -> Result<Vec<DeviceInfo>> {
         unsafe extern "system" fn collect(inst: *mut DIDEVICEINSTANCEW, user: *mut c_void) -> BOOL {
             // SAFETY: DirectInput passes a valid instance; `user` is our Vec.
@@ -214,8 +179,6 @@ impl DirectInput {
         // SAFETY: the window outlives the device (Device holds an Rc to it).
         unsafe { dev.SetCooperativeLevel(self.window.0, flags)? };
 
-        // Normalise every axis to a symmetric range. Not all devices accept
-        // this; we then fall back to whatever they report and clamp.
         let mut range = DIPROPRANGE {
             diph: prop_header::<DIPROPRANGE>(0, DIPH_DEVICE),
             lMin: -AXIS_MAX,
@@ -240,8 +203,6 @@ impl DirectInput {
             if !caps.force_feedback {
                 return Err(Error::new(windows::core::HRESULT(DIERR_UNSUPPORTED), "device has no force feedback"));
             }
-            // Turn off the wheel's built-in centering spring: all forces
-            // must come from us. Must be done before Acquire.
             let mut ac = DIPROPDWORD {
                 diph: prop_header::<DIPROPDWORD>(0, DIPH_DEVICE),
                 dwData: DIPROPAUTOCENTER_OFF,
@@ -269,8 +230,6 @@ impl Device {
         self.caps
     }
 
-    /// Read the current input state. Reacquires once if the device was lost
-    /// (unplugged/replugged, another app grabbed it, etc.).
     pub fn poll(&mut self) -> Result<InputState> {
         let raw = match self.read_raw() {
             Ok(raw) => raw,
@@ -287,7 +246,6 @@ impl Device {
         for (out, &b) in state.buttons.iter_mut().zip(&raw.buttons) {
             *out = b & 0x80 != 0;
         }
-        // Only a device with a hat fills its slot.
         state.pov = (self.caps.povs > 0 && raw.pov & 0xFFFF != 0xFFFF).then_some(raw.pov);
         Ok(state)
     }
@@ -303,15 +261,13 @@ impl Device {
         Ok(raw)
     }
 
-    /// Create and start the constant-force effect on the X (steering) axis,
-    /// at zero force. Call once, then [`Device::set_force`] every tick.
     pub fn start_constant_force(&mut self) -> Result<()> {
-        let mut axes = [0u32]; // byte offset of X in RawState
+        let mut axes = [0u32];
         let mut direction = [0i32];
         let mut cf = DICONSTANTFORCE { lMagnitude: 0 };
         let mut eff = effect_params(&mut cf);
         eff.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS;
-        eff.dwDuration = u32::MAX; // INFINITE
+        eff.dwDuration = u32::MAX;
         eff.dwGain = DI_FFNOMINALMAX;
         eff.dwTriggerButton = DIEB_NOTRIGGER;
         eff.cAxes = 1;
@@ -330,8 +286,6 @@ impl Device {
         Ok(())
     }
 
-    /// Set steering torque as a fraction of the device's maximum, -1..=1.
-    /// Positive pushes toward positive X (normally clockwise / right).
     pub fn set_force(&mut self, fraction: f64) -> Result<()> {
         let Some(effect) = &self.effect else {
             return Err(Error::new(DIERR_NOTINITIALIZED, "force effect not started"));
@@ -346,8 +300,6 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        // Zero, stop and unload the effect before releasing the device, so a
-        // crash or early exit never leaves the wheel holding a force.
         // SAFETY: plain COM calls on objects we own.
         unsafe {
             if let Some(effect) = self.effect.take() {
@@ -362,9 +314,6 @@ impl Drop for Device {
     }
 }
 
-/// The device-level magnitude a force fraction maps to. Two fractions with
-/// the same quantized value are indistinguishable at the wheel, so callers
-/// can skip the (blocking) write. Non-finite input maps to zero.
 pub fn quantize_force(fraction: f64) -> i32 {
     if !fraction.is_finite() {
         return 0;
@@ -419,7 +368,6 @@ fn set_data_format(dev: &IDirectInputDevice8W) -> Result<()> {
             dwFlags: 0,
         });
     }
-    // The first hat, after the buttons (optional: most pedals have none).
     objects.push(DIOBJECTDATAFORMAT {
         pguid: &GUID_POV,
         dwOfs: std::mem::offset_of!(RawState, pov) as u32,

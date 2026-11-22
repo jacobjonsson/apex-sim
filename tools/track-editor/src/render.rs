@@ -1,23 +1,11 @@
-//! `track-editor render`: the browser's map drawn in software, so an agent
-//! sees what Jacob sees. The layers are the tiles' (`tiles::render` over
-//! one view), the overlays the track's vector data drawn with `draw`: a
-//! 10 m grid and a scale bar, the asphalt edges with s labels, kerbs,
-//! run-off, barriers, buildings, the pit lane, the edits and the notes.
-//!
-//! Everything is drawn in the track frame of the `main` build; another
-//! build (`--compare`) is moved onto it through the grid (its frame's
-//! origin may differ when the start line moved).
-
 use crate::draw::{Canvas, Rgba};
 use crate::geometry::Built;
 use crate::notes::{Notes, Status};
 use crate::tiles::{Layer, Sources, View};
 use apex_track_import::edits::{Action, BarrierAction, Edits, GridPoint, Side};
 
-/// The largest picture side [px].
 pub const MAX_PX: usize = 2000;
 
-/// An overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlay {
     Track,
@@ -53,21 +41,16 @@ impl Overlay {
     }
 }
 
-/// What to draw.
 #[derive(Debug)]
 pub struct Scene<'a> {
     pub view: View,
     pub layers: &'a [Layer],
     pub sources: &'a Sources,
     pub overlays: &'a [Overlay],
-    /// The build drawn.
     pub main: &'a Built,
-    /// With `--compare`: the current build, its edges dashed under the
-    /// main (preview) build's solid ones.
     pub compare: Option<&'a Built>,
     pub edits: Option<&'a Edits>,
     pub notes: Option<&'a Notes>,
-    /// A line of text for the top-left corner.
     pub title: String,
 }
 
@@ -75,10 +58,6 @@ const WHITE: Rgba = [255, 255, 255, 255];
 const HALO: Rgba = [0, 0, 0, 200];
 const EDIT: Rgba = [255, 60, 230, 255];
 
-/// The browser's colours (`web/dom.js`, `C`), so a picture reads with the
-/// editor's legend: the asphalt edges cyan left and violet right, kerbs red
-/// raised and orange flat, run-off sand gravel and grey paved, barriers by
-/// kind, the pit lane, buildings and stands, notes by status.
 pub mod colour {
     use crate::draw::Rgba;
     pub const LEFT: Rgba = [0x4f, 0xc1, 0xc9, 255];
@@ -94,7 +73,6 @@ pub mod colour {
     pub const NOTE_ANSWERED: Rgba = [0x5f, 0xa3, 0xdc, 255];
     pub const NOTE_RESOLVED: Rgba = [0x7d, 0x9c, 0x82, 255];
 
-    /// A barrier kind's colour, and whether the browser dashes it.
     pub fn barrier(kind: apex_track::scenery::BarrierKind) -> (Rgba, bool) {
         use apex_track::scenery::BarrierKind as B;
         match kind {
@@ -107,14 +85,12 @@ pub mod colour {
         }
     }
 
-    /// `c` at `alpha` of 255.
     pub fn alpha(c: Rgba, alpha: u8) -> Rgba {
         [c[0], c[1], c[2], alpha]
     }
 }
 use colour::alpha;
 
-/// Draw a scene.
 pub fn render(sc: &Scene) -> Canvas {
     let v = sc.view;
     let mut c = Canvas::new(v.w, v.h, [24, 24, 28, 255]);
@@ -144,8 +120,6 @@ pub fn render(sc: &Scene) -> Canvas {
     if has(Overlay::Barriers) {
         barriers(&mut c, &v, sc.main, main_shift, k);
     }
-    // As the browser compares: the other build's edges dashed and dimmed
-    // under the main build's solid ones, both in the sides' colours.
     if let Some(cur) = sc.compare {
         let o = sc.main.origin();
         let shift = [cur.origin()[0] - o[0], cur.origin()[1] - o[1]];
@@ -184,17 +158,14 @@ pub fn render(sc: &Scene) -> Canvas {
     c
 }
 
-/// Frame points (of a build `shift` away from the view's) to pixels.
 fn to_px(v: &View, pts: &[[f64; 2]], shift: [f64; 2]) -> Vec<[f64; 2]> {
     pts.iter().map(|p| v.px(p[0] + shift[0], p[1] + shift[1])).collect()
 }
 
-/// A grid point to pixels.
 fn grid_px(v: &View, p: &GridPoint) -> [f64; 2] {
     v.px(p[0] - v.origin[0], p[1] - v.origin[1])
 }
 
-/// The 10 m grid (every 50 m stronger), aligned to the track frame.
 fn grid(c: &mut Canvas, v: &View, k: f64) {
     let step = if v.res > 1.0 { 100.0 } else { 10.0 };
     let (x1, y0) = (v.x0 + v.w as f64 * v.res, v.y1 - v.h as f64 * v.res);
@@ -214,8 +185,6 @@ fn grid(c: &mut Canvas, v: &View, k: f64) {
     }
 }
 
-/// A scale bar in the bottom-left corner: a round length near a fifth of
-/// the width.
 fn scale_bar(c: &mut Canvas, v: &View, k: f64) {
     let target = v.w as f64 * v.res / 5.0;
     let len = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0].into_iter().rev().find(|&l| l <= target).unwrap_or(1.0);
@@ -228,8 +197,6 @@ fn scale_bar(c: &mut Canvas, v: &View, k: f64) {
     c.text(x + 4.0 * k, y - 19.0 * k, 2.0 * k, &format!("{len:.0} M"), WHITE, None);
 }
 
-/// Tick marks and lap distances every 50 m (100 m when zoomed out),
-/// outside the right edge; the start line across the track.
 fn s_labels(c: &mut Canvas, v: &View, b: &Built, k: f64) {
     let st = b.track.stations();
     let every = if v.res > 0.5 { 100.0 } else { 50.0 };
@@ -258,7 +225,6 @@ fn s_labels(c: &mut Canvas, v: &View, b: &Built, k: f64) {
     }
 }
 
-/// Runs of stations where `f` holds.
 fn runs(n: usize, f: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = None;
@@ -276,8 +242,6 @@ fn runs(n: usize, f: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
     out
 }
 
-/// The band between two offsets (from the centreline, positive left) over
-/// stations [a, b), one more to close the gap to the next run.
 fn band(b: &Built, (a, e): (usize, usize), inner: &dyn Fn(usize) -> f64, outer: &dyn Fn(usize) -> f64) -> Vec<[f64; 2]> {
     let st = b.track.stations();
     let n = st.len();
@@ -357,13 +321,10 @@ fn pit(c: &mut Canvas, v: &View, b: &Built, shift: [f64; 2], k: f64) {
     }
 }
 
-/// A label with its id beside a pixel point.
 fn label(c: &mut Canvas, at: [f64; 2], text: &str, colour: Rgba, k: f64) {
     c.text(at[0] + 6.0 * k, at[1] - 14.0 * k, 1.5 * k, text, colour, Some(HALO));
 }
 
-/// The stretch of an edge between the stations nearest two grid points
-/// (in driving order), for kerb and run-off edits.
 fn stretch(v: &View, b: &Built, from: &GridPoint, to: &GridPoint, side: usize) -> Vec<[f64; 2]> {
     let o = b.origin();
     let (i, j) = (b.nearest(from[0] - o[0], from[1] - o[1]), b.nearest(to[0] - o[0], to[1] - o[1]));
@@ -470,7 +431,6 @@ mod tests {
         assert!(Overlay::parse("trees").is_err());
     }
 
-    /// The picture's colours are the browser's (`web/dom.js`, `C`).
     #[test]
     fn colours_match_the_browser() {
         use apex_track::scenery::BarrierKind as B;

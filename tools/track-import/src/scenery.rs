@@ -1,33 +1,3 @@
-//! The scenery around an imported track (`<output>.scenery.toml`, read by
-//! `apex_track::scenery`): what stands there, measured.
-//!
-//! - **Canopy height:** the LiDAR first-return surface (DSM: tree tops,
-//!   roofs) minus the ground (DTM), every metre over the heightmap's
-//!   extent.
-//! - **Buildings:** the OpenStreetMap footprints (`building=*`), each as
-//!   tall as the 80th percentile of the canopy height inside it (dropped if
-//!   the LiDAR shows nothing there: gone or not yet built); grandstands
-//!   (`building=grandstand`) are drawn as such. Unmapped buildings are
-//!   found as smooth raised patches (roofs are planes, crowns are not):
-//!   cells over 2.5 m whose surface is flat to within 0.25 m (second
-//!   differences) over most of a 5 x 5 window, in patches of 40 m^2 or more
-//!   that fill most of their smallest bounding rectangle, which becomes
-//!   the building.
-//! - **Trees:** local maxima of the smoothed canopy height above 3 m that
-//!   are not on a roof, in a window that grows with the tree (2 m, plus
-//!   0.15 m per metre of height up to 5 m: crowns of tall trees are
-//!   wider); the crown's radius is where the canopy falls to half the
-//!   top's height, averaged over eight directions, and at least 0.55 of
-//!   the way to the nearest other tree (in a wood the crowns touch).
-//! - **Barriers:** the mapped `barrier` ways checked against the surface
-//!   model, and those it shows that are not mapped, solid or not (see
-//!   `barriers`, APE-357). Hedges are left to the LiDAR (they come out as
-//!   rows of small trees).
-//!
-//! Everything is in the track's frame (x east, y north from the start
-//! line). The placed scenery (guard rails along the verges, pits, gantry,
-//! ...) is added when the sim loads it.
-
 use crate::geotiff::Raster;
 use crate::osm::Way;
 use apex_track::Track;
@@ -35,75 +5,51 @@ use crate::barriers::Status;
 use apex_track::scenery::{BarrierKind, BuildingKind, convex_hull, min_area_rect, point_in_polygon, polygon_area};
 use std::fmt::Write as _;
 
-/// Canopy over this is a tree (or a roof) [m].
 const TREE_MIN: f64 = 3.0;
-/// Raised and smooth over this is a roof [m].
 const ROOF_MIN: f64 = 2.5;
-/// A cell is smooth when its second differences are under this [m].
 const SMOOTH: f64 = 0.25;
-/// Share of smooth cells in the 5 x 5 window for a roof.
 const ROOF_SHARE: f64 = 0.75;
-/// Smallest unmapped building [m^2] and how much of its rectangle it fills.
 const BUILDING_MIN_AREA: usize = 40;
 const BUILDING_FILL: f64 = 0.55;
-/// Nothing within this of the heightmap's border (it fades to z = 0 there) [m].
 const BORDER: f64 = 10.0;
 
-/// (lat, lon) to grid easting and northing.
 pub type ToGrid<'a> = &'a dyn Fn(&(f64, f64)) -> (f64, f64);
 
-/// What the scenery is built from.
 pub struct Inputs<'a> {
     pub dtm: &'a Raster,
     pub dsm: &'a Raster,
     pub features: &'a [Way],
-    /// Grid easting and northing of the track frame's origin [m].
     pub origin: (f64, f64),
-    /// The heightmap's extent in the track frame: [x0, y0, x1, y1].
     pub extent: [f64; 4],
-    /// The built track (to keep things off it).
     pub track: &'a Track,
-    /// (lat, lon) to grid.
     pub to_grid: ToGrid<'a>,
-    /// The barriers, measured (`barriers::measure`).
     pub barriers: &'a crate::barriers::Measured,
 }
 
-/// A building found or mapped: kind, height above the ground [m],
-/// footprint [x, y] (counter-clockwise).
 #[derive(Debug, Clone)]
 pub struct FoundBuilding {
     pub kind: BuildingKind,
     pub height: f64,
     pub footprint: Vec<[f64; 2]>,
     pub mapped: bool,
-    /// A grandstand's seats are under a roof (else open: `seats`).
     pub roof: bool,
-    /// Its colour from above in the photo (sRGB): an open stand's seats, a
-    /// traced building's roof.
     pub colour: Option<[u8; 3]>,
-    /// A comment for the scenery file: what it is, where from.
     pub note: Option<String>,
 }
 
-/// The result.
 pub struct Built {
     pub trees: Vec<[f64; 4]>,
     pub buildings: Vec<FoundBuilding>,
-    /// Kind, points, solid, and a note on where it comes from.
     pub barriers: Vec<(BarrierKind, Vec<[f64; 2]>, bool, String)>,
     pub report: Vec<String>,
-    /// Overlay image (1 px per metre, north up) and its size.
     pub image: (usize, usize, Vec<u8>),
 }
 
-/// The canopy height grid: 1 m cells over the extent.
 struct Grid {
     x0: f64,
     y0: f64,
     cols: usize,
     rows: usize,
-    /// Surface and canopy height (surface minus ground); NaN without data.
     dsm: Vec<f64>,
     chm: Vec<f64>,
 }
@@ -118,7 +64,6 @@ impl Grid {
     fn dsm(&self, c: isize, r: isize) -> f64 {
         self.idx(c, r).map_or(f64::NAN, |i| self.dsm[i])
     }
-    /// Cell centre in the track frame.
     fn xy(&self, c: usize, r: usize) -> [f64; 2] {
         [self.x0 + c as f64 + 0.5, self.y0 + r as f64 + 0.5]
     }
@@ -144,7 +89,6 @@ pub fn build(i: &Inputs) -> Built {
     }
     report.push(format!("canopy: {cols} x {rows} m grid, {:.0} % covered by both surface and ground", 100.0 * covered as f64 / (cols * rows).max(1) as f64));
 
-    // Mapped buildings.
     let to_local = |p: &(f64, f64)| {
         let (e, n) = (i.to_grid)(p);
         [e - i.origin.0, n - i.origin.1]
@@ -178,9 +122,6 @@ pub fn build(i: &Inputs) -> Built {
             dropped += 1;
             continue;
         }
-        // The sim builds a grandstand as the footprint's smallest box: a
-        // curved one (the Nurburgring's Mercedes-Tribune, round the arena)
-        // would reach onto the track. It stays a building of its own shape.
         let boxed_on_track = || {
             min_area_rect(&fp).is_none_or(|(c, u, h)| {
                 [(1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)].iter().any(|(a, b)| {
@@ -199,7 +140,6 @@ pub fn build(i: &Inputs) -> Built {
     }
     let mapped = buildings.len();
 
-    // Smooth raised cells: roofs.
     let smooth: Vec<bool> = (0..rows * cols)
         .map(|k| {
             let (c, r) = ((k % cols) as isize, (k / cols) as isize);
@@ -229,7 +169,6 @@ pub fn build(i: &Inputs) -> Built {
             n >= 9 && s as f64 >= ROOF_SHARE * n as f64
         })
         .collect();
-    // Unmapped buildings: patches of roof away from the mapped ones.
     let near_mapped = dilate(&mask, cols, rows, 2);
     let mut seen = vec![false; cols * rows];
     let mut found = 0;
@@ -287,7 +226,6 @@ pub fn build(i: &Inputs) -> Built {
     }
     report.push(format!("buildings: {mapped} mapped (OpenStreetMap footprints, LiDAR heights), {dropped} mapped but not in the LiDAR or on the track, {found} found in the LiDAR"));
 
-    // Trees: local maxima of the smoothed canopy, off the roofs.
     let no_tree = dilate(&mask, cols, rows, 1);
     let smoothed: Vec<f64> = (0..rows * cols)
         .map(|k| {
@@ -323,7 +261,6 @@ pub fn build(i: &Inputs) -> Built {
                     continue;
                 }
                 let v = sm(c + dc, r + dr);
-                // Ties go to the first cell in scan order.
                 if v > top || (v == top && (dr < 0 || (dr == 0 && dc < 0))) {
                     is_max = false;
                     break 'window;
@@ -338,8 +275,6 @@ pub fn build(i: &Inputs) -> Built {
             continue;
         }
         let height = (-1..=1).flat_map(|dr| (-1..=1).map(move |dc| (dc, dr))).map(|(dc, dr)| g.chm(c + dc, r + dr)).filter(|v| v.is_finite()).fold(top, f64::max);
-        // Crown: out along eight directions to half the top's height (or
-        // where the next crown rises).
         let mut reach = 0.0;
         for d in 0..8 {
             let a = f64::from(d) * std::f64::consts::FRAC_PI_4;
@@ -359,16 +294,12 @@ pub fn build(i: &Inputs) -> Built {
         let crown = (reach / 8.0).clamp(1.0, 0.45 * height + 1.0);
         trees.push([x, y, height, crown]);
     }
-    // In a wood the crowns touch: the half-height rule reads them narrow
-    // (the canopy between two tops dips less than that), so each crown
-    // reaches at least most of the way to its nearest neighbour.
     let nearest = nearest_neighbours(&trees, 10.0);
     for (t, d) in trees.iter_mut().zip(nearest) {
         t[3] = t[3].max(0.55 * d.min(10.0)).clamp(1.0, 0.45 * t[2] + 1.0);
     }
     report.push(format!("trees: {} from the LiDAR canopy (tallest {:.0} m)", trees.len(), trees.iter().map(|t| t[2]).fold(0.0, f64::max)));
 
-    // Barriers: measured.
     let barriers: Vec<(BarrierKind, Vec<[f64; 2]>, bool, String)> = i
         .barriers
         .barriers
@@ -398,12 +329,10 @@ pub fn build(i: &Inputs) -> Built {
     Built { trees, buildings, barriers, report, image }
 }
 
-/// A mapped grandstand's comment in the scenery file.
 fn grandstand_note(w: &Way, height: f64) -> Option<String> {
     (w.tag("building") == Some("grandstand")).then(|| format!("{} (OpenStreetMap way {}): in the surface model, {height:.1} m", w.tag("name").unwrap_or("grandstand"), w.id))
 }
 
-/// Each tree's distance to its nearest neighbour (at most `reach`).
 fn nearest_neighbours(trees: &[[f64; 4]], reach: f64) -> Vec<f64> {
     let key = |x: f64, y: f64| ((x / reach).floor() as i64, (y / reach).floor() as i64);
     let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
@@ -430,7 +359,6 @@ fn nearest_neighbours(trees: &[[f64; 4]], reach: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Cells whose centres are inside a polygon.
 fn cells_in(g: &Grid, fp: &[[f64; 2]]) -> Vec<usize> {
     let (lo, hi) = fp.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
     let mut out = Vec::new();
@@ -449,7 +377,6 @@ fn cells_in(g: &Grid, fp: &[[f64; 2]]) -> Vec<usize> {
     out
 }
 
-/// A mask grown by `k` cells.
 fn dilate(mask: &[bool], cols: usize, rows: usize, k: isize) -> Vec<bool> {
     let mut out = mask.to_vec();
     for r in 0..rows as isize {
@@ -470,8 +397,6 @@ fn dilate(mask: &[bool], cols: usize, rows: usize, k: isize) -> Vec<bool> {
     out
 }
 
-/// The scenery file's text; `measured_barriers`: the barriers are
-/// measured round the whole lap, so the sim places no rails of its own.
 pub fn file_text(b: &Built, header: &[String], measured_barriers: bool) -> String {
     let mut t = String::new();
     for l in header {
@@ -518,9 +443,6 @@ pub fn file_text(b: &Built, header: &[String], measured_barriers: bool) -> Strin
     t
 }
 
-/// The overlay: canopy height in grey (black ground, white 25 m), the
-/// track in dark red, mapped buildings red, found ones orange, tree crowns
-/// green rings, barriers blue (debris fences cyan). North up, 1 px per m.
 fn overlay(g: &Grid, trees: &[[f64; 4]], buildings: &[FoundBuilding], barriers: &[(BarrierKind, Vec<[f64; 2]>, bool, String)], track: &Track) -> (usize, usize, Vec<u8>) {
     let (w, h) = (g.cols, g.rows);
     let mut img = vec![0u8; w * h * 3];

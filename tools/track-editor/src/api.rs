@@ -1,7 +1,3 @@
-//! The HTTP API (docs/TRACK_EDITOR.md has the contract): tracks and their
-//! geometry, map tiles, the edits and notes files, build and lap jobs,
-//! diagnostics and server-sent events.
-
 use crate::events::{self, Hub};
 use crate::geometry::{self, Built};
 use crate::http::{self, Request, Response};
@@ -18,12 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// A track and where its raw rasters are.
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub info: TrackInfo,
-    /// The aerial photo (its terrain source's file) and that photo
-    /// service's asphalt-ness band.
     pub photo: Option<PathBuf>,
     pub band: fn([u8; 3]) -> f32,
     pub dtm: Option<PathBuf>,
@@ -31,15 +24,11 @@ pub struct Entry {
 }
 
 type TileKey = (String, Build, Layer, i32, i64, i64, [u64; 2]);
-/// A tile's content type and bytes.
 type Tile = (&'static str, Arc<Vec<u8>>);
-/// A build's frame and its files' modification times when read.
 type FrameAt = ([Option<u64>; 2], Option<Frame>);
 
-/// Tiles kept encoded (cleared when full).
 const TILE_CACHE: usize = 3000;
 
-/// What the server keeps between requests.
 #[derive(Debug)]
 pub struct Server {
     pub ws: Workspace,
@@ -47,12 +36,10 @@ pub struct Server {
     pub rasters: RasterCache,
     pub hub: Arc<Hub>,
     pub jobs: Arc<Jobs>,
-    /// Where `drive` is looked for first (this executable's folder).
     pub exe_dir: Option<PathBuf>,
     tracks: Mutex<Option<(Instant, Vec<Entry>)>>,
     frames: Mutex<HashMap<PathBuf, FrameAt>>,
     tiles: Mutex<HashMap<TileKey, Tile>>,
-    /// Held while the edits or notes file is read, changed and written.
     files: Mutex<()>,
 }
 
@@ -66,7 +53,6 @@ fn not_found(msg: impl std::fmt::Display) -> Response {
     Response::error(404, &msg.to_string())
 }
 
-/// A path relative to the repository, with forward slashes.
 fn rel(ws: &Workspace, p: &Path) -> String {
     p.strip_prefix(ws.root()).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
@@ -87,7 +73,6 @@ impl Server {
         }
     }
 
-    /// The tracks, read again at most every 2 s.
     pub fn entries(&self) -> Vec<Entry> {
         let mut cache = self.tracks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((at, list)) = cache.as_ref()
@@ -121,7 +106,6 @@ impl Server {
         self.entries().into_iter().find(|e| e.info.id == id).ok_or_else(|| not_found(format!("no track {id:?}")))
     }
 
-    /// A build's frame, read again when its files change.
     pub fn frame(&self, t: &TrackInfo, build: Build) -> Option<Frame> {
         let grid = t.epsg.and_then(geometry::grid_of)?;
         let (dir, file) = self.ws.build_files(t, build);
@@ -139,7 +123,6 @@ impl Server {
         f
     }
 
-    /// The rasters a layer needs for a track.
     pub fn sources(&self, e: &Entry, layer: Layer, build: Build, origin: [f64; 2]) -> Result<Sources, String> {
         let mut s = Sources::default();
         let need = |p: &Option<PathBuf>, what: &str| p.clone().ok_or_else(|| format!("{}: no {what} (data/raw missing?)", e.info.id));
@@ -158,8 +141,6 @@ impl Server {
         Ok(s)
     }
 
-    /// A build's own heightmap as a pyramid on the grid (its frame moved
-    /// by `origin`).
     fn heightmap(&self, t: &TrackInfo, build: Build, origin: [f64; 2]) -> Result<Arc<Pyramid>, String> {
         let (dir, file) = self.ws.build_files(t, build);
         let key = dir.join(&file).with_extension("height");
@@ -225,7 +206,6 @@ impl Server {
         }
     }
 
-    /// Which layers the track has data for.
     fn layers(&self, e: &Entry) -> Value {
         let built = |b: Build| {
             let (d, f) = self.ws.build_files(&e.info, b);
@@ -247,8 +227,6 @@ impl Server {
         )
     }
 
-    /// `/api/track/{id}/tile/{layer}/{z}/{x}/{y}.png`: JPEG when opaque,
-    /// PNG with transparency, 204 where the layer has no data.
     fn tile(&self, e: &Entry, layer: &str, z: &str, x: &str, y: &str, build: Build) -> Answer {
         let layer = Layer::parse(layer).map_err(bad)?;
         let y = y.trim_end_matches(".png").trim_end_matches(".jpg");
@@ -279,7 +257,6 @@ impl Server {
         Ok(tile_response(ct, &bytes).with_header("X-Tile", &format!("drawn in {:.1} ms", started.elapsed().as_secs_f64() * 1e3)))
     }
 
-    /// The edits file's state: `{path, mtime, text, edits, error}`.
     pub fn edits_state(&self, t: &TrackInfo) -> Result<Value, Response> {
         let path = self.ws.edits_path(t).ok_or_else(|| not_found(format!("{} has no recipe, so no edits file", t.id)))?;
         Ok(edits_state(&self.ws, &path))
@@ -303,15 +280,12 @@ impl Server {
         Ok(Response::json(&edits_state(&self.ws, &path)))
     }
 
-    /// The notes file's state: `{path, mtime, notes}`.
     pub fn notes_state(&self, t: &TrackInfo) -> Result<Value, Response> {
         let path = self.ws.notes_path(t).ok_or_else(|| not_found(format!("{} has no recipe, so no notes file", t.id)))?;
         let notes = Notes::load(&path).map_err(|e| Response::error(500, &e))?;
         Ok(json!({ "path": rel(&self.ws, &path), "mtime": mtime_ms(&path), "notes": notes.notes }))
     }
 
-    /// Change the notes file under the lock; answers its new state (and
-    /// `id`, a new note's).
     fn change_notes(&self, t: &TrackInfo, f: impl FnOnce(&mut Notes) -> Result<Option<String>, String>) -> Answer {
         let path = self.ws.notes_path(t).ok_or_else(|| not_found(format!("{} has no recipe, so no notes file", t.id)))?;
         let _held = self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -352,7 +326,6 @@ impl Server {
         self.change_notes(t, |n| n.set_status(nid, status).map(|()| None))
     }
 
-    /// The command for a build of a track.
     pub fn build_spec(&self, t: &TrackInfo, target: Target, edits: bool) -> Result<Spec, String> {
         let recipe = t.recipe.clone().ok_or_else(|| format!("{} has no import recipe", t.id))?;
         let dir = self.ws.editor_dir(&t.id);
@@ -363,7 +336,6 @@ impl Server {
         Ok(Spec { kind: Kind::Build, track: t.id.clone(), target: target.name().into(), program, args, cwd: self.ws.root(), summary })
     }
 
-    /// The command for robot laps on a build.
     pub fn lap_spec(&self, t: &TrackInfo, build: Build, laps: u32) -> Result<Spec, String> {
         if !(1..=jobs::MAX_LAPS).contains(&laps) {
             return Err(format!("laps {laps}: 1 .. {}", jobs::MAX_LAPS));
@@ -372,16 +344,12 @@ impl Server {
         if !dir.join(&file).is_file() {
             return Err(format!("{}: not built ({} build)", dir.join(&file).display(), build.name()));
         }
-        // The current build by its file relative to data/ (the library
-        // knows it, and its lap window); a preview by its absolute path.
         let track = match build {
             Build::Current => file,
             Build::Preview => std::path::absolute(dir.join(&file)).map_err(|e| e.to_string())?.to_string_lossy().into_owned(),
         };
         let out = self.ws.editor_dir(&t.id);
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-        // One summary file per build: laps on the current build and on the
-        // preview at once would otherwise write over each other's.
         let summary = out.join(format!("lap-{}-summary.json", build.name()));
         let replay = out.join("laps").join(format!("lap-{}.replay", jobs::JOB));
         std::fs::create_dir_all(out.join("laps")).map_err(|e| format!("{}: {e}", out.join("laps").display()))?;
@@ -410,7 +378,6 @@ impl Server {
         self.jobs.start(spec, &self.hub).map(|j| Response::json(&j)).map_err(|e| Response::error(409, &e))
     }
 
-    /// The last summary a job wrote (`?target=preview|apply|lap`).
     fn summary(&self, t: &TrackInfo, r: &Request) -> Answer {
         let target = r.param("target").unwrap_or("preview");
         if !["preview", "apply", "lap"].contains(&target) {
@@ -422,7 +389,6 @@ impl Server {
         Ok(Response::json(&json!({ "path": rel(&self.ws, &path), "mtime": mtime_ms(&path), "summary": v })))
     }
 
-    /// A build's diagnostics files.
     pub fn diagnostics(&self, t: &TrackInfo, build: Build) -> Value {
         let dir = self.ws.diagnostics_dir(t, build);
         let mut files: Vec<Value> = std::fs::read_dir(&dir)
@@ -450,7 +416,6 @@ fn tile_response(ct: &str, bytes: &[u8]) -> Response {
     if bytes.is_empty() { Response::bytes(204, "image/png", Vec::new()) } else { Response::bytes(200, ct, bytes.to_vec()) }
 }
 
-/// The edits file's state.
 pub fn edits_state(ws: &Workspace, path: &Path) -> Value {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let (edits, error) = match Edits::parse(&text) {
@@ -460,8 +425,6 @@ pub fn edits_state(ws: &Workspace, path: &Path) -> Value {
     json!({ "path": rel(ws, path), "mtime": mtime_ms(path), "text": text, "edits": edits, "error": error })
 }
 
-/// Where a new note goes: its grid point and lap distance, either given or
-/// found from the other on the current build.
 pub fn place_note(ws: &Workspace, t: &TrackInfo, at: Option<[f64; 2]>, s: Option<f64>) -> Result<([f64; 2], Option<f64>), String> {
     match (at, s) {
         (Some(at), Some(s)) => Ok((at, Some(s))),
@@ -482,7 +445,6 @@ pub fn place_note(ws: &Workspace, t: &TrackInfo, at: Option<[f64; 2]>, s: Option
     }
 }
 
-/// A file from the UI folder (no `..`).
 fn static_file(web: &Path, rel: &str) -> Response {
     if rel.split('/').any(|p| p == ".." || p.contains('\\') || p.contains(':')) {
         return Response::not_found();
@@ -499,8 +461,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
-    /// A copy of the repository's Zandvoort recipe in a temp folder: a
-    /// workspace with one track and nothing built.
     fn temp_workspace(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("track-editor-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -521,9 +481,6 @@ mod tests {
         (status, serde_json::from_str(body).unwrap_or(Value::Null))
     }
 
-    /// PUT then GET of the edits over a real socket: written as the file's
-    /// fixed layout, read back; a stale base_mtime is a 409 with the
-    /// current state; bad edits are a 400. Notes likewise.
     #[test]
     fn edits_and_notes_over_http() {
         let root = temp_workspace("http");
@@ -552,7 +509,6 @@ mod tests {
         let (_, got) = call(&addr, "GET", "/api/track/zandvoort/edits", "");
         assert_eq!(got["edits"]["edge"][0]["id"], "e1");
         assert_eq!(got["edits"]["edge"][0]["enabled"], true);
-        // Stale: the file is there now, the base said it was not.
         let (st, v) = call(&addr, "PUT", "/api/track/zandvoort/edits", put);
         assert_eq!(st, 409, "{v}");
         assert_eq!(v["current"]["mtime"], mtime);
@@ -561,7 +517,6 @@ mod tests {
         let (st, v) = call(&addr, "PUT", "/api/track/zandvoort/edits", r#"{"edits": {"edge": [{"id": "e1", "side": "both", "points": [[0, 0], [1, 1]]}]}}"#);
         assert_eq!(st, 400);
         assert!(v["error"].as_str().unwrap().contains("left or right"));
-        // Notes: add at a grid point (no build here, so no s), reply, resolve.
         let (st, v) = call(&addr, "POST", "/api/track/zandvoort/notes", r#"{"at": [97500.5, 489600.25], "text": "Kerb missing", "author": "jacob"}"#);
         assert_eq!(st, 200, "{v}");
         assert_eq!(v["id"], "n1");
@@ -573,7 +528,6 @@ mod tests {
         let (_, v) = call(&addr, "GET", "/api/track/zandvoort/notes", "");
         assert_eq!(v["notes"][0]["thread"][1]["edits"][0], "k1");
         assert_eq!(v["notes"][0]["status"], "resolved");
-        // Apply needs confirming; an unknown track is a 404.
         let (st, v) = call(&addr, "POST", "/api/track/zandvoort/build", r#"{"target": "apply"}"#);
         assert_eq!(st, 400);
         assert!(v["error"].as_str().unwrap().contains("envelope"));

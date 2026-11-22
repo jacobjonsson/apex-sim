@@ -1,16 +1,3 @@
-//! GPU smoke test: surface detail. A level square seen from straight above,
-//! far from the origin (as on a track):
-//! - with asphalt detail it shows the aggregate (texels vary) about the same
-//!   mean as the plain surface;
-//! - a track map's rubber darkens it where the map says, by the vertices'
-//!   track coordinates;
-//! - a decal (a skid mark) darkens the patch it covers, and clearing the
-//!   decals restores it exactly;
-//! - terrain detail is lit by the ground map's normal: tilted towards the
-//!   sun it is brighter than tilted away.
-//!
-//! Needs a Direct3D 12 device and a desktop to open a (small, brief) window
-//! on; without either it prints why and passes.
 #![cfg(windows)]
 
 use apex_core::math::{Quat, Vec3};
@@ -24,15 +11,12 @@ const W: u32 = 320;
 const H: u32 = 200;
 const EYE: f64 = 5.0;
 const FOV: f64 = 1.0;
-/// Track coordinates on the square: offset = world y, distance = x + 100.
 const S0: f64 = 100.0;
 
 fn origin() -> Vec3 {
     Vec3::new(2500.0, -1800.0, 30.0)
 }
 
-/// Pixel showing the point (x, y) of the square (looking down: the image's
-/// up is world +x, its left world +y).
 fn pixel(x: f64, y: f64) -> (u32, u32) {
     let f = 1.0 / (0.5 * FOV).tan();
     let aspect = f64::from(W) / f64::from(H);
@@ -41,8 +25,6 @@ fn pixel(x: f64, y: f64) -> (u32, u32) {
     (px.round() as u32, py.round() as u32)
 }
 
-/// Mean luma and its standard deviation over a 16 x 16 patch round the
-/// pixel showing (x, y).
 fn patch(shot: &Screenshot, x: f64, y: f64) -> (f64, f64) {
     let (cx, cy) = pixel(x, y);
     let mut v = Vec::new();
@@ -57,7 +39,6 @@ fn patch(shot: &Screenshot, x: f64, y: f64) -> (f64, f64) {
     (mean, var.sqrt())
 }
 
-/// A 40 m square at z = 0, asphalt-coloured, with track coordinates.
 fn square(material: Material) -> StaticMesh {
     let c = [(-20.0f32, -20.0f32), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)];
     StaticMesh {
@@ -74,7 +55,6 @@ fn square(material: Material) -> StaticMesh {
 
 fn shoot(renderer: &mut Renderer) -> Screenshot {
     let overlay = Overlay::new();
-    // Looking straight down from EYE above the square's centre.
     let orientation = Quat::from_axis_angle(Vec3::Y, FRAC_PI_2);
     let scene = Scene {
         camera: Camera { position: origin() + Vec3::new(0.0, 0.0, EYE), orientation, vertical_fov: FOV },
@@ -112,7 +92,6 @@ fn surface_detail_rubber_decals_and_ground_map() {
         Ok(w) => w,
         Err(e) => return eprintln!("skipped: no window ({e})"),
     };
-    // Plain and with asphalt detail.
     let Some(mut plain) = renderer(&mut window) else { return };
     plain.add_static_mesh(&square(Material::glossy([1.0; 3], 0.8))).unwrap();
     let (plain_mean, plain_sd) = patch(&shoot(&mut plain), 0.0, 2.5);
@@ -126,7 +105,6 @@ fn surface_detail_rubber_decals_and_ground_map() {
     assert!(sd > 2.0 && sd > 4.0 * plain_sd, "asphalt shows its aggregate (at 2.7 cm a pixel, through its mips)");
     assert!((mean / plain_mean - 1.0).abs() < 0.35, "about the same tone");
 
-    // Rubber laid along offsets -1 .. 1 m.
     let (columns, rows, half_width) = (2000, 200, 10.0);
     let mut rubber = vec![0u8; columns * rows];
     for row in 0..rows {
@@ -140,12 +118,9 @@ fn surface_detail_rubber_decals_and_ground_map() {
     let (on, _) = patch(&shot, 1.0, 0.0);
     let (off, _) = patch(&shot, 1.0, 2.5);
     eprintln!("rubbered {on:.1}, clean {off:.1}");
-    // Albedo x 0.62 at full rubber is ~0.8 in sRGB, less the extra sheen.
     assert!(on < 0.95 * off, "rubber darkens the line");
-    // A bad map is refused.
     assert!(r.set_track_map(&TrackMap { length: 1000.0, half_width, columns: 3, rows: 3, rubber: vec![0; 4] }).is_err());
 
-    // A skid mark across (x, y) = (-1.5 .. -0.5, -2.5 .. -1.5).
     let before = shoot(&mut r);
     let z = 0.004;
     let o = origin();
@@ -165,7 +140,6 @@ fn surface_detail_rubber_decals_and_ground_map() {
     let (mark, _) = patch(&marked, -1.0, -2.0);
     let (beside, _) = patch(&marked, 1.5, -2.0);
     eprintln!("skid mark {mark:.1} on {clean:.1}");
-    // Streaks and soft edges: ~0.6 opacity over the patch.
     assert!(mark < 0.9 * clean, "the mark darkens the surface");
     assert!((beside - patch(&before, 1.5, -2.0).0).abs() < 0.5, "and nothing else");
     r.clear_decals();
@@ -173,8 +147,6 @@ fn surface_detail_rubber_decals_and_ground_map() {
     assert_eq!(shoot(&mut r).rgba, before.rgba, "clearing restores the surface");
     drop(r);
 
-    // Terrain lit by the ground map's normal, tilted 30 deg towards the
-    // sun's azimuth and then away from it.
     let Some(mut r) = renderer(&mut window) else { return };
     let mut grass = square(Material::glossy([1.0; 3], 0.95).with_detail(Detail::Terrain));
     for v in &mut grass.vertices {
@@ -202,10 +174,6 @@ fn surface_detail_rubber_decals_and_ground_map() {
     assert!(towards > 1.15 * away, "the ground map's normal lights the terrain");
 }
 
-/// Photo-scanned sets (`texture::ScannedSet`): handing the renderer the
-/// procedural textures again changes nothing, to the bit; a stand-in set
-/// for the asphalt (through PNG files, as a downloaded set would come)
-/// replaces its look and keeps its tone.
 #[test]
 fn scanned_sets_replace_a_layer() {
     let _gpu = apex_platform::gpu_lock::for_test();

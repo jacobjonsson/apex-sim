@@ -1,31 +1,11 @@
-//! Brake pads carried from one session to the next (APE-238).
-//!
-//! `drive` (the driving mode) writes the pads it ends a session with to
-//! [`PADS_PATH`], one entry per car file:
-//!
-//! ```toml
-//! ["cars/ff1600_placeholder.toml"]
-//! pads_mm = [11.873, 11.873, 11.934, 11.934]   # friction material left, FL FR RL RR
-//! ```
-//!
-//! and a session started with carried pads (`--pads carried`, or Pads
-//! "Carried over" on the track screen) begins with them; with new pads
-//! (the default) it begins with the car file's thickness and still writes
-//! what it ends with. Delete an entry (or the file) to forget a car's
-//! pads. Only the driver's car carries them; the robots always start on
-//! new pads. Headless modes (`lap`, `preview`, ...) read the file but never
-//! write it.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Where the pads are kept, next to the session's other files.
 pub const PADS_PATH: &str = "out/drive/brakes.toml";
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
-    /// Friction material left on each corner's pads, FL FR RL RR [mm].
     pads_mm: [f64; 4],
 }
 
@@ -37,8 +17,6 @@ fn read_all(text: &str) -> Result<BTreeMap<String, Entry>, String> {
     toml::from_str(text).map_err(|e| e.to_string())
 }
 
-/// The pads `car_file` last ended a session with [m], from the store's
-/// text; None if it has none.
 pub fn parse(text: &str, car_file: &str) -> Result<Option<[f64; 4]>, String> {
     let all = read_all(text)?;
     let Some(e) = all.get(car_file) else { return Ok(None) };
@@ -48,17 +26,12 @@ pub fn parse(text: &str, car_file: &str) -> Result<Option<[f64; 4]>, String> {
     Ok(Some(e.pads_mm.map(|mm| mm * 1e-3)))
 }
 
-/// The store's text `before` (empty: none yet) with `car_file`'s pads set
-/// to `pads` [m], the other cars' kept.
 pub fn update(before: &str, car_file: &str, pads: [f64; 4]) -> Result<String, String> {
     let mut all = if before.trim().is_empty() { BTreeMap::new() } else { read_all(before)? };
-    // Micrometres: what wear a lap makes shows.
     all.insert(car_file.to_string(), Entry { pads_mm: pads.map(|m| (m * 1e6).round() / 1e3) });
     Ok(format!("{HEADER}{}", toml::to_string(&all).map_err(|e| e.to_string())?))
 }
 
-/// The pads `car_file` last ended a session with [m] (None: none kept, or
-/// no store yet).
 pub fn load(path: &Path, car_file: &str) -> Result<Option<[f64; 4]>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse(&text, car_file).map_err(|e| format!("{}: {e}", path.display())),
@@ -67,7 +40,6 @@ pub fn load(path: &Path, car_file: &str) -> Result<Option<[f64; 4]>, String> {
     }
 }
 
-/// Keep `pads` [m] as `car_file`'s.
 pub fn save(path: &Path, car_file: &str, pads: [f64; 4]) -> Result<(), String> {
     let before = match std::fs::read_to_string(path) {
         Ok(t) => t,

@@ -1,9 +1,3 @@
-//! A Win32 window for the renderer.
-//!
-//! Window events are collected through process-wide state, so there is one
-//! window per process, which is all a sim needs (multi-monitor setups span
-//! one borderless window across the displays).
-
 use std::mem::size_of;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,10 +12,8 @@ pub type Result<T> = windows::core::Result<T>;
 static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static RESIZE: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 static KEYS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-/// Largest window side [px] (Direct3D 12's largest texture).
 const MAX_WINDOW: i32 = 16384;
 
-/// Virtual-key codes for the keys the sim uses.
 pub mod keys {
     pub const ESCAPE: u32 = 0x1B;
     pub const F11: u32 = 0x7A;
@@ -47,9 +39,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
-            // Windows caps a window at the desktop's size; a triple-screen
-            // benchmark (`drive bench`, 5760x1080) on one smaller monitor
-            // needs it bigger, running off the screen's edge.
             let info = lparam.0 as *mut MINMAXINFO;
             if !info.is_null() {
                 // SAFETY: for this message lParam points at the system's
@@ -59,12 +48,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_CLOSE => {
-            // The owner decides when to destroy the window (after shutdown).
             CLOSE_REQUESTED.store(true, Ordering::SeqCst);
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            // Ignore auto-repeat (bit 30 = key was already down).
             if lparam.0 & (1 << 30) == 0
                 && let Ok(mut k) = KEYS.lock()
             {
@@ -86,7 +73,6 @@ pub struct Window {
 }
 
 impl Window {
-    /// Create and show a window with a client area of `width` x `height`.
     pub fn new(title: &str, width: u32, height: u32) -> Result<Self> {
         let class = w!("apex-sim");
         // SAFETY: standard class registration and window creation; all
@@ -102,9 +88,6 @@ impl Window {
                 lpszClassName: class,
                 ..Default::default()
             };
-            // A window this process made before (`drive bench` runs one per
-            // preset; GPU tests run side by side) registered the class
-            // already: it serves again.
             if RegisterClassExW(&wc) == 0 {
                 let e = windows::core::Error::from_thread();
                 if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
@@ -142,8 +125,6 @@ impl Window {
         ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
     }
 
-    /// Process pending window messages. Returns false once the user asked to
-    /// close the window.
     pub fn pump(&mut self) -> bool {
         let mut msg = MSG::default();
         // SAFETY: standard message loop on the thread that owns the window.
@@ -156,26 +137,18 @@ impl Window {
         !CLOSE_REQUESTED.load(Ordering::SeqCst)
     }
 
-    /// New client size if the window was resized since the last call.
     pub fn take_resize(&self) -> Option<(u32, u32)> {
         RESIZE.lock().ok()?.take()
     }
 
-    /// Virtual-key codes pressed since the last call (see [`keys`]).
     pub fn take_keys(&self) -> Vec<u32> {
         KEYS.lock().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default()
     }
 
-    /// Make fullscreen cover the whole virtual desktop (every monitor)
-    /// instead of the window's current monitor: triple screens that are not
-    /// combined into one display by the graphics driver.
     pub fn set_fullscreen_spans_all_monitors(&mut self, span: bool) {
         self.span_all_monitors = span;
     }
 
-    /// Switch between a normal window and borderless fullscreen on the
-    /// current monitor (or across all of them, see
-    /// `set_fullscreen_spans_all_monitors`).
     pub fn toggle_fullscreen(&mut self) -> Result<()> {
         // SAFETY: plain window-style/position calls on our own window.
         unsafe {

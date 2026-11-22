@@ -1,7 +1,3 @@
-// Build tab: preview build (saves first), robot laps on the preview,
-// apply behind a confirmation; the running job's live log and the last
-// results (edits applied or not, checks, length and width before -> after).
-
 import { h, fill, num } from '../dom.js';
 
 export function buildPanel(app, el) {
@@ -9,7 +5,6 @@ export function buildPanel(app, el) {
   let logOpen = false;
   const render = () => draw();
 
-  /** The lap job's result: `{laps: [{lap, time, seconds}], best, offs: [{lap, s}], valid, marshal_rescues, summary}`. */
   function lapResult(r) {
     const laps = Array.isArray(r.laps) ? r.laps : [];
     const offs = Array.isArray(r.offs) ? r.offs : [];
@@ -49,7 +44,6 @@ export function buildPanel(app, el) {
     const counts = { applied: 0, skipped: 0, failed: 0 };
     for (const e of r.edits || []) counts[e.status] = (counts[e.status] || 0) + 1;
     if (r.length == null && (r.ok === false || r.jobError)) {
-      // Failed before a lap was built: only why.
       return [h('div', { class: 'summary-grid' }, h('span', { class: 'k' }, 'Result'), h('span', { class: 'st-fail' }, 'failed')),
         h('p', { class: 'st-fail mono error-box' }, r.error || r.jobError || 'no summary; see the log')];
     }
@@ -69,7 +63,6 @@ export function buildPanel(app, el) {
     ];
   }
 
-  /** The build's checks: warnings and failures listed, the passes folded. */
   function checks(list) {
     const row = (c) => h('div', { class: 'check' }, h('span', { class: `st-${c.status} mono` }, c.status.padEnd(4, ' ')), ' ', c.text);
     const bad = list.filter((c) => c.status !== 'ok'), ok = list.filter((c) => c.status === 'ok');
@@ -99,8 +92,6 @@ export function buildPanel(app, el) {
       if (job.status === 'failed' && job.error) parts.push(h('p', { class: 'st-fail mono error-box' }, job.error));
       logEl = h('pre', { class: 'log' }, (job.log || []).join('\n') || '…');
       const cmd = job.command ? h('p', { class: 'mono muted cmd', title: 'The command line, to run it by hand' }, job.command) : null;
-      // Open while it runs or after it failed; a finished job's results
-      // are below, its output folded (open stays open across updates).
       const open = job.status !== 'ok' || logOpen;
       parts.push(h('details', { open, ontoggle: (ev) => { if (job.status === 'ok') logOpen = ev.target.open; } },
         h('summary', { class: 'muted' }, `Output, ${(job.log || []).length} lines, and the command`), cmd, logEl));

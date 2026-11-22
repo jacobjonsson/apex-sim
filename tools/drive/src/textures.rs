@@ -1,42 +1,3 @@
-//! Photo-scanned texture sets (CC0) for the track's surfaces and the
-//! ground: the manifest, loading them for the renderer, stand-ins, and
-//! fetching them (after asking).
-//!
-//! `data/textures/manifest.toml` lists each set: which layer it replaces
-//! (`apex_render::texture::Layer`: asphalt, concrete, grass, soil or
-//! gravel, the gravel traps' since APE-296), where it
-//! comes from (source, page, author, licence), the ground it covers, and
-//! its files: map (albedo, normal, roughness, ao, height), name, download
-//! URL, size, the MD5 the source publishes and the SHA-256 once fetched.
-//! A file may come out of an archive (`from`) that the set downloads as a
-//! whole (ambientCG's zips).
-//! Maps may share one packed file (Poly Haven's `arm`: AO in red,
-//! roughness in green, metalness in blue; per-map `channel`), downloaded
-//! once. A set marked `optional` (gravel) is left out of a default `fetch`
-//! unless `--optional` or its name is given (APE-136).
-//!
-//! The files live in `data/raw/textures/<set>/<name>` (git-ignored, like
-//! the other downloaded data: ~26 MB of JPEGs and 16-bit PNG normal
-//! maps (34 MB with the optional gravel set), too much for git),
-//! fetched on demand by `drive textures fetch`, which lists every file
-//! with its URL and size and asks first (`--dry-run` only lists). Each
-//! download is checked (size, MD5 and SHA-256 where known) before it
-//! replaces anything; archives are unpacked with the system `tar`.
-//!
-//! Loading ([`surface_textures`]): every set whose files are all there is
-//! decoded (PNG or JPEG by their first bytes, `apex_render::decode_png`,
-//! `decode_jpeg`) and handed to
-//! `SurfaceTextures::with_sets`; a set that is missing or does not decode
-//! is left out, its layer procedural, and said so. With no files at all
-//! the renderer keeps the procedural textures exactly: a fresh checkout
-//! looks as before.
-//!
-//! `drive textures standin [DIR]` writes stand-ins for the sets, made from
-//! the procedural layers, as PNG or JPEG files (by the names' extension,
-//! JPEG at quality 90) under the same names (default
-//! `out/textures/standin`), so the whole path can be tried without
-//! downloads: `drive preview --textures out/textures/standin`.
-
 use apex_render::texture::{Layer, NormalY, ScannedSet, StandIn, SurfaceTextures, scanned_size, stand_in};
 use serde::Deserialize;
 use std::io::{BufRead, Write as _};
@@ -44,14 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const MANIFEST: &str = "data/textures/manifest.toml";
-/// Where fetched sets go and are loaded from by default.
 pub const DEFAULT_ROOT: &str = "data/raw/textures";
 pub const STANDIN_ROOT: &str = "out/textures/standin";
-/// Deliberately generic: says what kind of client this is, nothing more.
 const USER_AGENT: &str = "apex-textures/0.1";
-/// Side of the stand-in images (as the 1K sets the manifest picks).
 const STANDIN_SIZE: usize = 1024;
-/// The stand-ins' JPEG quality (libjpeg's scale).
 const STANDIN_JPEG_QUALITY: u8 = 90;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,31 +21,19 @@ pub struct Manifest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Set {
-    /// Also the set's folder.
     pub name: String,
-    /// asphalt, concrete, grass, soil or gravel.
     pub layer: String,
-    /// Left out of a default `fetch` (`--optional` or naming the set brings
-    /// it): the gravel set (the procedural gravel stands in, and few
-    /// surfaces are gravel).
     #[serde(default)]
     pub optional: bool,
     pub title: String,
     pub source: String,
-    /// The set's page at the source.
     pub page: String,
     pub author: String,
     pub licence: String,
-    /// The ground the scan covers, as the source gives it [m].
     pub size_m: f64,
-    /// The ground one tile covers here [m]: the scan's size rounded to a
-    /// divisor of 200 m.
     pub tile_m: f64,
-    /// Albedo variation broader than this is taken out [m]
-    /// (`ScannedSet::flatten`).
     #[serde(default = "default_flatten")]
     pub flatten_m: f64,
-    /// The normal map's convention: "opengl" or "directx".
     pub normal: String,
     #[serde(default, rename = "archive")]
     pub archives: Vec<Download>,
@@ -100,13 +45,11 @@ fn default_flatten() -> f64 {
     0.5
 }
 
-/// Something to download.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Download {
     pub name: String,
     pub url: String,
-    /// Size [bytes], as the source lists it.
     pub bytes: u64,
     #[serde(default)]
     pub md5: Option<String>,
@@ -114,19 +57,13 @@ pub struct Download {
     pub sha256: Option<String>,
 }
 
-/// One map of a set.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct File {
-    /// albedo, normal, roughness, ao or height.
     pub map: String,
     pub name: String,
-    /// The channel of the file that holds this map: "r", "g" or "b", for a
-    /// packed file shared with other maps (Poly Haven's `arm`: AO in red,
-    /// roughness in green, metalness in blue). Default: the file is the map.
     #[serde(default)]
     pub channel: Option<String>,
-    /// Downloaded on its own; or
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -135,14 +72,12 @@ pub struct File {
     pub md5: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
-    /// taken out of this archive of the set.
     #[serde(default)]
     pub from: Option<String>,
 }
 
 const MAPS: [&str; 5] = ["albedo", "normal", "roughness", "ao", "height"];
 
-/// 0, 1, 2 for "r", "g", "b".
 fn channel_index(c: &str) -> Option<usize> {
     ["r", "g", "b"].iter().position(|x| *x == c)
 }
@@ -187,8 +122,6 @@ impl Manifest {
                 {
                     return Err(format!("{n} {}: channel {c:?}: expected r, g or b", f.map));
                 }
-                // Maps sharing a file (a packed one) are one download: they
-                // must agree on it and each take another channel.
                 if let Some(o) = s.files[..j].iter().find(|o| o.name == f.name) {
                     let same = (&o.url, &o.bytes, &o.md5, &o.sha256, &o.from) == (&f.url, &f.bytes, &f.md5, &f.sha256, &f.from);
                     if !same || o.channel.is_none() || f.channel.is_none() || o.channel == f.channel {
@@ -207,7 +140,6 @@ impl Manifest {
 }
 
 impl Set {
-    /// The renderer's layer (None: not one it knows).
     pub fn render_layer(&self) -> Option<Layer> {
         Layer::parse(&self.layer)
     }
@@ -224,8 +156,6 @@ impl Set {
         self.files.iter().find(|f| f.map == map)
     }
 
-    /// Every download of the set: its archives, then its own files (maps
-    /// that share a packed file count it once).
     pub fn downloads(&self) -> Vec<Download> {
         let mut own: Vec<Download> = Vec::new();
         for f in &self.files {
@@ -239,15 +169,12 @@ impl Set {
         self.archives.iter().cloned().chain(own).collect()
     }
 
-    /// Whether every map of the set is on disk under `root`.
     pub fn present(&self, root: &Path) -> bool {
         self.files.iter().all(|f| root.join(&self.name).join(&f.name).is_file())
     }
 
-    /// The set decoded from its files under `root`.
     fn read(&self, root: &Path, layer: Layer) -> Result<ScannedSet, String> {
         let dir = root.join(&self.name);
-        // A packed file is decoded once for all its maps.
         let cache = std::cell::RefCell::new(std::collections::HashMap::<String, apex_render::Image>::new());
         let image = |map: &str| -> Result<Option<apex_render::Image>, String> {
             let Some(f) = self.file(map) else { return Ok(None) };
@@ -277,11 +204,8 @@ impl Set {
     }
 }
 
-/// Channel `c` of `image` as an image of its own (the renderer reads the
-/// first channel of a roughness or AO map).
 fn take_channel(image: &apex_render::Image, c: usize) -> Result<apex_render::Image, String> {
     let n = image.channels;
-    // A greyscale file has one channel, whichever is asked.
     let c = if n == 1 { 0 } else { c };
     if c >= n {
         return Err(format!("has {n} channel(s), no channel {c}"));
@@ -289,12 +213,7 @@ fn take_channel(image: &apex_render::Image, c: usize) -> Result<apex_render::Ima
     Ok(apex_render::Image { width: image.width, height: image.height, channels: 1, samples: image.samples.chunks_exact(n).map(|p| p[c]).collect() })
 }
 
-/// The textures from the sets under `root`, with a line per layer saying
-/// where it comes from; None (and the procedural textures stay) when no
-/// set is there to load.
 pub fn load(manifest: &Manifest, root: &Path) -> (Option<SurfaceTextures>, Vec<String>) {
-    // The sets are decoded side by side, a thread each: 0.24 s for the
-    // four instead of 0.77 s one after another (APE-150).
     let decoded: Vec<_> = std::thread::scope(|s| {
         let jobs = Layer::ALL.map(|layer| {
             let set = manifest.sets.iter().find(|s| s.render_layer() == Some(layer));
@@ -340,10 +259,6 @@ pub fn load(manifest: &Manifest, root: &Path) -> (Option<SurfaceTextures>, Vec<S
     }
 }
 
-/// The surface textures for a run: from `root` (default
-/// [`DEFAULT_ROOT`]), loaded once per process and kept (bench makes a
-/// renderer per preset). None: keep the procedural ones; also when the
-/// manifest cannot be read (said so: driving goes on).
 pub fn surface_textures(root: Option<&Path>) -> Option<&'static SurfaceTextures> {
     static LOADED: OnceLock<Option<SurfaceTextures>> = OnceLock::new();
     LOADED
@@ -376,20 +291,15 @@ pub fn surface_textures(root: Option<&Path>) -> Option<&'static SurfaceTextures>
         .as_ref()
 }
 
-/// What `drive textures ...` asks for.
 #[derive(Debug, Clone)]
 pub enum Action {
-    /// `drive textures`: list the sets and whether they are fetched.
     List,
-    /// `drive textures standin [DIR]`.
     Standin(PathBuf),
-    /// `drive textures fetch [--dry-run] [--force] [--optional] [SET...]`.
     Fetch(FetchOptions),
 }
 
 const USAGE: &str = "expected nothing, `standin [DIR]` or `fetch [--dry-run] [--force] [--optional] [SET...]`";
 
-/// The arguments after `drive textures`, checked before anything runs.
 pub fn parse(args: &[String]) -> Result<Action, String> {
     match args.first().map(String::as_str) {
         None => Ok(Action::List),
@@ -416,7 +326,6 @@ pub fn parse(args: &[String]) -> Result<Action, String> {
     }
 }
 
-/// `drive textures [standin [DIR] | fetch [--dry-run] [--force] [--optional] [SET...]]`.
 pub fn command(action: &Action) -> Result<(), String> {
     let manifest = Manifest::load(Path::new(MANIFEST))?;
     let root = Path::new(DEFAULT_ROOT);
@@ -460,8 +369,6 @@ fn write_standins(manifest: &Manifest, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The set's stand-in files, one per distinct name: a packed file gets
-/// each of its maps in its channel (the others black, like `arm`'s metalness).
 fn standin_files(set: &Set, s: &StandIn) -> Vec<(String, Vec<u8>)> {
     let map_of = |map: &str| match map {
         "albedo" => &s.albedo,
@@ -493,8 +400,6 @@ fn standin_files(set: &Set, s: &StandIn) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// An RGBA stand-in image as its file `name` would hold it: JPEG for .jpg,
-/// else PNG.
 fn encode_standin(s: &StandIn, rgba: &[u8], name: &str) -> Vec<u8> {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -504,7 +409,6 @@ fn encode_standin(s: &StandIn, rgba: &[u8], name: &str) -> Vec<u8> {
     }
 }
 
-/// A PNG or JPEG file, told apart by its first bytes.
 fn decode_image(bytes: &[u8]) -> Result<apex_render::Image, String> {
     if bytes.starts_with(&[0xFF, 0xD8]) { apex_render::decode_jpeg(bytes) } else { apex_render::decode_png(bytes) }
 }
@@ -513,9 +417,7 @@ fn decode_image(bytes: &[u8]) -> Result<apex_render::Image, String> {
 pub struct FetchOptions {
     pub dry_run: bool,
     pub force: bool,
-    /// Only these sets (default: all but the optional ones).
     pub only: Vec<String>,
-    /// Also the optional sets (gravel).
     pub optional: bool,
 }
 
@@ -526,13 +428,10 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
-/// The sets a fetch is for: the named ones, else every set but the
-/// optional ones (unless `--optional`).
 fn chosen_sets<'a>(manifest: &'a Manifest, opts: &FetchOptions) -> Vec<&'a Set> {
     manifest.sets.iter().filter(|s| if opts.only.is_empty() { opts.optional || !s.optional } else { opts.only.contains(&s.name) }).collect()
 }
 
-/// Lists the downloads, asks, fetches and checks them.
 fn fetch(manifest: &Manifest, root: &Path, opts: &FetchOptions) -> Result<(), String> {
     for name in &opts.only {
         if !manifest.sets.iter().any(|s| s.name == *name) {
@@ -602,7 +501,6 @@ fn fetch(manifest: &Manifest, root: &Path, opts: &FetchOptions) -> Result<(), St
     Ok(())
 }
 
-/// Downloads `url` to `part`: its bytes.
 fn curl(url: &str, part: &Path) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new("curl")
         .args(["--silent", "--show-error", "--location", "--fail", "--connect-timeout", "30", "--max-time", "900", "--user-agent", USER_AGENT, "--output"])
@@ -616,8 +514,6 @@ fn curl(url: &str, part: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(part).map_err(|e| format!("{}: {e}", part.display()))
 }
 
-/// Checks a download against the manifest: size, MD5 and SHA-256 where
-/// known. Its SHA-256.
 fn verify(d: &Download, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() as u64 != d.bytes {
         return Err(format!("{} bytes, the manifest says {}", bytes.len(), d.bytes));
@@ -636,8 +532,6 @@ fn verify(d: &Download, bytes: &[u8]) -> Result<String, String> {
     Ok(sha)
 }
 
-/// Unpacks the set's files out of archive `zip` (system `tar`) into `dir`,
-/// then removes the archive.
 fn unpack(s: &Set, zip: &Path, dir: &Path) -> Result<(), String> {
     let tmp = dir.join("unpack");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -671,7 +565,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// MD5 (RFC 1321): what the sources publish for their files.
 pub fn md5(data: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16,
@@ -706,7 +599,6 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     out
 }
 
-/// SHA-256 (FIPS 180-4).
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
@@ -748,8 +640,6 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// The message padded to whole 64-byte blocks: a 1 bit, zeros, its length
-/// in bits (big-endian for SHA-256, little-endian for MD5).
 fn padded(data: &[u8], big_endian: bool) -> Vec<u8> {
     let mut m = data.to_vec();
     m.push(0x80);
@@ -775,8 +665,6 @@ mod tests {
         assert_eq!(hex(&md5(&[b'a'; 1000])), "cabe45dcc9ae5b66ba86600cca6b8ba8");
     }
 
-    /// The checked-in manifest: every set valid, one per layer at most,
-    /// all CC0, the layers' tiles dividing 200 m, every file with a source.
     #[test]
     fn the_manifest_is_valid() {
         let m = Manifest::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(MANIFEST)).unwrap();
@@ -788,27 +676,19 @@ mod tests {
             assert!((s.tile_m / s.size_m - 1.0).abs() < 0.2, "{}: {} m scan stretched to {} m", s.name, s.size_m, s.tile_m);
             assert!(s.downloads().iter().all(|d| d.url.starts_with("https://") && d.bytes > 0));
             assert!(s.file("normal").is_some() && s.file("roughness").is_some(), "{}", s.name);
-            // JPEG but for the normal maps, which stay PNG where a set's
-            // files come one by one (APE-120).
             for f in &s.files {
                 let jpeg = f.name.ends_with(".jpg");
                 assert!(jpeg != (f.map == "normal" && f.from.is_none()), "{} {}: {}", s.name, f.map, f.name);
             }
         }
-        // What `fetch` downloads: 25.5 MB by default (APE-136: 36.7 MB
-        // before the gravel set went optional and AO and roughness shared
-        // the packed `arm` files), 34.4 MB with the gravel set.
         let total = |opts: &FetchOptions| -> u64 { chosen_sets(&m, opts).iter().flat_map(|s| s.downloads()).map(|d| d.bytes).sum() };
         assert_eq!(total(&FetchOptions::default()), 25_541_609);
         assert_eq!(total(&FetchOptions { optional: true, ..Default::default() }), 34_382_766);
-        // Every default download was fetched once and has its SHA-256 on
-        // record (APE-93), so a later fetch is checked against it.
         for s in chosen_sets(&m, &FetchOptions::default()) {
             for d in s.downloads() {
                 assert!(d.sha256.as_deref().is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())), "{} {}: no sha256", s.name, d.name);
             }
         }
-        // Poly Haven's arm: AO in red, roughness in green.
         let asphalt = m.sets.iter().find(|s| s.layer == "asphalt").unwrap();
         let (ao, rough) = (asphalt.file("ao").unwrap(), asphalt.file("roughness").unwrap());
         assert_eq!((ao.name.as_str(), ao.channel.as_deref()), ("asphalt_track_arm_1k.jpg", Some("r")));
@@ -823,7 +703,6 @@ mod tests {
         assert!(m.sets.iter().any(|s| s.name == gravel && s.optional));
         assert!(!names(&FetchOptions::default()).contains(&gravel));
         assert!(names(&FetchOptions { optional: true, ..Default::default() }).contains(&gravel));
-        // Naming it brings it, and only it.
         assert_eq!(names(&FetchOptions { only: vec![gravel.clone()], ..Default::default() }), vec![gravel]);
     }
 
@@ -867,21 +746,15 @@ mod tests {
         assert!(parse(&text.replace("channel = \"g\"", "channel = \"x\"")).unwrap_err().contains("expected r, g or b"));
         assert!(parse(&text.replace("bytes = 7\n        \"#", "bytes = 8\n        \"#").replacen("bytes = 7", "bytes = 8", 1)).unwrap_err().contains("two channels"));
         assert!(parse(&text.replace("channel = \"g\"\n", "")).unwrap_err().contains("two channels"));
-        // Their recorded SHA-256s must agree too.
         let hashed = text.replacen("bytes = 7", "bytes = 7\n            sha256 = \"ab\"", 1);
         assert!(parse(&hashed).unwrap_err().contains("two channels"));
-        // (The text ends inside the roughness map's table.)
         assert!(parse(&format!("{hashed}sha256 = \"ab\"\n")).is_ok());
     }
 
-    /// The packed stand-in file holds AO in red and roughness in green, and
-    /// reads back as each map through the loader's channel path.
     #[test]
     fn stand_in_arm_round_trips() {
         let m = Manifest::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(MANIFEST)).unwrap();
         let set = m.sets.iter().find(|s| s.layer == "asphalt").unwrap();
-        // Flat, unlike each other: JPEG's halved chroma blurs fine detail
-        // that differs between channels, so the maps are told apart by level.
         let mut images = stand_in(Layer::Asphalt, set.tile_m, 64, set.normal_y().unwrap());
         images.ao = [200, 200, 200, 255].repeat(64 * 64);
         images.roughness = [60, 60, 60, 255].repeat(64 * 64);
@@ -898,7 +771,6 @@ mod tests {
         let (ao, rough) = (s.ao.unwrap(), s.roughness.unwrap());
         assert_eq!((ao.channels, rough.channels), (1, 1));
         assert_eq!((ao.width, rough.width), (64, 64));
-        // JPEG at quality 90: close, not exact.
         let mean = |i: &apex_render::Image| i.samples.iter().map(|&v| f64::from(v)).sum::<f64>() / i.samples.len() as f64 / 65535.0;
         let want = |g: &[u8]| g.as_chunks::<4>().0.iter().map(|p| f64::from(p[0])).sum::<f64>() / (g.len() / 4) as f64 / 255.0;
         assert!((mean(&ao) - want(&images.ao)).abs() < 0.03, "ao {} vs {}", mean(&ao), want(&images.ao));
@@ -946,16 +818,12 @@ mod tests {
         assert!(verify(&d, b"abc").unwrap_err().contains("SHA-256"));
     }
 
-    /// Stand-ins written under the manifest's names (JPEG and PNG) load
-    /// back through the real path, one set per layer; with no files
-    /// there, nothing loads (the procedural textures stay).
     #[test]
     fn stand_ins_load_through_the_manifest() {
         let m = Manifest::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(MANIFEST)).unwrap();
         let dir = std::env::temp_dir().join(format!("apex-textures-test-{}", std::process::id()));
         let (none, notes) = load(&m, &dir);
         assert!(none.is_none() && notes.iter().all(|n| n.contains("procedural")), "{notes:?}");
-        // Small stand-ins, written as `standin` does (at 64 texels).
         let mut small = m.clone();
         small.sets.retain(|s| s.render_layer().is_some());
         for s in &small.sets {
@@ -970,7 +838,6 @@ mod tests {
         let t = textures.expect("stand-ins load");
         assert!(notes.iter().all(|n| !n.contains("procedural")), "{notes:?}");
         assert_eq!(t.albedo.size, 512, "at least the procedural size");
-        // The lawn at 512 over 1.25 m is read at the procedural grass's density.
         assert!((t.ground_gradient_scale() - 1.6).abs() < 1e-6, "{}", t.ground_gradient_scale());
         for (k, layer) in Layer::ALL.iter().enumerate() {
             let set = small.sets.iter().find(|s| s.render_layer() == Some(*layer)).unwrap();

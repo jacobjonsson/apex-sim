@@ -1,21 +1,3 @@
-//! Force-feedback spike. Proves we can drive a direct-drive wheelbase from
-//! Rust at 1 kHz and measures how well the loop holds its timing.
-//!
-//!   ffb-spike list                         list game controllers
-//!   ffb-spike axes   <dev> [--seconds N]   live axis readout (wheel, pedals)
-//!   ffb-spike spring <dev> [options]       closed-loop centering spring
-//!   ffb-spike sine   <dev> [options]       open-loop sine torque
-//!   ffb-spike thread [options]             spring via the FFB thread, 360 Hz physics
-//!
-//! Options: --max F (fraction of base torque, default 0.10, capped at 0.50)
-//!          --seconds N (default 15)   --rate HZ (default 1000)
-//!          --hz F (sine frequency, default 1.0)   --invert (flip force sign)
-//!          --stall-at S (thread: simulate a 1 s physics hang at S seconds)
-//!
-//! SAFETY FIRST: direct-drive bases are strong. Hold the wheel, start with the
-//! default --max, and keep hands clear of the spokes. Ctrl+C stops at once and
-//! the force is zeroed on every exit path.
-
 #[cfg(not(windows))]
 fn main() {
     eprintln!("ffb-spike needs Windows (DirectInput).");
@@ -48,9 +30,6 @@ mod app {
     type AnyResult<T> = Result<T, Box<dyn Error>>;
 
     const MAX_ALLOWED: f64 = 0.5;
-    /// Spring and damping both saturate; past this |position| we assume the
-    /// spring is pushing the wrong way and cut out.
-    /// Fraction of full lock (e.g. 0.3 of 900 deg = 135 deg each way).
     const WATCHDOG_POSITION: f64 = 0.3;
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,8 +144,6 @@ mod app {
         println!("{}: move the controls (Ctrl+C to stop)", info.product_name);
         let header: Vec<String> = AXIS_NAMES.iter().map(|n| format!("{n:>8}")).collect();
         println!("{}  buttons", header.join(""));
-        // Print a line only when something changes, so the output reads as a
-        // log of what you did and works in any terminal width.
         let end = Instant::now() + Duration::from_secs_f64(seconds);
         let mut last: Option<apex_platform::dinput::InputState> = None;
         while Instant::now() < end && !console::stop_requested() {
@@ -252,14 +229,13 @@ mod app {
             let pos = s.axes[0];
             let raw_vel = prev_pos.map_or(0.0, |p| (pos - p) / dt);
             prev_pos = Some(pos);
-            vel += (raw_vel - vel) * 0.05; // ~20 ms low-pass on the noisy derivative
+            vel += (raw_vel - vel) * 0.05;
 
             let ramp = (t / 1.0).min(1.0);
             let force = sign
                 * ramp
                 * o.max
                 * match mode {
-                    // Full force at 10% of lock, plus light damping.
                     Mode::Spring => spring(pos, vel),
                     Mode::Sine { hz } => (std::f64::consts::TAU * hz * t).sin(),
                 };
@@ -286,7 +262,7 @@ mod app {
             last_wake = wake;
         }
         dev.set_force(0.0)?;
-        drop(dev); // stops and unloads the effect
+        drop(dev);
 
         println!("stopped: {stop_reason}\n");
         report(&rec, o.rate_hz);
@@ -301,15 +277,12 @@ mod app {
         Ok(())
     }
 
-    /// Centering spring (full force at 10% of lock) with light damping, -1..=1.
     fn spring(pos: f64, vel: f64) -> f64 {
         (-(10.0 * pos).clamp(-1.0, 1.0) - (0.3 * vel).clamp(-0.5, 0.5)).clamp(-1.0, 1.0)
     }
 
-    /// The production shape: physics on this thread at its own rate, the
-    /// wheelbase on the FFB thread at ~1 kHz, connected only by atomics.
     fn threaded(o: &Options) -> AnyResult<()> {
-        const PHYSICS_HZ: u32 = 360; // deliberately not 1 kHz: the rates are decoupled
+        const PHYSICS_HZ: u32 = 360;
         console::install_ctrl_c_handler()?;
         let ffb = ForceFeedback::start(FfbConfig { max_output: o.max, ..Default::default() })?;
         println!(
@@ -365,7 +338,7 @@ mod app {
                     let pos = ffb.wheel_position();
                     let raw_vel = prev_pos.map_or(0.0, |p| (pos - p) / dt);
                     prev_pos = Some(pos);
-                    vel += (raw_vel - vel) * 0.15; // ~18 ms low-pass at 360 Hz
+                    vel += (raw_vel - vel) * 0.15;
                     ffb.set_torque(sign * spring(pos, vel));
                 }
             }

@@ -1,10 +1,3 @@
-// The view in the location hash, so a reload or a shared link restores it:
-//   #track=zandvoort&build=current&at=97408.90,489403.05&zoom=1.50
-//    &tiles=photo:100,hillshade:60&show=edges,kerbs,...
-// `at` is the view centre on the source grid (stable across builds whose
-// frames differ), `zoom` is log2 of CSS pixels a metre. Pure: no DOM.
-
-/** Parses a hash ("#a=b&c=d" or "a=b&c=d") into the view state; unknown keys are kept in `extra`. */
 export function parseHash(text) {
   const out = { extra: {} };
   const body = String(text || '').replace(/^#/, '');
@@ -38,7 +31,6 @@ export function parseHash(text) {
   return out;
 }
 
-/** The hash for a view state (as parseHash reads it). */
 export function formatHash(st) {
   const parts = [];
   if (st.track) parts.push(`track=${encodeURIComponent(st.track)}`);

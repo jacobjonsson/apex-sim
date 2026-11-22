@@ -1,50 +1,15 @@
-//! Bridge decks the lap runs over (APE-417): a LiDAR ground model (DTM)
-//! leaves the deck out, so where the lap crosses a road on a bridge the
-//! ground along it drops to the road below: at the Nurburgring, 7-8 m over
-//! some 40 m, twice (the lap crosses the B258's cutting by the
-//! Mercedes-Arena on both its carriageways). The despike (`build`) is for
-//! dips of decimetres over a few metres; these are far deeper and longer
-//! than any window that keeps real crests and dips.
-//!
-//! The surface model (DSM) has the deck. Along the lap's outline, every
-//! [`STEP`], a deck is a run where the surface stands over [`ABOVE`] above
-//! the ground, at most [`MAX_LENGTH`] long, whose surface keeps within
-//! [`ON_LINE`] (median) of the straight line between the ground at its
-//! ends, and whose ground drops at least [`MIN_DROP`] below that line. A
-//! footbridge or gantry over the track (the surface high above a ground
-//! that does not dip) or trees overhanging it (a canopy far above the
-//! line) are not decks. Each deck's ground is then filled, out to
-//! [`REACH`] from the outline (the asphalt's width and the build's
-//! cross-section samples), up to the line: the heights the build measures
-//! there are the deck's.
-
 use crate::geotiff::Raster;
 
-/// Sample spacing along the outline [m].
 pub const STEP: f64 = 1.0;
-/// The surface stands this far above the ground over a deck [m].
 pub const ABOVE: f64 = 1.5;
-/// A deck is at most this long [m] ...
 pub const MAX_LENGTH: f64 = 150.0;
-/// ... its surface within this of the line between its ends (median) [m]
-/// ...
 pub const ON_LINE: f64 = 0.6;
-/// ... and the ground under it at least this far below the line [m].
 pub const MIN_DROP: f64 = 2.0;
-/// A run is widened along its flanks, by up to `FLANK_MAX`, to where the
-/// surface comes within `FLANK` of the ground: the line is drawn from the
-/// abutments, not from part-way down the cutting's slope [m].
 pub const FLANK: f64 = 0.3;
 pub const FLANK_MAX: f64 = 15.0;
-/// Gaps in a run this short are closed (a lamp post's shadow in the
-/// surface, a seam) [m].
 pub const GAP: f64 = 4.0;
-/// The ground is filled out to this from the outline [m]: half the widest
-/// asphalt and the build's cross-section reach, and a margin.
 pub const REACH: f64 = 14.0;
 
-/// One deck found: the outline's points over it (grid, with the deck's
-/// height), its length [m] and how far the ground dropped [m].
 #[derive(Debug, Clone)]
 pub struct Deck {
     pub line: Vec<(f64, f64, f64)>,
@@ -52,7 +17,6 @@ pub struct Deck {
     pub drop: f64,
 }
 
-/// The closed outline resampled every STEP.
 fn resample(outline: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let n = outline.len();
     let mut out = Vec::new();
@@ -70,7 +34,6 @@ fn resample(outline: &[(f64, f64)]) -> Vec<(f64, f64)> {
     out
 }
 
-/// The decks along the closed `outline` (grid points).
 pub fn find(outline: &[(f64, f64)], dtm: &Raster, dsm: &Raster) -> Vec<Deck> {
     let pts = resample(outline);
     let n = pts.len();
@@ -80,7 +43,6 @@ pub fn find(outline: &[(f64, f64)], dtm: &Raster, dsm: &Raster) -> Vec<Deck> {
     let ground: Vec<Option<f64>> = pts.iter().map(|p| dtm.sample(p.0, p.1)).collect();
     let surface: Vec<Option<f64>> = pts.iter().map(|p| dsm.sample(p.0, p.1)).collect();
     let mut over: Vec<bool> = (0..n).map(|i| matches!((ground[i], surface[i]), (Some(g), Some(s)) if s - g > ABOVE)).collect();
-    // Close short gaps.
     let gap = (GAP / STEP).round() as usize;
     let snapshot = over.clone();
     for i in 0..n {
@@ -102,8 +64,6 @@ pub fn find(outline: &[(f64, f64)], dtm: &Raster, dsm: &Raster) -> Vec<Deck> {
             len += 1;
         }
         k += len;
-        // Out along the flanks to where the surface meets the ground (the
-        // deck's abutments).
         let gap_at = |j: usize| match (ground[j % n], surface[j % n]) {
             (Some(g), Some(s)) => s - g,
             _ => 0.0,
@@ -144,8 +104,6 @@ pub fn find(outline: &[(f64, f64)], dtm: &Raster, dsm: &Raster) -> Vec<Deck> {
     decks
 }
 
-/// Fills the ground under each deck, out to REACH from its line, up to
-/// the line's height (never down). Returns the cells raised.
 pub fn fill(dtm: &mut Raster, decks: &[Deck]) -> usize {
     let mut raised = 0;
     let (px, py) = dtm.pixel;
@@ -159,8 +117,6 @@ pub fn fill(dtm: &mut Raster, decks: &[Deck]) -> usize {
         for r in r0..r1 {
             for c in c0..c1 {
                 let (x, y) = (dtm.origin.0 + (c as f64 + 0.5) * px, dtm.origin.1 - (r as f64 + 0.5) * py);
-                // The nearest point on the deck's line, inside it (not
-                // past its ends), and its height.
                 let mut best: Option<(f64, f64)> = None;
                 for w in d.line.windows(2) {
                     let (a, b) = (w[0], w[1]);
@@ -193,7 +149,6 @@ pub fn fill(dtm: &mut Raster, decks: &[Deck]) -> usize {
     raised
 }
 
-/// Finds the decks and fills the ground under them; lines for the report.
 pub fn bridge(dtm: &mut Raster, dsm: &Raster, outline: &[(f64, f64)]) -> Vec<String> {
     let decks = find(outline, dtm, dsm);
     let raised = fill(dtm, &decks);
@@ -213,11 +168,6 @@ pub fn bridge(dtm: &mut Raster, dsm: &Raster, outline: &[(f64, f64)]) -> Vec<Str
 mod tests {
     use super::*;
 
-    /// A straight lap (a long thin loop) over a flat 100 m ground with a
-    /// 30 m cutting 7 m deep across it: the surface model holds the deck
-    /// at the road's level over it, a footbridge 6 m up elsewhere, and a
-    /// tree's canopy beside the road. Only the deck is found; the ground
-    /// under it is filled to 100 m, the footbridge's ground left.
     #[test]
     fn finds_a_deck_not_a_footbridge_or_trees() {
         let (cols, rows) = (400, 40);
@@ -237,7 +187,6 @@ mod tests {
                 };
             }
         }
-        // Down the middle and back a metre over (a closed outline).
         let outline = vec![(5.0, 20.0), (395.0, 20.0), (395.0, 21.0), (5.0, 21.0)];
         let decks = find(&outline, &dtm, &dsm);
         assert_eq!(decks.len(), 2, "{decks:?}");

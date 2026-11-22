@@ -1,23 +1,3 @@
-//! `cargo xtask test`: the workspace's tests, the test binaries side by
-//! side.
-//!
-//! `cargo test --workspace` runs its ~40 test binaries one after another,
-//! each using every thread only while its own slowest test lasts; the
-//! long ones (drive's robot laps, apex-props, the GPU tests that queue on
-//! the machine-wide lock) set the pace, and most of the run the machine
-//! waits on one test. Here the binaries are built as cargo builds them
-//! (`cargo test --no-run`), then run `--jobs` at a time, the slowest of
-//! the last run first (their times in `out/test/times.json`), and the doc
-//! tests beside them: 97 s -> ~46 s on the 9800X3D.
-//!
-//! Each binary's output is printed whole when it ends, as `cargo test`
-//! prints it (its `Running ...` line, then libtest's output), so the
-//! verify step's parser and the failing tests' rerun commands read it the
-//! same way. Each runs in its package's directory with
-//! `CARGO_MANIFEST_DIR` set, as under cargo. The GPU tests take the
-//! machine-wide GPU lock (apex_platform::gpu_lock) one at a time anyway,
-//! so the binaries that take it run one after another in one lane.
-
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -41,7 +21,6 @@ pub const USAGE: &str = "usage: cargo xtask test [-p PKG]... [--jobs N] [--no-do
 
 Times: out/test/times.json (each binary's last run, for the order).";
 
-/// Where each binary's last time is kept (for the order).
 const TIMES: &str = "out/test/times.json";
 
 #[derive(Debug, Default)]
@@ -73,7 +52,6 @@ impl Options {
         Ok(o)
     }
 
-    /// `--workspace` or the `-p` packages, as cargo arguments.
     fn selection(&self) -> Vec<String> {
         if self.packages.is_empty() {
             vec!["--workspace".into()]
@@ -83,22 +61,16 @@ impl Options {
     }
 }
 
-/// A test binary cargo built.
 #[derive(Debug)]
 struct Binary {
-    /// Package and target, e.g. `apex-render/exposure` (the times' key).
     key: String,
     package: String,
-    /// What cargo's `Running` line names: `unittests src\lib.rs`.
     what: String,
     exe: PathBuf,
     dir: PathBuf,
-    /// It takes the machine-wide GPU lock.
     gpu: bool,
 }
 
-/// A job: test binaries one after another, or the doc tests (`cargo test
-/// --doc`).
 #[derive(Debug)]
 enum Job {
     Binaries(Vec<Binary>),
@@ -106,8 +78,6 @@ enum Job {
 }
 
 impl Job {
-    /// How long it took last time (unknown: infinite, so a new binary
-    /// starts early in case it is slow).
     fn last(&self, last: &BTreeMap<String, f64>) -> f64 {
         let t = |key: &str| last.get(key).copied().unwrap_or(f64::INFINITY);
         match self {
@@ -117,14 +87,8 @@ impl Job {
     }
 }
 
-/// The doc tests' key in the times.
 const DOC: &str = "doc-tests";
 
-/// The jobs: the test binaries that take the machine-wide GPU lock (an
-/// integration test whose source names `gpu_lock`) in one lane, one after
-/// another: run side by side, all but one would only wait on the lock,
-/// holding a slot (and their times, the waits, would put them first next
-/// time). Every other binary a job of its own.
 fn jobs(binaries: Vec<Binary>, doc: bool) -> Vec<Job> {
     let (gpu, rest): (Vec<Binary>, Vec<Binary>) = binaries.into_iter().partition(|b| b.gpu);
     let mut jobs: Vec<Job> = rest.into_iter().map(|b| Job::Binaries(vec![b])).collect();
@@ -137,13 +101,11 @@ fn jobs(binaries: Vec<Binary>, doc: bool) -> Vec<Job> {
     jobs
 }
 
-/// What a job did.
 #[derive(Debug)]
 struct Done {
     key: String,
     ok: bool,
     seconds: f64,
-    /// Its whole output, `cargo test`'s way.
     text: String,
     passed: u64,
     failed: u64,
@@ -168,7 +130,6 @@ pub fn main(args: &[String]) -> ExitCode {
     let last: BTreeMap<String, f64> = std::fs::read_to_string(TIMES).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let (count, gpu) = (binaries.len(), binaries.iter().filter(|b| b.gpu).count());
     let mut jobs = jobs(binaries, o.doc);
-    // Slowest first (stable: ties keep cargo's order).
     jobs.sort_by(|a, b| b.last(&last).total_cmp(&a.last(&last)));
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
     let workers = o.jobs.unwrap_or((threads / 2).max(1)).min(jobs.len().max(1));
@@ -205,7 +166,6 @@ pub fn main(args: &[String]) -> ExitCode {
         }
     });
 
-    // The times, for the next run's order (a filtered run's are partial).
     if o.test_args.is_empty() {
         let mut times = last;
         times.extend(done.iter().map(|d| (d.key.clone(), (d.seconds * 10.0).round() / 10.0)));
@@ -215,8 +175,6 @@ pub fn main(args: &[String]) -> ExitCode {
     summary(&mut done, built, started.elapsed().as_secs_f64())
 }
 
-/// `cargo test --no-run`: builds every test binary (the build's output
-/// on stderr, as cargo prints it) and lists them; None if it failed.
 fn build(o: &Options) -> Option<Vec<Binary>> {
     let mut cmd = super::cargo();
     cmd.args(["test", "--no-run", "--message-format=json-render-diagnostics"]).args(o.selection());
@@ -259,9 +217,6 @@ fn build(o: &Options) -> Option<Vec<Binary>> {
     }
 }
 
-/// The package's name in a cargo package id:
-/// `path+file:///C:/x/crates/core#apex-core@0.1.0` or `...#0.1.0` (the
-/// directory's name then).
 fn package_name(id: &str) -> String {
     let (path, frag) = id.rsplit_once('#').unwrap_or((id, ""));
     match frag.split_once('@') {
@@ -270,14 +225,12 @@ fn package_name(id: &str) -> String {
     }
 }
 
-/// Runs a test binary to its end, as cargo would.
 fn run_binary(b: &Binary, o: &Options) -> Done {
     let t0 = Instant::now();
     let mut cmd = Command::new(&b.exe);
     cmd.args(&o.test_args).current_dir(&b.dir).env("CARGO_MANIFEST_DIR", &b.dir).env("CARGO_PKG_NAME", &b.package);
     let output = cmd.stdin(Stdio::null()).output();
     let seconds = t0.elapsed().as_secs_f64();
-    // cargo's own line (its path relative to the workspace).
     let shown = b.exe.strip_prefix(std::env::current_dir().unwrap_or_default()).unwrap_or(&b.exe).display().to_string();
     let head = format!("     Running {} ({shown})\n", b.what);
     let (ok, body) = match output {
@@ -287,7 +240,6 @@ fn run_binary(b: &Binary, o: &Options) -> Done {
     done(&b.key, ok, seconds, head, body)
 }
 
-/// Runs the doc tests (`cargo test --doc`).
 fn run_doc(o: &Options) -> Done {
     let t0 = Instant::now();
     let mut cmd = super::cargo();
@@ -297,9 +249,6 @@ fn run_doc(o: &Options) -> Done {
     }
     let output = cmd.stdin(Stdio::null()).output();
     let seconds = t0.elapsed().as_secs_f64();
-    // cargo's "Doc-tests x" lines and compile errors are on stderr, the
-    // results on stdout; captured apart, they can't be put back in order,
-    // so stderr first.
     let (ok, body) = match output {
         Ok(out) => (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout))),
         Err(e) => (false, format!("could not start cargo: {e}\n")),
@@ -307,7 +256,6 @@ fn run_doc(o: &Options) -> Done {
     done(DOC, ok, seconds, String::new(), body)
 }
 
-/// A job's result from its output: libtest's counts.
 fn done(key: &str, ok: bool, seconds: f64, head: String, body: String) -> Done {
     let (mut passed, mut failed, mut ignored) = (0, 0, 0);
     for l in body.lines().filter_map(|l| l.strip_prefix("test result: ")) {
@@ -327,7 +275,6 @@ fn done(key: &str, ok: bool, seconds: f64, head: String, body: String) -> Done {
     Done { key: key.to_string(), ok, seconds, text, passed, failed, ignored }
 }
 
-/// Prints the totals, the slowest binaries and what failed.
 fn summary(done: &mut [Done], built: f64, wall: f64) -> ExitCode {
     let sum = |f: fn(&Done) -> u64| done.iter().map(f).sum::<u64>();
     let (passed, failed, ignored) = (sum(|d| d.passed), sum(|d| d.failed), sum(|d| d.ignored));

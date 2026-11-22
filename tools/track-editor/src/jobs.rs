@@ -1,17 +1,3 @@
-//! Jobs: builds (a preview into `out/`, or applied into `data/`), the
-//! import wizard's fetch, and `drive lap` runs on a build, as subprocesses
-//! from the repository's root, their output kept line by line and sent as
-//! events. One job at a time per track.
-//!
-//! Builds and fetches run this executable again (`track-editor build ...`,
-//! `track-editor fetch ...`: the importer's pipeline in a process of its
-//! own, so a job is isolated from the server and can be stopped), never
-//! another program. Robot laps run `drive`: the sibling executable next to
-//! this one, or the target folder's `release` or `fast-release` one, the
-//! newest (`cargo build --profile fast-release -p apex-drive` makes it),
-//! else `cargo run --profile fast-release -p apex-drive --`. Only `drive
-//! lap` is ever run: no mode that drives a wheel (CLAUDE.md).
-
 use crate::events::Hub;
 use crate::util::now_iso;
 use serde::Serialize;
@@ -22,13 +8,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// `drive`'s package, for `cargo run` and `cargo build`.
 const DRIVE_PACKAGE: &str = "apex-drive";
 
-/// The program and its leading arguments for `drive`: the newest of the
-/// sibling executable in `exe_dir` and the target folder's `release` and
-/// `fast-release` builds (robot laps need not wait for a build), else
-/// `cargo run --profile fast-release` (see [`drive_build_command`]).
 pub fn drive_program(exe_dir: Option<&Path>) -> (PathBuf, Vec<String>) {
     if let Some(p) = find_drive(exe_dir) {
         return (p, Vec::new());
@@ -36,9 +17,6 @@ pub fn drive_program(exe_dir: Option<&Path>) -> (PathBuf, Vec<String>) {
     (PathBuf::from("cargo"), ["run", "--profile", "fast-release", "-p", DRIVE_PACKAGE, "--"].iter().map(|s| s.to_string()).collect())
 }
 
-/// `drive`'s executable: beside this one (`exe_dir`), or in the target
-/// folder's (`exe_dir`'s parent, or `CARGO_TARGET_DIR`) `release` and
-/// `fast-release`, the newest of them.
 pub fn find_drive(exe_dir: Option<&Path>) -> Option<PathBuf> {
     let name = format!("drive{}", std::env::consts::EXE_SUFFIX);
     let mut dirs: Vec<PathBuf> = exe_dir.map(Path::to_path_buf).into_iter().collect();
@@ -50,24 +28,18 @@ pub fn find_drive(exe_dir: Option<&Path>) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(&name)).filter(|p| p.is_file()).max_by_key(|p| mtime(p))
 }
 
-/// The command that builds `drive` once (`cargo build --profile
-/// fast-release -p apex-drive`), for when [`find_drive`] finds none.
 pub fn drive_build_command() -> Vec<String> {
     ["build", "--profile", "fast-release", "-p", DRIVE_PACKAGE].iter().map(|s| s.to_string()).collect()
 }
 
-/// This executable (`track-editor`), which runs the builds and fetches.
 pub fn editor_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from(format!("track-editor{}", std::env::consts::EXE_SUFFIX)))
 }
 
-/// Where a build goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
-    /// Into the preview folder (`--out`); `data/` is left alone.
     Preview,
-    /// Into `data/`, as the sim loads it.
     Apply,
 }
 
@@ -88,9 +60,6 @@ impl Target {
     }
 }
 
-/// `track-editor build`'s arguments: the recipe (relative to the root),
-/// the preview folder for a preview or `--apply`, the summary file,
-/// `--no-edits`.
 pub fn build_args(recipe: &str, target: Target, preview_dir: &Path, summary: &Path, edits: bool) -> Vec<String> {
     let mut a = vec!["build".to_string(), recipe.to_string()];
     match target {
@@ -104,16 +73,10 @@ pub fn build_args(recipe: &str, target: Target, preview_dir: &Path, summary: &Pa
     a
 }
 
-/// `track-editor fetch`'s arguments: the recipe, `--dry-run` (the plan,
-/// nothing downloaded) or `--yes` (the downloads, confirmed by the caller).
 pub fn fetch_args(recipe: &str, dry_run: bool) -> Vec<String> {
     vec!["fetch".into(), if dry_run { "--dry-run" } else { "--yes" }.into(), recipe.into()]
 }
 
-/// `drive lap`'s arguments: the laps, the track (`--track` takes an id or
-/// a file relative to `data/`; an absolute path works as one), the summary,
-/// and where the robot's replay goes (`--record`; [`JOB`] in it becomes
-/// the job's own name, so laps never overwrite each other's replay).
 pub fn lap_args(laps: u32, track: &str, summary: &Path, replay: &Path) -> Vec<String> {
     vec![
         "lap".into(),
@@ -127,24 +90,18 @@ pub fn lap_args(laps: u32, track: &str, summary: &Path, replay: &Path) -> Vec<St
     ]
 }
 
-/// In a job's arguments: replaced by its start time and id
-/// (`20261118T210405-j3`) when it starts.
 pub const JOB: &str = "{job}";
 
-/// Most laps a job drives.
 pub const MAX_LAPS: u32 = 10;
 
-/// What a job runs.
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub kind: Kind,
     pub track: String,
-    /// The build target (builds) or the build driven (laps).
     pub target: String,
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
-    /// The JSON summary the tool writes.
     pub summary: PathBuf,
 }
 
@@ -153,8 +110,6 @@ pub struct Spec {
 pub enum Kind {
     Build,
     Lap,
-    /// `track-editor fetch --yes RECIPE` (the import wizard's, once the
-    /// caller confirmed the downloads).
     Fetch,
 }
 
@@ -166,7 +121,6 @@ pub enum Status {
     Failed,
 }
 
-/// A job as the API shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Job {
     pub id: String,
@@ -176,17 +130,13 @@ pub struct Job {
     pub status: Status,
     pub started: String,
     pub finished: Option<String>,
-    /// The command line, for rerunning by hand.
     pub command: String,
     pub log: Vec<String>,
-    /// Builds: the summary JSON; laps: the lap times and offs (see
-    /// [`parse_lap`]) with drive's summary.
     pub result: Value,
     pub error: Option<String>,
 }
 
 impl Job {
-    /// Without the log (for lists): its line count instead.
     pub fn brief(&self) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or_default();
         v["log"] = Value::Null;
@@ -195,7 +145,6 @@ impl Job {
     }
 }
 
-/// The jobs since the server started.
 #[derive(Debug, Default)]
 pub struct Jobs {
     list: Mutex<Vec<Job>>,
@@ -211,12 +160,10 @@ impl Jobs {
         self.lock().iter().find(|j| j.id == id).cloned()
     }
 
-    /// The jobs, newest first (of one track, if given).
     pub fn list(&self, track: Option<&str>) -> Vec<Job> {
         self.lock().iter().rev().filter(|j| track.is_none_or(|t| j.track == t)).cloned().collect()
     }
 
-    /// Start a job; Err (409) if one is running on the track.
     pub fn start(self: &Arc<Self>, mut spec: Spec, hub: &Arc<Hub>) -> Result<Job, String> {
         let job = {
             let mut list = self.lock();
@@ -249,8 +196,6 @@ impl Jobs {
         Ok(job)
     }
 
-    /// Wait for a job to finish, at most `timeout` (None: until it does);
-    /// the job as it then is.
     pub fn wait(&self, id: &str, timeout: Option<Duration>) -> Option<Job> {
         let until = timeout.map(|t| std::time::Instant::now() + t);
         let mut list = self.lock();
@@ -278,7 +223,6 @@ impl Jobs {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW: no console flashing up for a child.
             cmd.creation_flags(0x0800_0000);
         }
         let _ = std::fs::remove_file(&spec.summary);
@@ -328,16 +272,12 @@ impl Jobs {
                 r
             }
         };
-        // A summary that says it failed fails the job, whatever the exit,
-        // and says why better than an exit status does.
         let (status, error) = match (&summary, status) {
             (Some(s), _) if s.get("ok") == Some(&Value::Bool(false)) => {
                 (Status::Failed, Some(s.get("error").and_then(Value::as_str).unwrap_or("the summary says it failed").to_string()))
             }
             _ => (status, error),
         };
-        // The event first, then the job's state: whoever waits on the job
-        // sees it finished after its event went out.
         let Some(mut j) = self.get(id) else { return };
         j.status = status;
         j.error = error;
@@ -351,8 +291,6 @@ impl Jobs {
         self.done.notify_all();
     }
 
-    /// Move new output lines into the job's log and send them; returns how
-    /// many have been passed on.
     fn pass_on(&self, id: &str, lines: &Mutex<Vec<String>>, sent: usize, hub: &Hub) -> usize {
         let new: Vec<String> = lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[sent..].to_vec();
         if new.is_empty() {
@@ -369,21 +307,15 @@ impl Jobs {
     }
 }
 
-/// A job's event: its state and the lines new since the last.
 fn event(j: &Job, lines: &[String]) -> Value {
     json!({ "id": j.id, "kind": j.kind, "track": j.track, "target": j.target, "status": j.status, "started": j.started, "finished": j.finished, "lines": lines })
 }
 
-/// `m:ss.sss` [s].
 fn lap_time(t: &str) -> Option<f64> {
     let (m, s) = t.split_once(':')?;
     Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
 }
 
-/// What `drive lap` printed: each lap's time (`  lap 2: 1:38.214 ...`),
-/// where it left the track (`  track limits at s = 812 m: lap 2 invalid`),
-/// the valid count (`2/3 laps valid; ...`), the marshal's rescues; and
-/// drive's own summary JSON when it wrote one.
 pub fn parse_lap(log: &[String], summary: Option<Value>) -> Value {
     let mut laps = Vec::new();
     let mut offs = Vec::new();
@@ -417,9 +349,6 @@ pub fn parse_lap(log: &[String], summary: Option<Value>) -> Value {
 mod tests {
     use super::*;
 
-    /// The command lines: builds and fetches are this executable's own
-    /// `build` and `fetch`; a preview goes to its folder, an apply says
-    /// `--apply` (data/); laps name the track and summary.
     #[test]
     fn arguments() {
         let a = build_args("data/tracks/import/zandvoort.toml", Target::Preview, Path::new("out/p"), Path::new("out/s.json"), true);
@@ -432,7 +361,6 @@ mod tests {
             lap_args(2, "tracks/zandvoort.toml", Path::new("l.json"), Path::new("lap-{job}.replay")),
             ["lap", "2", "--track", "tracks/zandvoort.toml", "--summary", "l.json", "--record", "lap-{job}.replay"]
         );
-        // No second program to find: the editor runs itself.
         assert_eq!(editor_exe(), std::env::current_exe().unwrap());
         let dir = std::env::temp_dir().join(format!("track-editor-prog-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("debug")).unwrap();
@@ -443,8 +371,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `drive` comes from beside the editor or from the target folder's
-    /// release or fast-release build, the newest.
     #[test]
     fn drive_is_found_in_either_profile() {
         let target = std::env::temp_dir().join(format!("track-editor-target-{}", std::process::id()));
@@ -465,8 +391,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target);
     }
 
-    /// A job's program reads no stdin (a fetch job is confirmed by its
-    /// `--yes`, not by an answer typed in): a question gets end of input.
     #[test]
     fn a_job_gets_no_stdin() {
         let dir = std::env::temp_dir().join(format!("track-editor-fetch-{}", std::process::id()));
@@ -516,14 +440,11 @@ mod tests {
         assert_eq!(r["marshal_rescues"], 1);
     }
 
-    /// A job runs a program, keeps its output, sends it as events, and
-    /// a second job on the same track waits its turn (409).
     #[test]
     fn runs_a_job() {
         let dir = std::env::temp_dir().join(format!("track-editor-job-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let summary = dir.join("s.json");
-        // A stand-in tool: prints two lines (one to stderr) and writes a summary.
         let (program, args): (PathBuf, Vec<String>) = if cfg!(windows) {
             let bat = dir.join("tool.bat");
             std::fs::write(&bat, "@echo off\r\necho one\r\necho two 1>&2\r\necho {\"ok\":true,\"length\":4259.6}> s.json\r\n").unwrap();
@@ -538,7 +459,6 @@ mod tests {
         let rx = hub.subscribe();
         let spec = Spec { kind: Kind::Build, track: "z".into(), target: "preview".into(), program, args, cwd: dir.clone(), summary };
         let j = jobs.start(spec.clone(), &hub).unwrap();
-        // While it runs (or just after), a second on z is refused unless it finished.
         if let Err(e) = jobs.start(spec, &hub) {
             assert!(e.contains("running"));
         }

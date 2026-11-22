@@ -1,11 +1,3 @@
-// A 3D view of the built track (APE-412): its render mesh (track surface
-// and terrain, `/api/track/{id}/mesh`, as the sim draws them) over the
-// map, WebGL2 and no libraries, with an orbit camera, to check elevation
-// and banking at a glance. Drag orbits, right-drag (or Shift+drag) pans,
-// the wheel zooms, + and - stretch the heights; it opens on the map's
-// centre and closes with Esc or the 3D button.
-
-/** Column-major 4x4 matrices (WebGL's order). */
 export function perspective(fovy, aspect, near, far) {
   const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
   return [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0];
@@ -26,12 +18,10 @@ export function multiply(a, b) {
   return o;
 }
 
-/** The eye of an orbit camera: yaw from +x towards +y, pitch up, at a distance. */
 export function orbitEye(target, yaw, pitch, dist) {
   return [target[0] + dist * Math.cos(pitch) * Math.cos(yaw), target[1] + dist * Math.cos(pitch) * Math.sin(yaw), target[2] + dist * Math.sin(pitch)];
 }
 
-/** The mesh's bytes (see src/mesh.rs) as typed arrays. */
 export function parseMesh(buf) {
   const head = new Uint32Array(buf, 0, 2);
   const v = head[0], i = head[1];
@@ -63,7 +53,7 @@ export class View3D {
     this.canvas = document.getElementById('view3d');
     this.help = document.getElementById('view3d-help');
     this.on = false;
-    this.mesh = null; // { key, count, vao, n }
+    this.mesh = null;
     this.ex = 3;
     this.yaw = -Math.PI / 2; this.pitch = 0.45; this.dist = 150; this.target = [0, 0, 0];
     this.pending = false;
@@ -80,9 +70,6 @@ export class View3D {
     this.centreOnMap();
     this.load();
     this.resize();
-    // Its keys (+ and - stretch the heights, Esc closes) are the canvas's:
-    // opened from the button, focus stayed there and Esc did nothing while
-    // + and - zoomed the hidden map (APE-427).
     this.canvas.focus();
   }
 
@@ -100,7 +87,6 @@ export class View3D {
     new ResizeObserver(() => this.resize()).observe(this.canvas);
   }
 
-  /** The camera's target on the map's centre (at the nearest station's height). */
   centreOnMap() {
     const t = this.app.primary, m = this.app.map;
     if (!t) return;
@@ -110,7 +96,6 @@ export class View3D {
     this.target = [m.cx, m.cy, t.z[i]];
     if (this.app.pinned != null && this.app.pinned < t.n) this.target = [t.x[i], t.y[i], t.z[i]];
     this.dist = Math.max(20, Math.min(3000, 0.6 * m.w / m.scale));
-    // Look along the lap there (from behind the station).
     this.yaw = Math.atan2(-t.left_x[i], t.left_y[i]) + Math.PI;
   }
 
@@ -194,8 +179,8 @@ export class View3D {
       drag.x = ev.clientX; drag.y = ev.clientY;
       if (drag.pan) {
         const k = this.dist / 800;
-        const fx = -Math.cos(this.yaw), fy = -Math.sin(this.yaw); // forward on the ground
-        const rx = Math.sin(this.yaw), ry = -Math.cos(this.yaw); // right
+        const fx = -Math.cos(this.yaw), fy = -Math.sin(this.yaw);
+        const rx = Math.sin(this.yaw), ry = -Math.cos(this.yaw);
         this.target[0] += (-dx * rx + dy * fx) * k;
         this.target[1] += (-dx * ry + dy * fy) * k;
       } else {

@@ -1,37 +1,3 @@
-//! Run-off measured in the aerial photo (APE-356). With
-//! `runoff_zones = "photo"` the build looks out across both sides of the
-//! built lap, beyond the kerb strip, for gravel traps and paved run-off.
-//! Each station side reads the photo every [`STEP`] out to [`REACH`] and
-//! sorts each pixel ([`class`]): gravel is pale, unsaturated and not
-//! bluish; paved run-off grey like the track (the edge search's
-//! asphalt-ness); shade dark and bluish; else something else (grass,
-//! bushes, sand dunes, paint, roofs). The classes are taken by majority
-//! over [`WINDOW`] either side along the lap. A station side has run-off
-//! where gravel or paving starts within [`LEAD`] of the kerb strip; it runs
-//! out while gaps stay under [`GAP_ACROSS`] (shade under [`SHADE_ACROSS`]),
-//! and stops at an OpenStreetMap barrier (tyre wall, guard rail, wall,
-//! fence: [`BARRIER_CLEAR`] short of it; gaps in the mapped barriers up to
-//! [`BARRIER_BRIDGE`] bridged), halfway to another part of the lap or to
-//! the pit lane, or at the photo's edge. It must be gravel or paving over
-//! [`RUN_FILL`] of it (not a sandy verge with weeds); its surface is the
-//! one that covers more of it.
-//!
-//! A zone is a run of stations of one surface along one side (each
-//! station's surface the majority's over [`SURFACE_WINDOW`]), gaps up to
-//! [`GAP_ALONG`] closed, at least [`MIN_LENGTH`] long; its depth beyond
-//! the kerb strip is the median of its stations' (no less than the grass
-//! verge's flat). The track file's zones have one depth each and widen at
-//! 45 degrees from their ends, and the track's verges stop halfway to
-//! another part of the lap and at a bend's inner limit, so a trap whose
-//! depth varies along it is approximated: `runoff.txt` gives each zone's
-//! measured area beside the track's.
-//!
-//! OpenStreetMap maps no `surface=gravel` or run-off areas at Zandvoort.
-//! Its `natural=sand` areas (the far land's land-use file) are checked
-//! against the gravel found and reported.
-//!
-//! Diagnostics: `runoff.png`, the lap straightened, and `runoff.txt`.
-
 use crate::geotiff::Photo;
 use crate::kerbs::{corner_name, green, luma, median, name_ranges, runs};
 use crate::photo::asphaltness;
@@ -39,49 +5,26 @@ use apex_track::{RunoffDefinition, RunoffSide, RunoffSurface, Track};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-/// Across: the photo's pixel [m], and the furthest looked beyond the
-/// asphalt edge [m].
 const STEP: f64 = 0.2;
 const REACH: f64 = 80.0;
-/// Run-off starts within this of the kerb strip's outer edge [m] (a strip
-/// of grass, a drain or paint between them).
 const LEAD: f64 = 4.0;
-/// Gaps closed across a station's run-off [m]: a drain, a patch of weeds,
-/// a car's tracks. Shade (a grandstand's, a tree's) is bridged further.
 const GAP_ACROSS: f64 = 2.0;
 const SHADE_ACROSS: f64 = 4.0;
-/// Classes are taken by majority over this either side along the lap [m].
 const WINDOW: f64 = 2.0;
-/// A station's run-off is gravel or paving over this share of it at least.
 const RUN_FILL: f64 = 0.7;
-/// Shallowest run-off at a station [m beyond the kerb strip].
 const MIN_DEPTH: f64 = 1.5;
-/// A station's surface is the majority's over this either side [m].
 const SURFACE_WINDOW: f64 = 8.0;
-/// Gaps closed along a zone, and its shortest length [m].
 const GAP_ALONG: f64 = 8.0;
 const MIN_LENGTH: f64 = 12.0;
-/// The track's grass verge is flat this far beyond the kerb strip [m]
-/// (`apex_track`'s VERGE_FLAT): zones are no shallower.
 const VERGE_FLAT: f64 = 3.0;
-/// A zone has run-off of its own at this share of its stations at least.
 const MIN_COVERAGE: f64 = 0.6;
-/// Run-off ends this far short of a barrier [m].
 const BARRIER_CLEAR: f64 = 0.5;
-/// OpenStreetMap sand areas this near the asphalt are counted [m].
 const NEAR_SAND: f64 = 30.0;
-/// Gaps in the mapped barriers bridged up to this long [m], where the
-/// barrier either side stands within BARRIER_STEP of the same distance out.
 const BARRIER_BRIDGE: f64 = 60.0;
 const BARRIER_STEP: f64 = 2.0;
-/// The halfway rule (another part of the lap, the pit lane) is checked
-/// every this far out [m].
 const OWNER_STEP: f64 = 1.0;
-/// OpenStreetMap barriers that bound the run-off (not `kerb`: concrete
-/// road kerbs).
 const BARRIERS: [&str; 8] = ["fence", "wire_fence", "chain_link", "guard_rail", "wall", "jersey_barrier", "concrete_barrier", "tyres"];
 
-/// What a pixel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     Other,
@@ -90,11 +33,6 @@ enum Class {
     Shade,
 }
 
-/// Gravel: pale (brighter than sunny asphalt, about 160), not bluish (the
-/// washed stones are buff to grey), unsaturated (straw and dry grass are
-/// more so) and not as white as paint or advertising boards. At Zandvoort
-/// the traps read about (210, 207, 191), (226, 222, 214) and, dirtier,
-/// (193, 181, 167).
 fn gravel([r, g, b]: [u8; 3]) -> bool {
     let (lo, hi) = (r.min(g).min(b), r.max(g).max(b));
     let y = luma([r, g, b]);
@@ -107,9 +45,6 @@ const GRAVEL_LUMA: [f64; 2] = [165.0, 228.0];
 const GRAVEL_WARM: i32 = 0;
 const GRAVEL_SATURATION: f64 = 0.15;
 
-/// Paved: grey like the track (asphalt reads 0-3 in the edge search's
-/// band, in sun or shade), not as bright as gravel or concrete, and not
-/// green (grass in shade reads as cold as asphalt).
 fn paved(p: [u8; 3]) -> bool {
     let y = luma(p);
     f64::from(asphaltness(p)) <= PAVED_MAX && (PAVED_LUMA[0]..=PAVED_LUMA[1]).contains(&y) && !green(p)
@@ -117,9 +52,6 @@ fn paved(p: [u8; 3]) -> bool {
 const PAVED_MAX: f64 = 6.0;
 const PAVED_LUMA: [f64; 2] = [55.0, 200.0];
 
-/// Shade: dark and bluish (a shadow on anything: a grandstand's, an
-/// advertising board's on the grass), which neither starts nor ends
-/// run-off.
 fn shade([r, g, b]: [u8; 3]) -> bool {
     luma([r, g, b]) < SHADE_LUMA && b >= r && b + 4 >= g
 }
@@ -137,35 +69,23 @@ fn class(p: [u8; 3]) -> Class {
     }
 }
 
-/// What the measurement needs besides the track and the photo, on the
-/// photo's grid.
 pub struct Inputs<'a> {
     pub track: &'a Track,
     pub photo: &'a Photo,
-    /// The track frame's origin on the grid.
     pub origin: (f64, f64),
-    /// The lap's named ways (grid), for the corners' names.
     pub names: &'a [(String, Vec<(f64, f64)>)],
-    /// OpenStreetMap barriers: (tag, line on the grid).
     pub barriers: &'a [(String, Vec<(f64, f64)>)],
-    /// OpenStreetMap `natural=sand` areas (closed rings on the grid).
     pub sand: &'a [Vec<(f64, f64)>],
 }
 
-/// Why a station side's run-off ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// The surface changes (grass, dunes, bushes).
     Surface,
     Barrier,
-    /// Halfway to another part of the lap or the pit lane.
     Neighbour,
-    /// The photo's edge, or REACH.
     Reach,
 }
 
-/// One station side's run-off: from and to, beyond the asphalt edge [m],
-/// the gravel and paved share of it, and why it ends.
 #[derive(Debug, Clone, Copy)]
 pub struct Run {
     pub start: f64,
@@ -181,30 +101,19 @@ impl Run {
     }
 }
 
-/// One zone found.
 #[derive(Debug, Clone)]
 pub struct Zone {
-    /// 0 right, 1 left.
     pub side: usize,
     pub from: f64,
     pub to: f64,
     pub length: f64,
     pub surface: RunoffSurface,
-    /// Beyond the kerb strip [m]: the zone's (its stations' median, no
-    /// less than VERGE_FLAT), the median itself, and its stations' 10th
-    /// and 90th percentiles.
     pub depth: f64,
     pub measured: f64,
     pub depth_range: (f64, f64),
-    /// Measured in the photo over the zone's stations [m^2]: gravel and
-    /// paving, from the kerb strip out.
     pub gravel_area: f64,
     pub paved_area: f64,
-    /// Share of its stations whose run-off ends at a barrier, at a
-    /// neighbour, at a change of surface.
     pub ends: [f64; 3],
-    /// Share of its stations with run-off of their own (the rest are gaps
-    /// closed).
     pub coverage: f64,
     pub name: String,
 }
@@ -220,31 +129,19 @@ fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
-/// The zones, and what the measurement saw.
 #[derive(Debug)]
 pub struct Measured {
     pub zones: Vec<Zone>,
-    /// Per station [right, left]: its run-off, if any.
     pub runs: Vec<[Option<Run>; 2]>,
-    /// Per station [right, left]: how far out it was looked [m beyond the
-    /// edge], and why it stopped there.
     pub limit: Vec<[(f64, End); 2]>,
-    /// OpenStreetMap sand areas touching the run-off: (area [m^2], share
-    /// of it inside the gravel found).
     pub sand_hits: Vec<(f64, f64)>,
     pub report: Vec<String>,
 }
 
-/// A station of the lap or the pit lane: centre (x, y), half width, and
-/// its s on the lap (None for the pit lane).
 type Owner = (f64, f64, f64, Option<f64>);
 
-/// Stations of the lap and the pit lane, bucketed on a grid of CELL.
 struct Owners {
     buckets: HashMap<(i64, i64), Vec<Owner>>,
-    /// Stations more than this apart along the lap are other parts of it
-    /// [m]: as the track's own verges take them, four times the grass
-    /// verge's reach (a hairpin's legs are two parts).
     same: f64,
 }
 const CELL: f64 = 20.0;
@@ -265,9 +162,6 @@ impl Owners {
         Self { buckets, same: 4.0 * (widest + track.widest_kerb_strip() + track.definition.verge_width) }
     }
 
-    /// Whether (x, y), `l` beyond the edge of the lap's station at `s`, is
-    /// nearer another part of the lap's asphalt edge (more than `same`
-    /// along it) or the pit lane's.
     fn other_nearer(&self, x: f64, y: f64, s: f64, l: f64, length: f64) -> bool {
         let reach = ((l + 30.0) / CELL).ceil() as i64;
         let (kx, ky) = ((x / CELL).floor() as i64, (y / CELL).floor() as i64);
@@ -292,7 +186,6 @@ impl Owners {
     }
 }
 
-/// Where segment a-b first crosses segment c-d, as a fraction along a-b.
 fn crossing(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> Option<f64> {
     let (rx, ry, sx, sy) = (b.0 - a.0, b.1 - a.1, d.0 - c.0, d.1 - c.1);
     let den = rx * sy - ry * sx;
@@ -316,8 +209,6 @@ fn inside(p: (f64, f64), ring: &[(f64, f64)]) -> bool {
     odd
 }
 
-/// The grid position `l` beyond the asphalt edge on `side` (0 right, 1
-/// left) of station `i`, across the banked plane as the mesh puts it.
 fn at(track: &Track, origin: (f64, f64), i: usize, side: usize, l: f64) -> (f64, f64) {
     let st = &track.stations()[i % track.stations().len()];
     let sign = if side == 1 { 1.0 } else { -1.0 };
@@ -325,7 +216,6 @@ fn at(track: &Track, origin: (f64, f64), i: usize, side: usize, l: f64) -> (f64,
     (origin.0 + st.centre.x + st.left.x * d, origin.1 + st.centre.y + st.left.y * d)
 }
 
-/// The run-off along the track in the photo.
 pub fn measure(i: &Inputs) -> Measured {
     let track = i.track;
     let st = track.stations();
@@ -337,7 +227,6 @@ pub fn measure(i: &Inputs) -> Measured {
     let wrap = |k: isize| k.rem_euclid(n as isize) as usize;
     let window = (WINDOW / ds).round() as isize;
     let owners = Owners::new(track);
-    // Barrier segments on the grid, with their boxes.
     let segments: Vec<((f64, f64), (f64, f64))> =
         i.barriers.iter().filter(|(tag, _)| BARRIERS.contains(&tag.as_str())).flat_map(|(_, line)| line.windows(2).map(|w| (w[0], w[1]))).collect();
     let sand_boxes: Vec<[f64; 4]> = i
@@ -351,8 +240,6 @@ pub fn measure(i: &Inputs) -> Measured {
     let mut limit = vec![[(REACH, End::Reach); 2]; n];
     let mut sand_px = vec![0usize; i.sand.len()];
     for side in 0..2 {
-        // How far out each station looks: a barrier, the halfway rule, the
-        // photo's edge.
         for (k, lim) in limit.iter_mut().enumerate() {
             let a = at(track, i.origin, k, side, 0.0);
             let b = at(track, i.origin, k, side, REACH);
@@ -380,9 +267,6 @@ pub fn measure(i: &Inputs) -> Measured {
             }
             lim[side] = best;
         }
-        // Gaps in the mapped barriers (a missing segment, a marshals'
-        // opening) up to BARRIER_BRIDGE bridged where it stands about as far
-        // out either side.
         let barrier: Vec<bool> = limit.iter().map(|l| l[side].1 == End::Barrier).collect();
         let open: Vec<bool> = barrier.iter().map(|b| !b).collect();
         for (a, b) in runs(&open, 0) {
@@ -397,8 +281,6 @@ pub fn measure(i: &Inputs) -> Measured {
                 }
             }
         }
-        // Classes per station and cell (None: past its limit or off the
-        // photo).
         let raw: Vec<Vec<Option<Class>>> = (0..n)
             .map(|k| {
                 (0..cells)
@@ -413,13 +295,11 @@ pub fn measure(i: &Inputs) -> Measured {
                     .collect()
             })
             .collect();
-        // The photo's edge ends the look.
         for (k, lim) in limit.iter_mut().enumerate() {
             if let Some(c) = (0..cells).find(|&c| offset(c) <= lim[side].0 && raw[k][c].is_none()) {
                 lim[side] = (offset(c) - 0.5 * STEP, End::Reach);
             }
         }
-        // Majority along the lap.
         let smooth: Vec<Vec<Option<Class>>> = (0..n as isize)
             .map(|k| {
                 (0..cells)
@@ -437,7 +317,6 @@ pub fn measure(i: &Inputs) -> Measured {
                     .collect()
             })
             .collect();
-        // Each station's run.
         for k in 0..n {
             let strip = track.kerb_strip(k)[side];
             let row = &smooth[k];
@@ -481,13 +360,11 @@ pub fn measure(i: &Inputs) -> Measured {
                 continue;
             }
             let count = |want: Class| (first..=last).filter(|&c| row[c] == Some(want)).count() as f64 * STEP;
-            // Mostly gravel or paving: not a sandy verge with weeds.
             if count(Class::Gravel) + count(Class::Paved) < RUN_FILL * (end - start) {
                 continue;
             }
             runs_out[k][side] = Some(Run { start, end, gravel: count(Class::Gravel), paved: count(Class::Paved), why });
         }
-        // Gravel in OSM's sand areas.
         if !i.sand.is_empty() {
             for k in 0..n {
                 let Some(r) = runs_out[k][side] else { continue };
@@ -505,15 +382,11 @@ pub fn measure(i: &Inputs) -> Measured {
         }
     }
 
-    // Zones: runs of one surface along each side.
     let ranges = name_ranges(track, i.origin, i.names);
     let gap = (GAP_ALONG / ds).round() as isize;
     let min_len = (MIN_LENGTH / ds).round() as isize;
     let mut zones = Vec::new();
     for side in 0..2 {
-        // First the surfaces, by majority over SURFACE_WINDOW either side
-        // (a trap's stations flicker where paving and gravel are near
-        // even), then short islands of one in the other dropped.
         let own: Vec<Option<RunoffSurface>> = runs_out.iter().map(|r| r[side].map(|r: Run| r.surface())).collect();
         let sw = (SURFACE_WINDOW / ds).round() as isize;
         let mut surface: Vec<Option<RunoffSurface>> = (0..n as isize)
@@ -524,8 +397,6 @@ pub fn measure(i: &Inputs) -> Measured {
                 Some(if gravel >= paved { RunoffSurface::Gravel } else { RunoffSurface::Asphalt })
             })
             .collect();
-        // Gaps of no run-off up to GAP_ALONG closed between stations of one
-        // surface (not across the other).
         let none: Vec<bool> = surface.iter().map(Option::is_none).collect();
         for (a, b) in runs(&none, 0) {
             let (before, after) = (surface[wrap(a - 1)], surface[wrap(b + 1)]);
@@ -535,7 +406,6 @@ pub fn measure(i: &Inputs) -> Measured {
                 }
             }
         }
-        // Short islands of one surface inside the other taken by it.
         for want in [RunoffSurface::Gravel, RunoffSurface::Asphalt] {
             let on: Vec<bool> = surface.iter().map(|s| *s == Some(want)).collect();
             for (a, b) in runs(&on, 0) {
@@ -557,11 +427,8 @@ pub fn measure(i: &Inputs) -> Measured {
         }
     }
     zones.sort_by(|a, b| a.from.total_cmp(&b.from).then(a.side.cmp(&b.side)));
-    // Not a narrow strip between two parts of the lap or beside the pit
-    // lane (ending halfway to the other at most of its stations).
     let zones: Vec<Zone> = zones.into_iter().filter(|z| z.coverage >= MIN_COVERAGE && (z.ends[1] < 0.5 || z.measured >= VERGE_FLAT)).collect();
 
-    // OSM sand areas met: their area and the share of it the gravel covers.
     let mut sand_hits = Vec::new();
     for (k, ring) in i.sand.iter().enumerate() {
         if sand_px[k] == 0 {
@@ -571,7 +438,6 @@ pub fn measure(i: &Inputs) -> Measured {
         sand_hits.push((area, (sand_px[k] as f64 * STEP * ds / area).min(1.0)));
     }
 
-    // ... and those within NEAR_SAND of the asphalt at all.
     let near_sand = i
         .sand
         .iter()
@@ -607,7 +473,6 @@ pub fn measure(i: &Inputs) -> Measured {
     Measured { zones, runs: runs_out, limit, sand_hits, report }
 }
 
-/// A zone over stations a..=b on `side`.
 fn zone(track: &Track, runs_out: &[[Option<Run>; 2]], side: usize, (a, b): (isize, isize), surface: RunoffSurface, ranges: &[(String, f64, f64)]) -> Zone {
     let st = track.stations();
     let n = st.len();
@@ -632,8 +497,6 @@ fn zone(track: &Track, runs_out: &[[Option<Run>; 2]], side: usize, (a, b): (isiz
         }
     }
     let measured = median(depths.clone());
-    // No shallower than the grass verge's flat: a narrower zone would move
-    // the verge's slope in towards the track.
     let depth = ((measured * 2.0).round() / 2.0).clamp(VERGE_FLAT, 200.0);
     let mut sorted = depths;
     sorted.sort_by(f64::total_cmp);
@@ -655,7 +518,6 @@ fn zone(track: &Track, runs_out: &[[Option<Run>; 2]], side: usize, (a, b): (isiz
     }
 }
 
-/// The track file's `[[runoff]]` tables.
 pub fn toml(zones: &[Zone]) -> String {
     let mut t = String::new();
     if zones.is_empty() {
@@ -676,9 +538,6 @@ pub fn toml(zones: &[Zone]) -> String {
     t
 }
 
-/// The area each zone covers in the built track [m^2]: its flat (and,
-/// paved, the kerb strip where there is no kerb), as far as the verge
-/// reaches.
 pub fn modelled_area(track: &Track, z: &Zone) -> f64 {
     let st = track.stations();
     let n = st.len();
@@ -697,9 +556,6 @@ pub fn modelled_area(track: &Track, z: &Zone) -> f64 {
     area
 }
 
-/// How far the track's flat reaches beyond the kerb strip over a zone
-/// (the median of its stations) [m]: the verge stops halfway to another
-/// part of the lap, short of the pit lane, or at a bend's inner limit.
 pub fn reach(track: &Track, z: &Zone) -> f64 {
     let st = track.stations();
     let n = st.len();
@@ -715,7 +571,6 @@ pub fn reach(track: &Track, z: &Zone) -> f64 {
     median(r)
 }
 
-/// `runoff.txt`: the report, one line a zone, and the corners' totals.
 pub fn text(m: &Measured, track: &Track) -> String {
     let mut t = String::new();
     let _ = writeln!(t, "Run-off measured in the aerial photo (APE-356).");
@@ -780,14 +635,6 @@ pub fn text(m: &Measured, track: &Track) -> String {
     t
 }
 
-/// The lap straightened (`runoff.png`): per side, the photo from the
-/// asphalt edge out to `OUTSIDE` (every `PX_ACROSS`) against distance
-/// along the lap (every `PX_ALONG`), in rows of `ROW` m; left side above
-/// (outside at the top), right below (outside at the bottom). Gravel
-/// pixels out to where the look stops are tinted orange, paved blue
-/// (every other column); marked: each station's run-off (its end: white), the zones
-/// (orange gravel, blue paved, 0.6 m in), where the look stops (red: a
-/// barrier, magenta: a neighbour), ticks every 50 m.
 pub fn straightened(track: &Track, photo: &Photo, origin: (f64, f64), m: &Measured) -> (usize, usize, Vec<u8>) {
     const OUTSIDE: f64 = 60.0;
     const INSIDE: f64 = 2.0;
@@ -870,8 +717,6 @@ pub fn straightened(track: &Track, photo: &Photo, origin: (f64, f64), m: &Measur
     (w, h, rgb)
 }
 
-/// The zones' outer edges on the grid (for the overlays): orange gravel,
-/// blue paved.
 pub fn outlines(track: &Track, origin: (f64, f64)) -> Vec<crate::diagnostics::Outline> {
     let st = track.stations();
     let n = st.len();
@@ -906,10 +751,6 @@ pub fn outlines(track: &Track, origin: (f64, f64)) -> Vec<crate::diagnostics::Ou
 mod tests {
     use super::*;
 
-    /// Pixels from the 2024 photo at Zandvoort: the gravel traps (Tarzan,
-    /// Scheivlak) read gravel, the run-off's paving (in sun and in a
-    /// grandstand's shade) and the track paved; grass, dunes, straw,
-    /// bushes and white paint neither.
     #[test]
     fn tells_gravel_from_paving_and_grass() {
         for p in [[210, 207, 191], [226, 222, 214], [205, 199, 187], [213, 201, 189], [193, 181, 167]] {
@@ -923,7 +764,6 @@ mod tests {
         }
     }
 
-    /// Segments cross where they should, and a point is inside a ring.
     #[test]
     fn crossings_and_rings() {
         assert_eq!(crossing((0.0, 0.0), (10.0, 0.0), (4.0, -1.0), (4.0, 1.0)), Some(0.4));
@@ -932,8 +772,6 @@ mod tests {
         assert!(inside((1.0, 1.0), &square) && !inside((3.0, 1.0), &square));
     }
 
-    /// The zones come out in the track file as they were measured, and
-    /// Zandvoort's file lists them: gravel and paved, on both sides.
     #[test]
     fn zones_pass_through_to_the_track_file() {
         #[derive(serde::Deserialize)]

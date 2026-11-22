@@ -1,6 +1,3 @@
-//! The render thread's loop (window, renderer, keys, shots) and its
-//! frame and latency reports.
-
 use apex_core::math::Vec3;
 use apex_core::latency::{self, Histogram, Measured, PresentLog, RefreshEstimate};
 use apex_core::{profile, profile_frame, profile_scope};
@@ -33,8 +30,6 @@ use super::step_meter::{FrameAllocations, FrameMeter};
 use super::venue::Venue;
 use super::video::Recorder;
 
-/// The scene pass per draw group: each group's GPU time per frame over
-/// all views, and with `--count-pixels` the pixels it shades.
 fn print_scene_profile(p: &SceneProfile, size: (u32, u32)) {
     let screen = f64::from(size.0) * f64::from(size.1) * 1e-6;
     let total: f64 = p.group_ms.iter().sum();
@@ -50,48 +45,30 @@ fn print_scene_profile(p: &SceneProfile, size: (u32, u32)) {
     }
 }
 
-/// What the render loop measured.
 #[derive(Debug)]
 pub(crate) struct RenderReport {
     pub(crate) fps: f64,
     pub(crate) photon: PhotonMeter,
-    /// GPU time per frame and per pass (None without timestamps).
     pub(crate) gpu: Option<GpuTimes>,
-    /// The scene pass per draw group (None without timestamps).
     pub(crate) scene_profile: Option<SceneProfile>,
     pub(crate) draws: DrawStats,
-    /// The render thread's time per frame, from the swapchain's go to
-    /// the frame submitted [ms]: median, 99th percentile.
     pub(crate) cpu_ms: (f64, f64),
-    /// The window's size [px].
     pub(crate) size: (u32, u32),
-    /// The sun's elevation [deg].
     pub(crate) sun_elevation_deg: f64,
-    /// The run in stretches of [`STRETCH`] (`bench --lap`; else none).
     pub(crate) stretches: Vec<Stretch>,
-    /// For `--summary`: frames presented, the quality preset, the GPU's
-    /// name, the audio thread's counters (None without sound) and what
-    /// the preview timed off this thread (filled in by the preview).
     pub(crate) frames: u64,
     pub(crate) quality: &'static str,
     pub(crate) adapter: Option<String>,
     pub(crate) audio: Option<apex_platform::audio::AudioStats>,
     pub(crate) timing: super::summary::RunTiming,
-    /// The render thread's heap allocations per frame (APE-326; None
-    /// without the counting allocator).
     pub(crate) allocations: Option<FrameAllocations>,
 }
 
-/// `bench --lap` times its runs in stretches this long [s].
 pub(crate) const STRETCH: f64 = 2.0;
 
-/// A stretch of a run (`bench --lap`, APE-144): when, where on the
-/// lap, and the GPU's mean time per frame over its frames shown.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Stretch {
-    /// Seconds into the run at its start and end.
     pub(crate) t: [f64; 2],
-    /// Distance along the lap at its start and end [m].
     pub(crate) s: [f64; 2],
     pub(crate) frames: u64,
     pub(crate) frame_ms: f64,
@@ -101,14 +78,9 @@ pub(crate) struct Stretch {
 }
 
 impl Stretch {
-    /// From the renderer's running means at its start (`a`) and end
-    /// (`b`); None if no frame came back in between.
     fn between(t: [f64; 2], s: [f64; 2], a: &GpuTimes, b: &GpuTimes) -> Option<Self> {
         let frames = b.frames.checked_sub(a.frames).filter(|&n| n > 0)?;
         let n = frames as f64;
-        // Means times frames are sums (the shadow pass's and its
-        // cascades' are over the frames that drew them: all of them,
-        // with shadows on).
         let mean = |f: fn(&GpuTimes) -> f64| (f(b) * b.frames as f64 - f(a) * a.frames as f64) / n;
         let cascade = |k: usize| (b.cascade_ms[k] * b.frames as f64 - a.cascade_ms[k] * a.frames as f64) / n;
         Some(Self {
@@ -123,11 +95,6 @@ impl Stretch {
     }
 }
 
-/// Input to photon, measured on the render thread: each frame carries
-/// the input stamp of the physics snapshot it drew; DXGI's frame
-/// statistics say at which vblank each presented frame was shown.
-/// What happens after the vblank (scanout down to a given row, the
-/// monitor's own processing, pixel response) needs a camera or photodiode.
 #[derive(Debug, Default)]
 pub(crate) struct PhotonMeter {
     log: PresentLog,
@@ -135,12 +102,10 @@ pub(crate) struct PhotonMeter {
     input_to_present: Histogram,
     present_to_vblank: Histogram,
     input_to_vblank: Histogram,
-    /// Frames presented.
     frames: u64,
 }
 
 impl PhotonMeter {
-    /// Frame presented (`render` returned) drawing state with `input_stamp`.
     fn presented(&mut self, present_id: Option<u32>, input_stamp: u64, timing: Option<PresentTiming>) {
         let presented = latency::now();
         self.frames += 1;
@@ -163,8 +128,6 @@ impl PhotonMeter {
         }
     }
 
-    /// The summary file's rows (input -> vblank only once the refresh
-    /// period is known: its target depends on it).
     pub(crate) fn measured(&self) -> Vec<Measured> {
         let mut rows = vec![Measured::targeted(latency::INPUT_TO_PRESENT, self.input_to_present.summary())];
         if let Some(refresh) = self.refresh.period() {
@@ -198,13 +161,6 @@ impl PhotonMeter {
 }
 
 
-/// Main thread: window, renderer, keys. Returns the average frame rate.
-/// `shots`: PNG screenshots to take. `preview_seconds`: the preview's
-/// run, which shows the start sequence a second in and turns to the
-/// chase camera halfway, both on this loop's clock: the one the shots
-/// are timed on. The physics clock starts about a second earlier (the
-/// scenery and track maps build in between), so a switch timed there
-/// beat the cockpit shot due just before it (APE-112).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_loop(
     cfg: &ControlsConfig,
@@ -217,8 +173,6 @@ pub(crate) fn render_loop(
     preview_seconds: Option<f64>,
 ) -> AnyResult<RenderReport> {
     let display = args.apply(cfg.display.clone());
-    // `preview --video`/`--frames` (APE-352): ffmpeg found and the
-    // folders made before the run, not after it.
     let mut recorder = Recorder::new(&args.record)?;
     let triple = if display.triple_screen.enabled { Some(display.triple_screen.geometry()?) } else { None };
     let (ww, wh) = args.size.unwrap_or((1600, 900));
@@ -227,28 +181,17 @@ pub(crate) fn render_loop(
     let (w, h) = window.client_size();
     let options = RenderOptions { count_scene_pixels: args.count_pixels, ..display.render_options() };
     let preset = display.preset();
-    // Startup times [s]: the renderer, the track's surfaces uploaded,
-    // the scenery built and uploaded, the car and cockpit, the wait for
-    // the texture sets.
     let startup = Instant::now();
-    // The photo-scanned texture sets (when there are any) are decoded
-    // and mipped on a thread while the renderer starts and the scenery
-    // is built: about 1.5 s for the four sets, which held up startup
-    // (APE-93).
     let textures = (args.textures.as_deref() != Some("none")).then(|| {
         let root = args.textures.clone();
         thread::spawn(move || crate::textures::surface_textures(root.as_deref().map(Path::new)))
     });
-    // The track's sky is worked out and uploaded while the renderer
-    // starts.
     let place = Place::of(Path::new("data"), venue.track_id.as_deref())?;
     let (sky, from) = display.sky.settings(&place)?;
     let mut renderer = Renderer::with_sky(window.hwnd(), w, h, &options, &sky)?;
     let renderer_new = startup.elapsed().as_secs_f64();
     println!("startup: Renderer::new: {}", renderer.startup_steps());
     let (mut track_upload, mut scenery_build, mut scenery_upload) = (0.0, 0.0, 0.0);
-    // The weather: the track's water (the physics' wetness; the proving
-    // ground's from --wet) and the rain.
     let wetness = venue.track.as_ref().map_or(venue.wet.unwrap_or(0.0), |t| t.conditions().wetness);
     let weather = Weather { wetness: wetness as f32, rain: display.sky.rain as f32 };
     println!(
@@ -261,8 +204,6 @@ pub(crate) fn render_loop(
         if wetness > 0.0 { format!("wetness {wetness:.2}") } else { "dry".into() },
         display.sky.rain
     );
-    // Sound lives as long as the window; dropping it stops the stream.
-    // The config's volume unless --volume set one.
     let sound_args = if args.volume_set { args.sound } else { sound::SoundArgs { volume: cfg.audio.volume as f32, ..args.sound } };
     let RenderIn { snapshot: mut snapshots, sound: sound_frames } = from_physics;
     let audio = sound::start_output(sound_frames, sound_args);
@@ -297,11 +238,7 @@ pub(crate) fn render_loop(
             let uploading = Instant::now();
             renderer.add_static_meshes(&meshes)?;
             track_upload = uploading.elapsed().as_secs_f64();
-            // The ground and rubber maps take a while on a long track
-            // (the racing line): built alongside and uploaded there,
-            // laid when ready.
             let (shared_track, def, packer) = (Arc::clone(track), venue.def.clone(), renderer.packer());
-            // The ground's cover the scenery file names (APE-359).
             let cover = match &venue.track_file {
                 Some(f) => apex_track::Scenery::load_ground(Path::new("data"), f, &apex_track::Scenery::load_file(Path::new("data"), f)?)?,
                 None => None,
@@ -320,8 +257,6 @@ pub(crate) fn render_loop(
         }
         None => scene::proving_ground(),
     };
-    // The scenery round the track: placed and measured (see
-    // `apex_track::scenery`), baked into static meshes.
     let scenery = match &venue.track {
         Some(track) => {
             let built = Instant::now();
@@ -329,8 +264,6 @@ pub(crate) fn render_loop(
                 Some(f) => apex_track::Scenery::load_file(Path::new("data"), f)?,
                 None => apex_track::scenery::SceneryFile::default(),
             };
-            // The trees as they are on the sky's date (midsummer if
-            // it does not parse; the sky has said why already).
             let season = DateTime::parse(&display.sky.date, &display.sky.time, DEFAULT_YEAR)
                 .map_or_else(|_| Season::default(), |t| Season::new(t.month, t.day, place.location[0]));
             let mut placed = apex_track::Scenery::build(track, &file);
@@ -393,7 +326,6 @@ pub(crate) fn render_loop(
         (Some((m, _)), Some(track)) => m.cameras(track, cfg.vertical_fov_deg.to_radians()),
         _ => Vec::new(),
     };
-    // A mark per wheel at most each frame.
     let mut new_marks = Vec::with_capacity(4);
     let test_scene = if args.test_scene {
         Some(test_scene::TestScene::new(&mut renderer, test_scene::anchor(venue.track.as_deref()))?)
@@ -403,15 +335,11 @@ pub(crate) fn render_loop(
     let car_started = Instant::now();
     let model = CarModel::new(&venue.def);
     let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]], display.quality);
-    // The one car, its livery's race number 1 (APE-25).
     let mut car = CarMeshes::new(&mut renderer, model, 1)?;
-    // Seen from the eye the car is drawn with (a model's own, APE-192).
     let shape = CarShape::new(&venue.def).with_view(car.eye(), car.mirror_face());
-    // Rain lights on in the wet.
     car.set_rain_light(wetness > 0.0 || display.sky.rain > 0.0);
     let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height, venue.def.params.gearbox.ratios.len(), Some(car.cockpit_layers()))?;
     let car_done = car_started.elapsed().as_secs_f64();
-    // The texture sets, decoded meanwhile: the time still waited for them.
     let textures_started = Instant::now();
     if let Some(job) = textures
         && let Some(t) = job.join().map_err(|_| "loading the texture sets panicked")?
@@ -429,43 +357,29 @@ pub(crate) fn render_loop(
         startup.elapsed().as_secs_f64() * 1e3
     );
     let mut meshes = Vec::new();
-    // Sized for every frame it keeps: no allocation as it fills.
     let mut cpu_ms: Vec<f32> = Vec::with_capacity(MAX_CPU_FRAMES);
     let mut shot_cpu_ms: Vec<f32> = Vec::new();
     let fov = cfg.vertical_fov_deg.to_radians();
-    // The TV cameras (APE-42): an outside view, so `chase` stays set.
     let (mut chase, mut tv) = match args.camera.as_deref() {
         Some("chase") => (true, false),
         Some("tv") => (true, true),
         _ => (false, false),
     };
     let mut tv_cameras = venue.track.as_ref().map(|t| crate::tv::TvCameras::new(t));
-    // Not while recording: the camera stays as `--camera` puts it.
     let mut chase_from = preview_seconds.map(|s| 0.5 * s).filter(|_| recorder.is_none());
     let mut head = Head::new(display.head_movement);
     let start = Instant::now();
     shared.rendering.store(true, Ordering::SeqCst);
     let mut overlay = Overlay::new();
-    // The HUD's numbers, written into one buffer kept for the run.
     let mut hud_text = String::with_capacity(64);
     let mut taken = vec![false; shots.len()];
     let mut pending_shot: Option<&Shot> = None;
     let mut photon = PhotonMeter::default();
-    // `bench --lap`: the run in stretches, and where the current one
-    // began (seconds in, lap distance, the GPU's running means).
     let mut stretches = Vec::new();
     let mut stretch_from: Option<(f64, f64, GpuTimes)> = None;
     let mut lap_hint = None;
-    // How long a frame is seen [s], for the spokes' blur: the time
-    // between frames, smoothed.
     let mut shutter = 1.0 / 240.0;
     let mut last_frame: Option<Instant> = None;
-    // `preview --repeatable` (APE-148): the run's physics steps, frame
-    // k showing the car after k * REPEATABLE_FRAME_STEPS of them and
-    // this loop's clock simulated time, so the shots (timed on it) and
-    // everything that moves with time (the spokes' blur, the spray,
-    // rain, the exposure adapting) come out the same every run. A
-    // recording's frames are the video's, 1/60 s apart (`--fps`).
     let lockstep = preview_seconds.filter(|_| args.repeatable).map(repeatable_steps);
     let fps = recorder.as_ref().map_or(REPEATABLE_FPS, Recorder::fps);
     let frame_time = 1.0 / f64::from(fps);
@@ -489,10 +403,6 @@ pub(crate) fn render_loop(
         if !window.pump() || console::stop_requested() {
             break;
         }
-        // When the run is over, any shot still waiting (its corner never
-        // came, or its time had not come when physics stopped) is taken
-        // before leaving. In lockstep, the run is over once a frame has
-        // asked for its last step.
         let wanted = lockstep.map(|total| lockstep_steps(frame, fps).min(total));
         let elapsed = if lockstep.is_some() { frame as f64 * frame_time } else { start.elapsed().as_secs_f64() };
         let finished = physics_thread.is_finished()
@@ -509,7 +419,6 @@ pub(crate) fn render_loop(
             match key {
                 keys::ESCAPE => break 'frames,
                 keys::F11 => window.toggle_fullscreen()?,
-                // Cockpit, chase, TV (on a track), cockpit.
                 keys::C => {
                     (chase, tv) = match (chase, tv) {
                         (false, _) => (true, false),
@@ -533,21 +442,15 @@ pub(crate) fn render_loop(
                 _ => {}
             }
         }
-        // The preview's second half from the chase camera.
         if chase_from.is_some_and(|t| elapsed >= t) {
             chase_from = None;
             chase = !chase;
         }
-        // A recording keeps its frame size.
         if let Some((w, h)) = window.take_resize()
             && recorder.is_none()
         {
             renderer.resize(w, h)?;
         }
-        // Wait for the swapchain first, then take the newest physics
-        // state: taken before the wait, it was up to a refresh old by
-        // the time the frame was drawn (input -> present 5.0 ms at
-        // 240 Hz in `drive preview`, now 1.3 ms).
         {
             profile_scope!("wait for swapchain");
             renderer.wait_for_frame();
@@ -556,9 +459,6 @@ pub(crate) fn render_loop(
             shared.wait_for_steps(|| physics_thread.is_finished())?;
         }
         let cpu_start = Instant::now();
-        // In lockstep the first frame waits for the maps: laid a few
-        // frames in, by when they were ready, they lit those frames
-        // differently from run to run (the exposure carried it on).
         let maps = match &track_maps {
             Some(rx) if lockstep.is_some() => rx.recv().ok(),
             Some(rx) => rx.try_recv().ok(),
@@ -579,7 +479,6 @@ pub(crate) fn render_loop(
             marks.update(track, &snap.wheels, &mut new_marks);
             renderer.add_decals(&new_marks);
         }
-        // In lockstep a frame is seen for its fixed step.
         let now = Instant::now();
         if let Some(t) = last_frame.replace(now)
             && lockstep.is_none()
@@ -597,8 +496,6 @@ pub(crate) fn render_loop(
             meshes.extend(t.instances(if lockstep.is_some() { elapsed } else { start.elapsed().as_secs_f64() }));
         }
         if let Some((sc, lamp)) = &scenery {
-            // The preview runs the start sequence once, a second in (for
-            // its gantry shot); else the lights are dark.
             let lights = if preview_seconds.is_some() { StartLights::sequence(elapsed - 1.0) } else { StartLights::default() };
             sc.light_instances(*lamp, lights, &mut meshes);
         }
@@ -614,7 +511,6 @@ pub(crate) fn render_loop(
             let (x0, hw) = if triple.is_some() { (w as f32 / 3.0, w as f32 / 3.0) } else { (0.0, w as f32) };
             hud::build(&mut overlay, &mut hud_text, &snap.hud, x0, hw, h as f32);
         }
-        // A scenery view this track does not have is skipped.
         for (i, s) in shots.iter().enumerate() {
             if let ShotView::Scenery(name) = s.view
                 && !scenery_cameras.iter().any(|c| c.0 == name)
@@ -636,15 +532,11 @@ pub(crate) fn render_loop(
             pending_shot = Some(&shots[i]);
             taken[i] = true;
         }
-        // A video frame: the live view, copied out and shown.
         let capture = pending_shot.is_none() && recorder.as_ref().is_some_and(|r| r.wants(elapsed));
         if capture {
             renderer.request_capture();
         }
-        // Triple screens: each third of the window is one monitor (not
-        // for a shot from its own camera, see `frame_screens`).
         let screens = frame_screens(triple, pending_shot.map(|s| s.view), f64::from(w) / 3.0 / f64::from(h));
-        // A shot from a fixed camera: this one frame is drawn from it.
         if let Some(c) = pending_shot.and_then(|s| s.view.camera(&shape, &snap, fov, renderer.sun(), head_pose)) {
             camera = c;
         }
@@ -653,9 +545,6 @@ pub(crate) fn render_loop(
         {
             camera = *c;
         }
-        // A posed cockpit shot: this one frame's steering wheel (and the
-        // driver's hands on it) is set to the shot's angle (the rest of
-        // the car as it is).
         if let Some(angle) = pending_shot.and_then(|s| s.view.posed()) {
             meshes.truncate(car_from);
             let posed = Snapshot { steering_wheel_angle: angle, ..snap };
@@ -664,11 +553,8 @@ pub(crate) fn render_loop(
                 cockpit.instances(&posed, &mut meshes);
             }
         }
-        // What the wheels throw.
         wheel_effects.update(venue.track.as_deref(), wetness, &snap, camera.position, camera.orientation.rotate(Vec3::X));
 
-        // The view: through the visor in the cockpit, riding with the car
-        // unless a fixed camera took over.
         let view = pending_shot.map(|s| s.view);
         let visor = view.map_or(!chase, |v| v.visor() || (matches!(v, ShotView::Live) && !chase));
         let moving = view.is_none_or(|v| v.moves_with_the_car());
@@ -680,7 +566,6 @@ pub(crate) fn render_loop(
             paved_ground: venue.track.is_none(),
             screens: screens.as_ref().map_or(&[], |s| s.as_slice()),
             overlay: &overlay,
-            // The finest shadow cascade follows the car.
             shadow_focus: Some(snap.position),
             effects: Effects {
                 weather,
@@ -691,8 +576,6 @@ pub(crate) fn render_loop(
                 mirrors: &mirrors,
             },
         })?;
-        // A screenshot frame (its own camera, the copy to the CPU) is
-        // counted apart, as the GPU's times are (APE-137).
         let cpu = (cpu_start.elapsed().as_secs_f64() * 1e3) as f32;
         let shot_frame = capture || pending_shot.is_some();
         match pending_shot {
@@ -701,7 +584,6 @@ pub(crate) fn render_loop(
             Some(_) => shot_cpu_ms.push(cpu),
             None => {}
         }
-        // A screenshot frame is copied, not shown (APE-95): no photon.
         if pending_shot.is_none() {
             photon.presented(renderer.last_present_id(), snap.input_stamp, renderer.present_timing());
         }
@@ -730,7 +612,6 @@ pub(crate) fn render_loop(
             match renderer.take_screenshot()? {
                 Some(img) => {
                     fs::write(&shot.path, encode_png(img.width, img.height, &img.rgba))?;
-                    // What the car was doing, to judge the picture by.
                     let (x, y) = (snap.orientation.rotate(Vec3::X), snap.orientation.rotate(Vec3::Y));
                     let w = &snap.wheels;
                     println!(
@@ -750,16 +631,12 @@ pub(crate) fn render_loop(
                         w[3].travel * 1e3,
                     );
                 }
-                // Nothing was captured (take_screenshot waits for a
-                // capture in flight): ask again rather than wait for a
-                // frame that will never come and skip the later shots.
                 None => {
                     renderer.request_screenshot();
                     pending_shot = Some(shot);
                 }
             }
         }
-        // The frame that laid the track's maps counts with the first.
         frame_meter.end(elapsed < 1.0 || (maps_waiting && track_maps.is_none()), shot_frame);
     }
     if let Some(r) = recorder {
@@ -772,8 +649,6 @@ pub(crate) fn render_loop(
             "gpu: {:.3} ms per frame: shadows {:.3}, mirrors {:.3}, scene {:.3}, effects {:.3}, depth {:.3}, AO {:.3}, SSR {:.3}, post {:.3} ms (mean of {} frames shown, timestamps); frame p50 {:.3}, p99 {:.3}, max {:.3} ms",
             g.frame_ms, g.shadow_ms, g.mirror_ms, g.scene_ms, g.effects_ms, g.depth_ms, g.ao_ms, g.ssr_ms, g.post_ms, g.frames, g.frame_p50_ms, g.frame_p99_ms, g.frame_max_ms
         );
-        // Drawn from their own camera, copied out and never shown: not
-        // in the above (APE-132).
         if g.screenshot_frames > 0 {
             println!(
                 "gpu: {} screenshot frames left out: {:.3} ms mean, {:.3} max (with the copy to the CPU)",
@@ -857,8 +732,6 @@ pub(crate) fn render_loop(
     })
 }
 
-/// The render thread's times kept, at most: a frame each, 4 MB (over an
-/// hour at 240 Hz), reserved before the loop.
 const MAX_CPU_FRAMES: usize = 1 << 20;
 
 #[cfg(test)]
@@ -874,7 +747,6 @@ mod photon_tests {
         assert_eq!(m.frames, 1);
         assert_eq!(m.input_to_present.count(), 1);
         assert_eq!(m.input_to_vblank.count(), 0);
-        // DXGI reports frame 1 shown just now.
         let t = PresentTiming { present_count: 1, sync_refresh_count: 10, displayed_ago: Duration::ZERO };
         m.presented(Some(2), latency::now(), Some(t));
         assert_eq!(m.input_to_vblank.count(), 1);

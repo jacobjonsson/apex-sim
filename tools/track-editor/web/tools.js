@@ -1,11 +1,3 @@
-// The map's edit tools (APE-414) and how edits are drawn: select and drag
-// handles, draw an edge or a centreline stretch, set or delete kerbs and
-// run-off over a stretch, add or delete barriers, trace a stand, move the
-// start line, set the road's height or bank (APE-424: points on the lap,
-// their values set in the profiles), pin a note. Points are clicked in the
-// shown build's frame and stored on the source grid (grid = origin + frame
-// point, to the cm).
-
 import { h, fill, C, editColour, signed } from './dom.js';
 import { cm, locate, sOfGrid, stationAtS, stretch, polylineDistance, pointInPolygon, frameToGrid } from './geometry.js';
 import * as E from './edits.js';
@@ -60,9 +52,9 @@ export class Tools {
     this.app = app;
     this.tool = 'select';
     this.opts = { ...DEFAULT_OPTS, ...(app.store.get('toolOpts', {}) || {}) };
-    this.draft = null; // {points: [[x, y] frame], first: {s, side}}
-    this.cursor = null; // frame point under the mouse
-    this.dragging = null; // {id, handle}
+    this.draft = null;
+    this.cursor = null;
+    this.dragging = null;
     this.toolbar = document.getElementById('toolbar');
     this.optionsEl = document.getElementById('tool-options');
     this.hintEl = document.getElementById('tool-hint');
@@ -148,14 +140,11 @@ export class Tools {
     el.hidden = false;
   }
 
-  /** The kerb or run-off side for a stretch: the option, or the side of the first click. */
   stretchSide(kind, offset) {
     const opt = kind === 'kerb' ? this.opts.kerbSide : this.opts.runoffSide;
     if (opt !== 'auto') return opt;
     return offset >= 0 ? 'left' : 'right';
   }
-
-  // ----- pointer -----
 
   pointer(kind, ev, world, screen) {
     const app = this.app;
@@ -174,8 +163,6 @@ export class Tools {
         break;
       case 'kerb': case 'runoff': this.stretchClick(world); break;
       case 'elevation': {
-        // A point at the lap's centre there, its value the profile's as
-        // it is (drag it in the profiles).
         const l = locate(this.t, world[0], world[1]);
         if (!l) break;
         app.addElevationPoint(this.opts.elevWhat, l.s, null);
@@ -203,7 +190,6 @@ export class Tools {
     return true;
   }
 
-  /** Press: a handle of the selected edit (or any edit's handle) starts a drag. */
   down(ev, world, screen) {
     if (this.tool !== 'select' || ev.altKey || !this.app.show.edits) return false;
     const hit = this.handleAt(screen);
@@ -219,7 +205,6 @@ export class Tools {
     const f = E.find(this.app.edits, d.id);
     if (!f) return;
     let p = world;
-    // Stretch ends, the start and elevation points snap to the lap's centreline.
     if (f.kind === 'kerb' || f.kind === 'runoff' || f.kind === 'start' || f.kind === 'elevation') {
       const l = locate(this.t, world[0], world[1]);
       if (l) p = [this.t.x[l.i], this.t.y[l.i]];
@@ -235,7 +220,6 @@ export class Tools {
     this.dragging = null;
   }
 
-  /** Right-click: remove the handle's point (polylines above their minimum). */
   context(world, screen) {
     if (this.draft) { this.draft.points.pop(); if (!this.draft.points.length) this.draft = null; this.app.requestRender(); return; }
     const hit = this.handleAt(screen);
@@ -250,7 +234,6 @@ export class Tools {
   dblclick(screen) {
     if (!this.draft) return;
     const pts = this.draft.points;
-    // The double-click's two clicks added the same point twice.
     if (pts.length >= 2) {
       const a = this.app.map.toScreen(...pts[pts.length - 1]), b = this.app.map.toScreen(...pts[pts.length - 2]);
       if (Math.hypot(a[0] - b[0], a[1] - b[1]) < 5) pts.pop();
@@ -270,7 +253,6 @@ export class Tools {
       const id = this.editAt(screen);
       if (id) {
         const f = E.find(app.edits, id);
-        // Alt+click on the selected polyline adds a point there.
         if (ev.altKey && id === app.selected && f && E.handles(f.kind, f.edit).some((hh) => hh.index >= 0)) {
           if (f.kind === 'elevation') {
             const l = locate(this.t, world[0], world[1]);
@@ -347,7 +329,6 @@ export class Tools {
     this.setTool('select');
   }
 
-  /** Ends a polyline draft into an edit. */
   finish() {
     const d = this.draft;
     if (!d || !d.points) return;
@@ -373,7 +354,6 @@ export class Tools {
     this.setTool('select');
   }
 
-  /** Keys while the map has focus: returns true when handled. */
   key(ev) {
     if (ev.key === 'Escape') {
       if (this.draft) { this.draft = null; this.app.requestRender(); this.updateHint(); return true; }
@@ -395,9 +375,6 @@ export class Tools {
     return false;
   }
 
-  // ----- hit tests -----
-
-  /** The handle under a CSS px point: {id, handle}, the selected edit first. */
   handleAt(screen) {
     const app = this.app;
     const cands = [];
@@ -415,7 +392,6 @@ export class Tools {
     return null;
   }
 
-  /** The edit under a CSS px point (within 6 px of its line or inside a stand). */
   editAt(screen) {
     const app = this.app, map = app.map;
     const S = (g) => map.toScreen(...this.toFrame(g));
@@ -445,10 +421,6 @@ export class Tools {
     return best;
   }
 
-  /**
-   * A kerb or run-off edit's stretch as frame polylines, one per side, just
-   * outside the asphalt edge.
-   */
   stretchLine(kind, e) {
     const t = this.t;
     const a = sOfGrid(t, e.from), b = sOfGrid(t, e.to);
@@ -461,11 +433,6 @@ export class Tools {
       : [t.rex[i] - off * t.left_x[i], t.rey[i] - off * t.left_y[i]])));
   }
 
-  /**
-   * An elevation edit's stretch along the lap's centreline as a frame
-   * polyline: from its first point to its last, or (`blend`) a blend's
-   * length beyond them either way.
-   */
   elevationLine(e, blend) {
     const t = this.t;
     const ss = (e.points || []).map((p) => sOfGrid(t, p)).filter((v) => v != null);
@@ -474,9 +441,6 @@ export class Tools {
     return stretch(t, ss[0] - b, ss[ss.length - 1] + b).map((i) => [t.x[i], t.y[i]]);
   }
 
-  // ----- drawing -----
-
-  /** Draws the edits (in CSS px, screen transform) and the draft. */
   draw(ctx) {
     const app = this.app, map = app.map, t = this.t;
     if (!t) return;
@@ -543,8 +507,6 @@ export class Tools {
             break;
           }
           case 'elevation': {
-            // Where it applies: the blend either side faint and wide, the
-            // stretch between its points along the centreline, its points.
             const half = Math.max(4, 5.5 * map.scale);
             const wide = this.elevationLine(e, true).map((p) => map.toScreen(...p));
             ctx.globalAlpha = (off ? 0.45 : 1) * (sel ? 0.32 : 0.2);
@@ -643,8 +605,6 @@ export class Tools {
       }
     }
   }
-
-  // ----- hint next to the cursor -----
 
   hover(world, screen) {
     this.cursor = world;

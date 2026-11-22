@@ -1,12 +1,3 @@
-// The "new circuit" import wizard (APE-417): a full-screen panel over the
-// editor, six steps that can be revisited: find a circuit by name, pick its
-// lap from the raceway ways on a map, choose the terrain source, write the
-// recipe, fetch its inputs (after a dry run and a confirmation), build it
-// and open it in the editor. The server side is /api/wizard/...
-// (docs/TRACK_EDITOR.md, "Import a new circuit"); the pure logic is in
-// wizard-logic.js. Loaded by index.html beside app.js; it binds the "New
-// track" button itself and keeps its choices in localStorage.
-
 import { api, ApiError } from './api.js';
 import { h, fill, store, modal, C } from './dom.js';
 import * as L from './wizard-logic.js';
@@ -63,7 +54,6 @@ function fresh() {
   };
 }
 
-// What is kept (localStorage) and what is only in memory.
 const S = Object.assign(fresh(), store.get('wizard', {}));
 const M = { results: null, raceways: null, ways: new Map(), sources: null, check: null, checkKey: null, busy: {}, err: {}, logs: {}, asked: {}, timers: {} };
 const save = () => store.set('wizard', S);
@@ -86,12 +76,10 @@ function init() {
       h('button', { title: 'Forget the choices and begin again', onclick: startOver }, 'Start over'),
       h('button', { title: 'Back to the editor (the choices are kept)', onclick: close }, 'Close')),
     body);
-  // The editor's shortcuts listen on the document: keys typed here stay here.
   root.addEventListener('keydown', (e) => { if (e.key === 'Escape' && el('modal').hidden) close(); e.stopPropagation(); });
   document.body.append(root);
   const btn = el('btn-new-track');
   if (btn) btn.addEventListener('click', open);
-  // For the console and browser checks: a way's middle in page pixels.
   window.trackWizard = {
     open, close, state: S, mem: M, go,
     wayPoint: (id) => {
@@ -127,7 +115,6 @@ async function startOver() {
   go('find');
 }
 
-/** Which steps can be opened (each needs the one before it). */
 function reachable() {
   const lap = lapState();
   return {
@@ -144,8 +131,6 @@ function go(step) {
   S.step = step;
   save();
   if (S.place && S.box && !M.raceways && step !== 'find' && step !== 'lap') {
-    // After a reload: the lap needs its ways again (from the server's cache).
-    // Asked once: a failure shows with a button, not asked again in a loop.
     if (M.err.raceways) {
       page(h('h2', null, 'The raceway ways'), errBox('raceways'), h('div', { class: 'wz-actions' },
         h('button', { onclick: () => { M.err.raceways = null; go(step); } }, 'Try again'),
@@ -182,8 +167,6 @@ const page = (...children) => fill(body, h('div', { class: 'wz-page' }, children
 const errBox = (key) => (M.err[key] ? h('div', { class: 'wz-box fail mono' }, M.err[key]) : null);
 const next = (label, step, enabled = true) => h('button', { class: 'primary', disabled: !enabled, onclick: () => go(step) }, label);
 const yesNo = (v) => !!v;
-
-// ------------------------------------------------------------------ 1 Find
 
 function findPage() {
   const input = h('input', { type: 'text', class: 'wide', value: S.q, placeholder: 'Circuit name: Brands Hatch, Circuit Paul Ricard, Spa…', onkeydown: (e) => { if (e.key === 'Enter') doSearch(input.value); } });
@@ -243,12 +226,9 @@ function pickPlace(p) {
   go('lap');
 }
 
-// ------------------------------------------------------------------- 2 Lap
-
 const view = { cx: 0, cy: 0, scale: 1, proj: null, fitted: false };
 let canvas = null, hover = null, placing = false;
 
-/** The lap as picked, and what the recipe would say of it. */
 function lapState() {
   if (!M.ways.size || !S.order.length) {
     if (!S.order.length) return null;
@@ -289,7 +269,6 @@ async function loadRaceways(refresh) {
   if (S.step === 'lap') lapPage();
 }
 
-/** The candidate nearest the expected length, else the first (longest). */
 function pickCandidate(cands) {
   if (!cands || !cands.length) return null;
   const exp = Number(S.expectedKm);
@@ -315,7 +294,6 @@ function lapPage() {
   const side = h('div', { class: 'wz-side' }, lapSide());
   fill(body, h('div', { class: 'wz-lap' }, wrap, side));
   bindMap(canvas);
-  // Asked once on opening; after a failure only the "Try again" button asks.
   if (!M.raceways && !M.busy.raceways && !M.err.raceways && S.box) { loadRaceways(false); return; }
   if (M.raceways && !view.proj) { view.proj = L.projection(S.place.lat, S.place.lon); for (const w of M.raceways.ways) w.xy = w.points.map(([a, b]) => view.proj.toXY(a, b)); }
   requestAnimationFrame(draw);
@@ -438,7 +416,6 @@ function refreshSide() {
   draw();
 }
 
-/** The step bar again (which steps can be opened), without redrawing the page. */
 function go2nav() {
   const r = reachable();
   stepsEl.querySelectorAll('button').forEach((b, i) => {
@@ -447,8 +424,6 @@ function go2nav() {
     b.classList.toggle('done', !!doneStep(k));
   });
 }
-
-// The map: local metres, x east, y north; pan by dragging, zoom with the wheel.
 
 function fit() {
   if (!M.raceways || !canvas) return;
@@ -527,7 +502,7 @@ function placeStart(sx, sy) {
   const xy = st.lap.points.map(([a, b]) => view.proj.toXY(a, b));
   const r = canvas.getBoundingClientRect();
   const q = L.nearestOnPolyline(xy, toWorld(sx, sy, r), st.lap.closed);
-  if (!q || q.d * view.scale > 40) return; // not near the lap
+  if (!q || q.d * view.scale > 40) return;
   const ll = view.proj.toLatLon(q.point[0], q.point[1]);
   S.start = [Math.round(ll[0] * 1e6) / 1e6, Math.round(ll[1] * 1e6) / 1e6];
   placing = false;
@@ -558,7 +533,6 @@ function draw() {
     g.stroke();
     g.setLineDash([]);
   };
-  // Areas, other ways, pit lanes, the suggestion, the lap on top.
   for (const w of M.raceways.ways) {
     if (w.role !== 'area') continue;
     g.beginPath();
@@ -578,7 +552,6 @@ function draw() {
       if (!w) return;
       const col = broken.has(leg.id) ? COL.bad : COL.lap;
       line(w.xy, col, 4);
-      // Direction and order at the way's middle.
       const pts = leg.reversed ? [...w.xy].reverse() : w.xy;
       const mid = midpoint(pts);
       if (mid) {
@@ -594,7 +567,6 @@ function draw() {
     });
   }
   if (hover != null && M.ways.get(hover)) line(M.ways.get(hover).xy, COL.hover, inLap.has(hover) ? 6 : 4);
-  // Nodes: timing grey, the tagged start/finish white.
   for (const n of M.raceways.nodes) {
     const [x, y] = toScreen(view.proj.toXY(n.lat, n.lon), r);
     const sf = sug.start_finish && sug.start_finish.id === n.id;
@@ -602,7 +574,6 @@ function draw() {
     g.fillStyle = sf ? COL.start : '#9aa2ab'; g.fill();
     if (sf) { g.fillStyle = '#e8ebee'; g.font = '11px "IBM Plex Sans", sans-serif'; g.fillText('start/finish (tagged)', x + 8, y + 4); }
   }
-  // The start line placed by hand: a bar across the lap.
   if (S.start && st && st.lap.points.length > 1) {
     const xy = st.lap.points.map(([a, b]) => view.proj.toXY(a, b));
     const p = view.proj.toXY(S.start[0], S.start[1]);
@@ -617,7 +588,6 @@ function draw() {
       g.fillStyle = '#e8ebee'; g.font = '11px "IBM Plex Sans", sans-serif'; g.fillText('S/F', x + 10, y - 6);
     }
   }
-  // Scale bar.
   const nice = [10, 20, 50, 100, 200, 500, 1000, 2000];
   const m = nice.find((v) => v * view.scale > 70) || 2000;
   const px = m * view.scale;
@@ -627,7 +597,6 @@ function draw() {
   g.fillText(m >= 1000 ? `${m / 1000} km` : `${m} m`, r.width - 12 - px, r.height - 18);
 }
 
-/** The point halfway along a polyline and the direction there. */
 function midpoint(pts) {
   if (pts.length < 2) return null;
   let total = 0;
@@ -642,9 +611,6 @@ function midpoint(pts) {
   return null;
 }
 
-// --------------------------------------------------------------- 3 Sources
-
-/** Where the sources are asked about: the start line, the tagged node, the place. */
 function sourcePoint() {
   if (S.start) return S.start;
   const sf = M.raceways && M.raceways.suggestion.start_finish;
@@ -667,8 +633,6 @@ async function sourcesPage() {
   }
   const s = M.sources;
   if (!s) { page(h('h2', null, 'Terrain source'), errBox('sources')); return; }
-  // The first (the national source where there is one: the server lists
-  // the worldwide fallback last) unless one was chosen.
   if (!s.sources.some((x) => x.id === S.terrain) && s.sources.length) chooseSource(s.sources[0], false);
   const chosen = s.sources.find((x) => x.id === S.terrain);
   const yes = (b) => h('span', { class: b ? 'wz-ok' : 'wz-muted' }, b ? 'yes' : 'no');
@@ -698,7 +662,6 @@ async function sourcesPage() {
   go2nav();
 }
 
-/** The far land's defaults (APE-429): 12 x 12 km; the unmapped land half crops, fields 300 m wide (the importer's own). */
 const FAR_DEFAULTS = { far: true, far_km: 12, far_arable: 0.5, far_field: 300 };
 
 function chooseSource(x, user) {
@@ -711,8 +674,6 @@ function chooseSource(x, user) {
 
 function optionsForm(x) {
   const o = S.opts;
-  // A choice redraws the page (it changes what else can be chosen); a
-  // number does not, so Tab goes on to the next field.
   const set = (k, v, redraw = true) => { o[k] = v; M.check = null; save(); if (redraw) sourcesPage(); };
   return [
     h('h2', null, 'What the build measures'),
@@ -753,9 +714,6 @@ function optionsForm(x) {
   ];
 }
 
-// ---------------------------------------------------------------- 4 Recipe
-
-/** The start line's [lat, lon]: placed by hand, else its node's (the far land is centred on it). */
 function startPoint(r) {
   if (r.start) return r.start;
   const n = M.raceways && (M.raceways.nodes || []).find((x) => x.id === r.start_node);
@@ -783,9 +741,6 @@ function recipeBody(dryRun) {
   };
 }
 
-// The form is drawn once; typing updates only what depends on it (the
-// paths, the id's hint, the check below), so focus and what is being typed
-// stay put while a check comes back (APE-427).
 function recipePage() {
   if (!S.id) S.id = L.slug(S.name);
   const edited = (key, v) => { S[key] = v; M.check = null; M.err.recipe = null; save(); recipeLive(); scheduleCheck(); };
@@ -808,33 +763,25 @@ function recipePage() {
   if (!recipeChecked() && L.validId(S.id) && !M.busy.recipe && !M.err.recipe) checkRecipe(false);
 }
 
-/** On Fetch and Build: the recipe on disk is not what was chosen since. */
 function staleBox() {
   return writtenStale() ? h('div', { class: 'wz-box warn' }, 'The choices changed since the recipe was written; this step reads the file as written. ',
     h('button', { class: 'link', onclick: () => go('recipe') }, 'Write it again')) : null;
 }
 
-/** What the recipe says, as a key: the check's and the write's (not whether to replace). */
 function recipeKey() {
   return JSON.stringify({ ...recipeBody(true), overwrite: false });
 }
 
-/**
- * Whether the choices changed since the recipe was written (a source
- * option, the lap, a field): the file on disk is not what the wizard shows.
- */
 function writtenStale() {
   if (!S.written || !S.written.key || S.written.id !== S.id) return false;
   const st = lapState();
   return !!(st && !st.recipe.error) && S.written.key !== recipeKey();
 }
 
-/** The last check's answer if it is for the recipe as it stands now. */
 function recipeChecked() {
   return M.check && M.checkKey === recipeKey() ? M.check : null;
 }
 
-/** The recipe page's parts that follow the form: paths, the id's hint, the buttons, the check. */
 function recipeLive() {
   const live = el('wz-recipe-live');
   if (!live) return;
@@ -850,7 +797,6 @@ function recipeLive() {
       h('span', { class: 'spacer' }),
       h('button', { class: 'primary', disabled: !checked || checked.written || !idOk || !!M.busy.recipe || (checked.exists && !S.overwrite), onclick: () => checkRecipe(true) }, checked && checked.written ? 'Written' : 'Write recipe')),
     errBox('recipe'),
-    // Over a recipe already there, what its form does not edit is kept (APE-429).
     checked && ((checked.kept && checked.kept.length) || S.replaceFar) ? h('div', { class: 'wz-box' },
       checked.kept && checked.kept.length ? `Kept from the recipe there (the form does not edit them): ${checked.kept.join(', ')}.` : 'Nothing kept from the recipe there.',
       checked.far_kept || S.replaceFar ? h('label', { style: { display: 'block', marginTop: '4px' } },
@@ -863,7 +809,6 @@ function recipeLive() {
   );
 }
 
-/** A check half a second after the typing stops. */
 function scheduleCheck() {
   clearTimeout(M.timers.check);
   M.timers.check = setTimeout(() => {
@@ -896,22 +841,17 @@ async function checkRecipe(write) {
   M.busy.recipe = false;
   if (S.step === 'recipe') {
     recipeLive();
-    // Typed into while it ran: check what stands now.
     if (!write && M.checkKey !== recipeKey() && !M.err.recipe) scheduleCheck();
   }
   go2nav();
 }
-
-// ----------------------------------------------------------------- 5 Fetch
 
 function fetchPage() {
   const id = S.written && S.written.id;
   const plan = S.plan;
   const job = S.jobs.fetch;
   const todo = plan ? plan.files.filter((f) => /^(download|replace)$/.test(f.action || '')) : [];
-  // No plan yet (or the recipe was written again): the dry run downloads nothing, so run it.
   if (!plan && id && !M.busy.plan && !M.err.plan) { loadPlan(id); return; }
-  // A plan from before the last fetch ended lists files now on disk: run it again.
   if (plan && job && job.status !== 'running' && job.finished && !(plan.at > job.finished) && !M.busy.plan && !M.err.plan) { loadPlan(id); return; }
   page(
     h('h2', null, `Fetch the inputs: ${S.written ? S.written.path : ''}`),
@@ -977,8 +917,6 @@ async function confirmFetch(id, plan, todo) {
   fetchPage();
 }
 
-// ----------------------------------------------------------------- 6 Build
-
 function buildPage() {
   const id = S.written && S.written.id;
   const pv = S.jobs.preview, ap = S.jobs.apply;
@@ -1024,9 +962,6 @@ function openInEditor(id) {
   location.reload();
 }
 
-// ------------------------------------------------------------------- jobs
-
-/** A build's diagnostics worth a look, as the importer writes them (report.txt says what each shows). */
 const DIAGNOSTICS = [
   ['overlay.png', 'overlay (LiDAR)'], ['photo.png', 'photo'], ['photo_closeups.png', 'close-ups'],
   ['profile.svg', 'profile'], ['scenery.png', 'scenery'], ['report.txt', 'report'],
@@ -1034,16 +969,10 @@ const DIAGNOSTICS = [
 
 const brief = (j) => ({ id: j.id, status: j.status, command: j.command, error: j.error || null, result: j.result || null, finished: j.finished || null });
 
-/** Whether a job the server answers with is this wizard's (its track). */
 const sameJob = (j) => !!(S.written && j && j.track === S.written.id);
 
-/** What follows a job's end: after a fetch, the dry run again (the files now on disk). */
 const AFTER = { fetch: () => { if (S.written) loadPlan(S.written.id); } };
 
-/**
- * Polls a job until it ends, keeping its log in memory. Also when picked
- * up again after a reload (`jobView`), so what follows its end still runs.
- */
 function follow(key, jid, then = AFTER[key]) {
   clearTimeout(M.timers[key]);
   M.timers[key] = 'pending';
@@ -1061,7 +990,6 @@ function follow(key, jid, then = AFTER[key]) {
       else { go2nav(); if (then) then(); }
     } catch (e) {
       if (e.status === 404) {
-        // The server restarted (its jobs went with it): not followed for ever.
         S.jobs[key] = { ...S.jobs[key], status: 'failed', error: 'the server restarted: the job is gone (run it again)' }; save();
         M.timers[key] = null;
         if (!root.hidden && (S.step === 'fetch' || S.step === 'build')) go(S.step);
@@ -1076,15 +1004,13 @@ function follow(key, jid, then = AFTER[key]) {
 function jobView(key, j) {
   if (j.status === 'running' && !M.timers[key]) follow(key, j.id);
   else if (j.status !== 'running' && !M.logs[key] && !M.asked[key]) {
-    // After a reload: the server still has the job's log (until it restarts).
     M.asked[key] = true;
     api.job(j.id).then((full) => {
-      // Job ids start again with the server: another track's j1 is not ours.
       if (!sameJob(full)) return;
       M.logs[key] = full.log || [];
       S.jobs[key] = brief(full); save();
       if (!root.hidden && (S.step === 'fetch' || S.step === 'build')) go(S.step);
-    }).catch(() => { /* gone with a server restart */ });
+    }).catch(() => {  });
   }
   const res = j.result;
   return h('div', { class: 'wz-box' },
@@ -1099,7 +1025,6 @@ function jobView(key, j) {
       h('span', { class: 'k' }, 'Length'), h('span', { class: 'mono' }, `${res.length.toFixed(1)} m`),
       h('span', { class: 'k' }, 'Width'), h('span', { class: 'mono' }, res.width ? `${res.width[0].toFixed(1)}–${res.width[1].toFixed(1)} m` : '–'),
       h('span', { class: 'k' }, 'Checks'), h('span', null, (res.checks || []).map((c) => h('div', { class: c.status === 'ok' ? 'wz-ok' : c.status === 'warn' ? 'wz-warn' : 'wz-fail' }, `${c.status}: ${c.text}`))),
-      // The build's own pictures, to judge the lap, edges and heights by (APE-427).
       key !== 'fetch' && S.written ? [h('span', { class: 'k' }, 'Look at'), h('span', { class: 'wz-links' }, DIAGNOSTICS.map(([file, label]) => h('a', {
         href: `/api/track/${encodeURIComponent(S.written.id)}/diagnostics/${file}?build=${key === 'apply' ? 'current' : 'preview'}`, target: '_blank', rel: 'noopener', title: file,
       }, label)))] : null) : null,

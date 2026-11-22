@@ -1,5 +1,3 @@
-//! `drive bench`: the preview on triple screens, once per quality preset.
-
 use crate::quality::{Check, Quality};
 use crate::sound;
 use apex_render::SCENE_GROUPS;
@@ -13,26 +11,16 @@ use super::summary::Context;
 use super::venue::{Robot, Venue};
 
 pub(crate) const BENCH_PATH: &str = "out/drive/bench.csv";
-/// The bench's window (three 1920x1080 screens side by side).
 pub(crate) const BENCH_SIZE: (u32, u32) = (5760, 1080);
 
-/// Where the bench writes the scene pass by group.
 pub(crate) const BENCH_SCENE_PATH: &str = "out/drive/bench_scene.csv";
 
-/// A sky the bench runs every preset under: its name, date and local
-/// time.
 pub(crate) struct BenchSky {
     pub(crate) name: &'static str,
     date: &'static str,
     time: &'static str,
 }
 
-/// The bench's skies (APE-141): the default June afternoon; January's
-/// low sun (13.6 deg up at Brands Hatch: long shadows through every
-/// cascade, bare trees), which the June bench never saw; a summer
-/// evening's (about 9 deg up, from the west-north-west). The first
-/// [`BENCH_DEFAULT_SKIES`] run unless `--skies` names others; `--date`,
-/// `--time` or `--sun` run that sky alone.
 pub(crate) const BENCH_SKIES: [BenchSky; 3] = [
     BenchSky { name: "june", date: "06-20", time: "14:00" },
     BenchSky { name: "january", date: "01-15", time: "14:00" },
@@ -40,9 +28,6 @@ pub(crate) const BENCH_SKIES: [BenchSky; 3] = [
 ];
 const BENCH_DEFAULT_SKIES: usize = 2;
 
-/// The skies `--skies` names (a comma list or `all`), the default ones
-/// without it, or none (the command line's own sky) when it set the
-/// date, time or sun.
 fn bench_skies(display: &DisplayArgs) -> AnyResult<Vec<&'static BenchSky>> {
     let by_hand = display.date.is_some() || display.time.is_some() || display.sun.is_some();
     match display.skies.as_deref() {
@@ -62,13 +47,9 @@ fn bench_skies(display: &DisplayArgs) -> AnyResult<Vec<&'static BenchSky>> {
     }
 }
 
-/// `bench --lap`: a run is the robot's slowest lap in the library and
-/// this long for the standing start and the first stretch [s].
 const LAP_START: f64 = 10.0;
-/// Where `bench --lap` writes its stretches.
 const BENCH_LAP_PATH: &str = "out/drive/bench_lap.csv";
 
-/// How long `bench --lap` runs on `venue`'s track [s]: a whole lap.
 fn lap_seconds(venue: &Venue) -> AnyResult<f64> {
     let id = venue.track_id.as_deref().ok_or("bench --lap needs a track from the library (its robot_lap)")?;
     let lib = apex_track::TrackLibrary::load(Path::new("data"))?;
@@ -76,8 +57,6 @@ fn lap_seconds(venue: &Venue) -> AnyResult<f64> {
     Ok(slowest + LAP_START)
 }
 
-/// `bench --lap`'s stretches: each run's slowest, the high preset's
-/// side by side per sky, and all of them in [`BENCH_LAP_PATH`].
 fn print_lap_stretches(runs: &[(&str, Quality, RenderReport, Vec<Check>)]) -> AnyResult<()> {
     println!("\nwhole lap in {STRETCH:.0} s stretches (GPU ms per frame, mean over the stretch):");
     println!("  slowest stretch per run:");
@@ -141,17 +120,12 @@ fn print_lap_stretches(runs: &[(&str, Quality, RenderReport, Vec<Check>)]) -> An
     Ok(())
 }
 
-/// The preview on triple screens, once per quality preset, low to high,
-/// under each of the bench's skies, and a table of what each measured.
 pub(crate) fn bench(venue: &Venue, seconds: f64, display: &DisplayArgs, record: &Path, robot: Robot, summary: Option<&Context>) -> AnyResult<()> {
     if venue.track.is_none() {
         return Err("drive bench needs a track".into());
     }
     let seconds = if display.lap { lap_seconds(venue)? } else { seconds };
-    // Held over every preset (the previews nest in it, `gpu_lock`).
     let gpu = apex_platform::gpu_lock::acquire("drive bench")?;
-    // (the sky's name, its display args): the command line's own sky
-    // alone when it set one.
     let skies: Vec<(&str, DisplayArgs)> = match bench_skies(display)? {
         v if v.is_empty() => vec![("custom", display.clone())],
         v => v.iter().map(|s| (s.name, DisplayArgs { date: Some(s.date.into()), time: Some(s.time.into()), ..display.clone() })).collect(),

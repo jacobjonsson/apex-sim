@@ -1,10 +1,3 @@
-# Types the data-oriented rules keep out of code run every physics step,
-# render frame or audio buffer (docs/ARCHITECTURE.md, rules 3 and 4, and
-# CONVENTIONS' determinism for the hash containers).
-#
-# The lint is allowed across the workspace (Cargo.toml) and denied by the
-# modules that run whole per step, with `#![deny(clippy::disallowed_types)]`
-# at their top. Load-time code may use these freely.
 disallowed-types = [
     { path = "std::sync::Arc", reason = "a reference count per use; borrow the definition instead (ARCHITECTURE.md rules 2, 3)" },
     { path = "std::rc::Rc", reason = "a reference count per use; borrow the definition instead (ARCHITECTURE.md rules 2, 3)" },

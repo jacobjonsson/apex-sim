@@ -1,32 +1,18 @@
-//! The raw rasters behind the map layers, decoded once and kept as mip
-//! pyramids (each level half the last's resolution, 2 x 2 averaged), so a
-//! zoomed-out view samples one level with a bilinear lookup rather than
-//! averaging hundreds of source pixels.
-//!
-//! A track's photo is ~80 MB and its surface and ground models ~130 MB
-//! each: they are read on first use and shared ([`RasterCache`]); several
-//! tile requests at once wait for the one read.
-
 use apex_track_import::geotiff::{Photo, Raster};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// One level of a float pyramid: north-up, NaN where there is no data.
 #[derive(Debug, Clone)]
 pub struct Level {
     pub cols: usize,
     pub rows: usize,
-    /// The top-left corner of pixel (0, 0) on the grid.
     pub origin: [f64; 2],
-    /// Pixel side [m].
     pub pixel: f64,
     pub data: Vec<f32>,
 }
 
 impl Level {
-    /// Bilinear value at a grid position between pixel centres (clamped at
-    /// the border); None outside or next to no data.
     pub fn sample(&self, e: f64, n: f64) -> Option<f32> {
         let fc = (e - self.origin[0]) / self.pixel - 0.5;
         let fr = (self.origin[1] - n) / self.pixel - 0.5;
@@ -43,7 +29,6 @@ impl Level {
         out.is_finite().then_some(out)
     }
 
-    /// The next level down: 2 x 2 averaged (of the pixels with data).
     fn halve(&self) -> Self {
         let (cols, rows) = (self.cols.div_ceil(2), self.rows.div_ceil(2));
         let mut data = vec![f32::NAN; cols * rows];
@@ -69,14 +54,12 @@ impl Level {
     }
 }
 
-/// A float raster at every power-of-two resolution.
 #[derive(Debug, Clone)]
 pub struct Pyramid {
     pub levels: Vec<Level>,
 }
 
 impl Pyramid {
-    /// From a GeoTIFF band (its no-data values become NaN).
     pub fn of_raster(r: &Raster) -> Self {
         let data = r.data.iter().map(|&v| if v.is_finite() && Some(v) != r.nodata && v > -1e30 { v } else { f32::NAN }).collect();
         Self::from_level(Level { cols: r.cols, rows: r.rows, origin: [r.origin.0, r.origin.1], pixel: r.pixel.0, data })
@@ -91,8 +74,6 @@ impl Pyramid {
         Self { levels }
     }
 
-    /// The level to sample for `res` metres a pixel: the coarsest whose
-    /// pixels are no larger.
     pub fn level(&self, res: f64) -> &Level {
         let mut best = &self.levels[0];
         for l in &self.levels {
@@ -105,7 +86,6 @@ impl Pyramid {
 
 }
 
-/// One level of an RGB pyramid.
 #[derive(Debug, Clone)]
 pub struct RgbLevel {
     pub cols: usize,
@@ -116,7 +96,6 @@ pub struct RgbLevel {
 }
 
 impl RgbLevel {
-    /// Bilinear colour at a grid position; None outside.
     pub fn sample(&self, e: f64, n: f64) -> Option<[f32; 3]> {
         let fc = (e - self.origin[0]) / self.pixel - 0.5;
         let fr = (self.origin[1] - n) / self.pixel - 0.5;
@@ -160,7 +139,6 @@ impl RgbLevel {
     }
 }
 
-/// The aerial photo at every power-of-two resolution.
 #[derive(Debug, Clone)]
 pub struct RgbPyramid {
     pub levels: Vec<RgbLevel>,
@@ -187,7 +165,6 @@ impl RgbPyramid {
     }
 }
 
-/// What a cache entry holds.
 #[derive(Debug, Clone)]
 pub enum Loaded {
     Rgb(Arc<RgbPyramid>),
@@ -196,7 +173,6 @@ pub enum Loaded {
 
 type Cell = Arc<OnceLock<Result<Loaded, String>>>;
 
-/// Decoded rasters by file (and its modification time), read once.
 #[derive(Debug, Default)]
 pub struct RasterCache {
     cells: Mutex<HashMap<(PathBuf, Option<u64>), Cell>>,
@@ -206,12 +182,10 @@ impl RasterCache {
     fn cell(&self, path: &Path) -> Cell {
         let key = (path.to_path_buf(), crate::util::mtime_ms(path));
         let mut cells = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A file that changed: drop its old entry.
         cells.retain(|(p, m), _| p != &key.0 || *m == key.1);
         Arc::clone(cells.entry(key).or_default())
     }
 
-    /// The photo GeoTIFF at `path`, as a pyramid.
     pub fn photo(&self, path: &Path) -> Result<Arc<RgbPyramid>, String> {
         let cell = self.cell(path);
         let loaded = cell.get_or_init(|| {
@@ -226,7 +200,6 @@ impl RasterCache {
         }
     }
 
-    /// A one-band float GeoTIFF (a ground or surface model), as a pyramid.
     pub fn float(&self, path: &Path) -> Result<Arc<Pyramid>, String> {
         let cell = self.cell(path);
         let loaded = cell.get_or_init(|| {
@@ -241,7 +214,6 @@ impl RasterCache {
         }
     }
 
-    /// A pyramid made by `make` under `key` (a built track's heightmap).
     pub fn float_with(&self, key: &Path, make: impl FnOnce() -> Result<Pyramid, String>) -> Result<Arc<Pyramid>, String> {
         let cell = self.cell(key);
         match cell.get_or_init(|| make().map(|p| Loaded::Float(Arc::new(p)))) {
@@ -256,9 +228,6 @@ impl RasterCache {
 mod tests {
     use super::*;
 
-    /// Each level halves the resolution, averages the pixels with data and
-    /// keeps the corner; sampling picks the coarsest level not coarser
-    /// than asked.
     #[test]
     fn pyramids_average_down() {
         let base = Level { cols: 4, rows: 2, origin: [10.0, 20.0], pixel: 0.5, data: vec![1.0, 3.0, 5.0, f32::NAN, 1.0, 3.0, 5.0, 7.0] };
@@ -270,7 +239,6 @@ mod tests {
         assert_eq!(p.level(0.7).pixel, 0.5);
         assert_eq!(p.level(1.0).pixel, 1.0);
         assert_eq!(p.level(100.0).pixel, 2.0);
-        // Pixel (0, 0)'s centre is (10.25, 19.75).
         assert_eq!(p.levels[0].sample(10.25, 19.75), Some(1.0));
         assert_eq!(p.levels[0].sample(10.5, 19.75), Some(2.0));
         assert_eq!(p.levels[0].sample(9.0, 19.75), None);

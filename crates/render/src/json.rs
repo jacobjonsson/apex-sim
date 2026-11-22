@@ -1,9 +1,3 @@
-//! A JSON reader for glTF's header (`gltf.rs`), with no dependency, like
-//! `png.rs` and `jpeg.rs`: RFC 8259 values into a tree. Numbers are read
-//! as f64 (glTF's indices and counts are well inside its 2^53).
-
-/// A JSON value. Objects keep their members in file order (a glTF header
-/// has few, so lookups scan them).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Json {
     Null,
@@ -14,7 +8,6 @@ pub(crate) enum Json {
     Obj(Vec<(String, Json)>),
 }
 
-/// Nesting deeper than this is refused (glTF needs a handful of levels).
 const MAX_DEPTH: usize = 64;
 
 impl Json {
@@ -28,7 +21,6 @@ impl Json {
         Ok(v)
     }
 
-    /// Member `key` of an object; None for a missing key or a non-object.
     pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -43,7 +35,6 @@ impl Json {
         }
     }
 
-    /// A whole, non-negative number (an index or a count).
     pub(crate) fn as_usize(&self) -> Option<usize> {
         self.as_f64().filter(|n| *n >= 0.0 && n.fract() == 0.0 && *n < 9.0e15).map(|n| n as usize)
     }
@@ -62,7 +53,6 @@ impl Json {
         }
     }
 
-    /// The elements of an array; empty for anything else.
     pub(crate) fn items(&self) -> &[Json] {
         match self {
             Json::Arr(a) => a,
@@ -70,7 +60,6 @@ impl Json {
         }
     }
 
-    /// An array of `N` numbers.
     pub(crate) fn as_f64s<const N: usize>(&self) -> Option<[f64; N]> {
         let a = self.items();
         if a.len() != N {
@@ -187,7 +176,7 @@ impl Parser<'_> {
     }
 
     fn string(&mut self) -> Result<String, String> {
-        self.i += 1; // the opening quote
+        self.i += 1;
         let mut out = Vec::new();
         loop {
             let Some(&c) = self.s.get(self.i) else { return self.err("unterminated string") };
@@ -243,7 +232,6 @@ mod tests {
         assert_eq!(j.get("a").unwrap().items()[0].as_usize(), Some(1));
         assert_eq!(j.get("a").unwrap().items()[1].as_usize(), None);
         assert!(j.get("missing").is_none());
-        // A surrogate pair.
         assert_eq!(Json::parse(r#""🏁""#).unwrap().as_str(), Some("\u{1F3C1}"));
     }
 

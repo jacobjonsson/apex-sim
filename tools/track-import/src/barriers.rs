@@ -1,43 +1,3 @@
-//! The barriers round an imported track (APE-357): OpenStreetMap's
-//! barrier ways checked against the LiDAR surface model (DSM), the
-//! barriers it shows that the map leaves out, and which of them a car can
-//! reach.
-//!
-//! - **Ridges:** where the surface stands 0.35-2.5 m above the ground
-//!   (DSM minus DTM, 0.5 m pixels) with bare ground within 2 m on both
-//!   sides along some direction: something narrow standing up. A wall, a
-//!   guard rail or a stack of tyres is one; a building, a wood, a parked
-//!   lorry is not (too tall or too wide). The DSM's 0.5 m cells average a
-//!   0.3 m rail with the ground beside it, so rails and tyre walls read
-//!   0.4-0.9 m and come and go along their length; mesh fences mostly do
-//!   not show at all (only their posts).
-//! - **Mapped barriers** within [`REACH`] of the asphalt are walked every
-//!   metre, looking across them up to [`SEARCH`] either side for the
-//!   nearest ridge: **present** where at least [`PRESENT_SHARE`] of the
-//!   metres have one within [`PRESENT_WITHIN`]; **moved** where most have
-//!   one further off, by much the same distance (the way is moved onto
-//!   it); **missing** otherwise.
-//! - **Kinds**, from the tags: `guard_rail` (and `fence` with
-//!   `fence_type=guard_rail`) a guard rail; `guard_rail` with
-//!   `material=tyres` and `tyres` a tyre wall; `wall` a concrete wall, the
-//!   pit wall where the way says so; `fence` a debris (catch) fence within
-//!   [`CATCH_FENCE_REACH`] of the asphalt, a plain fence beyond;
-//!   `barrier=yes` (unknown) kept only where the DSM shows it.
-//! - **Found:** the lap is walked every metre, out from each asphalt edge
-//!   to [`REACH`], for ridges; ridges at much the same offset from one
-//!   station to the next are chained into lines. Runs of at least
-//!   [`FOUND_MIN`] that no mapped barrier is within [`MAPPED_NEAR`] of are
-//!   added: the pit wall where they stand between the lap and the pit
-//!   lane, a tyre wall where the ridge is wider than [`TYRES_WIDE`], a
-//!   concrete wall where it stands [`WALL_HIGH`] or more, else a guard
-//!   rail.
-//! - **Solid** where a car leaving the track can reach it: within
-//!   [`REACH`] of the asphalt's edge, with no other barrier (but a plain
-//!   fence) between it and the nearest edge. A fence behind a guard rail,
-//!   or anything out in the dunes, is drawn but not hit.
-//!
-//! Everything in the track's frame (x east, y north from the start line).
-
 use crate::geotiff::{Photo, Raster};
 use crate::osm::Way;
 use apex_core::math::Vec3;
@@ -46,79 +6,46 @@ use apex_track::scenery::BarrierKind;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-/// Barriers further than this from the asphalt's edge are not checked,
-/// found or solid [m].
 pub const REACH: f64 = 60.0;
-/// A ridge stands this high above the ground [m] (lower: grass, kerbs;
-/// higher: buildings, trees, lorries).
 const RIDGE_LOW: f64 = 0.35;
 const RIDGE_HIGH: f64 = 2.5;
-/// Bare ground is under this [m]; a ridge has it within this many pixels
-/// either side along some direction.
 const GROUND: f64 = 0.2;
 const RIDGE_HALF: isize = 4;
-/// Across a mapped barrier: its profile out to this either side [m], each
-/// metre's heights clipped to `PROFILE_CLIP` [m]; seen where the profile's
-/// peak stands `PROMINENCE` over its median [m], present where the peak
-/// is within `PRESENT_WITHIN` of the way [m], moved where further.
 const SEARCH: f64 = 4.0;
 const PROFILE_CLIP: f64 = 1.5;
 const PROMINENCE: f64 = 0.15;
 const PRESENT_WITHIN: f64 = 1.0;
-/// A mapped debris fence whose ridge stands out this much [m] stands on a
-/// guard rail (OpenStreetMap's note at Zandvoort: "mostly guard rail with
-/// a mesh fence above"), this much on a concrete wall.
 const RAIL_UNDER: f64 = 0.25;
 const WALL_UNDER: f64 = 0.45;
-/// Fences within this of the asphalt are debris fences [m].
 const CATCH_FENCE_REACH: f64 = 40.0;
-/// Chaining ridges: offset change between stations and the longest gap
-/// [m]; lines shorter than `FOUND_MIN`, or with ridges on less than
-/// `FOUND_FILL` of their length, are noise.
 const CHAIN_STEP: f64 = 0.6;
 const CHAIN_GAP: f64 = 8.0;
 const FOUND_MIN: f64 = 20.0;
 const FOUND_FILL: f64 = 0.5;
-/// A found line is mapped already where a mapped barrier is within this
-/// [m].
 const MAPPED_NEAR: f64 = 2.5;
-/// Kinds of found lines: a ridge wider than `TYRES_WIDE` is a tyre wall;
-/// one at least `WALL_HIGH` high a concrete wall [m].
 const TYRES_WIDE: f64 = 1.4;
 const WALL_HIGH: f64 = 0.85;
-/// A barrier within this of the asphalt edge's far side of the kerb strip
-/// (or up to `PUSH_IN` onto the asphalt) stands this far beyond the kerb
-/// strip [m].
 const CLEAR: f64 = 0.3;
 const PUSH_IN: f64 = 2.0;
-/// Barriers coming this near the asphalt's edge are checked for it [m]
-/// (beyond the widest kerb strip and its clearance).
 const NEAR_EDGE: f64 = 5.0;
-/// Solid and loose runs shorter than this go with their neighbours [m].
 const MIN_RUN: f64 = 4.0;
 
-/// What the barriers are measured from.
 pub struct Inputs<'a> {
     pub dtm: &'a Raster,
     pub dsm: &'a Raster,
     pub features: &'a [Way],
-    /// Grid easting and northing of the track frame's origin [m].
     pub origin: (f64, f64),
     pub track: &'a Track,
     pub to_grid: crate::scenery::ToGrid<'a>,
 }
 
-/// How a mapped barrier compares with the DSM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
     Present,
     Moved,
     Missing,
-    /// Not mapped: found in the DSM.
     Found,
-    /// Further than [`REACH`] from the track: not checked.
     Far,
-    /// Drawn by hand (the edits file's `[[barrier]]`, APE-413): not checked.
     Hand,
 }
 
@@ -135,8 +62,6 @@ impl Status {
     }
 }
 
-/// A barrier drawn by hand along `points` (track frame), solid, with its
-/// check (`tags`: what it is, for the scenery file's note).
 pub fn add_hand(m: &mut Measured, track: &Track, kind: BarrierKind, points: Vec<[f64; 2]>, tags: String) {
     let mut hint = None;
     let (mut from_edge, mut at, mut left) = (f64::MAX, 0usize, false);
@@ -153,8 +78,6 @@ pub fn add_hand(m: &mut Measured, track: &Track, kind: BarrierKind, points: Vec<
     m.barriers.push(Barrier { kind, points, solid: true, check: m.checks.len() - 1 });
 }
 
-/// Removes every barrier with a vertex or a segment within `radius` of `p`
-/// (track frame); how many.
 pub fn delete_near(m: &mut Measured, p: [f64; 2], radius: f64) -> usize {
     let near = |b: &Barrier| {
         b.points.iter().any(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= radius)
@@ -170,52 +93,37 @@ pub fn delete_near(m: &mut Measured, p: [f64; 2], radius: f64) -> usize {
     before - m.barriers.len()
 }
 
-/// One barrier for the scenery file.
 #[derive(Debug, Clone)]
 pub struct Barrier {
     pub kind: BarrierKind,
     pub points: Vec<[f64; 2]>,
-    /// A car leaving the track can hit it (before the reach is worked
-    /// out: whether it may be: not a fence on a rail).
     pub solid: bool,
-    /// The check it comes from (index into [`Measured::checks`]).
     pub check: usize,
 }
 
-/// The check of one mapped way (or one found line).
 #[derive(Debug, Clone)]
 pub struct Check {
     pub way: Option<u64>,
     pub tags: String,
     pub kind: Option<BarrierKind>,
     pub length: f64,
-    /// Nearest distance beyond the asphalt's edge [m], where along the lap
-    /// [m] and on which side.
     pub from_edge: f64,
     pub s: f64,
     pub left: bool,
     pub status: Status,
-    /// The DSM's profile across it (`profile`): its peak's offset [m, +
-    /// left of the way], how far the peak stands out [m], and the top
-    /// there [m].
     pub shift: f64,
     pub prominence: f64,
     pub height: f64,
-    /// A debris fence standing on the kind's barrier.
     pub on_fence: bool,
-    /// Solid metres of it in the scenery.
     pub solid: f64,
 }
 
-/// The result.
 pub struct Measured {
     pub barriers: Vec<Barrier>,
     pub checks: Vec<Check>,
     pub report: Vec<String>,
 }
 
-/// The surface's height above the ground, and the ridges, on the DSM's
-/// pixels over the track and `REACH` round it.
 struct Ridges {
     x0: f64,
     y1: f64,
@@ -235,7 +143,6 @@ impl Ridges {
             hi = [hi[0].max(s.centre.x), hi[1].max(s.centre.y)];
         }
         let m = REACH + 30.0;
-        // On the DSM's own pixels.
         let px = i.dsm.pixel.0;
         let snap = |v: f64, o: f64| ((v - o) / px).floor() * px + o;
         let x0 = snap(lo[0] - m + i.origin.0, i.dsm.origin.0) - i.origin.0;
@@ -282,25 +189,18 @@ impl Ridges {
     }
 }
 
-/// The surface's height above the ground at (x, y), track frame: the
-/// DSM's pixel there minus the DTM's.
 fn above(i: &Inputs, x: f64, y: f64) -> Option<f64> {
     let (e, n) = (x + i.origin.0, y + i.origin.1);
     let px = |r: &Raster| r.at(((e - r.origin.0) / r.pixel.0).floor() as isize, ((r.origin.1 - n) / r.pixel.1).floor() as isize);
     Some(px(i.dsm)? - px(i.dtm)?)
 }
 
-/// Where a point is beside the lap: station, horizontal distance beyond
-/// that side's asphalt edge [m] (negative: on the asphalt), and whether
-/// it is on the left.
 fn beside(track: &Track, x: f64, y: f64, hint: Option<usize>) -> (usize, f64, bool) {
     let loc = track.locate(Vec3::new(x, y, 0.0), hint);
     let st = track.stations()[loc.index];
     (loc.index, loc.offset.abs() - st.half_width * st.bank.cos(), loc.offset > 0.0)
 }
 
-/// Points every `step` along a polyline (and its last point), with the
-/// unit direction there.
 fn resample(pts: &[[f64; 2]], step: f64) -> Vec<([f64; 2], [f64; 2])> {
     let mut out = Vec::new();
     let mut carry = 0.0;
@@ -338,8 +238,6 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// The kind a mapped barrier way is (None: not a barrier we build;
-/// `Some(None)`: a barrier of unknown kind).
 fn mapped_kind(w: &Way, catch_fence: bool) -> Option<Option<BarrierKind>> {
     let pit = ["description", "name", "note"].iter().any(|k| w.tag(k).is_some_and(|v| v.to_lowercase().replace(' ', "").contains("pitwall")));
     Some(Some(match w.tag("barrier")? {
@@ -356,12 +254,6 @@ fn mapped_kind(w: &Way, catch_fence: bool) -> Option<Option<BarrierKind>> {
     }))
 }
 
-/// Across a barrier, averaged along it: the surface's height above the
-/// ground (each metre's clipped to `PROFILE_CLIP`, so a tree or a lorry
-/// does not swamp it) every 0.25 m out to `SEARCH` either side. Returns
-/// the offset of its peak [m, + left of the way's direction], how far the
-/// peak stands above the profile's median [m], and the 90th percentile of
-/// the metres' highest surface within 0.5 m of the peak [m].
 fn profile(g: &Ridges, samples: &[([f64; 2], [f64; 2])]) -> (f64, f64, f64) {
     let k = (SEARCH / 0.25) as i32;
     let at = |p: [f64; 2], u: [f64; 2], j: i32| {
@@ -381,7 +273,6 @@ fn profile(g: &Ridges, samples: &[([f64; 2], [f64; 2])]) -> (f64, f64, f64) {
     }
     let mean: Vec<f64> = sum.iter().zip(&cnt).map(|(s, &c)| if c > 0 { s / c as f64 } else { f64::NAN }).collect();
     let bg = median(mean.iter().copied().filter(|v| v.is_finite()).collect());
-    // The peak; between equal ones the nearest the way.
     let Some(jp) = (-k..=k).filter(|&j| mean[(j + k) as usize].is_finite()).max_by(|&a, &b| mean[(a + k) as usize].total_cmp(&mean[(b + k) as usize]).then(b.abs().cmp(&a.abs()))) else {
         return (0.0, 0.0, f64::NAN);
     };
@@ -392,8 +283,6 @@ fn profile(g: &Ridges, samples: &[([f64; 2], [f64; 2])]) -> (f64, f64, f64) {
     (f64::from(jp) * 0.25, mean[(jp + k) as usize] - bg, h90)
 }
 
-/// A ridge crossed walking out from the asphalt: offset of its middle from
-/// the edge [m], its width [m] and top [m].
 #[derive(Debug, Clone, Copy)]
 struct Crossing {
     out: f64,
@@ -401,15 +290,12 @@ struct Crossing {
     top: f64,
 }
 
-/// One line of ridges chained along the lap on one side.
 #[derive(Debug, Clone, Default)]
 struct Line {
     left: bool,
-    /// (station, crossing).
     hits: Vec<(usize, Crossing)>,
 }
 
-/// `find`: add the barriers the DSM shows that are not mapped.
 pub fn measure(i: &Inputs, find: bool) -> Measured {
     let track = i.track;
     let st = track.stations();
@@ -428,7 +314,6 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
         [e - i.origin.0, n - i.origin.1]
     };
 
-    // Mapped barriers: kinds and the check.
     let mut barriers: Vec<Barrier> = Vec::new();
     let mut checks: Vec<Check> = Vec::new();
     for w in i.features {
@@ -437,7 +322,6 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
         if pts.len() < 2 {
             continue;
         }
-        // Nearest to the asphalt, along the way every metre.
         let samples = resample(&pts, 1.0);
         let mut hint = None;
         let (mut from_edge, mut at, mut left) = (f64::MAX, 0usize, false);
@@ -468,15 +352,12 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
                 Status::Moved
             };
         }
-        // Of unknown kind: only where the DSM shows it, by its height.
         check.kind = kind.or_else(|| matches!(check.status, Status::Present | Status::Moved).then(|| if check.height >= WALL_HIGH { BarrierKind::Wall } else { BarrierKind::GuardRail }));
         if let Some(kind) = check.kind {
             barriers.push(Barrier { kind, points: pts, solid: true, check: checks.len() });
         }
         checks.push(check);
     }
-    // Moved: across onto the ridge, unless another mapped barrier stands
-    // there (tyres in front of a fence: the ridge is both, they stay).
     let originals = SegGrid::new(&barriers.iter().map(|b| b.points.clone()).collect::<Vec<_>>(), 10.0);
     for (bi, b) in barriers.iter_mut().enumerate() {
         let c = &mut checks[b.check];
@@ -486,7 +367,6 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
         let q = b.points.clone();
         let moved: Vec<[f64; 2]> = (0..q.len())
             .map(|k| {
-                // Along the normal of the chord through its neighbours.
                 let (a, e) = (q[k.saturating_sub(1)], q[(k + 1).min(q.len() - 1)]);
                 let l = (e[0] - a[0]).hypot(e[1] - a[1]).max(1e-9);
                 [q[k][0] - (e[1] - a[1]) / l * c.shift, q[k][1] + (e[0] - a[0]) / l * c.shift]
@@ -495,17 +375,11 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
         let samples = resample(&moved, 1.0);
         let taken = samples.iter().filter(|(p, _)| originals.nearest_but(*p, PRESENT_WITHIN + 0.5, bi).is_some()).count();
         if 2 * taken > samples.len() {
-            // Its ridge is the neighbour's, beside it: both stand.
             c.status = Status::Present;
         } else {
             b.points = moved;
         }
     }
-    // Off the asphalt: where a barrier runs along the edge, on the kerbs
-    // or up to `PUSH_IN` onto the track's asphalt (the photo's edge and
-    // OpenStreetMap's line disagree by a metre or so), it stands `CLEAR`
-    // beyond the kerb strip instead. Deeper in (where a fence crosses the
-    // track's ends) the sim cuts it.
     let mut pushed = 0;
     for b in &mut barriers {
         let mut hint = None;
@@ -524,8 +398,6 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
             .map(|(p, _)| {
                 let (k, d, left) = beside(track, p[0], p[1], hint);
                 hint = Some(k);
-                // Clear of the wider kerb strip of the two, from the edge
-                // as the sim measures it (across, not along the bank).
                 let s = st[k];
                 let strip = track.kerb_strip(k);
                 let to = s.half_width * (1.0 - s.bank.cos()) + strip[0].max(strip[1]) + CLEAR;
@@ -540,9 +412,6 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
         pushed += usize::from(moved);
     }
     report.push(format!("barriers on or by the edge of the asphalt: {pushed} moved to {CLEAR} m beyond the (wider) kerb strip"));
-    // A debris fence on a ridge stands on a guard rail (or a wall, where
-    // the ridge is as solid as one): the car hits that, the fence above is
-    // drawn.
     for k in 0..barriers.len() {
         let c = &mut checks[barriers[k].check];
         if barriers[k].kind != BarrierKind::CatchFence || !matches!(c.status, Status::Present | Status::Moved) || c.prominence < RAIL_UNDER {
@@ -556,14 +425,12 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
         barriers.push(b);
     }
 
-    // Found: ridges walking out from the asphalt, chained along the lap.
     let mut lines: Vec<Line> = Vec::new();
     for left in [false, true].into_iter().filter(|_| find) {
         let sign = if left { 1.0 } else { -1.0 };
         let mut open: Vec<Line> = Vec::new();
         for (k, s) in st.iter().enumerate() {
             let edge = s.half_width * s.bank.cos();
-            // On the inside of a bend, no further than most of its radius.
             let inside = (s.curvature > 0.0) == left && s.curvature.abs() > 1e-6;
             let to = if inside { (0.8 / s.curvature.abs() - edge).min(REACH) } else { REACH };
             let mut crossings = Vec::new();
@@ -600,7 +467,6 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
                     None => open.push(Line { left, hits: vec![(k, c)] }),
                 }
             }
-            // Close the lines left behind.
             let (done, still): (Vec<Line>, Vec<Line>) = open.into_iter().partition(|l| (k - l.hits.last().expect("never empty").0) as f64 * ds > CHAIN_GAP);
             lines.extend(done);
             open = still;
@@ -610,11 +476,9 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
     let span = |l: &Line| (l.hits[l.hits.len() - 1].0 - l.hits[0].0 + 1) as f64 * ds;
     lines.retain(|l| span(l) >= FOUND_MIN && l.hits.len() as f64 * ds >= FOUND_FILL * span(l));
 
-    // Found lines away from every mapped barrier.
     let mapped_grid = SegGrid::new(&barriers.iter().map(|b| b.points.clone()).collect::<Vec<_>>(), 10.0);
     for l in &lines {
         let sign = if l.left { 1.0 } else { -1.0 };
-        // Offsets smoothed: the median of five hits.
         let pts: Vec<(usize, [f64; 2], Crossing)> = (0..l.hits.len())
             .map(|j| {
                 let (k, c) = l.hits[j];
@@ -672,8 +536,6 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
         }
     }
 
-    // Solid: within reach, nothing (but a plain fence) between it and the
-    // track. Each barrier cut into runs of one or the other.
     let blockers: Vec<Vec<[f64; 2]>> = barriers.iter().map(|b| if b.kind == BarrierKind::Fence || !b.solid { Vec::new() } else { b.points.clone() }).collect();
     let grid = SegGrid::new(&blockers, 5.0);
     let mut out = Vec::new();
@@ -691,13 +553,11 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
                 let s = st[k];
                 let o = (if left { 1.0 } else { -1.0 }) * s.half_width * s.bank.cos();
                 let e = [s.centre.x + s.left.x * o, s.centre.y + s.left.y * o];
-                // Stop short of its own neighbourhood (a fence on a rail).
                 let l = (p[0] - e[0]).hypot(p[1] - e[1]);
                 let q = if l > 0.6 { [p[0] - (p[0] - e[0]) / l * 0.6, p[1] - (p[1] - e[1]) / l * 0.6] } else { e };
                 !grid.crosses(e, q, bi)
             })
             .collect();
-        // Short runs go with their neighbours.
         let min = MIN_RUN.ceil() as usize;
         let mut j = 0;
         while j < solid.len() {
@@ -716,10 +576,7 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
             while j < samples.len() && solid[j] == solid[a] {
                 j += 1;
             }
-            // Runs share their joint.
             let pts: Vec<[f64; 2]> = samples[a..(j + 1).min(samples.len())].iter().map(|s| s.0).collect();
-            // Found lines only where a car can reach them: behind a mapped
-            // barrier a ridge may be anything (a bank, a hedge's foot).
             let found = checks[b.check].status == Status::Found;
             if pts.len() >= 2 && (solid[a] || !found) {
                 out.push(Barrier { kind: b.kind, points: simplify(&pts, 0.05), solid: solid[a], check: b.check });
@@ -753,8 +610,6 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
         on_fence.len(),
         on_fence.iter().filter(|c| c.kind == Some(BarrierKind::Wall)).count()
     ));
-    // How much of the lap has a solid barrier within reach, walking out
-    // from each edge; the longest stretches without.
     let solid_grid = SegGrid::new(&out.iter().map(|b| if b.solid { b.points.clone() } else { Vec::new() }).collect::<Vec<_>>(), 5.0);
     let mut gaps: Vec<(f64, f64, bool)> = Vec::new();
     let mut covered = 0usize;
@@ -793,8 +648,6 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
     Measured { barriers: out, checks, report }
 }
 
-/// Drops points within `tol` of the line through their neighbours (and
-/// keeps one at least every 20 m).
 fn simplify(p: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
     if p.len() <= 2 {
         return p.to_vec();
@@ -814,7 +667,6 @@ fn simplify(p: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
     out
 }
 
-/// Polyline segments bucketed on a grid.
 struct SegGrid {
     cell: f64,
     segs: Vec<([f64; 2], [f64; 2], usize)>,
@@ -850,12 +702,10 @@ impl SegGrid {
         ids
     }
 
-    /// The nearest line within `reach` of `p`.
     fn nearest(&self, p: [f64; 2], reach: f64) -> Option<usize> {
         self.nearest_but(p, reach, usize::MAX)
     }
 
-    /// The nearest line but `skip` within `reach` of `p`.
     fn nearest_but(&self, p: [f64; 2], reach: f64, skip: usize) -> Option<usize> {
         self.near([p[0] - reach, p[1] - reach], [p[0] + reach, p[1] + reach])
             .into_iter()
@@ -869,7 +719,6 @@ impl SegGrid {
             .map(|(_, li)| li)
     }
 
-    /// Whether the segment a-b crosses any line but `skip`.
     fn crosses(&self, a: [f64; 2], b: [f64; 2], skip: usize) -> bool {
         self.near([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]).into_iter().any(|id| {
             let (p, q, li) = self.segs[id];
@@ -892,10 +741,8 @@ fn intersect(a: [f64; 2], b: [f64; 2], p: [f64; 2], q: [f64; 2]) -> bool {
     d1 * d2 < 0.0 && d3 * d4 < 0.0
 }
 
-/// Every kind, in the order the tables list them.
 pub const KINDS: [BarrierKind; 6] = [BarrierKind::Wall, BarrierKind::PitWall, BarrierKind::GuardRail, BarrierKind::TyreWall, BarrierKind::CatchFence, BarrierKind::Fence];
 
-/// Length per kind [m]: (kind, in all, solid).
 pub fn length_by_kind<'a>(list: impl Iterator<Item = (BarrierKind, f64, bool)> + 'a) -> Vec<(BarrierKind, f64, f64)> {
     let mut v: Vec<(BarrierKind, f64, f64)> = KINDS.iter().map(|&k| (k, 0.0, 0.0)).collect();
     for (k, l, solid) in list {
@@ -919,7 +766,6 @@ pub fn kind_name(k: BarrierKind) -> &'static str {
     }
 }
 
-/// `barriers.txt`: every mapped way and found line.
 pub fn text(m: &Measured, lengths: &str) -> String {
     let mut t = String::new();
     let _ = writeln!(t, "Barriers: OpenStreetMap's barrier ways checked against the AHN4 DSM, and the barriers it shows that are not mapped (APE-357).\n");
@@ -981,14 +827,6 @@ fn status_rgb(s: Status) -> [u8; 3] {
     }
 }
 
-/// Close-ups (`barriers.png`), one row per spot (name, station [m],
-/// offset to the left of the centreline [m], size [m]), two panels at
-/// 0.25 m per pixel: the DSM's height above ground (grey-blue to 3 m,
-/// ridges orange) with the barriers coloured by their check (green
-/// present, yellow moved, red missing, cyan found, grey far), and the
-/// aerial photo with them by kind (white wall, yellow pit wall, magenta
-/// guard rail, orange tyre wall, cyan debris fence, blue fence; dashed
-/// where not solid). The asphalt's edges dark red.
 pub fn closeups(i: &Inputs, photo: Option<&Photo>, m: &Measured, spots: &[(&str, f64, f64, f64)]) -> (usize, usize, Vec<u8>) {
     const PX: f64 = 0.25;
     const GAP: usize = 6;
@@ -1048,9 +886,6 @@ mod tests {
         Way { id: 1, nodes: Vec::new(), points: Vec::new(), tags: tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }
     }
 
-    /// The tags as Zandvoort's mappers use them: tyre walls drawn as
-    /// guard rails of tyres, guard rails as fences of that type, the pit
-    /// wall named in its description; fences near the track debris fences.
     #[test]
     fn kinds_from_the_tags() {
         let k = |tags: &[(&str, &str)], near: bool| mapped_kind(&way(tags), near);
@@ -1066,8 +901,6 @@ mod tests {
         assert_eq!(k(&[("barrier", "kerb")], true), None);
     }
 
-    /// A synthetic surface: flat ground with a ridge `h` high, `w` wide,
-    /// along y at x = `at`; flecks of grass every few cells.
     fn ridges(at: f64, w: f64, h: f32) -> Ridges {
         let (cols, rows, px) = (80, 80, 0.5);
         let mut hh = vec![0.0f32; cols * rows];
@@ -1086,11 +919,8 @@ mod tests {
         Ridges { x0: -20.0, y1: 20.0, px, cols, rows, h: hh, ridge }
     }
 
-    /// The profile across a way finds a rail beside it, how far and which
-    /// side, and nothing where there is nothing.
     #[test]
     fn the_profile_finds_the_ridge_beside_a_way() {
-        // A way along +y at x = 0: left of it is -x.
         let samples = resample(&[[0.0, -10.0], [0.0, 10.0]], 1.0);
         let (t, prominence, h) = profile(&ridges(-1.5, 0.5, 0.6), &samples);
         assert!((t - 1.5).abs() <= 0.25, "{t}");
@@ -1101,7 +931,6 @@ mod tests {
         assert!(prominence < PROMINENCE, "nothing within reach: {prominence}");
     }
 
-    /// Polyline helpers: resampling keeps the ends, segments cross.
     #[test]
     fn resample_and_cross() {
         let r = resample(&[[0.0, 0.0], [10.0, 0.0], [10.0, 5.5]], 1.0);

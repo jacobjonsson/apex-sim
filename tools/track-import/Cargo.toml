@@ -14,8 +14,6 @@ serde_json.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-# Only for the test that every time zone `zones` names is one the sun
-# knows (APE-419).
 apex-render.workspace = true
 
 [lints]

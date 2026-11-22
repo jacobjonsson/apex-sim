@@ -1,11 +1,3 @@
-//! Telemetry recording.
-//!
-//! Every subsystem exposes its internals as named, unit-tagged channels so
-//! they can be logged, plotted and compared against real-world data.
-//! [`Recorder`] keeps its rows in memory; [`CsvRecorder`] is a real-time
-//! thread's log, written to CSV by a helper thread as it goes; [`stream`]
-//! sends rows live to a plotter (`tools/telemetry-plot`).
-
 pub mod stream;
 
 use std::collections::VecDeque;
@@ -27,36 +19,15 @@ impl Channel {
     }
 }
 
-/// Rows per chunk of a [`Recorder`] or [`CsvRecorder`]: 10 s of `drive`'s
-/// 100 Hz log. Not a power of two: a row's values lie this many `f64`s
-/// apart, and a power-of-two stride puts them all in the same few cache
-/// sets (1024 rows made `record` ~15x slower, 620 against 40 ns, APE-396).
 pub const CHUNK_ROWS: usize = 1000;
-/// Empty chunks a [`CsvRecorder`]'s pool keeps ready (each ~10 s of
-/// `drive`'s log, ~0.8 MB): how long the writer thread may stall before
-/// the recorder has to allocate one itself.
 const POOL_DEPTH: usize = 2;
-/// Full chunks a [`CsvRecorder`] can hand its writer thread before it
-/// holds them back in its backlog.
 const FULL_DEPTH: usize = 2;
-/// Full chunks a [`CsvRecorder`] can hold back without allocating while
-/// its writer is behind (an hour of `drive`'s log; 16 bytes each).
 const BACKLOG_CHUNKS: usize = 360;
-/// How often a [`CsvRecorder`]'s writer looks for full chunks and room in
-/// the pool.
 const WRITER_POLL: Duration = Duration::from_millis(100);
 
-/// Sample storage in fixed-size column chunks: [`CHUNK_ROWS`] rows of every
-/// channel per chunk, one channel after another, so a channel's samples
-/// are contiguous within a chunk. Recording fills the last chunk, then
-/// allocates a new one. A chunk is never moved or copied, so growing costs
-/// only the new chunk. Every row stays in memory, to be read back or
-/// written out; a real-time thread's log is a [`CsvRecorder`].
 #[derive(Debug)]
 pub struct Recorder {
     channels: Vec<Channel>,
-    /// `chunks[k][c * CHUNK_ROWS + r]` is channel `c` of row
-    /// `k * CHUNK_ROWS + r`. Chunks past the last row are spares.
     chunks: Vec<Box<[f64]>>,
     rows: usize,
 }
@@ -66,7 +37,6 @@ impl Recorder {
         Self::with_capacity(channels, 0)
     }
 
-    /// A recorder with chunks for `rows` rows allocated now.
     pub fn with_capacity(channels: Vec<Channel>, rows: usize) -> Self {
         assert!(!channels.is_empty(), "a recorder needs at least one channel");
         let len = channels.len() * CHUNK_ROWS;
@@ -86,7 +56,6 @@ impl Recorder {
         self.rows
     }
 
-    /// Append one row. `row` must have exactly one value per channel.
     pub fn record(&mut self, row: &[f64]) {
         assert_eq!(row.len(), self.channels.len(), "telemetry row width mismatch");
         let (k, r) = (self.rows / CHUNK_ROWS, self.rows % CHUNK_ROWS);
@@ -102,20 +71,17 @@ impl Recorder {
         self.chunks.push(vec![0.0; self.channels.len() * CHUNK_ROWS].into_boxed_slice());
     }
 
-    /// Channel `channel` of row `row`.
     pub fn value(&self, row: usize, channel: usize) -> f64 {
         assert!(row < self.rows, "row out of range");
         assert!(channel < self.channels.len(), "channel index out of range");
         self.chunks[row / CHUNK_ROWS][channel * CHUNK_ROWS + row % CHUNK_ROWS]
     }
 
-    /// Row `i`'s values, one per channel.
     pub fn row(&self, i: usize) -> impl Iterator<Item = f64> + '_ {
         assert!(i < self.rows, "row out of range");
         self.chunks[i / CHUNK_ROWS][i % CHUNK_ROWS..].iter().step_by(CHUNK_ROWS).copied()
     }
 
-    /// One channel's samples as contiguous slices, a chunk at a time.
     pub fn column_chunks(&self, index: usize) -> impl Iterator<Item = &[f64]> + '_ {
         assert!(index < self.channels.len(), "channel index out of range");
         let rows = self.rows;
@@ -129,8 +95,6 @@ impl Recorder {
         self.column_chunks(index).flat_map(|s| s.iter().copied())
     }
 
-    /// CSV with a `name [unit]` header row. Values use Rust's shortest
-    /// round-trip float formatting, so nothing is lost.
     pub fn write_csv<W: Write>(&self, mut w: W) -> io::Result<()> {
         w.write_all(csv_header(&self.channels).as_bytes())?;
         for (k, chunk) in self.chunks[..self.rows.div_ceil(CHUNK_ROWS)].iter().enumerate() {
@@ -140,7 +104,6 @@ impl Recorder {
     }
 }
 
-/// Stores `row` as row `r` of `chunk`.
 #[inline]
 fn put_row(chunk: &mut [f64], r: usize, row: &[f64]) {
     for (slot, &v) in chunk[r..].iter_mut().step_by(CHUNK_ROWS).zip(row) {
@@ -148,14 +111,11 @@ fn put_row(chunk: &mut [f64], r: usize, row: &[f64]) {
     }
 }
 
-/// The CSV's header line: `name [unit]` per channel, then a newline.
 fn csv_header(channels: &[Channel]) -> String {
     let header: Vec<String> = channels.iter().map(|c| format!("{} [{}]", c.name, c.unit)).collect();
     header.join(",") + "\n"
 }
 
-/// The first `rows` rows of `chunk` as CSV lines, values in Rust's
-/// shortest round-trip float formatting.
 fn write_csv_rows<W: Write>(w: &mut W, chunk: &[f64], rows: usize) -> io::Result<()> {
     for r in 0..rows {
         for (c, v) in chunk[r..].iter().step_by(CHUNK_ROWS).enumerate() {
@@ -169,61 +129,30 @@ fn write_csv_rows<W: Write>(w: &mut W, chunk: &[f64], rows: usize) -> io::Result
     Ok(())
 }
 
-/// A chunk with every page written, so the recording thread's first touch
-/// of it maps nothing (a zeroed allocation's pages are mapped on first
-/// write).
 fn mapped_chunk(len: usize) -> Box<[f64]> {
     vec![f64::NAN; len].into_boxed_slice()
 }
 
-/// A chunk on its way to the writer, and its rows ([`CHUNK_ROWS`] but for
-/// the last).
 #[derive(Debug)]
 struct Filled {
     chunk: Box<[f64]>,
     rows: usize,
 }
 
-/// A real-time thread's log, written to CSV as it goes (APE-400). Rows go
-/// into column chunks as a [`Recorder`]'s do; each full chunk goes to a
-/// helper thread (`telemetry log`) that writes its rows and puts it back
-/// in the pool of empty chunks the recorder takes from. Memory stays at a
-/// few chunks however long the session, and a crash loses only the rows
-/// of the chunk being filled (up to 10 s of `drive`'s log). The bytes are
-/// [`Recorder::write_csv`]'s for the same rows.
-///
-/// `record` neither waits nor allocates: empty and full chunks pass
-/// through bounded channels the recording thread only `try_recv`s and
-/// `try_send`s, and the writer only polls them (every 100 ms), so no
-/// thread is ever parked on them for the recording thread to wake.
-///
-/// If the pool is ever dry (the writer starved for ~20 s), the recorder
-/// allocates the chunk itself and counts it ([`Self::pool_misses`]): one
-/// allocation in that step, rather than a gap in the log. If the writer
-/// is behind, full chunks wait in a backlog with room for an hour.
-///
-/// [`Self::finish`] hands over the last rows and returns the writer once
-/// everything is written. Dropping the recorder does the same, without
-/// the result.
 #[derive(Debug)]
 pub struct CsvRecorder<W: Write + Send + 'static> {
     width: usize,
-    /// The chunk being filled (`chunk[c * CHUNK_ROWS + r]`) and its rows.
     chunk: Box<[f64]>,
     filled: usize,
     rows: u64,
     pool: Receiver<Box<[f64]>>,
-    /// To the writer; `None` once the last rows are handed over.
     full: Option<SyncSender<Filled>>,
-    /// Full chunks the writer had no room for yet, oldest first.
     backlog: VecDeque<Box<[f64]>>,
     writer: Option<JoinHandle<io::Result<W>>>,
     pool_misses: u64,
 }
 
 impl<W: Write + Send + 'static> CsvRecorder<W> {
-    /// Starts the writer thread, which writes the header to `w` at once
-    /// and each chunk's rows when it fills.
     pub fn start(channels: Vec<Channel>, w: W) -> io::Result<Self> {
         let (mut rec, writer) = Self::parts(&channels, w, POOL_DEPTH, FULL_DEPTH);
         let handle = thread::Builder::new().name("telemetry log".into()).spawn(move || writer.run())?;
@@ -231,7 +160,6 @@ impl<W: Write + Send + 'static> CsvRecorder<W> {
         Ok(rec)
     }
 
-    /// The recorder and its writer, the writer not yet running.
     fn parts(channels: &[Channel], w: W, pool_depth: usize, full_depth: usize) -> (Self, ChunkWriter<W>) {
         assert!(!channels.is_empty(), "a recorder needs at least one channel");
         let len = channels.len() * CHUNK_ROWS;
@@ -260,17 +188,14 @@ impl<W: Write + Send + 'static> CsvRecorder<W> {
         (rec, writer)
     }
 
-    /// Rows recorded.
     pub fn rows(&self) -> u64 {
         self.rows
     }
 
-    /// Chunks allocated on the recording thread because the pool was dry.
     pub fn pool_misses(&self) -> u64 {
         self.pool_misses
     }
 
-    /// Append one row. `row` must have exactly one value per channel.
     pub fn record(&mut self, row: &[f64]) {
         assert_eq!(row.len(), self.width, "telemetry row width mismatch");
         put_row(&mut self.chunk, self.filled, row);
@@ -281,8 +206,6 @@ impl<W: Write + Send + 'static> CsvRecorder<W> {
         }
     }
 
-    /// The full chunk to the writer (after any held back), the next from
-    /// the pool.
     #[cold]
     fn hand_off(&mut self) {
         let next = self.pool.try_recv().unwrap_or_else(|_| {
@@ -299,14 +222,11 @@ impl<W: Write + Send + 'static> CsvRecorder<W> {
                     self.backlog.push_front(f.chunk);
                     break;
                 }
-                // The writer is gone (it panicked); `finish` says so.
                 Err(TrySendError::Disconnected(_)) => {}
             }
         }
     }
 
-    /// Hands the writer the backlog and the last rows, and closes the
-    /// channel, which ends the writer once it has written them.
     fn hand_over_rest(&mut self) {
         let Some(full) = self.full.take() else { return };
         let held = self.backlog.drain(..).map(|chunk| Filled { chunk, rows: CHUNK_ROWS });
@@ -324,8 +244,6 @@ impl<W: Write + Send + 'static> CsvRecorder<W> {
         Some(handle.join().unwrap_or_else(|_| Err(io::Error::other("the telemetry writer panicked"))))
     }
 
-    /// Writes the last rows and flushes; returns the writer, or the first
-    /// error writing met.
     pub fn finish(mut self) -> io::Result<W> {
         self.close().expect("the writer runs until the recorder finishes")
     }
@@ -337,23 +255,14 @@ impl<W: Write + Send + 'static> Drop for CsvRecorder<W> {
     }
 }
 
-/// A [`CsvRecorder`]'s writer: writes the full chunks in the order they
-/// came, flushing after each, and puts them back in the pool, allocating
-/// new ones only when it has none to reuse. It only `try_recv`s and
-/// `try_send`s, and sleeps between rounds.
 #[derive(Debug)]
 struct ChunkWriter<W> {
     w: W,
-    /// Written in the first round.
     header: Option<String>,
     full: Receiver<Filled>,
-    /// `None` once the recorder has gone.
     pool: Option<SyncSender<Box<[f64]>>>,
-    /// An empty chunk the pool had no room for.
     spare: Option<Box<[f64]>>,
     len: usize,
-    /// The first write error. The writer goes on taking and recycling
-    /// chunks after one, so the recording thread is never held up.
     result: io::Result<()>,
 }
 
@@ -365,9 +274,6 @@ impl<W: Write> ChunkWriter<W> {
         self.result.and_then(|()| self.w.flush()).map(|()| self.w)
     }
 
-    /// Writes the chunks that have filled and tops up the pool; false
-    /// once the recorder has handed over its last rows and they are
-    /// written.
     fn round(&mut self) -> bool {
         if let Some(header) = self.header.take() {
             self.write(|w| w.write_all(header.as_bytes()).and_then(|()| w.flush()));
@@ -394,7 +300,6 @@ impl<W: Write> ChunkWriter<W> {
         true
     }
 
-    /// Puts `chunk` in the pool; gives it back if there is no room.
     fn offer(&mut self, chunk: Box<[f64]>) -> Option<Box<[f64]>> {
         let pool = self.pool.as_ref()?;
         match pool.try_send(chunk) {
@@ -454,8 +359,6 @@ mod tests {
         (0..n).map(|i| Channel::new(format!("ch{i}"), "-")).collect()
     }
 
-    /// Row `i`, channel `c`: varied bits (signs, exponents, NaN, infinity,
-    /// subnormals, -0) from a fixed hash, so any misplaced value shows.
     fn value(i: usize, c: usize) -> f64 {
         let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (c as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
         x ^= x >> 29;
@@ -475,8 +378,6 @@ mod tests {
         (0..n).map(|i| (0..width).map(|c| value(i, c)).collect()).collect()
     }
 
-    /// The row-major recorder's CSV writer (before APE-396), kept to show
-    /// the column chunks write the same bytes.
     fn row_major_csv(channels: &[Channel], samples: &[f64]) -> Vec<u8> {
         let mut w = Vec::new();
         let header: Vec<String> = channels.iter().map(|c| format!("{} [{}]", c.name, c.unit)).collect();
@@ -495,9 +396,6 @@ mod tests {
         w
     }
 
-    /// Both ways to make a recorder store the same rows: columns, rows,
-    /// values and the CSV's bytes match the row-major recorder's, across
-    /// chunk boundaries.
     #[test]
     fn column_chunks_read_and_write_as_the_rows_went_in() {
         let width = 97;
@@ -532,9 +430,6 @@ mod tests {
         assert_eq!(csv, b"ch0 [-],ch1 [-]\n");
     }
 
-    /// The log written as it goes is byte for byte the row-major
-    /// recorder's file, for a partial last chunk, whole chunks only, and
-    /// no rows at all.
     #[test]
     fn a_csv_recorder_writes_the_same_bytes() {
         let width = 97;
@@ -550,16 +445,12 @@ mod tests {
         }
     }
 
-    /// Runs the writer's rounds until it has written everything handed
-    /// over, and returns what it wrote.
     fn written<W: Write>(mut writer: ChunkWriter<W>) -> W {
         while writer.round() {}
         writer.result.unwrap();
         writer.w
     }
 
-    /// Each written chunk goes back to the pool: over 20 chunks of log the
-    /// recorder fills the same three, and never allocates one.
     #[test]
     fn written_chunks_are_reused() {
         let width = 5;
@@ -580,9 +471,6 @@ mod tests {
         assert!(written(writer) == row_major_csv(&channels(width), &rows.concat()));
     }
 
-    /// A writer that never runs: the recorder allocates its chunks and
-    /// counts them, holds back what the writer has no room for, and the
-    /// file still comes out whole and in order once the writer runs.
     #[test]
     fn a_stalled_writer_costs_allocations_not_rows() {
         let width = 3;
@@ -598,8 +486,6 @@ mod tests {
         assert!(csv == row_major_csv(&channels(width), &rows.concat()));
     }
 
-    /// A writer whose output fails: the recorder goes on, and `finish`
-    /// returns the error.
     #[test]
     fn a_write_error_comes_back_from_finish() {
         #[derive(Debug)]
@@ -620,11 +506,6 @@ mod tests {
         assert_eq!(err.to_string(), "disk full");
     }
 
-    /// `drive`'s log past its old 10 minutes (60,000 rows of 97 channels,
-    /// when the row-major `Vec` doubled, copying ~47 MB inside a step):
-    /// each chunk filled is one from the pool, handed to the writer as it
-    /// was, never moved. Prints the slowest `record`, a hand-off included
-    /// (`cargo test -p apex-core --release slowest_record -- --nocapture`).
     #[test]
     fn sixty_thousand_rows_never_move_a_chunk_slowest_record() {
         let (width, n) = (97, 60_001usize);

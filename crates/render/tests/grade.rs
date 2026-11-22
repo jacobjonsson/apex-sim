@@ -1,11 +1,3 @@
-//! GPU test (APE-193): the grade after the tone curve. The same view
-//! (grass under the sky, a dark box against it) ungraded and graded: with
-//! contrast the dark box goes darker and the bright sky brighter, the
-//! grass's hue holds; with no saturation the picture is grey; ungraded is
-//! the renderer's default.
-//!
-//! Needs a Direct3D 12 device and a desktop to open a (small, brief) window
-//! on; without either it prints why and passes.
 #![cfg(windows)]
 
 use apex_core::math::{Quat, Vec3};
@@ -58,7 +50,6 @@ fn the_grade_bends_contrast_and_saturation_and_holds_hues() {
     renderer.set_grade(Grade { contrast: 0.0, saturation: 0.0 });
     let grey = shoot(&mut renderer);
 
-    // The dark box in the middle, the sky above it, the grass below.
     let (boxed, sky, grass) = ((W / 2, H / 2), (W / 2, 10), (W / 2, H - 10));
     let sum = |p: [i32; 3]| p[0] + p[1] + p[2];
     let (b0, b1) = (pixel(&plain, boxed.0, boxed.1), pixel(&graded, boxed.0, boxed.1));
@@ -67,12 +58,10 @@ fn the_grade_bends_contrast_and_saturation_and_holds_hues() {
     eprintln!("box {b0:?} -> {b1:?}, sky {s0:?} -> {s1:?}, grass {g0:?} -> {g1:?}");
     assert!(sum(b1) < sum(b0), "the dark box should go darker: {b0:?} -> {b1:?}");
     assert!(sum(s1) > sum(s0), "the bright sky should go brighter: {s0:?} -> {s1:?}");
-    // Every channel moved alike: the differences between them hold.
     for (a, b) in [(g0, g1), (s0, s1)] {
         let (d0, d1) = (a[1] - a[0], b[1] - b[0]);
         assert!((d0 - d1).abs() <= 3, "hue moved: {a:?} -> {b:?}");
     }
-    // No saturation: grey.
     let q = pixel(&grey, grass.0, grass.1);
     assert!((q[0] - q[1]).abs() <= 2 && (q[1] - q[2]).abs() <= 2, "not grey: {q:?}");
 }

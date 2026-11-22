@@ -1,16 +1,8 @@
-//! A small baseline JPEG encoder (ITU T.81, JFIF) for the opaque map tiles
-//! (photo, hillshade, asphalt, slope): YCbCr with 4:2:0 chroma, the
-//! standard tables of annex K scaled by a quality as libjpeg scales them,
-//! a separable floating-point DCT. A 256 px photo tile is ~20-30 KB this
-//! way against 262 KB as an uncompressed PNG.
-
-/// Natural (row-major) position of each zigzag index.
 const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15,
     23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// Annex K quantization tables, natural order.
 const LUMA_Q: [u16; 64] = [
     16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35,
     55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
@@ -20,7 +12,6 @@ const CHROMA_Q: [u16; 64] = [
     99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
 ];
 
-/// Annex K Huffman tables: code counts per length 1..16, then the values.
 const DC_LUMA_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
 const DC_CHROMA_BITS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
 const DC_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
@@ -43,7 +34,6 @@ const AC_CHROMA_VALS: [u8; 162] = [
     0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
 ];
 
-/// Code and length of each value of a Huffman table.
 struct Codes {
     code: [u16; 256],
     len: [u8; 256],
@@ -66,7 +56,6 @@ impl Codes {
     }
 }
 
-/// Bits out, MSB first, with 0xFF stuffed.
 struct Bits {
     out: Vec<u8>,
     acc: u32,
@@ -99,7 +88,6 @@ impl Bits {
     }
 }
 
-/// The DCT basis: `C[u][x] = c(u) / 2 * cos((2x + 1) u pi / 16)`.
 fn basis() -> [[f32; 8]; 8] {
     let mut c = [[0.0f32; 8]; 8];
     for (u, row) in c.iter_mut().enumerate() {
@@ -111,7 +99,6 @@ fn basis() -> [[f32; 8]; 8] {
     c
 }
 
-/// A quality 1..100 table, as libjpeg scales annex K's (sent in zigzag).
 fn scaled(table: &[u16; 64], quality: u8) -> [u16; 64] {
     let q = u32::from(quality.clamp(1, 100));
     let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
@@ -131,8 +118,6 @@ struct Encoder {
 }
 
 impl Encoder {
-    /// One 8 x 8 block of samples (level-shifted) through the DCT,
-    /// quantized and coded; `pred` is the component's last DC.
     fn block(&mut self, s: &[f32; 64], table: usize, pred: &mut i32) {
         let c = &self.basis;
         let mut tmp = [0.0f32; 64];
@@ -176,8 +161,6 @@ impl Encoder {
     }
 }
 
-/// A coefficient's size category and its bits (negative ones as one's
-/// complement).
 fn magnitude(v: i32) -> (u32, u32) {
     if v == 0 {
         return (0, 0);
@@ -187,11 +170,9 @@ fn magnitude(v: i32) -> (u32, u32) {
     (size, bits)
 }
 
-/// Encode RGBA pixels (alpha ignored) as a baseline JPEG.
 pub fn encode_rgba(w: usize, h: usize, rgba: &[u8], quality: u8) -> Vec<u8> {
     let (lq, cq) = (scaled(&LUMA_Q, quality), scaled(&CHROMA_Q, quality));
     let mut out = vec![0xFF, 0xD8];
-    // JFIF APP0.
     out.extend([0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]);
     for (id, t) in [(0u8, &lq), (1u8, &cq)] {
         out.extend([0xFF, 0xDB, 0, 67, id]);
@@ -266,9 +247,6 @@ pub fn encode_rgba(w: usize, h: usize, rgba: &[u8], quality: u8) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// An image with smooth gradients, edges and a size not a multiple of
-    /// the 16 px blocks decodes (with the importer's decoder) close to
-    /// what went in.
     #[test]
     fn encodes_what_the_decoder_reads_back() {
         let (w, h) = (40, 27);
@@ -293,7 +271,6 @@ mod tests {
         }
         let rms = (err / (3 * w * h) as f64).sqrt();
         assert!(rms < 8.0, "rms {rms}");
-        // A flat area away from the edge is near exact.
         let k = 3 * (13 * w + 32);
         for (c, want) in [200, 40, 30].into_iter().enumerate() {
             assert!((i32::from(img.rgb[k + c]) - want).abs() <= 4, "{:?}", &img.rgb[k..k + 3]);

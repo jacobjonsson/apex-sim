@@ -1,7 +1,3 @@
-//! SHA-256 (FIPS 180-4), for content-addressing evidence. Small enough to
-//! keep here rather than add a dependency; checked against the standard's
-//! test vectors below.
-
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -12,7 +8,6 @@ const K: [u32; 64] = [
 
 const H0: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 
-/// A running SHA-256.
 #[derive(Debug, Clone)]
 pub struct Sha256 {
     state: [u32; 8],
@@ -43,7 +38,6 @@ impl Sha256 {
         }
     }
 
-    /// The digest as 64 lower-case hex digits.
     pub fn hex(mut self) -> String {
         let bits = self.length.wrapping_mul(8);
         self.update(&[0x80]);
@@ -80,14 +74,12 @@ impl Sha256 {
     }
 }
 
-/// The SHA-256 of `data`, hex.
 pub fn of_bytes(data: &[u8]) -> String {
     let mut h = Sha256::default();
     h.update(data);
     h.hex()
 }
 
-/// The SHA-256 of a file and its size in bytes.
 pub fn of_file(path: &Path) -> std::io::Result<(String, u64)> {
     let mut f = File::open(path)?;
     let mut h = Sha256::default();
@@ -113,7 +105,6 @@ mod tests {
         assert_eq!(of_bytes(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(of_bytes(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert_eq!(of_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
-        // A million 'a's, fed in uneven pieces.
         let mut h = Sha256::default();
         let chunk = [b'a'; 997];
         let mut left = 1_000_000;

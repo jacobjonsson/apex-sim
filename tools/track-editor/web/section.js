@@ -1,14 +1,3 @@
-// The cross-section panel (APE-412), beside the profiles in the bottom
-// strip: across the lap at one station, the ground model (DTM) and the
-// surface model (DSM) as lines, the built track's own surface filled by
-// material (asphalt, lines, kerbs, verge, run-off, terrain), the edges,
-// kerbs, barriers and pit lane marked, and the aerial photo's colours as
-// a strip under it. It follows the shared cursor (a pinned station first)
-// when "Follow" is on, else stays on its own station; with the chart
-// focused the arrow keys step along the lap (1 m, Shift 10 m).
-//
-// Seen in the direction of travel: the left of the track on the left.
-
 import { h, fill, num, signed, C } from './dom.js';
 import { stationAtS } from './geometry.js';
 import { MATERIAL_COLOURS, materialRuns, heightRange, surfaceAt, sampleAt, stepS } from './inspect-logic.js';
@@ -26,11 +15,11 @@ export class Section {
     this.on = app.store.get('sectionOn', false);
     this.follow = app.store.get('sectionFollow', true);
     this.half = app.store.get('sectionHalf', 20);
-    this.s = null; // own station's s when not following
+    this.s = null;
     this.data = null;
     this.error = null;
     this.hoverD = null;
-    this.want = null; // the s last asked for
+    this.want = null;
     this.inflight = null;
     this.pending = false;
     new ResizeObserver(() => this.resize()).observe(this.canvas);
@@ -40,7 +29,6 @@ export class Section {
     this.apply();
   }
 
-  /** Shows or hides the panel. */
   toggle(force) {
     this.on = force ?? !this.on;
     this.app.store.set('sectionOn', this.on);
@@ -54,7 +42,6 @@ export class Section {
     if (this.on) { this.resize(); this.update(); }
   }
 
-  /** The s to show: the pinned station, the cursor, or its own. */
   target() {
     const app = this.app, t = app.primary;
     if (!t) return null;
@@ -74,7 +61,6 @@ export class Section {
     const key = `${this.app.track.id}:${this.app.build}:${this.app.stamp[this.app.build]}:${this.half}:${stationAtS(t, s)}`;
     if (key === this.want) return;
     this.want = key;
-    // One request at a time: when it returns, the latest target is asked.
     if (this.inflight) { this.queued = true; return; }
     this.fetch(s, key);
   }
@@ -98,7 +84,6 @@ export class Section {
     }
   }
 
-  /** Steps the own station along the lap (and stops following). */
   step(ds) {
     const t = this.app.primary;
     if (!t) return;
@@ -147,7 +132,6 @@ export class Section {
     requestAnimationFrame(() => { this.pending = false; this.draw(); });
   }
 
-  /** Screen x of an offset (left of the track on the left). */
   X(d) { const s = this.data; return PAD_L + ((s.half - d) / (2 * s.half)) * (this.w - PAD_L - PAD_R); }
   D(x) { const s = this.data; return s.half - ((x - PAD_L) / (this.w - PAD_L - PAD_R)) * 2 * s.half; }
 
@@ -167,7 +151,6 @@ export class Section {
     const [lo, hi] = heightRange(sec);
     const Y = (z) => plotB - ((z - lo) / (hi - lo)) * (plotB - PAD_T);
     const xs = sec.surface.map((_, i) => this.X(sec.from + i * sec.step));
-    // Grid: heights every so many metres.
     ctx.font = `10px ${mono}`;
     ctx.fillStyle = fg3; ctx.strokeStyle = line; ctx.lineWidth = 1;
     const span = hi - lo;
@@ -182,11 +165,9 @@ export class Section {
     ctx.stroke();
     ctx.save();
     ctx.beginPath(); ctx.rect(PAD_L, PAD_T - 2, this.w - PAD_L - PAD_R, plotB - PAD_T + 2); ctx.clip();
-    // The built surface, filled down to the bottom by material.
     for (const r of materialRuns(sec.material)) {
       const a = Math.max(0, r.from - 1), b = r.to;
       ctx.beginPath();
-      // Half a sample either side, so neighbouring runs meet.
       const xa = (xs[a] + xs[r.from]) / 2, xb = r.to + 1 < n ? (xs[b] + xs[b + 1]) / 2 : xs[b];
       ctx.moveTo(xa, plotB);
       ctx.lineTo(xa, Y(r.from > 0 ? (sec.surface[a] + sec.surface[r.from]) / 2 : sec.surface[r.from]));
@@ -199,11 +180,9 @@ export class Section {
       ctx.fill();
     }
     ctx.globalAlpha = 1;
-    // Its top line.
     ctx.beginPath();
     for (let i = 0; i < n; i++) (i ? ctx.lineTo(xs[i], Y(sec.surface[i])) : ctx.moveTo(xs[i], Y(sec.surface[i])));
     ctx.strokeStyle = 'rgba(240,240,240,0.55)'; ctx.lineWidth = 1; ctx.stroke();
-    // The LiDAR: ground (solid) and surface (dashed) models.
     const series = (vals, colour, dash, width) => {
       if (!vals) return;
       ctx.beginPath();
@@ -218,7 +197,6 @@ export class Section {
     };
     series(sec.dsm, '#7fb7e6', [4, 3], 1.2);
     series(sec.dtm, '#f0a35a', [], 1.6);
-    // Barriers: a post from the surface to their height.
     for (const b of sec.barriers || []) {
       const x = this.X(b.offset), z = surfaceAt(sec, b.offset) ?? lo;
       ctx.strokeStyle = C.barrier[b.kind] || '#ddd';
@@ -228,7 +206,6 @@ export class Section {
       ctx.setLineDash([]);
     }
     ctx.restore();
-    // Marks: edges, kerb outer edges, pit lane, verge; labels at the top.
     const mark = (d, colour, label, dash = []) => {
       if (d == null || Math.abs(d) > sec.half) return;
       const x = Math.round(this.X(d)) + 0.5;
@@ -241,7 +218,6 @@ export class Section {
     mark(sec.edges[0], C.right, 'R');
     for (const k of sec.kerbs || []) if (k.kind) mark(k.outer, k.kind === 'flat' ? C.flat : C.raised, null, [2, 2]);
     for (const p of (sec.pit && sec.pit.edges) || []) mark(p, C.pit, 'pit', [5, 3]);
-    // The photo's colours under the chart.
     const py = plotB + 3;
     if (sec.photo) {
       for (let i = 0; i < n; i++) {
@@ -255,19 +231,16 @@ export class Section {
       ctx.fillStyle = fg3; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
       ctx.fillText('no aerial photo', PAD_L, py);
     }
-    // Offset axis (left positive, on the left).
     ctx.fillStyle = fg3; ctx.font = `10px ${mono}`; ctx.textBaseline = 'top'; ctx.textAlign = 'center';
     const ax = py + PHOTO_H + 2;
     const oStep = [1, 2, 5, 10, 20].find((v) => (v / (2 * sec.half)) * (this.w - PAD_L - PAD_R) >= 40) || 20;
     for (let d = -Math.floor(sec.half / oStep) * oStep; d <= sec.half; d += oStep) ctx.fillText(d === 0 ? '0' : `${d > 0 ? 'L' : 'R'}${Math.abs(d)}`, this.X(d), ax);
     ctx.textAlign = 'left';
     ctx.fillText('z [m]', 2, ax);
-    // How much taller than wide the chart draws it.
     const exaggeration = ((plotB - PAD_T) / (hi - lo)) / ((this.w - PAD_L - PAD_R) / (2 * sec.half));
     ctx.textAlign = 'right'; ctx.textBaseline = 'bottom';
     ctx.fillText(`heights ×${num(exaggeration, 1)}`, this.w - PAD_R - 2, plotB - 2);
     ctx.textBaseline = 'top';
-    // The hover readout.
     ctx.textBaseline = 'top'; ctx.font = `10px ${mono}`;
     if (this.hoverD != null) {
       const i = sampleAt(sec, this.hoverD);
@@ -284,7 +257,6 @@ export class Section {
     }
   }
 
-  /** The section's line across the map (screen space), with its left end marked. */
   drawOnMap(ctx, map) {
     const sec = this.data, t = this.app.primary;
     if (!this.on || !sec || !t || sec.build !== this.app.build) return;

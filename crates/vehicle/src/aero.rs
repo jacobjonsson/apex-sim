@@ -1,96 +1,25 @@
-//! Aero map: downforce, balance and drag with ride height, yaw and roll
-//! (APE-187).
-//!
-//! The car file's `[aero]` gives the reference coefficients: drag area
-//! (CdA) and downforce area (ClA, -lift coefficient times area) at each
-//! axle [m^2], for the car at its design ride height in straight air. An
-//! optional `[aero.map]` scales each of the three by factors looked up from
-//! the chassis state every step:
-//!
-//! - **Ride height** at a front and a rear reference point (default: on
-//!   the axles), the floor's height above the ground: bilinear in a grid of
-//!   front x rear ride heights. Heave moves both, pitch moves them apart
-//!   (rake), so the grid covers both.
-//! - **Yaw**, the angle between the body's x axis and the air (no wind:
-//!   the sideslip of the CG), and **roll** relative to the ground: each a
-//!   curve against |angle|, linear between points.
-//!
-//! The factors multiply. Front and rear downforce act above their axles, so
-//! when the two factors differ the centre of pressure moves (the balance,
-//! [`AeroCoefficients::front_share`]), not only the total. Lookups hold the
-//! end values outside a grid or curve (no extrapolation).
-//!
-//! Without a map every factor is 1: the fixed coefficients, unchanged and
-//! bit for bit what the car did before maps.
-//!
-//! # Ride height
-//!
-//! The car measures it each step from its own state ([`AeroAttitude`]): the
-//! reference point is a point of the body, `ride_height` above the ground
-//! with the car at rest at its design ride height. The ground under it is
-//! sampled there (APE-211: one surface query per reference point), and the
-//! height is taken along that ground's normal. So it includes the tires'
-//! squash as well as the suspension travel, and a crest between the axles
-//! brings the floor closer to the ground than the axles' contact patches
-//! say (a dip, further). The old measure, against the line through the
-//! front and rear contact-patch midpoints, is still reported
-//! ([`crate::AeroOutput::axle_line_height`]) to compare.
-//!
-//! # Plank
-//!
-//! The floor itself stops at the ground: an optional `[plank]` puts skid
-//! blocks under it ([`PlankParams`]), each a stiff spring-damper against
-//! the ground under it (one surface query each) with sliding friction, so
-//! a car that bottoms out rests and scrapes on them instead of sinking
-//! through the road with the map held at its edge.
-//!
-//! The skids wear (APE-236) by Archard's law: the volume lost is the
-//! wear coefficient times the load times the distance slid, so each
-//! skid's face recedes at `k N v / A` (load `N`, sliding speed `v`, face
-//! area `A`). A worn skid stands that much higher above the ground: it
-//! touches later, and the floor runs that much lower before it does.
-//! What a skid has lost is measured as real planks are after a session,
-//! against a rule-style limit when the car file gives one.
-
-// Run every step: no Arc, Mutex, RefCell or HashMap (docs/ARCHITECTURE.md).
 #![deny(clippy::disallowed_types)]
 
 use serde::Deserialize;
 
-/// The map in the car file, `[aero.map]`. All factors are dimensionless,
-/// on the `[aero]` coefficients; heights [m], angles [deg].
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AeroMap {
-    /// Where the ride heights are measured: distance behind the front axle
-    /// of the front and rear reference points [m]. Absent = the axles
-    /// (0 and the wheelbase).
     #[serde(default)]
     pub reference_x: Option<[f64; 2]>,
-    /// Ride height at the front and rear reference point with the car at
-    /// rest [m]: where the grid's factors are 1.
     pub ride_height: [f64; 2],
-    /// The grid's front ride heights (one row each) and rear ride heights
-    /// (one column each) [m], increasing.
     pub front_heights: Vec<f64>,
     pub rear_heights: Vec<f64>,
-    /// Factors on `downforce_front`, `downforce_rear` and `drag_area`, one
-    /// row per front ride height. Drag absent = 1.
     pub front: Table,
     pub rear: Table,
     #[serde(default)]
     pub drag: Option<Table>,
-    /// Factors against |yaw| and against |roll| relative to the ground;
-    /// absent = 1.
     #[serde(default)]
     pub yaw: Option<AngleCurve>,
     #[serde(default)]
     pub roll: Option<AngleCurve>,
 }
 
-/// A table of factors in one row-major column (APE-392): row `r` is
-/// `values[r * cols..(r + 1) * cols]`. The car file gives it as a list of
-/// rows, all the same length.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "Vec<Vec<f64>>")]
 pub struct Table {
@@ -120,69 +49,43 @@ impl Table {
         self.cols
     }
 
-    /// Row `r`'s values.
     pub fn row(&self, r: usize) -> &[f64] {
         &self.values[r * self.cols..(r + 1) * self.cols]
     }
 
-    /// Every value, row after row.
     pub fn values(&self) -> &[f64] {
         &self.values
     }
 }
 
-/// Factors against an angle, `[aero.map.yaw]` or `[aero.map.roll]`.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AngleCurve {
-    /// From 0, increasing [deg].
     pub angles_deg: Vec<f64>,
     pub front: Vec<f64>,
     pub rear: Vec<f64>,
-    /// Absent = 1.
     #[serde(default)]
     pub drag: Option<Vec<f64>>,
 }
 
-/// Skid blocks under the floor, `[plank]` in the car file (APE-211).
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PlankParams {
-    /// Each skid's contact point: [distance behind the front axle, left of
-    /// the centreline, height above the ground with the car at rest] [m].
     pub skids: Vec<[f64; 3]>,
-    /// Each skid's stiffness against the ground [N/m] (the skid, the floor
-    /// and its mounts in series).
     pub stiffness: f64,
-    /// Each skid's damping [N s/m]; it only pushes (the skid does not stick
-    /// to the ground as it lifts).
     pub damping: f64,
-    /// Sliding friction coefficient against the road.
     pub friction: f64,
-    /// Archard wear coefficient of a skid on the road [mm^3/(N m)]:
-    /// volume lost per newton of load per metre slid (APE-236). Absent
-    /// (with `skid_area_mm2`): the skids do not wear.
     #[serde(default)]
     pub wear_mm3_per_n_m: Option<f64>,
-    /// Each skid's face on the road [mm^2]: the volume lost spread over it
-    /// is the depth worn.
     #[serde(default)]
     pub skid_area_mm2: Option<f64>,
-    /// Most a skid may lose before the car fails a plank check [mm]
-    /// (rule-style, as real planks are measured after a session). Absent:
-    /// none; wear is still reported.
     #[serde(default)]
     pub wear_limit_mm: Option<f64>,
 }
 
 impl PlankParams {
-    /// The most skids a plank may have (the car's step keeps each one's
-    /// sliding work in a fixed array).
     pub const MAX_SKIDS: usize = 8;
 
-    /// Depth a skid's face recedes per newton of load per metre slid
-    /// [m/(N m)] (the wear coefficient over the face's area); None without
-    /// wear.
     pub fn wear_depth_per_n_m(&self) -> Option<f64> {
         Some(self.wear_mm3_per_n_m? * 1e-9 / (self.skid_area_mm2? * 1e-6))
     }
@@ -218,19 +121,13 @@ impl PlankParams {
     }
 }
 
-/// The chassis state the map is looked up with.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AeroAttitude {
-    /// Front and rear ride height at the reference points [m].
     pub ride_height: [f64; 2],
-    /// |Yaw| of the air relative to the body [rad], 0 ..= pi.
     pub yaw: f64,
-    /// |Roll| relative to the ground [rad].
     pub roll: f64,
 }
 
-/// Downforce areas at each axle and drag area [m^2]: forces are these
-/// times the dynamic pressure 0.5 rho v^2.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AeroCoefficients {
     pub front: f64,
@@ -239,28 +136,23 @@ pub struct AeroCoefficients {
 }
 
 impl AeroCoefficients {
-    /// Total downforce area [m^2].
     pub fn total(&self) -> f64 {
         self.front + self.rear
     }
 
-    /// Aero balance: share of the downforce on the front axle (0 with none).
     pub fn front_share(&self) -> f64 {
         let total = self.total();
         if total > 0.0 { self.front / total } else { 0.0 }
     }
 }
 
-/// Front, rear and drag factors.
 type Factors = [f64; 3];
 
 impl AeroMap {
-    /// The reference points' distances behind the front axle [m].
     pub fn reference_x(&self, wheelbase: f64) -> [f64; 2] {
         self.reference_x.unwrap_or([0.0, wheelbase])
     }
 
-    /// Front, rear and drag factors at `attitude`.
     pub fn factors(&self, attitude: &AeroAttitude) -> Factors {
         let [hf, hr] = attitude.ride_height;
         let grid = |t: &Table| bilinear(&self.front_heights, &self.rear_heights, t, hf, hr);
@@ -304,7 +196,6 @@ impl AeroMap {
                 c.validate(&format!("aero.map.{name}"))?;
             }
         }
-        // At rest the car must see the [aero] coefficients.
         let rest = self.factors(&AeroAttitude { ride_height: self.ride_height, yaw: 0.0, roll: 0.0 });
         if rest.iter().any(|f| (f - 1.0).abs() > 0.01) {
             return Err(format!(
@@ -356,8 +247,6 @@ fn factors_ok<'a>(name: &str, mut v: impl Iterator<Item = &'a f64>) -> Result<()
     Ok(())
 }
 
-/// Index of the segment of increasing `xs` holding `x` and the fraction
-/// along it, held at the ends.
 fn segment(xs: &[f64], x: f64) -> (usize, f64) {
     if xs.len() < 2 || x.is_nan() || x <= xs[0] {
         return (0, 0.0);
@@ -366,13 +255,11 @@ fn segment(xs: &[f64], x: f64) -> (usize, f64) {
     (i, ((x - xs[i]) / (xs[i + 1] - xs[i])).min(1.0))
 }
 
-/// `ys` against `xs`, linear between points, held at the ends.
 fn linear(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     if xs.len() < 2 {
         return ys[0];
     }
     let (i, t) = segment(xs, x);
-    // Exact at the points (the design ride height gives exactly 1).
     if t == 0.0 {
         ys[i]
     } else if t == 1.0 {
@@ -382,8 +269,6 @@ fn linear(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     }
 }
 
-/// `table` (row, column) at (x along `rows`, y along `cols`), bilinear,
-/// held at the edges.
 fn bilinear(rows: &[f64], cols: &[f64], table: &Table, x: f64, y: f64) -> f64 {
     let (i, t) = segment(rows, x);
     let at = |r: usize| linear(cols, table.row(r), y);
@@ -451,7 +336,6 @@ mod tests {
     fn balance_moves_with_the_factors() {
         let c = |f: Factors| AeroCoefficients { front: 0.65 * f[0], rear: 1.18 * f[1], drag: 0.86 * f[2] };
         let rest = c(at(0.03, 0.05, 0.0)).front_share();
-        // Nose down, tail up (braking): more front, less rear.
         assert!(c(at(0.02, 0.05, 0.0)).front_share() > rest + 0.02);
         assert_eq!(AeroCoefficients::default().front_share(), 0.0);
     }
@@ -469,7 +353,6 @@ mod tests {
         bad(|m| m.rear = table(&[&[1.1, 1.0], &[1.1, 1.0]]), "rows");
         bad(|m| m.front = table(&[&[1.2, 1.3], &[0.9, 1.1], &[0.8, 0.9]]), "must be 1");
         bad(|m| m.rear = table(&[&[-0.1, 1.0], &[1.1, 1.0], &[1.0, 0.9]]), ">= 0");
-        // A ragged table does not parse.
         assert!(Table::try_from(vec![vec![1.0, 1.0], vec![1.0]]).is_err());
         bad(|m| m.ride_height[0] = 0.0, "ride_height");
         bad(|m| m.reference_x = Some([2.0, 0.0]), "reference_x");

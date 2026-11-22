@@ -1,66 +1,3 @@
-//! The performance gate of `cargo xtask verify --perf`: the bench's and
-//! the perf previews' numbers against this machine's baseline.
-//!
-//! Baselines live in data/perf/baseline.toml, one per machine (GPU, CPU
-//! and its threads: timings only compare on the same hardware) and
-//! track. The file is checked in, not under out/: every worktree on the
-//! machine then gates against the same numbers, and a new baseline shows
-//! in review like any other change. The gate reads it as approved on
-//! `main` (refs.rs, APE-332), never the branch's copy. `--save-baseline`
-//! writes this run's numbers over the machine's entry in the working
-//! tree: the run then needs review, and the numbers judge later runs only
-//! once approved and merged to main. No approved baseline for the
-//! machine and track, or a metric without one, needs review too.
-//!
-//! Timing is noisy (other agents share the machine), so the perf
-//! preview runs several times and its medians count, and each metric's
-//! tolerance (below, [`spec`]) is wider than the spread measured between
-//! runs on an unchanged tree, with an absolute floor for the small ones.
-//!
-//! The spread, three `--only bench,perf` runs on an unchanged tree
-//! (RTX 5070 Ti, other agents building and rendering alongside), as
-//! (max - min) / median of the three runs' numbers:
-//!
-//! - perf previews (medians of 3; then with 12 cars, one since APE-386):
-//!   fps 0.1 % (vsync-capped at
-//!   240), GPU frame mean 0.3 % and p99 0.3 %, `set_torque -> write` p99
-//!   0.9 %, input -> force p99 0.9 %, physics busy p50 1.4 % but p99 50 %
-//!   (71 to 108 us; one run's 479), render thread p50 16 %, no underruns
-//! - bench (one run per preset, then 24 cars, triple screens): GPU frame mean
-//!   up to 1.1 %, p99 up to 4.5 %, passes up to 4 % (smaller ones less
-//!   than 0.01 ms apart), `set_torque -> write` p99 up to 15 %; fps 5 to
-//!   29 % (the cold first run), input -> force p99 up to 106 %
-//!
-//! So the tolerances are those asked for (FFB p99 +15 %, GPU +10 %, fps
-//! -10 %) where the spread allows, wider where it does not (GPU frame p99
-//! +15 %, the bench's FFB p99 +25 %, render thread p50 +30 %), and the
-//! physics p99 only catches a doubling; its p50 (+15 %) catches the rest.
-//!
-//! APE-320 added what the CPU asks of the GPU and the physics step by
-//! phase. Their spread over three runs (2026-11-18, one car):
-//!
-//! - bench, per preset: draws, shadow draws, triangles and upload bytes
-//!   per frame 0.0-0.1 % (the robot's path is the same each run: low
-//!   1269 draws, 509 into the shadow map, 4.21 M triangles, 182 kB),
-//!   render thread p99 1.6-4.8 %
-//! - perf previews: physics busy p50 8.5 % that day (42.6 to 46.4 us);
-//!   the step's phases per step much less: step p50 0.0 %, p99 3.6 %,
-//!   each phase's p50 0-2.5 % (percentiles fall in ~3 % buckets,
-//!   `apex_core::phase`); 1 steady allocation (the robot's learning at
-//!   the line)
-//!
-//! So draws, shadow draws and triangles get +1 %, uploads +5 %, the
-//! render thread p99 +15 %, each phase's p50 and the step's +15 % (at
-//! least 1 and 5 us), the step's p99 +30 % (at least 20 us), and steady
-//! allocations at most 5 more: a step that allocates makes thousands.
-//!
-//! APE-401 added the render thread's allocations in a steady frame (after
-//! the first second, screenshot and video frames apart; `FrameMeter` in
-//! tools/drive/src/app/step_meter.rs), in the perf previews and each bench
-//! preset: 0 in every run since APE-326 (2,643 preview frames; 1,680 per
-//! preset), 34 in the first second. At most 5 more, like the physics
-//! step's: a frame that allocates makes thousands.
-
 use apex_evidence::provenance::cpu_name;
 use apex_evidence::{Metric, Source, SourceKind, Status, Threshold};
 use serde::{Deserialize, Serialize};
@@ -71,16 +8,11 @@ use std::process::Command;
 use super::refs::Approved;
 use super::{Options, Outcome, round, xtask_rerun};
 
-/// `drive bench` for the gate: the three presets under one sky [s each].
 pub(crate) const BENCH_SECONDS: &str = "8";
-/// The perf preview: this long [s] (one car, practice only since
-/// APE-386; it ran with a 12-car field before).
 pub(crate) const PERF_SECONDS: &str = "12";
 
 const BASELINE_PATH: &str = "data/perf/baseline.toml";
 
-/// What the perf steps measured: each perf preview's summary and the
-/// bench's.
 #[derive(Debug, Default)]
 pub(crate) struct Runs {
     pub(crate) previews: Vec<Value>,
@@ -92,8 +24,6 @@ impl Runs {
         self.previews.is_empty() && self.bench.is_none()
     }
 
-    /// The machine: the GPU the runs rendered on, the CPU and its
-    /// threads.
     fn machine(&self) -> String {
         let adapter = self
             .previews
@@ -110,7 +40,6 @@ impl Runs {
         self.previews.iter().chain(self.bench.iter()).find_map(|d| d["track"].as_str()).unwrap_or("none").to_string()
     }
 
-    /// Every metric: its median over the runs and the runs' values.
     pub(crate) fn metrics(&self) -> BTreeMap<String, Vec<f64>> {
         let mut m: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for d in &self.previews {
@@ -130,12 +59,6 @@ impl Runs {
     }
 }
 
-/// A run's gated numbers: a perf preview's, or a bench run's. The bench
-/// runs once per preset, cold for the first, on triple
-/// screens and no sound: its GPU times hold to a few per cent, its
-/// `set_torque -> write` p99 to 15 %, but its fps (vsync-capped, 171 to
-/// 240 cold), input -> force p99 (3.3 to 7.0 ms) and physics loop (p99
-/// 200 to 700 us) do not, so only the perf previews' medians gate those.
 pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
     let mut out = Vec::new();
     let mut add = |k: &str, v: &Value| {
@@ -152,15 +75,11 @@ pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
                 add(&format!("gpu_{name}_ms"), v);
             }
         }
-        // What the CPU asks of the GPU (APE-320): a scenery change that
-        // doubles the draws fails here before the GPU time moves.
         add("draws", &r["draws"]);
         add("shadow_draws", &r["shadow_draws"]);
         add("triangles_m", &r["triangles_m"]);
         add("upload_kb", &r["upload_kb"]);
         add("cpu_render_p99_ms", &r["cpu_render_p99_ms"]);
-        // Triple screens and two mirrors: the per-view lists the preview's
-        // one screen does not reach (APE-401).
         add("render_steady_allocations", &r["render_allocations"]["steady"]["allocations"]);
     } else {
         add("fps", &r["fps"]);
@@ -169,8 +88,6 @@ pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
         add("physics_busy_p99_us", &r["physics_busy_us"]["p99"]);
         add("cpu_render_p50_ms", &r["cpu_render_p50_ms"]);
         add("audio_underruns", &r["audio_underruns"]);
-        // The physics step by phase (APE-318), and what a settled step
-        // allocates.
         let phases = &r["physics_phases_us"];
         add("physics_step_p50_us", &phases["step"]["p50"]);
         add("physics_step_p99_us", &phases["step"]["p99"]);
@@ -183,18 +100,14 @@ pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
     out
 }
 
-/// The physics step's phases the gate reads (`apex_core::phase`).
 const PHASES: [&str; 10] = ["car", "surface", "tires", "drivetrain", "barriers", "robot", "marshal", "sound", "telemetry", "other"];
 
-/// Which way a metric gets worse.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Worse {
     Up,
     Down,
 }
 
-/// A metric's tolerance: worse by more than `share` of the baseline, and
-/// by more than `floor` (its unit), fails.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Spec {
     pub(crate) worse: Worse,
@@ -203,8 +116,6 @@ pub(crate) struct Spec {
     unit: &'static str,
 }
 
-/// The tolerance for metric `name`: about twice the spread measured
-/// between runs on an unchanged tree (the module's header).
 pub(crate) fn spec(name: &str) -> Spec {
     let s = |worse, share, floor, unit| Spec { worse, share, floor, unit };
     let bench = name.starts_with("bench.");
@@ -216,29 +127,18 @@ pub(crate) fn spec(name: &str) -> Spec {
         "set_torque_to_write_p99_ms" if bench => s(Worse::Up, 0.25, 0.2, "ms"),
         "set_torque_to_write_p99_ms" | "input_to_force_write_p99_ms" => s(Worse::Up, 0.15, 0.1, "ms"),
         "physics_busy_p50_us" => s(Worse::Up, 0.15, 5.0, "us"),
-        // Swings by half between medians: only a gross spike fails.
         "physics_busy_p99_us" => s(Worse::Up, 1.0, 50.0, "us"),
         "cpu_render_p50_ms" => s(Worse::Up, 0.30, 0.1, "ms"),
         "audio_underruns" => s(Worse::Up, 0.0, 2.0, ""),
-        // APE-320, from the spread measured (the module's header).
-        // Draws, triangles and uploads follow the robot's path, the same
-        // each run to 0.1 %: a tight band.
         "draws" | "shadow_draws" => s(Worse::Up, 0.01, 2.0, ""),
         "triangles_m" => s(Worse::Up, 0.01, 0.01, "M"),
         "upload_kb" => s(Worse::Up, 0.05, 2.0, "kB"),
         "cpu_render_p99_ms" => s(Worse::Up, 0.15, 0.05, "ms"),
-        // A step's phases, per step rather than per loop: steadier than
-        // the busy time (2.5 % against 8.5 %).
         "physics_step_p50_us" => s(Worse::Up, 0.15, 5.0, "us"),
         "physics_step_p99_us" => s(Worse::Up, 0.30, 20.0, "us"),
-        // One at the line per lap is the robot's learning; a step that
-        // allocates makes thousands.
         "physics_steady_allocations" => s(Worse::Up, 0.0, 5.0, ""),
-        // 0 after the first second (APE-326); a frame that allocates
-        // makes ~2,000 in a bench preset and ~2,600 in a perf preview.
         "render_steady_allocations" => s(Worse::Up, 0.0, 5.0, ""),
         p if p.starts_with("physics_") && p.ends_with("_p50_us") => s(Worse::Up, 0.15, 1.0, "us"),
-        // A GPU pass's mean: small numbers, so an absolute floor.
         _ => s(Worse::Up, 0.10, 0.03, "ms"),
     }
 }
@@ -253,7 +153,6 @@ pub(crate) fn median(v: &[f64]) -> f64 {
     }
 }
 
-/// The perf step's line: the medians that matter most.
 pub(crate) fn median_line(runs: &[Value]) -> Option<String> {
     if runs.is_empty() {
         return None;
@@ -279,18 +178,15 @@ struct BaselineFile {
 pub(crate) struct Baseline {
     pub(crate) machine: String,
     pub(crate) track: String,
-    /// When and at which commit it was saved.
     saved: String,
     commit: String,
     pub(crate) metrics: BTreeMap<String, f64>,
 }
 
-/// The working tree's baselines (what `--save-baseline` writes into).
 fn load() -> BaselineFile {
     fs::read_to_string(BASELINE_PATH).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
 }
 
-/// The baselines in a baseline file's text.
 pub(crate) fn parse_baselines(text: &str) -> Option<Vec<Baseline>> {
     toml::from_str::<BaselineFile>(text).ok().map(|f| f.baseline)
 }
@@ -310,17 +206,14 @@ fn save(file: &BaselineFile) -> Result<(), String> {
     fs::write(BASELINE_PATH, format!("{HEADER}\n{text}")).map_err(|e| e.to_string())
 }
 
-/// One metric against the baseline.
 #[derive(Debug)]
 struct Comparison {
     name: String,
     baseline: Option<f64>,
     now: Option<f64>,
-    /// This run's values (one per perf preview).
     samples: Vec<f64>,
     limit: Option<f64>,
     spec: Spec,
-    /// None: not judged (no baseline for it).
     pass: Option<bool>,
 }
 
@@ -350,16 +243,13 @@ impl Comparison {
     }
 }
 
-/// The gate's verdict.
 #[derive(Debug)]
 pub(crate) struct Gate {
     machine: String,
     track: String,
     baseline: Option<Baseline>,
     comparisons: Vec<Comparison>,
-    /// Saved as the new baseline (`--save-baseline`), or why not.
     saved: Option<Result<(), String>>,
-    /// The commit the baseline was read at.
     approved_at: Option<String>,
 }
 
@@ -367,10 +257,8 @@ pub(crate) fn gate(runs: &Runs, save_baseline: bool, approved: &Approved) -> Gat
     let machine = runs.machine();
     let track = runs.track();
     let mut file = load();
-    // Judged against the baseline as approved on main, not the branch's.
     let baseline = approved.text(BASELINE_PATH).and_then(|t| parse_baselines(&t)).unwrap_or_default().into_iter().find(|b| b.machine == machine && b.track == track);
     let metrics = runs.metrics();
-    // Only the steps that ran are judged.
     let ran = |name: &str| (name.starts_with("perf.") && !runs.previews.is_empty()) || (name.starts_with("bench.") && runs.bench.is_some());
     let mut names: Vec<String> = metrics.keys().cloned().collect();
     if let Some(b) = &baseline {
@@ -399,7 +287,6 @@ pub(crate) fn gate(runs: &Runs, save_baseline: bool, approved: &Approved) -> Gat
         let commit = Command::new("git").args(["rev-parse", "--short", "HEAD"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         let mine = file.baseline.iter().find(|b| b.machine == machine && b.track == track).cloned();
         let mut entry = mine.or_else(|| baseline.clone()).unwrap_or(Baseline { machine: machine.clone(), track: track.clone(), saved: String::new(), commit: String::new(), metrics: BTreeMap::new() });
-        // The steps that ran replace their numbers; the others' stay.
         entry.metrics.retain(|k, _| !ran(k));
         entry.metrics.extend(metrics.iter().map(|(k, v)| (k.clone(), round(median(v), 4))));
         entry.saved = today();
@@ -411,10 +298,8 @@ pub(crate) fn gate(runs: &Runs, save_baseline: bool, approved: &Approved) -> Gat
     Gate { machine, track, baseline, comparisons, saved, approved_at: approved.commit.clone() }
 }
 
-/// Today's date (UTC), YYYY-MM-DD.
 pub(crate) fn today() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    // Days to civil date (Howard Hinnant's algorithm).
     let z = (secs / 86_400) as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -432,8 +317,6 @@ impl Gate {
         self.comparisons.iter().filter(|c| c.pass == Some(false)).collect()
     }
 
-    /// Each comparison as a metric: its median, the limit the baseline and
-    /// tolerance give, and where they come from.
     fn metrics(&self) -> Vec<Metric> {
         let reference = format!("{BASELINE_PATH}#{} / {}", self.machine, self.track);
         self.comparisons
@@ -464,7 +347,6 @@ impl Gate {
             (None, Some(_)) if failing.is_empty() => format!("{judged} metrics within tolerance"),
             (None, Some(_)) => format!("{} of {judged} metrics over tolerance: {}", failing.len(), failing.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")),
         };
-        // A saved baseline is not judged against: it needs review instead.
         let pass = if self.saved.is_some() { !saved_failed } else { failing.is_empty() };
         let at = self.approved_at.as_deref().map_or("-", |c| &c[..c.len().min(10)]);
         let mut review = Vec::new();
@@ -548,8 +430,6 @@ mod tests {
         assert_eq!(spec("perf.fps").worse, Worse::Down);
     }
 
-    /// The bench's draws and CPU time and the previews' physics phases
-    /// are read and gated (APE-320).
     #[test]
     fn draws_cpu_and_physics_phases_are_gated() {
         let bench = json!({ "draws": 1396.0, "shadow_draws": 310.0, "triangles_m": 5.3, "upload_kb": 7.5, "cpu_render_p99_ms": 0.8, "gpu_ms": { "passes": {} } });
@@ -565,7 +445,6 @@ mod tests {
         let m: BTreeMap<String, f64> = run_metrics(&preview, false).into_iter().collect();
         assert_eq!((m["physics_step_p50_us"], m["physics_car_p50_us"], m["physics_steady_allocations"]), (50.0, 7.0, 1.0));
         assert!(!m.contains_key("physics_tires_p50_us"), "a phase the run did not report is not made up");
-        // Draws are deterministic for the camera path: a tight band.
         let d = spec("bench.high.draws");
         assert!(d.worse == Worse::Up && d.share <= 0.05);
         assert_eq!(spec("perf.physics_marshal_p50_us").unit, "us");
@@ -573,9 +452,6 @@ mod tests {
         assert_eq!((a.share, a.floor), (0.0, 5.0));
     }
 
-    /// The render thread's steady-frame allocations are read from the
-    /// perf previews and each bench preset, and a frame that allocates
-    /// fails against a baseline of 0 (APE-401).
     #[test]
     fn render_steady_allocations_are_gated() {
         let frames = |steady: u64| json!({ "render_allocations": { "warmup": { "allocations": 34 }, "steady": { "allocations": steady }, "shots": { "allocations": 900 } } });

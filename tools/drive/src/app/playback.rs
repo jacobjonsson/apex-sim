@@ -1,5 +1,3 @@
-//! `drive replay`: plays a recorded session back.
-
 use apex_core::math::Vec3;
 use apex_core::latency;
 use apex_core::profile;
@@ -27,8 +25,6 @@ use super::shared::{PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, Shared, handoffs, hud
 use super::telemetry::{print_stream_stats, start_stream, telemetry_channels, telemetry_row};
 use super::venue::{Venue, surface_text, track_mismatch};
 
-/// A replay being played into a car: the tape's commands and controls,
-/// the car, and lap timing as the session had it.
 pub(crate) struct Playback<'a> {
     player: replay::Player<'a>,
     venue: &'a Venue,
@@ -37,10 +33,7 @@ pub(crate) struct Playback<'a> {
     pub(crate) out: CarOutput,
     pub(crate) controls: Controls,
     timer: LapTimer,
-    /// The barriers the car can hit (APE-29).
     barriers: Option<Barriers>,
-    /// The last step's contact impulse and friction power, for the
-    /// sound.
     pub(crate) touch: (f64, f64),
 }
 
@@ -61,7 +54,6 @@ impl<'a> Playback<'a> {
         }
     }
 
-    /// Steps played so far.
     pub(crate) fn steps(&self) -> u64 {
         self.player.steps()
     }
@@ -70,8 +62,6 @@ impl<'a> Playback<'a> {
         self.steps() as f64 * self.dt
     }
 
-    /// One recorded step; false at the end of the tape. Timing events
-    /// come back as console lines.
     pub(crate) fn step(&mut self, lines: &mut Vec<String>) -> bool {
         let resets = self.player.resets();
         let venue = self.venue;
@@ -94,7 +84,6 @@ impl<'a> Playback<'a> {
         true
     }
 
-    /// Whether the car ended where the recording did. Err if not.
     pub(crate) fn verdict(&self, tape: &Tape) -> AnyResult<String> {
         let digest = self.car.state_digest();
         match tape.end {
@@ -121,9 +110,6 @@ impl<'a> Playback<'a> {
     }
 }
 
-/// The `count` hardest slides of a session, at least `gap` s apart: (time
-/// [s], peak tire friction power [W]), in time order. Plays the tape
-/// through once, headless.
 fn hardest_slides(tape: &Tape, venue: &Venue, count: usize, gap: f64) -> Vec<(f64, f64)> {
     let mut pb = Playback::new(tape, venue);
     let mut lines = Vec::new();
@@ -147,9 +133,6 @@ fn hardest_slides(tape: &Tape, venue: &Venue, count: usize, gap: f64) -> Vec<(f6
     picked
 }
 
-/// `drive replay FILE`: a recorded session played into a fresh car,
-/// shown like the preview (or `headless`). No devices, no force
-/// feedback.
 pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArgs, stream_port: Option<u16>) -> AnyResult<()> {
     let tape = Tape::read(path)?;
     let h = &tape.header;
@@ -200,8 +183,6 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
         return Ok(());
     }
 
-    // Screenshots: the car from behind and above just after each of
-    // the hardest slides (at least 3 s apart), looking over its marks.
     let shots: Vec<Shot> = match &display.shots {
         Some(dir) => {
             fs::create_dir_all(dir)?;
@@ -236,10 +217,7 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
             let mut track_hint = None;
             let mut lines = Vec::new();
             let mut ended: Option<Instant> = None;
-            // The replay's clock [s]: it stands while paused (P), and
-            // F5 plays the session again from the start (APE-42).
             let (mut played, mut last) = (0.0, Instant::now());
-            // The last snapshot published, the next one carries on from.
             let mut snap = Snapshot::default();
             while !shared.stop.load(Ordering::SeqCst) {
                 let now = Instant::now();
@@ -254,7 +232,6 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
                     (played, ended) = (0.0, None);
                 }
                 if let Some(at) = ended {
-                    // Hold the last frame a moment, then close.
                     if at.elapsed() > Duration::from_secs(1) {
                         break;
                     }

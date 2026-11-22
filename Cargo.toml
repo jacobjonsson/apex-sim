@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/*"]
-# Python scripts for Blender, not a crate (APE-205).
 exclude = ["tools/blender"]
 
 [workspace.package]
@@ -19,31 +18,21 @@ apex-vehicle = { path = "crates/vehicle" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
-# Latest-value buffers between threads (apex_core::latest, APE-395). MPL-2.0.
 triple_buffer = "9.0.1"
 apex-platform = { path = "crates/platform" }
 apex-render = { path = "crates/render" }
 apex-track = { path = "crates/track" }
 windows = "0.62"
-# Profiling (behind apex-core's `tracy` feature). 0.19 bundles Tracy 0.14.1
-# (use the 0.14.x profiler GUI); collect only while a profiler is connected, listen on localhost.
 tracy-client = { version = "0.19", default-features = false, features = ["enable", "ondemand", "only-localhost"] }
 
 [workspace.lints.rust]
-# Unsafe is denied by default. Platform crates (DirectInput FFB, Vulkan) will
-# opt back in explicitly and keep their unsafe surface small and audited.
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-# clippy.toml's disallowed types (Arc, Mutex, RefCell, HashMap, ...) are
-# fine where code loads; the modules that run whole per step deny them
-# with `#![deny(clippy::disallowed_types)]` (docs/ARCHITECTURE.md, Lints).
 disallowed_types = "allow"
 
-# Physics code is unusably slow unoptimized; keep our own crates debuggable
-# while compiling dependencies at full speed.
 [profile.dev]
 opt-level = 1
 
@@ -53,13 +42,8 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
-debug = "line-tables-only" # keeps profilers (Tracy, VTune, perf) useful
+debug = "line-tables-only"
 
-# The edit-build-run loop (`--profile fast-release`): release without LTO,
-# with 16 codegen units and incremental builds, so a change in tools/drive
-# rebuilds in ~5 s instead of ~40 s. The sim's results match release; it
-# just runs a little slower. Measure performance and ship with `release`.
-# Output goes to target/fast-release/. See README.md, "Builds for agents".
 [profile.fast-release]
 inherits = "release"
 lto = false

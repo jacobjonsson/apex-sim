@@ -1,53 +1,16 @@
-//! The nearest station to a point, for [`crate::Track::locate`] (APE-394).
-//!
-//! A lookup runs several times every physics step (the lap timer, the
-//! robot, its marshal), so it reads the stations' centres as columns of
-//! their own: 16 bytes a station rather than a whole `Station`. Without
-//! a hint it searches a grid of the centres outward from the point,
-//! rather than every station; with one it searches a narrow window round
-//! the hint and widens to the full window only when it cannot prove the
-//! narrow one holds the answer.
-//!
-//! Both choose exactly the station the plain scans chose (the reference
-//! scans below, which the tests hold them to): the least squared
-//! horizontal distance, computed the same way, and among equal distances
-//! the first in the scan's order.
-
 #![deny(clippy::disallowed_types)]
 
-/// A hinted lookup searches this many stations either side of the hint.
 pub(crate) const HINT_REACH: usize = 60;
-/// A hinted lookup first searches this far either side of the hint [m]
-/// (in stations, at least one): far enough for the car's next position
-/// and for its wheels round its own station.
 const NEAR_REACH: f64 = 16.0;
-/// Grid cell size [m]: a cell holds a few metres of centreline (two runs
-/// of it where the track passes itself), so a point on the track settles
-/// in the 3 x 3 cells round it.
 const CELL: f64 = 8.0;
-/// Rounding allowance [m] when a distance bound rules stations out: a
-/// station is passed over only when it is certainly farther, by more than
-/// the rounding in distances of a few kilometres (~1e-12 m).
 const MARGIN: f64 = 1e-6;
 
-/// The stations' centres, and the indexes over them.
 #[derive(Debug)]
 pub(crate) struct StationCentres {
-    /// Centre per station, horizontal [m].
     x: Vec<f64>,
     y: Vec<f64>,
-    /// A hinted lookup's narrow window: this many stations either side.
     near: usize,
-    /// Per station: the least horizontal distance from its centre to the
-    /// centre of any station more than `near` and at most [`HINT_REACH`]
-    /// away, either way round [m]. A point within d of the hint is at
-    /// least this less d from all of those. Minus infinity when the hint
-    /// window wraps onto itself (fewer than 2 x [`HINT_REACH`] + 1
-    /// stations), so the narrow window is never trusted there.
     clear: Vec<f64>,
-    /// Grid of the stations by centre, [`CELL`] square from `min`, row by
-    /// row; each cell's stations are `items[starts[c]..starts[c + 1]]`, in
-    /// increasing index.
     min: (f64, f64),
     dims: (usize, usize),
     starts: Vec<u32>,
@@ -55,8 +18,6 @@ pub(crate) struct StationCentres {
 }
 
 impl StationCentres {
-    /// Indexes the centres (x, y per station, in order round the lap)
-    /// of stations `spacing` apart [m].
     pub(crate) fn build(centres: impl IntoIterator<Item = (f64, f64)>, spacing: f64) -> Self {
         let (x, y): (Vec<f64>, Vec<f64>) = centres.into_iter().unzip();
         let n = x.len();
@@ -78,8 +39,6 @@ impl StationCentres {
         let (lo, hi) = if n == 0 { ((0.0, 0.0), (0.0, 0.0)) } else { (lo, hi) };
         let dims = (((hi.0 - lo.0) / CELL).floor() as usize + 1, ((hi.1 - lo.1) / CELL).floor() as usize + 1);
         let mut centres = Self { x, y, near, clear, min: lo, dims, starts: Vec::new(), items: Vec::new() };
-        // Compressed rows: count per cell, prefix sums, then fill in
-        // station order (so each cell lists its stations in index order).
         let cell_of = |c: &Self, i: usize| {
             let (cx, cy) = c.cell_of(c.x[i], c.y[i]);
             cy as usize * c.dims.0 + cx as usize
@@ -103,22 +62,16 @@ impl StationCentres {
         centres
     }
 
-    /// Squared horizontal distance from station `i`'s centre to (px, py)
-    /// [m^2], in the reference scans' arithmetic (ties must stay ties).
     #[inline]
     fn dist2(&self, i: usize, px: f64, py: f64) -> f64 {
         (self.x[i] - px).powi(2) + (self.y[i] - py).powi(2)
     }
 
-    /// The grid cell holding (x, y), clamped into the grid.
     fn cell_of(&self, x: f64, y: f64) -> (i64, i64) {
         let c = |v: f64, lo: f64, dim: usize| (((v - lo) / CELL).floor() as i64).clamp(0, dim as i64 - 1);
         (c(x, self.min.0, self.dims.0), c(y, self.min.1, self.dims.1))
     }
 
-    /// The station nearest (px, py), with a hint (the previous result's
-    /// index) among those within [`HINT_REACH`] of it, else among all.
-    /// Equal to [`Self::scan`] (with no stations, 0).
     pub(crate) fn nearest(&self, px: f64, py: f64, hint: Option<usize>) -> usize {
         match hint {
             Some(h) => self.nearest_near(px, py, h),
@@ -126,13 +79,6 @@ impl StationCentres {
         }
     }
 
-    /// Hinted: the narrow window first. A station outside it but inside
-    /// the full one is at least `clear[h]` from the hint's centre, so at
-    /// least that less the point's distance from the hint from the point:
-    /// when the narrow window's best is nearer than that, it is the full
-    /// window's best, and the first of its ties in the full window's order
-    /// too (the narrow window is a run of that order). Else the full
-    /// window, as the scan.
     fn nearest_near(&self, px: f64, py: f64, hint: usize) -> usize {
         let n = self.x.len();
         if n == 0 {
@@ -145,8 +91,6 @@ impl StationCentres {
             for k in -r..=r {
                 let i = (h as isize + k).rem_euclid(n as isize) as usize;
                 let d = self.dist2(i, px, py);
-                // Strictly less: the first of equals stays (NaN never wins,
-                // as total_cmp ranks it last).
                 if best.1.is_none() || d.total_cmp(&best.0).is_lt() {
                     best = (d, Some(i));
                 }
@@ -160,9 +104,6 @@ impl StationCentres {
         first_min(HINT_REACH).1
     }
 
-    /// Unhinted: the grid's cells in growing squares round the point's
-    /// cell, until no station outside the square can be as near as the
-    /// best found. Among equal distances the lowest index, as the scan.
     fn nearest_anywhere(&self, px: f64, py: f64) -> usize {
         let n = self.x.len();
         if n == 0 || !(px.is_finite() && py.is_finite()) {
@@ -183,9 +124,6 @@ impl StationCentres {
         };
         let mut found = visit((cx, cy));
         for r in 1.. {
-            // The searched square: cells cx - r + 1 ..= cx + r - 1 (and
-            // so on), clamped. Nothing lies beyond a side at the grid's
-            // edge; the rest are this far from the point at least.
             let (x0, x1, y0, y1) = ((cx - r + 1).max(0), (cx + r - 1).min(last.0), (cy - r + 1).max(0), (cy + r - 1).min(last.1));
             let edge = |k: i64| k as f64 * CELL;
             let bound = [
@@ -200,7 +138,6 @@ impl StationCentres {
             if found.sqrt() + MARGIN < bound || bound == f64::INFINITY {
                 break;
             }
-            // The ring r out: its top and bottom rows, then its sides.
             for x in (cx - r).max(0)..=(cx + r).min(last.0) {
                 for y in [cy - r, cy + r] {
                     if (0..=last.1).contains(&y) {
@@ -219,15 +156,10 @@ impl StationCentres {
         best.1
     }
 
-    /// Every station, first of the least: the reference for an unhinted
-    /// lookup (and its fallback for a point that is not finite).
     fn scan_all(&self, px: f64, py: f64) -> usize {
         (0..self.x.len()).min_by(|&a, &b| self.dist2(a, px, py).total_cmp(&self.dist2(b, px, py))).unwrap_or(0)
     }
 
-    /// The plain scan [`Self::nearest`] must equal: all stations without a
-    /// hint, else the [`HINT_REACH`] either side of it, in order from
-    /// `hint - HINT_REACH`, the first of the least.
     #[cfg(test)]
     fn scan(&self, px: f64, py: f64, hint: Option<usize>) -> usize {
         let n = self.x.len();
@@ -248,7 +180,6 @@ impl StationCentres {
 mod tests {
     use super::*;
 
-    /// Deterministic uniform numbers in [0, 1) (xorshift).
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> f64 {
@@ -262,10 +193,6 @@ mod tests {
         }
     }
 
-    /// Checks `nearest` against the scan at `points` points: without a
-    /// hint, and with hints near the answer (as the lap timer's) and
-    /// anywhere. Returns how many tied (more than one station at the
-    /// least distance), so a test can insist ties were exercised.
     fn agrees(c: &StationCentres, points: usize, point: &mut dyn FnMut(&mut Rng) -> (f64, f64), seed: u64) -> usize {
         let mut rng = Rng(seed);
         let n = c.x.len();
@@ -284,9 +211,6 @@ mod tests {
         ties
     }
 
-    /// A long thin loop of whole-metre centres, 300 x 6 m (its ends are
-    /// hairpins, where stations within the hint window come within 6 m of
-    /// each other), queried at half metres: many exact ties.
     #[test]
     fn the_index_chooses_as_the_scan_does_ties_included() {
         let mut centres = Vec::new();
@@ -294,19 +218,15 @@ mod tests {
         centres.extend((0..6).map(|y| (300.0, f64::from(y))));
         centres.extend((1..=300).rev().map(|x| (f64::from(x), 6.0)));
         centres.extend((1..=6).rev().map(|y| (0.0, f64::from(y))));
-        // A station repeated: an exact tie wherever the point is.
         centres.insert(150, centres[150]);
         let c = StationCentres::build(centres, 1.0);
         let mut grid = |r: &mut Rng| ((r.next() * 640.0).floor() * 0.5 - 10.0, (r.next() * 52.0).floor() * 0.5 - 10.0);
         let ties = agrees(&c, 20_000, &mut grid, 0x9E37_79B9_7F4A_7C15);
         assert!(ties > 1000, "ties exercised: {ties}");
-        // Anywhere, near and far (far outside the grid too).
         let mut wide = |r: &mut Rng| (r.next() * 3000.0 - 1500.0, r.next() * 3000.0 - 1500.0);
         agrees(&c, 5_000, &mut wide, 7);
     }
 
-    /// Zandvoort's stations, at random points on and round the track and
-    /// across its whole extent.
     #[test]
     fn the_index_chooses_as_the_scan_does_at_zandvoort() {
         let t = crate::zandvoort_with(|_| {});
@@ -325,8 +245,6 @@ mod tests {
         agrees(&c, 5_000, &mut anywhere, 2);
     }
 
-    /// Fewer stations than the hint window: it wraps onto itself, and
-    /// the narrow window is never trusted.
     #[test]
     fn a_short_loop_scans_its_whole_window() {
         let c = StationCentres::build((0..50).map(|k| (f64::from(k).cos() * 8.0, f64::from(k).sin() * 8.0)), 1.0);
@@ -336,4 +254,3 @@ mod tests {
         assert_eq!((empty.nearest(1.0, 2.0, None), empty.nearest(1.0, 2.0, Some(4))), (0, 0));
     }
 }
-

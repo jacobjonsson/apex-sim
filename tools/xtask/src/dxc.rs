@@ -1,16 +1,3 @@
-//! `cargo xtask dxc`: the pinned DirectX Shader Compiler that
-//! apex-render's build.rs compiles the shaders with (APE-404).
-//!
-//! The pin is crates/render/dxc.toml (release, archive, URL, size,
-//! SHA-256, licence). `cargo xtask dxc` says where the compiler is
-//! looked for and whether it is there; `fetch --dry-run` lists the
-//! download without fetching; `fetch` asks, downloads it with curl,
-//! checks size and SHA-256, and unpacks it with the system's `tar` into
-//! `%LOCALAPPDATA%\apex-sim\dxc\<version>` (shared by every checkout and
-//! worktree; `APEX_DXC_DIR` overrides the directory, as in build.rs).
-//! Downloading needs the user's OK in chat first (CLAUDE.md); `--yes`
-//! skips the question once it is given.
-
 use serde::Deserialize;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -31,7 +18,6 @@ The pin: crates/render/dxc.toml. Installed into
 %LOCALAPPDATA%\\apex-sim\\dxc\\<version> unless APEX_DXC_DIR names the
 directory (holding bin\\x64\\dxc.exe), as apex-render's build.rs looks.";
 
-/// crates/render/dxc.toml.
 #[derive(Debug, Deserialize)]
 struct Pin {
     version: String,
@@ -85,8 +71,6 @@ fn read_pin() -> Result<Pin, String> {
     toml::from_str(&text).map_err(|e| format!("{PIN}: {e}"))
 }
 
-/// Where the pinned release goes: `APEX_DXC_DIR`, else
-/// `%LOCALAPPDATA%\apex-sim\dxc\<version>`. The same rule as build.rs.
 fn install_dir(version: &str) -> Result<PathBuf, String> {
     if let Some(d) = std::env::var_os("APEX_DXC_DIR").filter(|d| !d.is_empty()) {
         return Ok(PathBuf::from(d));
@@ -151,8 +135,6 @@ fn fetch(pin: &Pin, o: &Options) -> Result<(), String> {
         let _ = std::fs::remove_file(&archive);
         return Err(e);
     }
-    // Unpacked beside the target, then renamed into place: a half
-    // unpacked compiler is never found by the build.
     let unpacking = parent.join(format!("{}.unpacking", pin.version));
     let _ = std::fs::remove_dir_all(&unpacking);
     std::fs::create_dir_all(&unpacking).map_err(|e| format!("{}: {e}", unpacking.display()))?;
@@ -172,7 +154,6 @@ fn fetch(pin: &Pin, o: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// Downloads `url` to `part`: its bytes.
 fn curl(url: &str, part: &Path) -> Result<Vec<u8>, String> {
     let out = Command::new("curl")
         .args(["--silent", "--show-error", "--location", "--fail", "--connect-timeout", "30", "--max-time", "900", "--output"])
@@ -186,7 +167,6 @@ fn curl(url: &str, part: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(part).map_err(|e| format!("{}: {e}", part.display()))
 }
 
-/// The download against the pin: size and SHA-256.
 fn verify(pin: &Pin, bytes: &[u8]) -> Result<(), String> {
     if bytes.len() as u64 != pin.bytes {
         return Err(format!("{}: {} bytes, the pin says {}", pin.file, bytes.len(), pin.bytes));

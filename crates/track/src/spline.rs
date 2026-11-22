@@ -1,12 +1,3 @@
-//! Closed centripetal Catmull-Rom spline, resampled at even arc length.
-//!
-//! Centripetal parameterisation (alpha = 0.5) never forms cusps or loops
-//! between control points, unlike uniform Catmull-Rom, so a hand-placed
-//! centreline stays well-behaved.
-
-/// A control point: x, y, z [m], bank [rad] and asphalt width [m]. Only
-/// xyz set the spacing. The resampling takes any number of values per
-/// point after xyz (the lap's carry its cross-section profile too).
 pub type Knot = [f64; 5];
 
 fn dist<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
@@ -18,7 +9,6 @@ fn lerp<const N: usize>(a: &[f64; N], b: &[f64; N], ta: f64, tb: f64, u: f64) ->
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * w)
 }
 
-/// Point at `t` in [0, 1] on the segment p1 -> p2 (Barry-Goldman pyramid).
 fn segment<const N: usize>(p: [&[f64; N]; 4], t: f64) -> [f64; N] {
     let t0 = 0.0;
     let t1 = t0 + dist(p[0], p[1]).sqrt().max(1e-6);
@@ -33,9 +23,6 @@ fn segment<const N: usize>(p: [&[f64; N]; 4], t: f64) -> [f64; N] {
     lerp(&b1, &b2, t1, t2, u)
 }
 
-/// Samples of the closed curve through `knots`, `spacing` apart along the
-/// curve (adjusted so a whole number fit). Returns the samples (the first
-/// is the first knot; the last is one spacing before it) and the length.
 pub fn resample_closed<const N: usize>(knots: &[[f64; N]], spacing: f64) -> (Vec<[f64; N]>, f64) {
     const SUB: usize = 64;
     let n = knots.len();
@@ -66,9 +53,6 @@ pub fn resample_closed<const N: usize>(knots: &[[f64; N]], spacing: f64) -> (Vec
     (out, length)
 }
 
-/// Samples of the open curve through `knots` (ends extended straight),
-/// `spacing` apart (adjusted so a whole number fit), from the first knot to
-/// the last inclusive. Returns the samples and the length.
 pub fn resample_open(knots: &[Knot], spacing: f64) -> (Vec<Knot>, f64) {
     const SUB: usize = 64;
     let n = knots.len();

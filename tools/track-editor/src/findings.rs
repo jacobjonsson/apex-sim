@@ -1,70 +1,31 @@
-//! Findings (APE-412): suspicious places on a built track for a human or an
-//! agent to look at, each a stretch of the lap with a kind, a severity, a
-//! side, a grid point and a message. `GET /api/track/{id}/findings?build=`
-//! and `track-editor findings TRACK [--build preview] [--json]`.
-//!
-//! What is looked at: the built track (its stations, kerbs, barriers and
-//! pit lane), and the build's measurement provenance (`stations.csv` in its
-//! diagnostics folder, written by the importer's build; see
-//! `apex_track_import::provenance`), matched to the built stations by grid
-//! point. Without that file the detectors that need it are left out and a
-//! finding says so.
-//!
-//! The detectors work on plain station arrays ([`Lap`], [`Measured`]), so
-//! the tests run on small synthetic laps. Thresholds are the constants
-//! below, tuned on Zandvoort and Magny-Cours to give tens of findings, not
-//! hundreds.
-
 use crate::geometry::Built;
 use crate::workspace::{Build, TrackInfo, Workspace};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-/// A stretch of edge with nothing measured (interpolated) this long or
-/// longer is a finding [m]; this long is a failure.
 const FILLED_MIN: f64 = 15.0;
 const FILLED_FAIL: f64 = 60.0;
-/// The built edge off the measured one by more than this (median over
-/// [`OFF_WINDOW`] stations either side, of those measured) [m], where the
-/// measurement agrees with itself (their median absolute deviation under
-/// [`OFF_SPREAD`]; a scattered measurement says little), over a stretch at
-/// least [`OFF_MIN_LENGTH`] long; this much is a failure.
 const OFF_LIMIT: f64 = 0.6;
 const OFF_FAIL: f64 = 1.0;
 const OFF_WINDOW: usize = 7;
 const OFF_SPREAD: f64 = 0.25;
 const OFF_MIN_LENGTH: f64 = 10.0;
-/// The width changing by more than this within [`JUMP_WITHIN`] [m]; this
-/// much is a failure.
 const JUMP_LIMIT: f64 = 1.0;
 const JUMP_WITHIN: f64 = 10.0;
 const JUMP_FAIL: f64 = 2.0;
-/// A solid barrier closer to the asphalt than this (beyond the kerb) [m].
 const BARRIER_CLOSE: f64 = 1.5;
-/// Barriers are looked for this far beyond that, for measured edges past
-/// them [m]; such a stretch counts from this long [m].
 const MEASURED_REACH: f64 = 3.0;
 const MEASURED_PAST_MIN: f64 = 5.0;
-/// A kerb wider or narrower than the typical (median of its kind) by this
-/// share of it, and at least this much [m]: info; twice that: warn.
 const KERB_SHARE: f64 = 0.5;
 const KERB_MIN: f64 = 0.4;
-/// Second differences over this many stations either side, for the
-/// elevation and bank spikes; one stands out above this many robust
-/// standard deviations (1.4826 MAD) off the median, and above the floor.
 const SPIKE_SPAN: usize = 3;
 const SPIKE_SIGMAS: f64 = 8.0;
 const Z_SPIKE_FLOOR: f64 = 0.04;
 const BANK_SPIKE_FLOOR: f64 = 1.5;
-/// The surface plane fit's RMS residual above this [m]; this much is a
-/// failure.
 const FIT_LIMIT: f64 = 0.15;
 const FIT_FAIL: f64 = 0.3;
-/// The pit lane's near edge closer to the lap's asphalt than this [m]
-/// (away from where it joins).
 const PIT_CLOSE: f64 = 1.0;
 
-/// How bad a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
@@ -73,25 +34,19 @@ pub enum Severity {
     Fail,
 }
 
-/// One finding.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     pub id: String,
     pub kind: &'static str,
     pub severity: Severity,
-    /// The stretch of the lap [m]; `s_to` below `s_from` across the line.
     pub s_from: f64,
     pub s_to: f64,
-    /// `left`, `right` (in the direction of travel), or none.
     pub side: Option<&'static str>,
-    /// A grid point to look at (easting, northing) [m].
     pub at: [f64; 2],
-    /// The number that makes it suspicious (its unit in the message).
     pub value: f64,
     pub message: String,
 }
 
-/// The kinds, in the order the UI lists them, with what each means.
 pub const KINDS: [(&str, &str); 12] = [
     ("unmeasured_edge", "edge interpolated over a gap (nothing measured)"),
     ("edge_off_measurement", "built edge far from the measured edge after smoothing"),
@@ -107,46 +62,30 @@ pub const KINDS: [(&str, &str); 12] = [
     ("pit_close", "pit lane close to the lap's asphalt"),
 ];
 
-/// The lap's stations as plain arrays (index = station, ~1 m apart). Sides
-/// are [left, right].
 #[derive(Debug, Clone, Default)]
 pub struct Lap {
     pub length: f64,
     pub s: Vec<f64>,
-    /// Centre in the track frame [m].
     pub x: Vec<f64>,
     pub y: Vec<f64>,
     pub z: Vec<f64>,
     pub bank_deg: Vec<f64>,
-    /// Unit vector to the left.
     pub left: Vec<[f64; 2]>,
-    /// The asphalt's half-width seen from above [m].
     pub half: Vec<f64>,
-    /// The strip beyond the edge (kerb or `kerb_width` of grass) [m].
     pub strip: Vec<[f64; 2]>,
-    /// The frame's origin on the grid.
     pub origin: [f64; 2],
 }
 
-/// What the build measured, per lap station (see `stations.csv`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Measured {
-    /// Edge source per side: photo, intensity, grass, hand, filled, none.
     pub src: [String; 2],
-    /// The measured edge's offset from the centreline, outwards [m].
     pub off: [Option<f64>; 2],
-    /// The build's smoothed half-width [m].
     pub half: f64,
     pub fit_rms: f64,
     pub despiked: bool,
-    /// The limits that held the width or centre there (`band_max`,
-    /// `band_min`, `shift`, `bend`, `fold`, `hand_min` joined by `+`; empty:
-    /// none, or a `stations.csv` from before APE-422).
     pub limit: String,
 }
 
-/// The limits that held the width over stations `r` (each name once, in
-/// the order met), for a finding's text.
 fn limits_over(m: &[Option<Measured>], r: (usize, usize)) -> Vec<String> {
     let n = m.len();
     let mut names: Vec<String> = Vec::new();
@@ -162,21 +101,17 @@ fn limits_over(m: &[Option<Measured>], r: (usize, usize)) -> Vec<String> {
     names
 }
 
-/// A finding's note on the limits over its stretch: " (held by the width
-/// limits: band_min)", or `otherwise` where none acted.
 fn limits_note(m: &[Option<Measured>], r: (usize, usize), otherwise: &str) -> String {
     let names = limits_over(m, r);
     if names.is_empty() { otherwise.to_string() } else { format!("; held by the limits: {}", names.join(", ")) }
 }
 
-/// A solid barrier (frame points).
 #[derive(Debug, Clone)]
 pub struct Wall {
     pub kind: &'static str,
     pub points: Vec<[f64; 2]>,
 }
 
-/// A kerb of the track file: side 0 left, 1 right, 2 both.
 #[derive(Debug, Clone)]
 pub struct Kerb {
     pub side: usize,
@@ -193,12 +128,10 @@ impl Lap {
         self.s.len()
     }
 
-    /// Station spacing [m].
     fn ds(&self) -> f64 {
         if self.n() > 0 { self.length / self.n() as f64 } else { 1.0 }
     }
 
-    /// A grid point at station i: on the side's asphalt edge, or the centre.
     fn at(&self, i: usize, side: Option<usize>) -> [f64; 2] {
         let o = match side {
             Some(0) => self.half[i],
@@ -208,7 +141,6 @@ impl Lap {
         [self.origin[0] + self.x[i] + o * self.left[i][0], self.origin[1] + self.y[i] + o * self.left[i][1]]
     }
 
-    /// Stations from `a` to `b` round the lap (inclusive).
     fn len_of(&self, a: usize, b: usize) -> f64 {
         ((b + self.n() - a) % self.n() + 1) as f64 * self.ds()
     }
@@ -235,8 +167,6 @@ fn round(v: f64, d: i32) -> f64 {
     (v * f).round() / f
 }
 
-/// The runs of `true` in a closed series: (first, last) inclusive, a run
-/// across the end joined to the one at the start.
 pub fn runs(mask: &[bool]) -> Vec<(usize, usize)> {
     let n = mask.len();
     if n == 0 || !mask.iter().any(|&m| m) {
@@ -245,7 +175,6 @@ pub fn runs(mask: &[bool]) -> Vec<(usize, usize)> {
     if mask.iter().all(|&m| m) {
         return vec![(0, n - 1)];
     }
-    // Start the walk at a false.
     let first = mask.iter().position(|&m| !m).unwrap_or(0);
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
@@ -266,7 +195,6 @@ pub fn runs(mask: &[bool]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Long stretches of an edge with nothing measured.
 pub fn unmeasured_edges(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> {
     let mut out = Vec::new();
     for side in 0..2 {
@@ -283,12 +211,9 @@ pub fn unmeasured_edges(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> {
     out
 }
 
-/// The built edge off the measured one (the median over a window of the
-/// measured stations), over a stretch.
 pub fn edges_off_measurement(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> {
     let n = lap.n();
     let mut out = Vec::new();
-    // Per side: the stretches off and their peak (positive: measured edge outside the built one).
     let mut sides: [Vec<((usize, usize), f64)>; 2] = [Vec::new(), Vec::new()];
     for side in 0..2 {
         let resid: Vec<Option<f64>> = m.iter().map(|r| r.as_ref().and_then(|r| Some(r.off[side]? - r.half))).collect();
@@ -316,7 +241,6 @@ pub fn edges_off_measurement(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> 
             sides[side].push((r, peak));
         }
     }
-    // Both edges off the same way over the same stretch: the width.
     let stations = |r: (usize, usize)| (0..(r.1 + n - r.0) % n + 1).map(move |k| (r.0 + k) % n);
     let mut paired = [vec![false; sides[0].len()], vec![false; sides[1].len()]];
     for (a, &(ra, pa)) in sides[0].iter().enumerate() {
@@ -329,7 +253,6 @@ pub fn edges_off_measurement(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> 
                 continue;
             }
             (paired[0][a], paired[1][b]) = (true, true);
-            // The union: from the earlier start to the later end.
             let starts_first = (rb.0 + n - ra.0) % n < n / 2;
             let r = (if starts_first { ra.0 } else { rb.0 }, if (rb.1 + n - ra.1) % n < n / 2 { rb.1 } else { ra.1 });
             let len = lap.len_of(r.0, r.1);
@@ -374,7 +297,6 @@ pub fn edges_off_measurement(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> 
     out
 }
 
-/// The width changing by more than [`JUMP_LIMIT`] within [`JUMP_WITHIN`].
 pub fn width_jumps(lap: &Lap) -> Vec<Finding> {
     let n = lap.n();
     let reach = (JUMP_WITHIN / lap.ds()).round().max(1.0) as usize;
@@ -406,8 +328,6 @@ pub fn width_jumps(lap: &Lap) -> Vec<Finding> {
         .collect()
 }
 
-/// The nearest crossing of the ray from (px, py) along d with a polyline,
-/// from 0.3 m out to `reach` [m].
 fn ray_hit(p: [f64; 2], d: [f64; 2], line: &[[f64; 2]], reach: f64) -> Option<f64> {
     let mut best: Option<f64> = None;
     for w in line.windows(2) {
@@ -427,12 +347,8 @@ fn ray_hit(p: [f64; 2], d: [f64; 2], line: &[[f64; 2]], reach: f64) -> Option<f6
     best
 }
 
-/// Solid barriers the asphalt or kerb reaches past, barriers inside the
-/// verge close to the asphalt, and (with the measurement) a measured edge
-/// past a barrier: the edge search took the wall's foot or beyond (APE-411).
 pub fn barriers(lap: &Lap, walls: &[Wall], measured: Option<&[Option<Measured>]>) -> Vec<Finding> {
     let n = lap.n();
-    // Per wall's bounding box, to skip the far ones.
     let boxes: Vec<[f64; 4]> = walls
         .iter()
         .map(|w| w.points.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]))
@@ -440,7 +356,6 @@ pub fn barriers(lap: &Lap, walls: &[Wall], measured: Option<&[Option<Measured>]>
     let mut out = Vec::new();
     for side in 0..2 {
         let sign = if side == 0 { 1.0 } else { -1.0 };
-        // Per station: the nearest wall hit, its index.
         let hits: Vec<Option<(f64, usize)>> = (0..n)
             .map(|i| {
                 let reach = lap.half[i] + lap.strip[i][side] + BARRIER_CLOSE + MEASURED_REACH;
@@ -461,7 +376,6 @@ pub fn barriers(lap: &Lap, walls: &[Wall], measured: Option<&[Option<Measured>]>
         let close: Vec<bool> = (0..n).map(|i| !past[i] && hits[i].is_some_and(|(t, _)| t < lap.half[i] + lap.strip[i][side].max(0.0) + BARRIER_CLOSE)).collect();
         for r in runs(&past) {
             let idx: Vec<usize> = (0..(r.1 + n - r.0) % n + 1).map(|k| (r.0 + k) % n).collect();
-            // How far the asphalt reaches past the wall (positive: past it).
             let worst = idx.iter().map(|&i| lap.half[i] - hits[i].map_or(f64::MAX, |h| h.0)).fold(f64::MIN, f64::max);
             let kerb_only = worst <= 0.0;
             let kind = idx.iter().find_map(|&i| hits[i].map(|h| walls[h.1].kind)).unwrap_or("barrier");
@@ -482,14 +396,12 @@ pub fn barriers(lap: &Lap, walls: &[Wall], measured: Option<&[Option<Measured>]>
             out.push(lap.finding("barrier_close", Severity::Info, r, Some(side), gap, format!("a {kind} {gap:.2} m from the {} asphalt edge over {len:.0} m", SIDES[side])));
         }
         let Some(m) = measured else { continue };
-        // How far each measured edge lies past the wall (0: not past).
         let over: Vec<f64> = (0..n)
             .map(|i| match (hits[i], m[i].as_ref().and_then(|r| r.off[side])) {
                 (Some((t, _)), Some(o)) if o > t => o - t,
                 _ => 0.0,
             })
             .collect();
-        // Gaps of a few stations closed.
         let mask: Vec<bool> = (0..n).map(|i| (0..=4).any(|k| over[(i + n + k - 2) % n] > 0.0)).collect();
         for r in runs(&mask) {
             let idx: Vec<usize> = (0..(r.1 + n - r.0) % n + 1).map(|k| (r.0 + k) % n).collect();
@@ -514,7 +426,6 @@ pub fn barriers(lap: &Lap, walls: &[Wall], measured: Option<&[Option<Measured>]>
     out
 }
 
-/// Kerbs much wider or narrower than the typical one of their kind.
 pub fn kerb_widths(lap: &Lap, kerbs: &[Kerb]) -> Vec<Finding> {
     let mut out = Vec::new();
     for kind in ["raised", "flat"] {
@@ -540,13 +451,11 @@ pub fn kerb_widths(lap: &Lap, kerbs: &[Kerb]) -> Vec<Finding> {
     out
 }
 
-/// The station nearest a lap distance.
 fn station_of(lap: &Lap, s: f64) -> usize {
     let n = lap.n();
     ((s.rem_euclid(lap.length) / lap.length * n as f64).round() as usize) % n
 }
 
-/// Second-difference outliers of a closed series (spikes, kinks).
 fn spikes(lap: &Lap, v: &[f64], kind: &'static str, floor: f64, unit: &str, what: &str) -> Vec<Finding> {
     let n = v.len();
     if n < 4 * SPIKE_SPAN {
@@ -561,7 +470,6 @@ fn spikes(lap: &Lap, v: &[f64], kind: &'static str, floor: f64, unit: &str, what
     dev.sort_by(f64::total_cmp);
     let sigma = 1.4826 * dev[n / 2];
     let limit = (SPIKE_SIGMAS * sigma).max(floor);
-    // One kink shows at its station and SPIKE_SPAN either side: one run.
     let hit: Vec<bool> = d2.iter().map(|d| (d - median).abs() > limit).collect();
     let mask: Vec<bool> = (0..n).map(|i| (0..=2 * h).any(|k| hit[(i + n + k - h) % n])).collect();
     runs(&mask)
@@ -582,13 +490,10 @@ pub fn bank_spikes(lap: &Lap) -> Vec<Finding> {
     spikes(lap, &lap.bank_deg, "bank_spike", BANK_SPIKE_FLOOR, "deg", "bank")
 }
 
-/// Where the surface plane fit left a large residual, and where heights
-/// were bridged over a spike.
 pub fn fit_and_despike(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> {
     let n = lap.n();
     let mut out = Vec::new();
     let rms: Vec<f64> = m.iter().map(|r| r.as_ref().map_or(0.0, |r| r.fit_rms)).collect();
-    // Gaps of a few stations closed.
     let high: Vec<bool> = rms.iter().map(|&v| v > FIT_LIMIT).collect();
     for r in runs(&(0..n).map(|i| (0..=4).any(|k| high[(i + n + k - 2) % n])).collect::<Vec<_>>()) {
         let peak = (0..(r.1 + n - r.0) % n + 1).map(|k| rms[(r.0 + k) % n]).fold(0.0f64, f64::max);
@@ -602,8 +507,6 @@ pub fn fit_and_despike(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> {
     out
 }
 
-/// The pit lane's stations: the lap station beside each and the gap from
-/// its near edge to the lap's asphalt [m].
 pub fn pit_close(lap: &Lap, pit: &[(usize, f64)]) -> Vec<Finding> {
     let k = pit.len();
     if k == 0 {
@@ -611,8 +514,6 @@ pub fn pit_close(lap: &Lap, pit: &[(usize, f64)]) -> Vec<Finding> {
     }
     let mask: Vec<bool> = pit.iter().map(|&(_, gap)| gap < PIT_CLOSE).collect();
     let mut out = Vec::new();
-    // Open runs (the lane has two ends): the ones touching an end are
-    // where it joins the lap.
     let mut a = None;
     for q in 0..=k {
         let on = q < k && mask[q];
@@ -633,7 +534,6 @@ pub fn pit_close(lap: &Lap, pit: &[(usize, f64)]) -> Vec<Finding> {
     out
 }
 
-/// Every detector, sorted by s, with ids.
 pub fn detect(lap: &Lap, measured: Option<&[Option<Measured>]>, walls: &[Wall], kerbs: &[Kerb], pit: &[(usize, f64)]) -> Vec<Finding> {
     let mut out = Vec::new();
     if let Some(m) = measured {
@@ -654,7 +554,6 @@ pub fn detect(lap: &Lap, measured: Option<&[Option<Measured>]>, walls: &[Wall], 
     out
 }
 
-/// A built track as station arrays.
 pub fn lap_of(b: &Built) -> Lap {
     let t = &b.track;
     let st = t.stations();
@@ -672,7 +571,6 @@ pub fn lap_of(b: &Built) -> Lap {
     }
 }
 
-/// `stations.csv`'s rows: (E, N, measured).
 pub fn parse_csv(text: &str) -> Result<Vec<([f64; 2], Measured)>, String> {
     let mut lines = text.lines();
     let head: Vec<&str> = lines.next().ok_or("empty")?.split(',').collect();
@@ -703,9 +601,6 @@ pub fn parse_csv(text: &str) -> Result<Vec<([f64; 2], Measured)>, String> {
     Ok(out)
 }
 
-/// Each lap station's measured row: the nearest row by grid point, within
-/// 1.5 m (the rows run in the same order, from the same start line, a
-/// few centimetres apart in s).
 pub fn align(lap: &Lap, rows: &[([f64; 2], Measured)]) -> Vec<Option<Measured>> {
     let (n, k) = (lap.n(), rows.len());
     if k == 0 {
@@ -724,8 +619,6 @@ pub fn align(lap: &Lap, rows: &[([f64; 2], Measured)]) -> Vec<Option<Measured>> 
         .collect()
 }
 
-/// The findings of one build of a track, as JSON: `{track, build, csv,
-/// notes, counts, kinds, findings}`.
 pub fn findings(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Value, String> {
     let b = crate::section::built(ws, t, build)?;
     let lap = lap_of(&b);
@@ -813,7 +706,6 @@ pub fn barrier_name(k: apex_track::scenery::BarrierKind) -> &'static str {
     }
 }
 
-/// `track-editor findings TRACK [--build current|preview] [--json]`.
 pub fn cli(server: &crate::api::Server, args: &[String]) -> Result<(), String> {
     const USAGE: &str = "usage: track-editor findings TRACK [--build current|preview] [--json]";
     let (mut id, mut build, mut as_json) = (None, None, false);
@@ -865,8 +757,6 @@ pub fn cli(server: &crate::api::Server, args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// A straight lap of n stations 1 m apart along x, 10 m wide, with
-    /// 0.5 m kerb strips (a "lap" for the detectors: it closes round).
     fn straight(n: usize) -> Lap {
         Lap {
             length: n as f64,
@@ -894,7 +784,6 @@ mod tests {
         assert_eq!(runs(&[true; 3]), vec![(0, 2)]);
     }
 
-    /// 20 m of the left edge filled is a finding there, 10 m is not.
     #[test]
     fn long_unmeasured_stretches() {
         let lap = straight(200);
@@ -903,13 +792,9 @@ mod tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!((f[0].s_from, f[0].s_to, f[0].side, f[0].value), (50.0, 69.0, Some("left"), 20.0));
         assert_eq!(f[0].severity, Severity::Warn);
-        // At the left edge, mid-stretch, on the grid.
         assert_eq!(f[0].at, [1000.0 + 59.0, 2000.0 + 5.0]);
     }
 
-    /// The measured edge 1.2 m outside the built one over 20 m is a
-    /// failure; a single wild station is not a finding; a stretch
-    /// 0.3 m off is within the limit.
     #[test]
     fn edges_off_the_measurement() {
         let lap = straight(200);
@@ -926,7 +811,6 @@ mod tests {
         assert_eq!(f[0].severity, Severity::Fail);
         assert!(f[0].s_from >= 40.0 && f[0].s_to <= 60.0 && f[0].value > 1.1, "{f:?}");
         assert!(f[0].message.contains("inside") && !f[0].message.contains("held by"), "{}", f[0].message);
-        // The limits stations.csv names over the stretch go in the text.
         let mut held = m.clone();
         for r in held[45..50].iter_mut().flatten() {
             r.limit = "band_max+shift".into();
@@ -941,7 +825,6 @@ mod tests {
         for (i, h) in lap.half.iter_mut().enumerate().skip(50) {
             *h = 5.0 + (0.4 * (i as f64 - 50.0)).min(0.8);
         }
-        // Up at 50, down again across the line (the lap closes).
         let f = width_jumps(&lap);
         assert_eq!(f.len(), 2, "{f:?}");
         assert!((f[1].value + 1.6).abs() < 1e-9 && f[1].message.contains("narrows") && f[1].s_from > f[1].s_to, "{f:?}");
@@ -949,8 +832,6 @@ mod tests {
         assert!(width_jumps(&straight(100)).is_empty());
     }
 
-    /// A wall 4.5 m left of the centre over 20 m (the asphalt 5 m) is the
-    /// asphalt past it; 5.3 m is the kerb strip past it; 6.2 m is close.
     #[test]
     fn barriers_past_and_close() {
         let lap = straight(200);
@@ -960,7 +841,6 @@ mod tests {
         assert_eq!(kinds, [("edge_past_barrier", Severity::Fail, 20.0), ("edge_past_barrier", Severity::Warn, 80.0), ("barrier_close", Severity::Info, 140.0)], "{f:?}");
         assert!((f[0].value - 0.5).abs() < 1e-9 && f[0].side == Some("left"));
         assert!((f[2].value - 1.2).abs() < 1e-9);
-        // The measured edge 7 m out, past the wall at 6.2 m over 140..160.
         let m: Vec<Option<Measured>> = (0..200).map(|_| row("photo", Some(7.0))).collect();
         let f = barriers(&lap, &[wall(6.2, 140.0, 160.0)], Some(&m));
         assert_eq!(f.len(), 2, "{f:?}");
@@ -977,7 +857,6 @@ mod tests {
         assert!(f[0].message.contains("wider"));
     }
 
-    /// A 0.3 m bump on a gentle slope is a spike; the slope is not.
     #[test]
     fn elevation_spikes_stand_out() {
         let mut lap = straight(300);
@@ -996,7 +875,7 @@ mod tests {
         let lap = straight(300);
         let mut pit: Vec<(usize, f64)> = (0..100).map(|k| (100 + k, 4.0)).collect();
         for p in pit.iter_mut().take(10) {
-            p.1 = 0.0; // joining
+            p.1 = 0.0;
         }
         for p in &mut pit[40..55] {
             p.1 = 0.6;
@@ -1006,8 +885,6 @@ mod tests {
         assert_eq!((f[0].s_from, f[0].s_to, f[0].value), (140.0, 154.0, 0.6));
     }
 
-    /// The CSV as the importer writes it, matched to the stations by grid
-    /// point (a row missing is a station without one).
     #[test]
     fn csv_rows_align_to_stations() {
         let lap = straight(5);
@@ -1020,7 +897,6 @@ mod tests {
         assert_eq!(rows[0].1.src, ["photo".to_string(), "filled".to_string()]);
         assert_eq!(rows[0].1.off, [Some(5.4), None]);
         assert!(rows[1].1.despiked && rows[1].1.fit_rms == 0.18);
-        // Without the limit column (before APE-422) none is read.
         assert!(rows.iter().all(|r| r.1.limit.is_empty()));
         let with_limit = text.replacen("despiked\n", "despiked,limit\n", 1).replacen(",0.180,1,1\n", ",0.180,1,1,band_min+fold\n", 1);
         assert_eq!(parse_csv(&with_limit).unwrap()[1].1.limit, "band_min+fold");
