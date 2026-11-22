@@ -541,9 +541,11 @@ pub(crate) fn flatten(case: &str, doc: &Value) -> BTreeMap<String, Entry> {
                         ("mean_nm", "N m"),
                         ("peak_slew_nm_s", "N m/s"),
                         ("peak_slew_at_s", "s"),
+                        ("peak_slew_at_m", "m"),
                         ("p99_slew_nm_s", "N m/s"),
                         ("max_step_10ms_nm", "N m"),
                         ("max_step_at_s", "s"),
+                        ("max_step_at_m", "m"),
                         ("spikes", "count"),
                     ] {
                         put(format!("{p}.steering_{part}.{key}"), st[key].as_f64(), unit);

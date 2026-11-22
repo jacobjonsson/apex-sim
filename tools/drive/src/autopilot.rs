@@ -691,7 +691,10 @@ impl Autopilot {
         // station: lateral (car left of the line positive) and heading of
         // the velocity against the line (left positive).
         let e = loc.offset - (interp(&line.offsets, u) + self.shift);
-        let t = line.tangents[(u.round() as usize) % n];
+        // The line's direction between its stations (APE-376: the nearest
+        // station's alone turned the heading error, and the steering's
+        // rate, in a step twice a station).
+        let t = interp_dir(&line.tangents, u);
         let course = if speed > 3.0 {
             Vec3::new(car.state.velocity.x, car.state.velocity.y, 0.0)
         } else {
@@ -1089,6 +1092,16 @@ fn interp(v: &[f64], u: f64) -> f64 {
     let f = u - i;
     let i = i as usize % n;
     v[i] * (1.0 - f) + v[(i + 1) % n] * f
+}
+
+/// A unit direction straight between stations, as [`interp`].
+fn interp_dir(v: &[Vec3], u: f64) -> Vec3 {
+    let n = v.len();
+    let u = u.rem_euclid(n as f64);
+    let i = u.floor();
+    let f = u - i;
+    let i = i as usize % n;
+    (v[i] * (1.0 - f) + v[(i + 1) % n] * f).try_normalize().unwrap_or(v[i])
 }
 
 #[cfg(test)]

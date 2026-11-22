@@ -200,7 +200,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         tires.add(&car, &out);
         floor.add(&out);
         let on_kerb = [FL, FR].iter().any(|&i| track.material_at(out.corners[i].contact) == Material::Kerb);
-        steering.add(out.steering_torque, on_kerb);
+        steering.add(out.steering_torque, on_kerb, loc.s);
         let ev = timer.update(track, car.state.position, Some(&wheel_contacts(&car, &out)), t);
         if timer.in_progress().is_some() {
             lap_margin = lap_margin.max(timer.limits().margin());
