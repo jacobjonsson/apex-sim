@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/vehicle/src/car.rs` (`Car::step`, `CarModel::suspension_kinematics`, `CarModel::contact_patches`, `CarModel::unsprung`, `Car::place`, `Car::ground_under`, `Car::front_steer`, `MassProperties`)
-- Issues: APE-72, APE-73, APE-189, APE-211, APE-220, APE-223, APE-227, APE-240
+- Issues: APE-72, APE-73, APE-189, APE-211, APE-220, APE-223, APE-227, APE-240, APE-458
 
 ## Context
 
@@ -58,9 +58,15 @@ about its ball joints' axis by its toe, bump steer and a bent link
 (APE-240), and its contact point swings as a front one does.
 
 **Ground queries.** The ground under a wheel, the plank or a placed corner
-is asked from a little above the point (0.3 m along the body's up for a
-wheel: the patch dips below the ground as the tire deflects), so that where
-surfaces overlap the one the car is on wins. `Car::place` puts the body on
+is asked from a little above the point (0.3 m for a wheel: the patch dips
+below the ground as the tire deflects), so that where surfaces overlap the
+one the car is on wins. A wheel's query is straight above its contact
+point, not along the body's up (APE-458): the track's smoothed normals
+differ from its height's real gradient by up to ~1.4 deg (they are
+averaged across the profile's creases), and a sample 50 mm aside on a
+banked road turned that into 1.4 mm of deflection, ~250 N at s 800 at
+Zandvoort. Sampled under the tire, the normal's error only enters through
+the cosine. `Car::place` puts the body on
 the plane of the four corners' ground heights, pitched and rolled with the
 road: set down level on a slope, a car with a plank would start with a skid
 deep in the road (APE-211).
