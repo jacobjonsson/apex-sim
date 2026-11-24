@@ -6,7 +6,7 @@ use apex_tire::targets::{self, Targets, TuningTire};
 use apex_tire::{brush_fit, target_fit};
 use apex_tire::{Brush, BrushInput, BrushState, Carcass, FrictionLaw, MagicFormula, ThermalState, Tire, TireInput};
 use apex_vehicle::quarter_car::QuarterCar;
-use apex_vehicle::{TireModel, Wheel, WheelInput, WheelParams};
+use apex_vehicle::{CarDefinition, GRAVITY, TireModel, Wheel, WheelInput, WheelParams};
 use std::sync::{Arc, Mutex};
 use std::error::Error;
 use std::fs::{self, File};
@@ -18,9 +18,11 @@ use std::time::Instant;
 const DEFAULT_TIRE: &str = "data/tires/ff1600_front_placeholder.toml";
 const DEFAULT_WHEEL: &str = "data/wheels/ff1600_front_placeholder.toml";
 const DEFAULT_OUT: &str = "out/tire-rig";
-const CORNER_MASS: f64 = 140.0;
+const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
+const DATA_DIR: &str = "data";
+const FITTED_LOAD_FACTOR: f64 = 2.0;
 const LOAD_FACTORS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
-const BRUSH_LOAD_FACTORS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
+const LAUNCH_SHARE_OF_TRACTION: f64 = 0.875;
 const CAMBERS_DEG: [f64; 7] = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
 
 static SUMMARY: Mutex<RigSummary> = Mutex::new(RigSummary { metrics: Vec::new() });
@@ -31,19 +33,26 @@ fn metric(name: impl Into<String>, unit: &str, value: f64) {
     }
 }
 
+fn take_option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
+    match args.iter().position(|a| a == name) {
+        Some(i) if i + 1 < args.len() => {
+            let value = args.remove(i + 1);
+            args.remove(i);
+            Ok(Some(value))
+        }
+        Some(_) => Err(format!("{name} needs a file")),
+        None => Ok(None),
+    }
+}
+
 fn main() -> ExitCode {
     let mut all: Vec<String> = std::env::args().skip(1).collect();
-    let summary = match all.iter().position(|a| a == "--summary") {
-        Some(i) if i + 1 < all.len() => {
-            let path = PathBuf::from(all.remove(i + 1));
-            all.remove(i);
-            Some(path)
-        }
-        Some(_) => {
-            eprintln!("tire-rig: --summary needs a file");
+    let (summary, car) = match (take_option(&mut all, "--summary"), take_option(&mut all, "--car")) {
+        (Ok(summary), Ok(car)) => (summary.map(PathBuf::from), car.unwrap_or_else(|| DEFAULT_CAR.into())),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("tire-rig: {e}");
             return ExitCode::FAILURE;
         }
-        None => None,
     };
     let mut args = all.into_iter().peekable();
     let result = if args.peek().map(String::as_str) == Some("report") {
@@ -55,7 +64,7 @@ fn main() -> ExitCode {
     } else if args.peek().map(String::as_str) == Some("fit") {
         args.next();
         let tire_path = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_TIRE.into()));
-        match args.next().map_or(Ok(2.0), |f| f.parse::<f64>().map_err(|e| format!("max load factor {f:?}: {e}"))) {
+        match args.next().map_or(Ok(FITTED_LOAD_FACTOR), |f| f.parse::<f64>().map_err(|e| format!("max load factor {f:?}: {e}"))) {
             Ok(max_load) => fit(&tire_path, max_load),
             Err(e) => Err(e.into()),
         }
@@ -67,17 +76,17 @@ fn main() -> ExitCode {
         let tire_path = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_TIRE.into()));
         let number = |what: &str, default: f64, arg: Option<String>| arg.map_or(Ok(default), |f| f.parse::<f64>().map_err(|e| format!("{what} {f:?}: {e}")));
         let factor = number("patch length factor", 1.0, args.next());
-        let max_load = number("max load factor", 2.0, args.next());
+        let max_load = number("max load factor", FITTED_LOAD_FACTOR, args.next());
         factor.and_then(|c| max_load.map(|m| (c, m))).map_err(Into::into).and_then(|(c, m)| fit_brush(&tire_path, c, m))
     } else {
         let tire_path = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_TIRE.into()));
         let wheel_path = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_WHEEL.into()));
         let out_dir = PathBuf::from(args.next().unwrap_or_else(|| DEFAULT_OUT.into()));
-        let result = run(&tire_path, &wheel_path, &out_dir);
+        let result = corner_mass(Path::new(DATA_DIR), &car, &tire_path).and_then(|mass| run(&tire_path, &wheel_path, &out_dir, mass));
         if let Some(path) = &summary {
             let failure = result.as_ref().err().map(ToString::to_string);
             let s = SUMMARY.lock().map(|s| s.clone()).unwrap_or_default();
-            let files = [("tire", quote(&tire_path.display().to_string())), ("wheel", quote(&wheel_path.display().to_string()))];
+            let files = [("tire", quote(&tire_path.display().to_string())), ("wheel", quote(&wheel_path.display().to_string())), ("car", quote(&car))];
             match s.write(path, "tire-rig", None, failure.as_deref(), &files) {
                 Ok(()) => println!("summary: {}", path.display()),
                 Err(e) => eprintln!("tire-rig: writing {}: {e}", path.display()),
@@ -94,13 +103,31 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(tire_path: &Path, wheel_path: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
+fn corner_mass(data: &Path, car_file: &str, tire_path: &Path) -> Result<f64, Box<dyn Error>> {
+    let car = CarDefinition::load(data, car_file)?;
+    let tire = fs::canonicalize(tire_path).map_err(|e| format!("reading {}: {e}", tire_path.display()))?;
+    let on_axle = |rel: &str| fs::canonicalize(data.join(rel)).is_ok_and(|p| p == tire);
+    let front = match (on_axle(&car.params.front.tire), on_axle(&car.params.rear.tire)) {
+        (true, _) => true,
+        (false, true) => false,
+        (false, false) => return Err(format!("{} is on neither axle of {car_file}: pass --car with the car it is on", tire_path.display()).into()),
+    };
+    Ok(car.static_load(front) / GRAVITY)
+}
+
+fn launch_torque(wheel: &Wheel, mass: f64) -> f64 {
+    let fz = mass * GRAVITY;
+    let tire = wheel.tire();
+    LAUNCH_SHARE_OF_TRACTION * tire.mf.peak_longitudinal(fz, 0.0) * tire.loaded_radius(fz)
+}
+
+fn run(tire_path: &Path, wheel_path: &Path, out_dir: &Path, corner_mass: f64) -> Result<(), Box<dyn Error>> {
     let read = |p: &Path| fs::read_to_string(p).map_err(|e| format!("reading {}: {e}", p.display()));
     let full_tire = Arc::new(Tire::from_toml_str(&read(tire_path)?)?);
     let wheel_params = WheelParams::from_toml_str(&read(wheel_path)?)?;
     let tire = full_tire.mf.clone();
     fs::create_dir_all(out_dir)?;
-    println!("tire: {}  (Fz0 = {} N)\n", tire_path.display(), tire.nominal_load);
+    println!("tire: {}  (Fz0 = {} N; quarter car {corner_mass:.1} kg, static {:.0} N)\n", tire_path.display(), tire.nominal_load, corner_mass * GRAVITY);
 
     let loads = LOAD_FACTORS.map(|f| f * tire.nominal_load);
     save(&lateral_sweep(&tire, &loads), out_dir, "lateral_sweep.csv")?;
@@ -115,7 +142,7 @@ fn run(tire_path: &Path, wheel_path: &Path, out_dir: &Path) -> Result<(), Box<dy
     let brush = full_tire.brush;
     save(&transient(&new_wheel, brush.is_some()), out_dir, "transient.csv")?;
 
-    let new_car = |model, vx| QuarterCar::new(new_wheel(model), CORNER_MASS, vx);
+    let new_car = |model, vx| QuarterCar::new(new_wheel(model), corner_mass, vx);
     save(&lockup(new_car(TireModel::MagicFormula, 20.0), "mf"), out_dir, "lockup.csv")?;
     save(&launch(new_car(TireModel::MagicFormula, 0.0), "mf"), out_dir, "launch.csv")?;
     let window = |w: &Wheel| w.tire().thermal.grip(w.thermal());
@@ -127,14 +154,14 @@ fn run(tire_path: &Path, wheel_path: &Path, out_dir: &Path) -> Result<(), Box<dy
             "\nbrush model ({} cells, n {}, mu {} / {}, camber factor {}; at Fz0 beta x (stretch, bending) {:.3} / {:.3}, y (twist, bending) {:.3} / {:.3}):",
             brush.elements, brush.pressure_exponent, brush.friction_x, brush.friction_y, brush.camber_factor, beta[0][0], beta[0][1], beta[1][0], beta[1][1]
         );
-        let brush_loads = BRUSH_LOAD_FACTORS.map(|f| f * tire.nominal_load);
+        let brush_loads = LOAD_FACTORS.map(|f| f * tire.nominal_load);
         save(&brush_vs_mf(&full_tire, &brush, &brush_loads), out_dir, "brush_vs_mf.csv")?;
         save(&camber_brush(&full_tire, &brush), out_dir, "camber_brush.csv")?;
         print!("brush ");
         save(&lockup(new_car(TireModel::Brush, 20.0), "brush"), out_dir, "lockup_brush.csv")?;
         print!("brush ");
         save(&launch(new_car(TireModel::Brush, 0.0), "brush"), out_dir, "launch_brush.csv")?;
-        save(&slope(new_wheel(TireModel::Brush)), out_dir, "slope_brush.csv")?;
+        save(&slope(new_wheel(TireModel::Brush), corner_mass), out_dir, "slope_brush.csv")?;
         if let Some(law) = brush.friction {
             let (rec, curve) = temperature_sweep(&full_tire, &brush, &law);
             save(&rec, out_dir, "temperature_sweep.csv")?;
@@ -315,8 +342,9 @@ fn lockup(car: QuarterCar, model: &str) -> Recorder {
 }
 
 fn launch(car: QuarterCar, model: &str) -> Recorder {
-    const DRIVE: f64 = 450.0;
-    let rec = run_quarter_car(car, DRIVE, 0.0, 2.0);
+    let drive = launch_torque(&car.wheel, car.mass);
+    println!("launch: {drive:.0} N m drive, {:.1} % of the traction limit at {:.0} N", 100.0 * LAUNCH_SHARE_OF_TRACTION, car.mass * GRAVITY);
+    let rec = run_quarter_car(car, drive, 0.0, 2.0);
     let at = |t: f64| rec.row(((t / rec.value(0, 0)).round() as usize).min(rec.rows()) - 1).collect::<Vec<_>>();
     let peak_g = rec.column(5).fold(0.0, f64::max);
     for t in [0.5, 1.0, 2.0] {
@@ -463,12 +491,11 @@ fn brush_vs_mf(tire: &Tire, brush: &Brush, loads: &[f64]) -> Recorder {
     rec
 }
 
-fn slope(mut wheel: Wheel) -> Recorder {
+fn slope(mut wheel: Wheel, mass: f64) -> Recorder {
     let dt = FixedStep::from_rate_hz(1000, 1).dt();
     let theta = 0.2f64.atan();
-    let g = apex_vehicle::GRAVITY;
-    let fz = CORNER_MASS * g * theta.cos();
-    let downhill = CORNER_MASS * g * theta.sin();
+    let fz = mass * GRAVITY * theta.cos();
+    let downhill = mass * GRAVITY * theta.sin();
     let torque = 2.0 * downhill * wheel.tire().loaded_radius(fz);
     let mut rec = Recorder::new(vec![Channel::new("time", "s"), Channel::new("position", "mm"), Channel::new("speed", "m/s"), Channel::new("fx", "N")]);
     let (mut vx, mut x) = (0.0, 0.0);
@@ -477,7 +504,7 @@ fn slope(mut wheel: Wheel) -> Recorder {
         let t = (i + 1) as f64 * dt;
         let (drive, brake) = if t <= 5.0 { (0.0, 2000.0) } else { (torque, 0.0) };
         let out = wheel.step(&WheelInput { fz, vx, drive_torque: drive, brake_torque: brake, ..Default::default() }, dt);
-        vx += (out.forces.fx - downhill) / CORNER_MASS * dt;
+        vx += (out.forces.fx - downhill) / mass * dt;
         x += vx * dt;
         rec.record(&[t, x * 1e3, vx, out.forces.fx]);
         if i + 1 == 2000 {
@@ -552,7 +579,7 @@ fn camber_brush(tire: &Tire, brush: &Brush) -> Recorder {
         rec.record(&row);
     }
     println!("  camber thrust at zero slip, brush / MF [N] (error):");
-    for f in [0.5, 1.0, 2.0, 3.0] {
+    for f in LOAD_FACTORS {
         let fz = f * fz0;
         let cells: Vec<String> = CAMBERS_DEG
             .iter()
@@ -655,7 +682,7 @@ fn fit_brush(tire_path: &Path, patch_length_factor: f64, max_load_factor: f64) -
         println!("# keep the file's [brush.friction]; `tire-rig fit-friction` then refits its Tg and mu_x, mu_y on this geometry");
     }
     println!("# load N: shape RMS / max %, as is RMS / max %, C_x C_y vs MF %, mu x y vs MF peak %");
-    for f in BRUSH_LOAD_FACTORS {
+    for f in load_factors_up_to(max_load_factor) {
         let s = brush_fit::compare_shape(&tire, &b, f * fz);
         let e = brush_fit::compare(&tire, &b, f * fz);
         println!(
@@ -672,6 +699,10 @@ fn fit_brush(tire_path: &Path, patch_length_factor: f64, max_load_factor: f64) -
         );
     }
     Ok(())
+}
+
+fn load_factors_up_to(max: f64) -> Vec<f64> {
+    (1..).map(|i| 0.5 * i as f64).take_while(|f| *f <= max + 1e-9).collect()
 }
 
 fn print_brush(b: &Brush) {
@@ -740,7 +771,7 @@ fn report(tire_path: &Path, wheel_path: Option<&Path>, out_dir: Option<&Path>) -
     let (t, brush) = match t.brush {
         Some(b) => (t, b),
         None => {
-            let fitted = target_fit::fit(&t, 2.0)?;
+            let fitted = target_fit::fit(&t, FITTED_LOAD_FACTOR)?;
             text += "no [brush]: the brush fitted to the targets (`tire-rig fit`):\n";
             for line in &fitted.mapping {
                 text += &format!("  {line}\n");
@@ -880,7 +911,7 @@ fn report_load(t: &TuningTire, brush: &Brush) -> Recorder {
         ch.extend([Channel::new("mu_y_mf", "-"), Channel::new("mu_x_mf", "-"), Channel::new("trail_mf", "m")]);
     }
     let mut rec = Recorder::new(ch);
-    for f in range(0.25, 3.0, 12) {
+    for f in range(0.25, FITTED_LOAD_FACTOR, 8) {
         let fz = f * t.nominal_load;
         let (alpha, fy) = targets::brush_peak(t, brush, fz, true);
         let (kappa, fx) = targets::brush_peak(t, brush, fz, false);
@@ -1164,4 +1195,46 @@ fn history(tire: &Tire, brush: &Brush, law: &FrictionLaw) -> Recorder {
         );
     }
     rec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
+    }
+
+    #[test]
+    fn the_quarter_car_carries_the_static_load_of_the_tires_axle() {
+        let front = corner_mass(&data(), DEFAULT_CAR, &data().join("tires/ff1600_front_placeholder.toml")).unwrap();
+        let rear = corner_mass(&data(), DEFAULT_CAR, &data().join("tires/ff1600_rear_placeholder.toml")).unwrap();
+        assert!((front - 100.0).abs() < 1e-9, "front {front} kg");
+        assert!((rear - 150.0).abs() < 1e-9, "rear {rear} kg");
+    }
+
+    #[test]
+    fn a_tire_the_car_does_not_use_is_refused() {
+        let wheel = data().join("wheels/ff1600_front_placeholder.toml");
+        let e = corner_mass(&data(), DEFAULT_CAR, &wheel).unwrap_err().to_string();
+        assert!(e.contains("neither axle"), "{e}");
+    }
+
+    #[test]
+    fn the_brush_is_judged_only_within_its_fitted_load_range() {
+        assert_eq!(load_factors_up_to(FITTED_LOAD_FACTOR), LOAD_FACTORS.to_vec());
+        assert!(LOAD_FACTORS.iter().all(|f| *f <= FITTED_LOAD_FACTOR));
+        assert_eq!(load_factors_up_to(3.0).last(), Some(&3.0));
+    }
+
+    #[test]
+    fn the_launch_drives_just_under_the_traction_limit() {
+        let read = |rel: &str| fs::read_to_string(data().join(rel)).unwrap();
+        let tire = Arc::new(Tire::from_toml_str(&read("tires/ff1600_front_placeholder.toml")).unwrap());
+        let wheel = Wheel::new(Arc::clone(&tire), WheelParams::from_toml_str(&read("wheels/ff1600_front_placeholder.toml")).unwrap());
+        let fz = 100.0 * GRAVITY;
+        let limit = tire.mf.peak_longitudinal(fz, 0.0) * tire.loaded_radius(fz);
+        let drive = launch_torque(&wheel, 100.0);
+        assert!(drive < limit && drive > 0.8 * limit, "{drive} N m against a limit of {limit} N m");
+    }
 }
