@@ -606,13 +606,13 @@ impl Car {
     }
 
     fn anchors_over_tire_contacts(&self) -> [f64; 4] {
-        let (rot, up) = (self.state.orientation, self.state.orientation.rotate(Vec3::Z));
+        let rot = self.state.orientation;
         let anchors = self.model.corners.map(|c| self.state.position + rot.rotate(c.anchor));
-        let mut ground = self.ground.contacts(anchors.map(|a| a + up * CONTACT_QUERY_ABOVE));
+        let mut ground = self.ground.contacts(anchors.map(|a| a + Vec3::Z * CONTACT_QUERY_ABOVE));
         let ahead = rot.rotate(Vec3::X);
         if let (true, Some(heading)) = (self.state.enveloping, Vec3::new(ahead.x, ahead.y, 0.0).try_normalize()) {
             for (i, g) in ground.iter_mut().enumerate() {
-                *g = self.model.envelopes[i].contact(&self.ground, anchors[i] + up * CONTACT_QUERY_ABOVE, g, heading);
+                *g = self.model.envelopes[i].contact(&self.ground, anchors[i] + Vec3::Z * CONTACT_QUERY_ABOVE, g, heading);
             }
         }
         std::array::from_fn(|i| ground[i].normal.dot(anchors[i] - ground[i].point))
@@ -929,7 +929,7 @@ impl Car {
         }
 
         let mut out = CarOutput { aids: aids_out, ..CarOutput::default() };
-        let body = Body { rot, to_body, omega_world, up: body_up };
+        let body = Body { rot, to_body, omega_world };
         let steering = Steering { rack, front: front_steer, driver: driver_steer };
         let brakes = Brakes { axles: axle_brakes, wheel_pedal, hydraulics };
         let mut lanes = Lanes::default();
@@ -1117,7 +1117,6 @@ struct Body {
     rot: Mat3,
     to_body: Mat3,
     omega_world: Vec3,
-    up: Vec3,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1213,7 +1212,7 @@ impl CarModel {
             });
             let turned = kingpin.map(|k| (k, lowest)).or(toe.map(|t| (t, Vec3::ZERO)));
 
-            let query = st.position + body.rot.mul_vec(c.anchor + pose.contact + turned.map_or(lowest, |((_, w, _), o)| o + w.contact)) + body.up * CONTACT_QUERY_ABOVE;
+            let query = st.position + body.rot.mul_vec(c.anchor + pose.contact + turned.map_or(lowest, |((_, w, _), o)| o + w.contact)) + Vec3::Z * CONTACT_QUERY_ABOVE;
             st.corners.axis[i] = kingpin.map(|(axis, ..)| axis);
             WheelKinematics { rack_yield, pose, heading_rate, travel_camber, kingpin, hub, spin, turned, query }
         })
@@ -3638,6 +3637,7 @@ mod placed_on_a_track {
     const FIRST_50_MS: Range<usize> = 5..50;
     const FIRST_STEP_BAND: f64 = 0.03;
     const FIRST_50_MS_BAND: f64 = 0.2;
+    const ROAD_PLANE_BAND: f64 = 20.0;
 
     struct Worst {
         share: f64,
@@ -3678,16 +3678,96 @@ mod placed_on_a_track {
         let mut car = Car::new(CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car data"));
         let stations: Vec<_> = (0..(track.length() / SPACING) as usize).map(|k| track.stations()[track.station_index(k as f64 * SPACING)]).collect();
         car.set_surface(Ground::Track(track.into()));
+        let track = car.ground().track().cloned().expect("Zandvoort");
         let starts = stations.len();
         let (mut first_step, mut first_50_ms) = (Worst::new(), Worst::new());
+        let mut off_the_plane: Vec<(f64, usize, f64)> = Vec::new();
+        let controls = Controls { brake: 0.3, ..Default::default() };
         for (k, st) in stations.iter().enumerate() {
             let s = k as f64 * SPACING;
             car.place(st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x));
-            let fz: Vec<[f64; 4]> = (0..SETTLED.end).map(|_| car.step(&Controls { brake: 0.3, ..Default::default() }, STEP).corners.map(|c| c.fz)).collect();
+            let first = car.step(&controls, STEP);
+            let on_asphalt = first.corners.iter().all(|c| track.material_at(c.contact) == apex_track::Material::Asphalt);
+            for (i, off) in on_a_crowned_banked_road::loads_off_the_road_plane(&car, &track, &first).into_iter().enumerate() {
+                if let (true, Some(off)) = (on_asphalt, off) {
+                    off_the_plane.push((s, i, off));
+                }
+            }
+            let fz: Vec<[f64; 4]> = std::iter::once(first.corners.map(|c| c.fz)).chain((1..SETTLED.end).map(|_| car.step(&controls, STEP).corners.map(|c| c.fz))).collect();
             first_step.check(s, &fz, FIRST_STEPS, FIRST_STEP_BAND);
             first_50_ms.check(s, &fz, FIRST_50_MS, FIRST_50_MS_BAND);
         }
         first_step.report("first step", 4 * starts, FIRST_STEP_BAND);
         first_50_ms.report("first 50 ms", 4 * starts, FIRST_50_MS_BAND);
+        let rms = (off_the_plane.iter().map(|o| o.2 * o.2).sum::<f64>() / off_the_plane.len() as f64).sqrt();
+        let worst = off_the_plane.iter().copied().fold((0.0, 0, 0.0f64), |w, o| if o.2.abs() > w.2.abs() { o } else { w });
+        println!(
+            "first step on asphalt, {} wheels: {rms:.1} N rms off the road's plane under the tire, worst {:+.1} N at s {:.0} corner {}",
+            off_the_plane.len(),
+            worst.2,
+            worst.0,
+            worst.1
+        );
+        assert!(worst.2.abs() < ROAD_PLANE_BAND, "a wheel {:+.1} N off the road's plane under it at s {:.0} corner {}", worst.2, worst.0, worst.1);
+    }
+}
+
+#[cfg(test)]
+mod on_a_crowned_banked_road {
+    use super::*;
+    use apex_core::surface::Surface;
+    use std::path::Path;
+
+    const SLOPE_SPAN: f64 = 0.005;
+    const LOAD_BAND: f64 = 3.0;
+
+    fn road(bank_deg: f64) -> apex_track::Track {
+        let points = [[0.0, 0.0], [100.0, 0.0], [200.0, 0.0], [260.0, 60.0], [200.0, 120.0], [100.0, 120.0], [0.0, 120.0], [-60.0, 60.0]]
+            .map(|[x, y]| format!("[{x}, {y}, 0, {bank_deg}]"))
+            .join(", ");
+        let crown = ["[0, 0.03, 0.06, 0.03, 0]"; 8].join(", ");
+        let toml = format!("name = \"crowned and banked\"\nwidth = 6.0\nroughness = 0.0\npoints = [{points}]\nprofile = [{crown}]\n");
+        apex_track::Track::from_toml_str(&toml).expect("synthetic road")
+    }
+
+    fn distance_to_the_road(track: &apex_track::Track, p: Vec3) -> f64 {
+        let at = |dx: f64, dy: f64| track.height(Vec3::new(p.x + dx, p.y + dy, p.z + CONTACT_QUERY_ABOVE));
+        let gx = (at(SLOPE_SPAN, 0.0) - at(-SLOPE_SPAN, 0.0)) / (2.0 * SLOPE_SPAN);
+        let gy = (at(0.0, SLOPE_SPAN) - at(0.0, -SLOPE_SPAN)) / (2.0 * SLOPE_SPAN);
+        (p.z - at(0.0, 0.0)) / (1.0 + gx * gx + gy * gy).sqrt()
+    }
+
+    pub(super) fn loads_off_the_road_plane(car: &Car, track: &apex_track::Track, out: &CarOutput) -> [Option<f64>; 4] {
+        std::array::from_fn(|i| {
+            let (c, corner) = (&car.model.corners[i], &out.corners[i]);
+            (corner.fz > 0.0).then(|| {
+                let n = car.state.orientation.rotate(corner.normal);
+                let tire = corner.contact + n * ((c.static_load - corner.fz) / c.tire_rate);
+                corner.fz - (c.static_load - c.tire_rate * distance_to_the_road(track, tire))
+            })
+        })
+    }
+
+    #[test]
+    fn loads_are_the_tires_distance_to_the_road_whatever_the_bank_and_roll() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let mut car = Car::new(CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car data"));
+        let mut worst = 0.0f64;
+        for bank_deg in [0.0, 3.0, 6.0] {
+            car.set_surface(Ground::Track(road(bank_deg).into()));
+            let track = car.ground().track().cloned().expect("a track");
+            let st = track.stations()[track.station_index(100.0)];
+            for roll_deg in [-0.2, 0.0, 0.2] {
+                car.place(st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x));
+                car.state.orientation = car.state.orientation * Quat::from_axis_angle(Vec3::X, f64::to_radians(roll_deg));
+                let out = car.step(&Controls { brake: 0.3, ..Default::default() }, 1e-3);
+                for (i, off) in loads_off_the_road_plane(&car, &track, &out).into_iter().enumerate() {
+                    let off = off.unwrap_or_else(|| panic!("bank {bank_deg} deg, roll {roll_deg} deg: corner {i} off the ground"));
+                    worst = worst.max(off.abs());
+                    assert!(off.abs() < LOAD_BAND, "bank {bank_deg} deg, roll {roll_deg} deg, corner {i}: {:.0} N, {off:+.1} N off the road's plane", out.corners[i].fz);
+                }
+            }
+        }
+        println!("worst corner {worst:.2} N from its distance to the road");
     }
 }
