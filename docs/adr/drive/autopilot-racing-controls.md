@@ -1,8 +1,8 @@
 # The racing robot steers by feedforward curvature with damped path feedback, and drives its pedals from the plan with traction and lock control
 
 - Status: accepted
-- Code: `tools/drive/src/autopilot.rs` (`Autopilot::racing_controls`, `feather`, `traction`, `shift`, `TRACTION_SLIP`, `TRACTION_SQUEEZE`, `LOCK_SLIP`, `LOCK_SQUEEZE`, `BRAKE_FEEL_*`, `PUSH_LIFT`, `LEAD`, `HAND`)
-- Issues: APE-20, APE-35, APE-176, APE-188, APE-215, APE-376
+- Code: `tools/drive/src/autopilot.rs` (`Autopilot::racing_controls`, `feather`, `traction`, `shift`, `TRACTION_SLIP`, `TRACTION_SQUEEZE`, `LOCK_SLIP`, `LOCK_SQUEEZE`, `BRAKE_FEEL_*`, `PUSH_LIFT`, `LEAD`, `HAND`, `Join`, `JOIN_SLOPE`, `ease_to_line`)
+- Issues: APE-20, APE-35, APE-176, APE-188, APE-215, APE-376, APE-409
 
 ## Context
 
@@ -11,6 +11,7 @@ The racing robot follows its plan's line and speed profile near the car's limit,
 ## Decision
 
 - **Steering**: the line's curvature a little ahead (`LEAD` 0.12 s: the hand's low-pass and the tires' relaxation make the car answer late), fed forward through the car's own measured understeer gradient, plus feedback on the lateral error (proportional and integral), the heading error and the yaw-rate error: a damped path follower over a preview distance that grows with speed. Yaw-rate damping gives a car rotating faster than the line asks less lock, or opposite lock, at once. The hand is low-passed (`HAND` 0.03 s). The line's direction is taken between its stations (`interp_dir`), not the nearest station's: that one turned the heading error, and with it the steering rate, in a step twice a station (APE-376; `track/nearest-station-lookup.md`). The gains were tuned on `drive lap`: tighter ones spin the car at the hairpin on cold tires.
+- **Joining the line** (APE-409): placed somewhere (the grid, a reset), the robot starts with its line shifted to where the car stands and moves it back over the road, not over time: a smoothstep over |offset| / `JOIN_SLOPE` (0.04, so 25 m per metre across; 117 m for the 4.7 m from Zandvoort's centreline to its line before Tarzan), with the integral held until the line is reached. Steering straight for a line 4.7 m away from a standing start overshot it by up to 1 m at 30 m/s and put a tire 0.15-0.25 m past the edge; a time-based ease (3 m/s) moved the line too fast while the car was slow, and a feedback integral that ran during the join wound up and overshot. After a spin recovery the line still comes back over `SHIFT_TIME` (0.5 s) at up to `SHIFT_RATE` (3 m/s).
 - **Brakes**: the brakes give what the plan's deceleration needs beyond what drag, rolling resistance and the hill give anyway, with feedback on the speed; asked for less than nothing (slower than the plan, or the hill doing it all), it drives instead. Up a steep hill, full braking left a car 3 m/s under its plan (APE-215).
 - **Brake feel** (APE-215): the deceleration its brakes give per unit of pedal is learned while braking (pedal at least 0.2, no wheel locking) over a 0.3 s time constant, within 0.3-2.0 times the car file's figure, from what the pedal gave last step beyond drag and rolling resistance. Cold pads bite less, warm ones more, and the overrun adds engine braking: the car file's figure alone over-braked on warm brakes.
 - **Locking** (`feather`): past `LOCK_SLIP` (0.12; the tires' peak is near 0.1) it eases the brake at once to

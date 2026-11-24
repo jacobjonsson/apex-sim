@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(t.recipe.as_deref(), Some("data/tracks/import/zandvoort.toml"));
         assert_eq!(t.epsg, Some(28992));
         let f = Frame::of_build(&ws.data, &t.file, Grid::Rd).unwrap();
-        assert!((f.origin[0] - 97408.9).abs() < 0.1 && (f.origin[1] - 489403.0).abs() < 0.1, "{f:?}");
+        assert!((f.origin[0] - 97408.7).abs() < 0.1 && (f.origin[1] - 489403.3).abs() < 0.1, "{f:?}");
         assert!(ws.edits_path(&t).unwrap().ends_with("tracks/edits/zandvoort.edits.toml"));
         assert!(ws.notes_path(&t).unwrap().ends_with("tracks/edits/zandvoort.notes.toml"));
         assert!(t.frozen);

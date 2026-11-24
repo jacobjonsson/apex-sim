@@ -269,6 +269,7 @@ decision, change its record in the same commit.
 - [An asphalt edge is the half-way crossing of the step from dark asphalt to its brighter border](track-import/build-intensity-edges.md)
 - [A track is built from a smoothed OpenStreetMap outline, measured asphalt edges and a plane fitted to the LiDAR](track-import/build-pipeline.md)
 - [The road surface is fitted robustly, and its cross-section as a piecewise-linear profile](track-import/build-surface-fit.md)
+- [On a long straight the asphalt edges are straight lines fitted to the photo's edge hits](track-import/build-straight-edges.md)
 - [The width is capped where a bend would fold the track's inside](track-import/build-tight-bends.md)
 - [A Copernicus file that S3 answers 403 for is open sea, as one it answers 404 for](track-import/copernicus-s3-missing-tiles.md)
 - [The ground's cover is sorted from the aerial photo's colours, and beyond it from the far land's land use](track-import/cover-classification.md)

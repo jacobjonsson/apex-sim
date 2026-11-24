@@ -534,6 +534,7 @@ pub struct Track {
     pit_base: usize,
     pit_near: Vec<[f64; 2]>,
     pit_clipped: Vec<[bool; 2]>,
+    pit_shaped: Vec<[bool; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -974,6 +975,7 @@ impl Track {
             pit_base,
             pit_near,
             pit_clipped,
+            pit_shaped,
         })
     }
 
@@ -1375,7 +1377,14 @@ impl Track {
             let z = |k: isize| self.nodes[base + ring_at(k) * ring_len + j].position.z;
             catmull_rom(z(-1), z(0), z(1), z(2), v)
         };
-        (1.0 - u) * along(j) + u * along(j + 1)
+        let n = self.stations.len();
+        let on_ground = |side: usize| !tri.pit && !self.pit_shaped[ring % n][side] && !self.pit_shaped[(ring + 1) % n][side];
+        let edge = |j: usize| match j {
+            0 if on_ground(0) => self.terrain.height(p.x, p.y),
+            j if j == ring_len - 1 && on_ground(1) => self.terrain.height(p.x, p.y),
+            j => along(j),
+        };
+        (1.0 - u) * edge(j) + u * edge(j + 1)
     }
 
     pub fn render_surface(&self, p: Vec3) -> Option<(f64, Material)> {
@@ -2507,7 +2516,7 @@ mod tests {
         let (lo, hi) = t.stations().iter().fold((f64::MAX, f64::MIN), |(lo, hi), s| (lo.min(s.centre.z), hi.max(s.centre.z)));
         assert!((hi - lo - 8.6).abs() < 1.0, "elevation {lo:.1} .. {hi:.1} m");
         assert!(t.terrain().range().0 >= 0.0);
-        assert!(t.verge_edge_step() < 0.13, "{}", t.verge_edge_step());
+        assert!(t.verge_edge_step() < 0.05, "{}", t.verge_edge_step());
     }
 }
 

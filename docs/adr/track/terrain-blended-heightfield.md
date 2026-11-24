@@ -37,7 +37,9 @@ Construction, deliberately conservative:
    stencil, so its border rows are exactly zero.
 
 The track mesh's outer verge nodes are set to the terrain height under
-them, so the verge meets it without a step.
+them, and the contact surface takes the terrain's own height along the
+verge's outer edge between them (see track-contact-surface-smoothing.md),
+so the verge meets it without a step.
 
 **Measured ground** (`[heightmap]`) uses the same bicubic grid at the
 file's spacing; its outermost samples are zero, and it fades to z = 0

@@ -153,6 +153,7 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         (second, shift, (base, base_lefts))
     };
     let EdgePass { mut width, mut limits, measured_hits, hand, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, hits, sources, .. } = pass;
+    report.extend(straighten(&pts, &pass_base, &measured_hits, (typical, settings.start), (&mut shift, &mut width, &mut limits)));
     let hand_weight = hand_edges(&pts, &lefts, &pass_base, (&measured_hits, &hand), typical, (&mut shift, &mut width, &mut limits));
     let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, edges, &EdgeSource::NONE, &[], settings.width, n).ok().map(|g| g.found) };
     for (f, set) in forced.iter().zip(&forced_set) {
@@ -621,13 +622,15 @@ impl Limits {
     pub const BEND: Self = Self(8);
     pub const FOLD: Self = Self(16);
     pub const HAND_MIN: Self = Self(32);
-    const NAMES: [(Self, &'static str); 6] = [
+    pub const STRAIGHT: Self = Self(64);
+    const NAMES: [(Self, &'static str); 7] = [
         (Self::BAND_MAX, "band_max"),
         (Self::BAND_MIN, "band_min"),
         (Self::SHIFT, "shift"),
         (Self::BEND, "bend"),
         (Self::FOLD, "fold"),
         (Self::HAND_MIN, "hand_min"),
+        (Self::STRAIGHT, "straight"),
     ];
 
     pub fn add(&mut self, other: Self) {
@@ -851,6 +854,163 @@ fn hand_edges(pts: &[P], lefts: &[P], base: &(Vec<P>, Vec<P>), (measured, hand):
         (width[i], shift[i]) = (w, c);
     }
     out
+}
+
+const STRAIGHT_TOL: f64 = 0.3;
+const STRAIGHT_RUN_TOL: f64 = 0.5;
+const STRAIGHT_WINDOW: f64 = 50.0;
+const STRAIGHT_MIN: f64 = 300.0;
+const STRAIGHT_EASE: f64 = 40.0;
+const STRAIGHT_SHARE: f64 = 0.3;
+const STRAIGHT_CUT: f64 = 2.5;
+const STRAIGHT_FLOOR: f64 = 0.15;
+const MAD_TO_SIGMA: f64 = 1.4826;
+
+fn chord_miss(p: &[P], a: usize, len: usize) -> f64 {
+    let n = p.len();
+    let (o, e) = (p[a % n], p[(a + len) % n]);
+    let (tx, ty) = (e.0 - o.0, e.1 - o.1);
+    let l = tx.hypot(ty).max(1e-12);
+    (0..=len).map(|k| p[(a + k) % n]).map(|q| ((q.1 - o.1) * tx - (q.0 - o.0) * ty).abs() / l).fold(0.0, f64::max)
+}
+
+fn straight_runs(p: &[P]) -> Vec<(usize, usize)> {
+    let n = p.len();
+    let half = (STRAIGHT_WINDOW / DS).round() as usize;
+    if n < 4 * half {
+        return Vec::new();
+    }
+    let marked: Vec<bool> = (0..n).map(|i| chord_miss(p, i + n - half, 2 * half) <= STRAIGHT_TOL).collect();
+    let Some(gap) = marked.iter().position(|&m| !m) else {
+        return Vec::new();
+    };
+    let mut runs = Vec::new();
+    let mut k = 0;
+    while k < n {
+        if !marked[(gap + k) % n] {
+            k += 1;
+            continue;
+        }
+        let mut len = 0;
+        while k + len < n && marked[(gap + k + len) % n] {
+            len += 1;
+        }
+        let (start, span) = ((gap + k + n - half) % n, len - 1 + 2 * half);
+        if span as f64 * DS >= STRAIGHT_MIN && chord_miss(p, start, span) <= STRAIGHT_RUN_TOL {
+            runs.push((start, span));
+        }
+        k += len;
+    }
+    runs
+}
+
+struct EdgeLine {
+    at: f64,
+    slope: f64,
+    kept: usize,
+    rms: f64,
+}
+
+fn robust_edge_line(samples: &[(f64, f64)]) -> Option<EdgeLine> {
+    let mut v: Vec<f64> = samples.iter().map(|s| s.1).collect();
+    v.sort_by(f64::total_cmp);
+    let (mut at, mut slope) = (*v.get(v.len() / 2)?, 0.0);
+    let mut kept: Vec<(f64, f64)> = Vec::new();
+    for _ in 0..10 {
+        let mut res: Vec<f64> = samples.iter().map(|(u, v)| (v - at - slope * u).abs()).collect();
+        res.sort_by(f64::total_cmp);
+        let limit = (STRAIGHT_CUT * MAD_TO_SIGMA * res[res.len() / 2]).max(STRAIGHT_FLOOR);
+        let next: Vec<(f64, f64)> = samples.iter().copied().filter(|(u, v)| (v - at - slope * u).abs() <= limit).collect();
+        if 2 * next.len() < samples.len() {
+            return None;
+        }
+        let done = next == kept;
+        kept = next;
+        (at, slope) = least_squares(&kept);
+        if done {
+            break;
+        }
+    }
+    let rms = (kept.iter().map(|(u, v)| (v - at - slope * u).powi(2)).sum::<f64>() / kept.len() as f64).sqrt();
+    Some(EdgeLine { at, slope, kept: kept.len(), rms })
+}
+
+fn straighten(pts: &[P], base: &(Vec<P>, Vec<P>), measured: &[Sides], (typical, start): (f64, P), (shift, width, limits): (&mut [f64], &mut [f64], &mut [Limits])) -> Vec<String> {
+    let n = pts.len();
+    let first = (0..n).min_by(|&a, &b| dist(pts[a], start).total_cmp(&dist(pts[b], start))).unwrap_or(0);
+    let lap_s = |i: usize| {
+        let s = ((i + n - first) % n) as f64 * DS;
+        if s > 0.5 * n as f64 * DS { s - n as f64 * DS } else { s }
+    };
+    let mut report = Vec::new();
+    for (a, len) in straight_runs(pts) {
+        let (o, e) = (pts[a], pts[(a + len) % n]);
+        let l = dist(o, e);
+        let t = ((e.0 - o.0) / l, (e.1 - o.1) / l);
+        let frame = |q: P| ((q.0 - o.0) * t.0 + (q.1 - o.1) * t.1, (q.1 - o.1) * t.0 - (q.0 - o.0) * t.1);
+        let sides: [Vec<(f64, f64)>; 2] = std::array::from_fn(|side| {
+            let sign = if side == 0 { 1.0 } else { -1.0 };
+            (0..=len)
+                .map(|k| (a + k) % n)
+                .filter_map(|i| measured[i][side].map(|d| frame((base.0[i].0 + sign * d * base.1[i].0, base.0[i].1 + sign * d * base.1[i].1))))
+                .collect()
+        });
+        let enough = |s: &Vec<(f64, f64)>| s.len() as f64 >= STRAIGHT_SHARE * (len + 1) as f64;
+        let named = format!("straight of {len} m from s {:.0} to {:.0} m", lap_s(a), lap_s((a + len) % n));
+        let (Some(left), Some(right)) = (enough(&sides[0]).then(|| robust_edge_line(&sides[0])).flatten(), enough(&sides[1]).then(|| robust_edge_line(&sides[1])).flatten()) else {
+            report.push(format!("{named}: too few edges found ({} left, {} right) to fit straight lines, edges kept as measured", sides[0].len(), sides[1].len()));
+            continue;
+        };
+        let fitted: Vec<(f64, f64, Limits)> = (0..=len)
+            .map(|k| {
+                let i = (a + k) % n;
+                let (u, v) = frame(pts[i]);
+                let (l_edge, r_edge) = (left.at + left.slope * u, right.at + right.slope * u);
+                let mut held = Limits::STRAIGHT;
+                let line_shift = 0.5 * (l_edge + r_edge) - v;
+                let fit_shift = line_shift.clamp(-SHIFT_LIMIT, SHIFT_LIMIT);
+                if fit_shift != line_shift {
+                    held.add(Limits::SHIFT);
+                }
+                let line_width = l_edge - r_edge;
+                let fit_width = line_width.clamp(typical - WIDTH_BELOW, typical + WIDTH_ABOVE);
+                if fit_width != line_width {
+                    held.add(if fit_width > line_width { Limits::BAND_MIN } else { Limits::BAND_MAX });
+                }
+                (fit_shift, fit_width, held)
+            })
+            .collect();
+        let step_at = |k: usize| (shift[(a + k) % n] - fitted[k].0, width[(a + k) % n] - fitted[k].1);
+        let (step_in, step_out) = (step_at(0), step_at(len));
+        let (mut moved, mut widths) = (0.0f64, (f64::MAX, f64::MIN));
+        for (k, &(fit_shift, fit_width, fit_held)) in fitted.iter().enumerate() {
+            let i = (a + k) % n;
+            let x = (k.min(len - k) as f64 * DS / STRAIGHT_EASE).min(1.0);
+            let w = x * x * (3.0 - 2.0 * x);
+            if w <= 0.0 {
+                continue;
+            }
+            let mut held = if w >= 1.0 { limits[i].without(Limits::BAND_MAX).without(Limits::BAND_MIN).without(Limits::SHIFT) } else { limits[i] };
+            held.add(fit_held);
+            let step = if 2 * k < len { step_in } else { step_out };
+            let next = (fit_shift + (1.0 - w) * step.0, fit_width + (1.0 - w) * step.1);
+            moved = moved.max((next.0 - shift[i]).abs());
+            widths = (widths.0.min(next.1), widths.1.max(next.1));
+            (shift[i], width[i], limits[i]) = (next.0, next.1, held);
+        }
+        report.push(format!(
+            "{named}: edges fitted with straight lines ({} of {} left hits kept, rms {:.2} m; {} of {} right, rms {:.2} m), eased in over {STRAIGHT_EASE:.0} m at its ends; centre moved up to {moved:.2} m, width {:.1} .. {:.1} m",
+            left.kept,
+            sides[0].len(),
+            left.rms,
+            right.kept,
+            sides[1].len(),
+            right.rms,
+            widths.0,
+            widths.1
+        ));
+    }
+    report
 }
 
 pub(crate) fn intensity_edge(p: P, dir: P, source: &EdgeSource) -> Option<f64> {
@@ -1162,14 +1322,16 @@ fn fit_tight_bends(centre: &[P], width: Vec<f64>, by_hand: &[bool]) -> (Vec<f64>
 }
 
 
+fn least_squares(kept: &[(f64, f64)]) -> (f64, f64) {
+    let n = kept.len() as f64;
+    let (md, mz) = (kept.iter().map(|s| s.0).sum::<f64>() / n, kept.iter().map(|s| s.1).sum::<f64>() / n);
+    let var = kept.iter().map(|s| (s.0 - md).powi(2)).sum::<f64>();
+    let g = if var > 1e-9 { kept.iter().map(|s| (s.0 - md) * (s.1 - mz)).sum::<f64>() / var } else { 0.0 };
+    (mz - g * md, g)
+}
+
 fn robust_line(samples: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
-    let fit = |kept: &[(f64, f64)]| -> (f64, f64) {
-        let n = kept.len() as f64;
-        let (md, mz) = (kept.iter().map(|s| s.0).sum::<f64>() / n, kept.iter().map(|s| s.1).sum::<f64>() / n);
-        let var = kept.iter().map(|s| (s.0 - md).powi(2)).sum::<f64>();
-        let g = if var > 1e-9 { kept.iter().map(|s| (s.0 - md) * (s.1 - mz)).sum::<f64>() / var } else { 0.0 };
-        (mz - g * md, g)
-    };
+    let fit = least_squares;
     let median_res = |z0: f64, g: f64| {
         let mut r: Vec<f64> = samples.iter().map(|(d, z)| (z - z0 - g * d).abs()).collect();
         r.sort_by(f64::total_cmp);
@@ -1499,6 +1661,52 @@ mod tests {
         assert!((right - 0.5 * (10.0 - WIDTH_BELOW)).abs() < 1e-9, "{right}");
         assert!(limits[200].has(Limits::BAND_MIN) && limits[200].names() == "band_min");
         assert!((0.5 * width[160] - shift[160] - 5.0).abs() < 0.05);
+    }
+
+    fn stadium_outline(straight: f64, r: f64) -> Vec<P> {
+        let bend = |cx: f64, from: f64| (0..64).map(move |k| from + std::f64::consts::PI * f64::from(k) / 64.0).map(move |a| (cx + r * a.cos(), r + r * a.sin()));
+        let mut p: Vec<P> = (0..straight as usize).map(|k| (k as f64, 0.0)).collect();
+        p.extend(bend(straight, -std::f64::consts::FRAC_PI_2));
+        p.extend((0..straight as usize).map(|k| (straight - k as f64, 2.0 * r)));
+        p.extend(bend(0.0, std::f64::consts::FRAC_PI_2));
+        resample(&p, DS)
+    }
+
+    #[test]
+    fn long_straights_are_found_and_bends_are_not() {
+        let runs = straight_runs(&stadium_outline(500.0, 50.0));
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(runs.iter().all(|&(_, len)| (490..=520).contains(&len)), "{runs:?}");
+        assert!(straight_runs(&stadium_outline(250.0, 50.0)).is_empty());
+        assert!(straight_runs(&circle(1500.0, 9425)).is_empty());
+    }
+
+    #[test]
+    fn a_straight_gets_straight_edges_through_noisy_hits() {
+        let pts = stadium_outline(500.0, 50.0);
+        let n = pts.len();
+        let lefts = left_normals(&pts);
+        let on_straight = |i: usize| pts[i].1.abs() < 1e-6 && (60.0..440.0).contains(&pts[i].0);
+        let measured: Vec<Sides> = (0..n)
+            .map(|i| match i % 7 {
+                0 if on_straight(i) => [Some(3.0), Some(5.0)],
+                3 if on_straight(i) => [Some(6.0), Some(2.0)],
+                5 => [None, None],
+                _ => [Some(6.0), Some(5.0)],
+            })
+            .collect();
+        let wave: Vec<f64> = (0..n).map(|i| if pts[i].1.abs() < 1e-6 { 0.8 * (pts[i].0 / 15.0).sin() } else { 0.5 }).collect();
+        let (mut shift, mut width, mut limits) = (wave.clone(), vec![10.0; n], vec![Limits::NONE; n]);
+        let report = straighten(&pts, &(pts.clone(), lefts), &measured, (10.0, (250.0, 0.0)), (&mut shift, &mut width, &mut limits));
+        assert_eq!(report.len(), 2, "{report:?}");
+        assert!(report[0].contains("edges fitted with straight lines"), "{report:?}");
+        for i in (0..n).filter(|&i| on_straight(i)) {
+            assert!((shift[i] - 0.5).abs() < 0.01 && (width[i] - 11.0).abs() < 0.01, "station {i}: shift {} width {}", shift[i], width[i]);
+            assert!(limits[i].has(Limits::STRAIGHT));
+        }
+        for i in (0..n).filter(|&i| pts[i].1 > 1.0 && pts[i].1 < 99.0) {
+            assert!(shift[i] == wave[i] && width[i] == 10.0 && limits[i] == Limits::NONE, "bend station {i} changed");
+        }
     }
 
     #[test]

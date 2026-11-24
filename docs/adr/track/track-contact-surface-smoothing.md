@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/track/src/lib.rs` (`Track::build` vertex normals, `smooth_height`, `render_surface`, `Surface::contact`, `Track::height`, `Track::locate`)
-- Issues: APE-391
+- Issues: APE-391, APE-409
 
 ## Context
 
@@ -32,6 +32,17 @@ track gives the facets exactly. The quad coordinates come from inverting
 the quad's bilinear map in plan view (Newton, from the triangle's
 estimate, exact for a parallelogram): the estimate alone kinks across the
 diagonal of a tapered quad, as on a tight bend.
+
+**Outer edge of the verge** (APE-409). In the outermost strip of the
+verge, where its outer nodes stand on the ground, the outer side of that
+blend is the ground's own height under the point, not the cubic through
+the outer nodes. The cubic left the ground between cross-sections by up
+to 0.19 m on Hugenholtzbocht's dune embankment: an edge a wheel would
+drop off where the contact query switches to the ground. Now the verge
+meets the ground at every point along its edge, wherever the
+cross-sections fall. Where the verge is shaped to meet the pit lane, its
+outer nodes are not on the ground and the cubic stays (up to 0.04 m off
+the ground at Zandvoort's pit entry and exit).
 
 **Which surface.** Of the surfaces not far above the query point, the
 highest ranked (the lap's asphalt over the pit lane over grass), then the
