@@ -5,8 +5,20 @@
 # rig's `validation.threshold_pedal`); before APE-375 the stop was at full
 # pedal, which with the bar balanced locks all four wheels and measures
 # the tires sliding.
+#
+# The car holds 100 km/h for a second before the pedal goes down, and the
+# stop is measured from the pedal (APE-410). Braking from the instant the
+# car is set down measured where it was set down: on some patches of the
+# road one wheel starts a few millimetres into it (a 3 kN load spike at
+# s 4019), and at 0.85, the edge of a lock, that pushed a wheel into a
+# slide it kept to the stop, 27.6 m from most starts and 30-34 m from
+# others. Settled first, starts from 100 to 330 m into the straight stop
+# in 27.53-27.70 m. The stop has to end before the start line (s 0, 210 m
+# after the pedal from here): its paint grips less, and a wheel at the
+# limit locks on it (from 340 m in the lock starts on the line, s 4256.5,
+# and the stop takes 29.1 m).
 name = "ff1600_braking"
-about = "FF1600 at 100 km/h, 150 m into Zandvoort's main straight, the best constant brake pedal to a stop"
+about = "FF1600 holding 100 km/h 150 m into Zandvoort's main straight, then the best constant brake pedal to a stop"
 track = "zandvoort"
 limit = 10.0
 
@@ -18,8 +30,12 @@ speed = 27.7778
 
 [[input]]
 t = 0.0
-brake = 0.85
+speed = 27.7778
 lane = "centre"
+
+[[input]]
+t = 1.0
+brake = 0.85
 
 [stop]
 when = "speed <= 0.3"
@@ -28,12 +44,24 @@ after = 0.5
 [[assert]]
 name = "100-0 km/h stopping distance"
 metric = "distance"
+from = "brake >= 0.5"
 to = "speed <= 0.3"
 min = 26.0
 max = 36.0
 unit = "m"
 source = "estimated"
 note = "v^2 / (2 mu g) with mu 1.1-1.5; FF1600_TARGETS ThresholdBraking100, docs/VALIDATION.md"
+
+[[assert]]
+name = "speed at the pedal"
+metric = "first"
+channel = "speed_kmh"
+from = "brake >= 0.5"
+min = 99.5
+max = 100.5
+unit = "km/h"
+source = "policy"
+note = "the stop starts at 100 km/h: the hold before it keeps the speed"
 
 [[assert]]
 name = "mean decel 90-20 km/h"

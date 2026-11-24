@@ -28,7 +28,7 @@ the band's source.
 | Spec | What | Bands |
 |---|---|---|
 | `ff1600_launch` | standing start on Zandvoort's main straight, full throttle, upshifts at 6500 rpm | 0-100 km/h 4.8..6.5 s [pub] |
-| `ff1600_braking` | 100 km/h to a stop at the best constant pedal (0.85) on the main straight | 26..36 m [est], mean 90-20 km/h -1.55..-1.1 g [est] |
+| `ff1600_braking` | 100 km/h held for 1 s on the main straight, then the best constant pedal (0.85) to a stop, measured from the pedal (APE-410) | 26..36 m [est], mean 90-20 km/h -1.55..-1.1 g [est] |
 | `ff1600_skidpad` | a 40 m skidpad (`data/scenarios/tracks/skidpad.toml`), speed rising until the car runs wide | 1.2..1.5 g [est] |
 | `ff1600_kerb` | Tarzan at 80 % of the robot's speed, the right wheels 0.4 m onto the raised apex kerb | rides it, upright, < 0.05 s on the grass, no spin [policy] |
 | `wall_burnout` | into the fence after the back straight, held at full throttle: the inside rear spins at the limiter | tire surface <= 300 degC pinned (from 30 s), <= 320 degC through the spin [est] (APE-369) |
