@@ -13,8 +13,8 @@
 version = "ff1600 v1"
 car = "cars/ff1600_placeholder.toml"
 track = "zandvoort"
-saved = "2026-11-22"
-commit = "63c38e5"
+saved = "2026-11-24"
+commit = "5a4d6da"
 
 [conditions]
 air_c = 20.0
@@ -491,12 +491,12 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "tire_front.lateral.fz_3000.peak_at" = { value = 9.9, unit = "deg", case = "tire_front" }
 "tire_front.lateral.fz_750.mu" = { value = 1.4399907906097715, unit = "-", case = "tire_front" }
 "tire_front.lateral.fz_750.peak_at" = { value = 6.300000000000001, unit = "deg", case = "tire_front" }
-"tire_front.launch.brush.peak_accel" = { value = 1.5754131231590371, unit = "g", case = "tire_front" }
-"tire_front.launch.mf.peak_accel" = { value = 1.3493433276146924, unit = "g", case = "tire_front" }
-"tire_front.lockup.brush.distance" = { value = 18.045769162480504, unit = "m", case = "tire_front" }
+"tire_front.launch.brush.peak_accel" = { value = 1.654322866138156, unit = "g", case = "tire_front" }
+"tire_front.launch.mf.peak_accel" = { value = 1.3508387263608976, unit = "g", case = "tire_front" }
+"tire_front.lockup.brush.distance" = { value = 16.713644578495238, unit = "m", case = "tire_front" }
 "tire_front.lockup.brush.lock_time" = { value = 8.0, unit = "ms", case = "tire_front" }
-"tire_front.lockup.mf.distance" = { value = 20.80210489448776, unit = "m", case = "tire_front" }
-"tire_front.lockup.mf.lock_time" = { value = 9.000000000000002, unit = "ms", case = "tire_front" }
+"tire_front.lockup.mf.distance" = { value = 20.210779473369104, unit = "m", case = "tire_front" }
+"tire_front.lockup.mf.lock_time" = { value = 8.0, unit = "ms", case = "tire_front" }
 "tire_front.longitudinal.fz_1500.mu" = { value = 1.449998477459128, unit = "-", case = "tire_front" }
 "tire_front.longitudinal.fz_1500.peak_at" = { value = 11.25, unit = "%", case = "tire_front" }
 "tire_front.longitudinal.fz_2250.mu" = { value = 1.409991741653834, unit = "-", case = "tire_front" }
@@ -548,11 +548,11 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "tire_rear.lateral.fz_3000.peak_at" = { value = 7.600000000000001, unit = "deg", case = "tire_rear" }
 "tire_rear.lateral.fz_4000.mu" = { value = 1.3199938192239664, unit = "-", case = "tire_rear" }
 "tire_rear.lateral.fz_4000.peak_at" = { value = 9.2, unit = "deg", case = "tire_rear" }
-"tire_rear.launch.brush.peak_accel" = { value = 1.5660860510650465, unit = "g", case = "tire_rear" }
-"tire_rear.launch.mf.peak_accel" = { value = 1.2879875209066214, unit = "g", case = "tire_rear" }
-"tire_rear.lockup.brush.distance" = { value = 16.837487640790574, unit = "m", case = "tire_rear" }
+"tire_rear.launch.brush.peak_accel" = { value = 1.6281798853822271, unit = "g", case = "tire_rear" }
+"tire_rear.launch.mf.peak_accel" = { value = 1.3786843851233348, unit = "g", case = "tire_rear" }
+"tire_rear.lockup.brush.distance" = { value = 17.089929178405853, unit = "m", case = "tire_rear" }
 "tire_rear.lockup.brush.lock_time" = { value = 10.0, unit = "ms", case = "tire_rear" }
-"tire_rear.lockup.mf.distance" = { value = 20.338604399846552, unit = "m", case = "tire_rear" }
+"tire_rear.lockup.mf.distance" = { value = 20.451464167945, unit = "m", case = "tire_rear" }
 "tire_rear.lockup.mf.lock_time" = { value = 10.0, unit = "ms", case = "tire_rear" }
 "tire_rear.longitudinal.fz_1000.mu" = { value = 1.489988593110324, unit = "-", case = "tire_rear" }
 "tire_rear.longitudinal.fz_1000.peak_at" = { value = 10.5, unit = "%", case = "tire_rear" }
