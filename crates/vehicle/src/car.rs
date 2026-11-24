@@ -148,6 +148,49 @@ struct Corners {
 
 const COMPLIANCE_LAG: f64 = 0.005;
 
+const PLACE_PASSES: usize = 4;
+
+const CONTACT_QUERY_ABOVE: f64 = 0.3;
+
+const RESTING_IMBALANCE: f64 = 1e-6;
+
+const REST_LIFT: usize = 0;
+const REST_PITCH: usize = 1;
+const REST_ROLL: usize = 2;
+const REST_TRAVEL: usize = 3;
+const REST_UNKNOWNS: usize = REST_TRAVEL + 4;
+
+struct RestOnSprings {
+    lift: f64,
+    pitch: f64,
+    roll: f64,
+    travel: [f64; 4],
+}
+
+fn solve_linear<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option<[f64; N]> {
+    for col in 0..N {
+        let pivot = (col..N).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+        if a[pivot][col].abs() < f64::EPSILON {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        for row in col + 1..N {
+            let f = a[row][col] / a[col][col];
+            for k in col..N {
+                a[row][k] -= f * a[col][k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = [0.0; N];
+    for row in (0..N).rev() {
+        let rest: f64 = (row + 1..N).map(|k| a[row][k] * x[k]).sum();
+        x[row] = (b[row] - rest) / a[row][row];
+    }
+    Some(x)
+}
+
 #[derive(Debug, Clone)]
 pub struct Car {
     model: ModelRef,
@@ -550,21 +593,89 @@ impl Car {
         self.state.velocity = Vec3::ZERO;
         self.state.angular_velocity = Vec3::ZERO;
         let heading = Quat::from_axis_angle(Vec3::Z, yaw);
-        let probe = Vec3::new(x, y, 0.0);
-        let h = self.model.corners.map(|c| {
-            let a = probe + heading.rotate(Vec3::new(c.anchor.x, c.anchor.y, 0.0));
-            self.ground.height(a + Vec3::Z * 2.0)
-        });
+        self.state.orientation = heading;
+        for _ in 0..PLACE_PASSES {
+            self.settle_on_ground_under_anchors(x, y, heading);
+        }
+        for _ in 0..PLACE_PASSES {
+            let Some(rest) = self.at_rest_on_springs() else { break };
+            self.state.position.z += rest.lift;
+            self.state.orientation = self.state.orientation * Quat::from_axis_angle(Vec3::Y, -rest.pitch) * Quat::from_axis_angle(Vec3::X, rest.roll);
+            self.state.corners.travel = rest.travel;
+        }
+    }
+
+    fn anchors_over_tire_contacts(&self) -> [f64; 4] {
+        let (rot, up) = (self.state.orientation, self.state.orientation.rotate(Vec3::Z));
+        let anchors = self.model.corners.map(|c| self.state.position + rot.rotate(c.anchor));
+        let mut ground = self.ground.contacts(anchors.map(|a| a + up * CONTACT_QUERY_ABOVE));
+        let ahead = rot.rotate(Vec3::X);
+        if let (true, Some(heading)) = (self.state.enveloping, Vec3::new(ahead.x, ahead.y, 0.0).try_normalize()) {
+            for (i, g) in ground.iter_mut().enumerate() {
+                *g = self.model.envelopes[i].contact(&self.ground, anchors[i] + up * CONTACT_QUERY_ABOVE, g, heading);
+            }
+        }
+        std::array::from_fn(|i| ground[i].normal.dot(anchors[i] - ground[i].point))
+    }
+
+    fn at_rest_on_springs(&self) -> Option<RestOnSprings> {
+        let (cs, mass) = (&self.model.corners, &self.state.mass);
+        let gravity = self.state.orientation.inverse_rotate(Vec3::new(0.0, 0.0, -GRAVITY));
+        let normal_g = -gravity.z;
+        let above_ground = self.anchors_over_tire_contacts();
+        let arm = cs.each_ref().map(|c| c.anchor - mass.cg);
+        let cg_over_ground = -(arm[FL].z + arm[FR].z + arm[RL].z + arm[RR].z) / 4.0;
+        let mut a = [[0.0; REST_UNKNOWNS]; REST_UNKNOWNS];
+        let mut b = [0.0; REST_UNKNOWNS];
+        let whole_car = [
+            ([1.0; 4], mass.mass * normal_g),
+            (arm.map(|r| r.x), mass.mass * gravity.x * cg_over_ground),
+            (arm.map(|r| r.y), mass.mass * gravity.y * cg_over_ground),
+        ];
+        for (row, (lever, total)) in whole_car.into_iter().enumerate() {
+            b[row] = total;
+            for (i, c) in cs.iter().enumerate() {
+                let w = lever[i] * c.tire_rate;
+                b[row] -= lever[i] * (c.static_load - c.tire_rate * above_ground[i]);
+                a[row][REST_LIFT] -= w;
+                a[row][REST_PITCH] -= w * c.anchor.x;
+                a[row][REST_ROLL] -= w * c.anchor.y;
+                a[row][REST_TRAVEL + i] -= w;
+            }
+        }
+        for (i, c) in cs.iter().enumerate() {
+            let row = REST_TRAVEL + i;
+            a[row][REST_LIFT] = -c.tire_rate;
+            a[row][REST_PITCH] = -c.tire_rate * c.anchor.x;
+            a[row][REST_ROLL] = -c.tire_rate * c.anchor.y;
+            a[row][REST_TRAVEL + i] = -(c.tire_rate + c.wheel_rate + c.anti_roll);
+            a[row][REST_TRAVEL + (i ^ 1)] = c.anti_roll;
+            b[row] = c.preload + c.unsprung_mass * normal_g - (c.static_load - c.tire_rate * above_ground[i]);
+        }
+        if b.iter().all(|r| r.abs() < RESTING_IMBALANCE) {
+            return None;
+        }
+        let u = solve_linear(a, b)?;
+        Some(RestOnSprings { lift: u[REST_LIFT], pitch: u[REST_PITCH], roll: u[REST_ROLL], travel: std::array::from_fn(|i| u[REST_TRAVEL + i]) })
+    }
+
+    fn settle_on_ground_under_anchors(&mut self, x: f64, y: f64, heading: Quat) {
+        let from_above = Vec3::new(x, y, f64::MAX);
         let a = self.model.corners.map(|c| c.anchor);
-        let grade = 0.5 * (h[FL] + h[FR] - h[RL] - h[RR]) / (0.5 * (a[FL].x + a[FR].x - a[RL].x - a[RR].x));
-        let cross = 0.5 * (h[FL] - h[FR] + h[RL] - h[RR]) / (0.5 * (a[FL].y - a[FR].y + a[RL].y - a[RR].y));
+        let h = a.map(|a| {
+            let under = self.state.orientation.rotate(a);
+            self.ground.height(from_above + Vec3::new(under.x, under.y, 0.0))
+        });
+        let rise_ahead = 0.5 * (h[FL] + h[FR] - h[RL] - h[RR]) / (0.5 * (a[FL].x + a[FR].x - a[RL].x - a[RR].x));
+        let rise_left = 0.5 * (h[FL] - h[FR] + h[RL] - h[RR]) / (0.5 * (a[FL].y - a[FR].y + a[RL].y - a[RR].y));
         let mean = (h[FL] + h[FR] + h[RL] + h[RR]) / 4.0;
-        if grade == 0.0 && cross == 0.0 {
+        if rise_ahead == 0.0 && rise_left == 0.0 {
             self.state.orientation = heading;
             self.state.position = Vec3::new(x, y, mean + self.model.def.params.mass.cg_height);
         } else {
-            self.state.orientation =
-                heading * Quat::from_axis_angle(Vec3::Y, -grade.atan()) * Quat::from_axis_angle(Vec3::X, cross.atan());
+            let pitch = rise_ahead.clamp(-1.0, 1.0).asin();
+            let roll = (rise_left / pitch.cos()).clamp(-1.0, 1.0).asin();
+            self.state.orientation = heading * Quat::from_axis_angle(Vec3::Y, -pitch) * Quat::from_axis_angle(Vec3::X, roll);
             let centroid = (a[FL] + a[FR] + a[RL] + a[RR]) * 0.25;
             self.state.position = Vec3::new(x, y, mean - self.state.orientation.rotate(centroid).z);
         }
@@ -1102,7 +1213,7 @@ impl CarModel {
             });
             let turned = kingpin.map(|k| (k, lowest)).or(toe.map(|t| (t, Vec3::ZERO)));
 
-            let query = st.position + body.rot.mul_vec(c.anchor + pose.contact + turned.map_or(lowest, |((_, w, _), o)| o + w.contact)) + body.up * 0.3;
+            let query = st.position + body.rot.mul_vec(c.anchor + pose.contact + turned.map_or(lowest, |((_, w, _), o)| o + w.contact)) + body.up * CONTACT_QUERY_ABOVE;
             st.corners.axis[i] = kingpin.map(|(axis, ..)| axis);
             WheelKinematics { rack_yield, pose, heading_rate, travel_camber, kingpin, hub, spin, turned, query }
         })
@@ -3511,5 +3622,72 @@ pub(crate) mod tests {
         let (travel_v, short) = capacity(travel, 0.5e-6);
         assert!((force_v - force).abs() < 1e-9 && long > short, "{force_v} {long} {short}");
         assert!(travel_v < 0.8 * sound, "{travel_v} vs {sound}");
+    }
+}
+
+#[cfg(test)]
+mod placed_on_a_track {
+    use super::*;
+    use std::ops::Range;
+    use std::path::Path;
+
+    const STEP: f64 = 1e-3;
+    const SPACING: f64 = 20.0;
+    const SETTLED: Range<usize> = 400..600;
+    const FIRST_STEPS: Range<usize> = 0..1;
+    const FIRST_50_MS: Range<usize> = 5..50;
+    const FIRST_STEP_BAND: f64 = 0.03;
+    const FIRST_50_MS_BAND: f64 = 0.2;
+
+    struct Worst {
+        share: f64,
+        s: f64,
+        corner: usize,
+        off: Vec<String>,
+    }
+
+    impl Worst {
+        fn new() -> Self {
+            Self { share: 0.0, s: 0.0, corner: 0, off: Vec::new() }
+        }
+
+        fn check(&mut self, s: f64, fz: &[[f64; 4]], window: Range<usize>, band: f64) {
+            let n = SETTLED.len() as f64;
+            for i in 0..4 {
+                let settled = fz[SETTLED].iter().map(|f| f[i]).sum::<f64>() / n;
+                let share = fz[window.clone()].iter().map(|f| (f[i] / settled - 1.0).abs()).fold(0.0, f64::max);
+                if share > self.share {
+                    (self.share, self.s, self.corner) = (share, s, i);
+                }
+                if share > band {
+                    self.off.push(format!("s {s:.0} corner {i}: {:.1} % off its settled {settled:.0} N", share * 1e2));
+                }
+            }
+        }
+
+        fn report(&self, what: &str, wheels: usize, band: f64) {
+            println!("{what}: worst {:.1} % off its settled load, at s {:.0} corner {}", self.share * 1e2, self.s, self.corner);
+            assert!(self.off.is_empty(), "{what}: {} of {wheels} wheels more than {:.0} % off:\n{}", self.off.len(), band * 1e2, self.off.join("\n"));
+        }
+    }
+
+    #[test]
+    fn wheels_start_at_their_settled_loads_all_round_zandvoort() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let track = apex_track::Track::load(&data, "tracks/zandvoort.toml").expect("Zandvoort");
+        let mut car = Car::new(CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car data"));
+        let stations: Vec<_> = (0..(track.length() / SPACING) as usize).map(|k| track.stations()[track.station_index(k as f64 * SPACING)]).collect();
+        car.set_surface(Ground::Track(track.into()));
+        let starts = stations.len();
+        let (mut first_step, mut first_50_ms) = (Worst::new(), Worst::new());
+        for (k, st) in stations.iter().enumerate() {
+            let s = k as f64 * SPACING;
+            car.place(st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x));
+            let fz: Vec<[f64; 4]> = (0..SETTLED.end).map(|_| car.step(&Controls { brake: 0.3, ..Default::default() }, STEP).corners.map(|c| c.fz)).collect();
+            first_step.check(s, &fz, FIRST_STEPS, FIRST_STEP_BAND);
+            first_50_ms.check(s, &fz, FIRST_50_MS, FIRST_50_MS_BAND);
+        }
+        first_step.report("first step", 4 * starts, FIRST_STEP_BAND);
+        first_50_ms.report("first 50 ms", 4 * starts, FIRST_50_MS_BAND);
     }
 }
