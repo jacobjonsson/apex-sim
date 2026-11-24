@@ -1,8 +1,8 @@
 # The tyre rig judges the brush against the Magic Formula and measures relaxation by mean delay
 
 - Status: accepted
-- Code: `tools/tire-rig/src/main.rs` (`main`, `aligning_sweep`, `launch`'s `DRIVE`, `transient`, `step_steer_relaxation`, `brush_vs_mf`, `fit_brush`, `fit_friction`, `temperature_sweep`)
-- Issues: APE-198
+- Code: `tools/tire-rig/src/main.rs` (`main`, `corner_mass`, `launch_torque`, `aligning_sweep`, `transient`, `step_steer_relaxation`, `brush_vs_mf`, `fit_brush`, `fit_friction`, `temperature_sweep`)
+- Issues: APE-198, APE-451
 
 ## Context
 
@@ -40,10 +40,24 @@ friction law (`[brush.friction]`) and `[targets]`.
   c_l = 0.056 Fz^0.7   (m, Fz in kN)
   ```
 
-- The quarter-car launch uses 450 N m, just under the traction limit
-  (about 515 N m for the rig's load). With no engine to limit it,
-  excess torque spins the wheel up without bound; that case is covered
-  by the wheel tests and by the drivetrain.
+- The quarter-car runs (lock-up, launch, the brush on a slope) carry
+  the static corner load of the axle the tyre is on, from the car file
+  (`--car`, the FF1600 by default; APE-451): `mass x weight share / 2`,
+  100 kg on the FF1600's front, 150 kg on its rear. A tyre on neither
+  axle of the car is an error, not a guess. It was a fixed 140 kg,
+  sized for a car that is gone.
+- The quarter-car launch drives at 0.875 of the traction limit at that
+  load, the MF's peak Fx times the loaded radius (331 N m front, 514 N m
+  rear on the FF1600): just under it, as the earlier fixed 450 N m was
+  under its ~515 N m. With no engine to limit it, excess torque spins
+  the wheel up without bound; that case is covered by the wheel tests
+  and by the drivetrain.
+- Every load sweep that judges the brush (`brush_vs_mf`, the camber
+  thrust, `fit-friction`, `report`'s load CSV) stays within the load
+  range the brush is fitted over, 0.5 to 2 x the nominal load
+  (`FITTED_LOAD_FACTOR`, also `fit`'s and `fit-brush`'s default);
+  `fit-brush` prints up to the range it was asked to fit. Past it the
+  brush-vs-MF error is extrapolation, not a fault (APE-451).
 
 ## Consequences
 
