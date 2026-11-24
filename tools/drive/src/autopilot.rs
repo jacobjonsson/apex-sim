@@ -322,6 +322,7 @@ impl OnTrack {
 
 const SHIFT_TIME: f64 = 0.5;
 const SHIFT_RATE: f64 = 3.0;
+const JOIN_SLOPE: f64 = 0.04;
 const TRACTION_SLIP: f64 = 0.1;
 const TRACTION_SQUEEZE: f64 = 0.05;
 const LOCK_SLIP: f64 = 0.12;
@@ -331,6 +332,13 @@ const BRAKE_FEEL_PEDAL: f64 = 0.2;
 const BRAKE_FEEL_RANGE: [f64; 2] = [0.3, 2.0];
 
 const PUSH_LIFT: f64 = 0.5;
+
+#[derive(Debug, Clone, Copy)]
+struct Join {
+    from: f64,
+    along: f64,
+    length: f64,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Autopilot {
@@ -346,6 +354,8 @@ pub struct Autopilot {
     brake_feel: f64,
     last_brake: f64,
     shift: f64,
+    joined: bool,
+    join: Option<Join>,
     last_s: Option<f64>,
     clock: f64,
     travelled: f64,
@@ -357,7 +367,7 @@ pub struct Autopilot {
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, last_s: None, clock: 0.0, travelled: 0.0, recovery: None, stuck: 0.0, last_throttle: 0.0, learning: Learning::default() }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, joined: false, join: None, last_s: None, clock: 0.0, travelled: 0.0, recovery: None, stuck: 0.0, last_throttle: 0.0, learning: Learning::default() }
     }
 
     pub const RACING_PACE: f64 = 1.1;
@@ -402,6 +412,8 @@ impl Autopilot {
         self.lift = 0.0;
         self.ease = 0.0;
         self.shift = 0.0;
+        self.joined = false;
+        self.join = None;
         self.recovery = None;
         self.stuck = 0.0;
     }
@@ -463,7 +475,12 @@ impl Autopilot {
         let ds = track.length() / n as f64;
         let u = loc.s / ds;
         let line = &plan.line;
-        self.ease_to_line(dt);
+        if !self.joined {
+            self.shift = loc.offset - interp(&line.offsets, u);
+            self.joined = true;
+            self.join = Some(Join { from: self.shift, along: 0.0, length: self.shift.abs() / JOIN_SLOPE });
+        }
+        self.ease_to_line(speed, dt);
         self.travelled += speed * dt;
         if self.last_s.is_some_and(|l| loc.s < l - 0.5 * track.length()) {
             self.learning.end_lap(self.travelled > LEARN_AFTER * track.length());
@@ -486,7 +503,9 @@ impl Autopilot {
         let p = &car.definition().params;
         let k_ff = interp(&line.curvature, u + LEAD * speed / ds);
         let preview = PREVIEW_BASE + PREVIEW_TIME * speed;
-        self.integral = (self.integral + e * speed * dt / INTEGRAL_DISTANCE).clamp(-1.5, 1.5);
+        if self.join.is_none() {
+            self.integral = (self.integral + e * speed * dt / INTEGRAL_DISTANCE).clamp(-1.5, 1.5);
+        }
         let e_line = e;
         let e = e + self.integral;
         let yaw_excess = (car.state.angular_velocity.z - speed * k_ff) / speed.max(5.0);
@@ -602,6 +621,7 @@ impl Autopilot {
                 self.recovery = None;
                 let u = loc.s / (track.length() / track.stations().len() as f64);
                 self.shift = loc.offset - interp(&plan.line.offsets, u);
+                self.join = None;
                 self.integral = 0.0;
                 self.steer = 0.0;
                 trace::emit(0, What::RecoverGo { offset: self.shift, after: self.clock - r.since });
@@ -702,8 +722,17 @@ impl Autopilot {
         1.0 - self.lift
     }
 
-    fn ease_to_line(&mut self, dt: f64) {
+    fn ease_to_line(&mut self, speed: f64, dt: f64) {
         self.clock += dt;
+        if let Some(join) = &mut self.join {
+            join.along += speed * dt;
+            let x = (join.along / join.length.max(1e-9)).min(1.0);
+            self.shift = join.from * (1.0 - x * x * (3.0 - 2.0 * x));
+            if x >= 1.0 {
+                self.join = None;
+            }
+            return;
+        }
         let step = (0.0 - self.shift) * (1.0 - (-dt / SHIFT_TIME).exp());
         self.shift += step.clamp(-SHIFT_RATE * dt, SHIFT_RATE * dt);
     }
