@@ -1480,9 +1480,20 @@ mod tests {
     }
 
     #[test]
+    fn the_braking_stop_does_not_depend_on_where_it_starts() {
+        let stop = |into: f64| {
+            let r = run_spec("ff1600_braking", 1, &[("start.into".into(), into)]);
+            r.metrics.iter().find(|m| m.name.contains("stopping")).and_then(|m| m.value).expect("a distance")
+        };
+        let stops: Vec<f64> = [100.0, 150.0, 250.0].into_iter().map(stop).collect();
+        let spread = stops.iter().copied().fold(f64::NEG_INFINITY, f64::max) - stops.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(spread < 0.3, "stops {stops:?} m");
+    }
+
+    #[test]
     fn set_changes_a_spec() {
-        let r = run_spec("ff1600_braking", 1, &[("start.speed".into(), 20.0)]);
-        assert_eq!(r.params.set, vec!["start.speed".to_string()]);
+        let r = run_spec("ff1600_braking", 1, &[("start.speed".into(), 20.0), ("input.0.speed".into(), 20.0)]);
+        assert_eq!(r.params.set, vec!["start.speed".to_string(), "input.0.speed".to_string()]);
         let d = r.metrics.iter().find(|m| m.name.contains("stopping")).and_then(|m| m.value).expect("a distance");
         assert!(d > 12.0 && d < 22.0, "{d} m");
         assert!(r.verdicts.iter().any(|v| !v.1), "its band is for 100 km/h: it fails");
