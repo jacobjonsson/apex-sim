@@ -641,6 +641,15 @@ The plan predicts the kerb line 0.23 s faster (1:59.219 against
 1:59.453) but the robot laps it 0.16 s slower (APE-444): the speed plan counts a
 kerb's grip and bumps as asphalt's.
 
+APE-467 added a case, `manoeuvres` (30 metrics): `chassis-rig manoeuvres`,
+the step steer, frequency response, steady state, load transfer, braking,
+acceleration and tire peaks of docs/MANOEUVRES.md. Its 21 bands come
+with the run (basis and source from `data/targets/manoeuvres/ff1600.toml`,
+now a frozen input) and fail outside it; any of the 30 that moves needs
+review, so a 1 Hz yaw phase going from 9.9 to 14 deg is no longer silent
+while it stays in band. 549 metrics in all, 0 of 549 differ over
+`--twice`; no other case moved.
+
 ## Lap time at Zandvoort (APE-351)
 
 The FF1600's first target band, and the first of the single-seater

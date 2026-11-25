@@ -110,6 +110,12 @@ fn metric(name: impl Into<String>, unit: &str, value: f64) {
     }
 }
 
+fn judged_metric(name: impl Into<String>, unit: &str, value: f64, target: RigTarget) {
+    if let Ok(mut s) = SUMMARY.lock() {
+        s.add_judged(name, unit, value, target);
+    }
+}
+
 fn snake(name: &str) -> String {
     let mut out = String::new();
     let mut prev_lower = false;
