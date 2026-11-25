@@ -17,6 +17,7 @@ pub struct Settings {
     pub abs: bool,
     pub traction_control: bool,
     pub stability_control: bool,
+    pub clutch_bite_point: f64,
     pub volume: f64,
 }
 
@@ -35,12 +36,14 @@ impl Default for Settings {
             abs: true,
             traction_control: true,
             stability_control: true,
+            clutch_bite_point: DEFAULT_BITE_POINT,
             volume: DEFAULT_VOLUME,
         }
     }
 }
 
 pub const DEFAULT_VOLUME: f64 = 0.7;
+pub const DEFAULT_BITE_POINT: f64 = 0.6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -56,11 +59,12 @@ pub enum Field {
     Abs,
     TractionControl,
     StabilityControl,
+    BitePoint,
     Volume,
 }
 
 impl Field {
-    pub const ALL: [Field; 13] = [
+    pub const ALL: [Field; 14] = [
         Field::Quality,
         Field::Hud,
         Field::AutoExposure,
@@ -73,6 +77,7 @@ impl Field {
         Field::Abs,
         Field::TractionControl,
         Field::StabilityControl,
+        Field::BitePoint,
         Field::Volume,
     ];
 
@@ -90,6 +95,7 @@ impl Field {
             Field::Abs => "ABS",
             Field::TractionControl => "Traction control",
             Field::StabilityControl => "Stability control",
+            Field::BitePoint => "Bite paddle holds at",
             Field::Volume => "Volume",
         }
     }
@@ -100,6 +106,7 @@ impl Field {
             Field::FfbGain | Field::FfbMaxOutput | Field::WheelRotation => "FORCE FEEDBACK",
             Field::LongPedal | Field::PedalReserve => "BRAKE PEDAL",
             Field::Abs | Field::TractionControl | Field::StabilityControl => "DRIVER AIDS",
+            Field::BitePoint => "CLUTCH",
             Field::Volume => "AUDIO",
         }
     }
@@ -138,6 +145,9 @@ impl Field {
             Field::StabilityControl => {
                 "ESC, on a car that has it: when the car yaws more than the steering asks (a slide) the outside front wheel is braked, less (ploughing on) the inside rear; braking on a road with one side slippery it takes pressure off the side that would turn the car. Off: no help in a slide."
             }
+            Field::BitePoint => {
+                "With two clutch paddles: where the bite paddle holds the clutch when pulled all the way, as a share of the clutch's travel (100 % fully pressed, the clutch free). The clutch follows whichever paddle or pedal is down furthest, so hold the bite paddle, let the master go for the launch, then let the bite paddle go. The FF1600's clutch takes up drive below 70 % and is fully in at 30 %."
+            }
             Field::Volume => "The car's sound: engine, gearbox, tyres, kerbs and wind.",
         }
     }
@@ -170,6 +180,7 @@ impl Settings {
             Field::Abs => self.abs = !self.abs,
             Field::TractionControl => self.traction_control = !self.traction_control,
             Field::StabilityControl => self.stability_control = !self.stability_control,
+            Field::BitePoint => self.clutch_bite_point = stepped(self.clutch_bite_point, dir, 0.01, 0.0, 1.0),
             Field::Volume => self.volume = stepped(self.volume, dir, 0.05, 0.0, 1.0),
         }
     }
@@ -194,6 +205,7 @@ impl Settings {
             Field::Abs => on(self.abs),
             Field::TractionControl => on(self.traction_control),
             Field::StabilityControl => on(self.stability_control),
+            Field::BitePoint => format!("{:.0} %", self.clutch_bite_point * 100.0),
             Field::Volume => format!("{:.0} %", self.volume * 100.0),
         }
     }
@@ -220,6 +232,7 @@ impl Settings {
             abs: flag("", "abs", d.abs),
             traction_control: flag("", "traction_control", d.traction_control),
             stability_control: flag("", "stability_control", d.stability_control),
+            clutch_bite_point: number("", "clutch_bite_point", d.clutch_bite_point),
             volume: number("audio", "volume", d.volume),
         })
     }
@@ -263,6 +276,9 @@ impl Settings {
                 set("", key, now.to_string());
             }
         }
+        if self.clutch_bite_point != before.clutch_bite_point {
+            set("", "clutch_bite_point", float(self.clutch_bite_point));
+        }
         if self.volume != before.volume {
             set("audio", "volume", float(self.volume));
         }
@@ -285,6 +301,7 @@ pub struct ControlsInfo {
     pub pedals: Option<String>,
     pub base_max_torque_nm: Option<f64>,
     pub clutch: bool,
+    pub clutch_paddles: usize,
     pub shifter: bool,
     pub buttons: [Option<i64>; 4],
     table: Table,
@@ -302,9 +319,20 @@ impl ControlsInfo {
             pedals: string("pedal_device"),
             base_max_torque_nm: get(&t, "", "base_max_torque_nm").and_then(as_f64),
             clutch: t.contains_key("clutch"),
+            clutch_paddles: ["clutch_paddle", "clutch_bite"].iter().filter(|k| t.contains_key(**k)).count(),
             shifter: t.contains_key("shifter"),
             buttons: [button("upshift"), button("downshift"), button("reset"), button("starter")],
             table: t,
+        }
+    }
+
+    pub fn clutch_text(&self) -> &'static str {
+        match (self.clutch, self.clutch_paddles) {
+            (false, 0) => "automatic",
+            (true, 0) => "pedal",
+            (false, 1) => "paddle",
+            (false, _) => "two paddles",
+            (true, _) => "pedal and paddles",
         }
     }
 
@@ -552,6 +580,30 @@ screen_width_mm = 598.0\n";
         assert_eq!(info.wheel.as_deref(), Some("SIMAGIC"));
         assert_eq!(info.buttons, [Some(12), Some(13), Some(19), None]);
         assert!(!info.clutch && !info.shifter);
+    }
+
+    #[test]
+    fn the_bite_point_is_a_top_level_key_on_the_clutch_travel_grid() {
+        let before = Settings::from_toml(CONFIG).unwrap();
+        assert_eq!((before.clutch_bite_point, before.value_text(Field::BitePoint)), (DEFAULT_BITE_POINT, "60 %".to_string()));
+        let mut s = before;
+        s.change(Field::BitePoint, 7);
+        assert_eq!(s.value_text(Field::BitePoint), "67 %");
+        let text = s.write_into(&before, CONFIG).unwrap();
+        let t: Table = toml::from_str(&text).unwrap();
+        assert_eq!(t.get("clutch_bite_point").and_then(Value::as_float), Some(0.67), "{text}");
+        assert!(text.find("clutch_bite_point").unwrap() < text.find('[').unwrap(), "above the tables: {text}");
+        for _ in 0..50 {
+            s.change(Field::BitePoint, 1);
+        }
+        assert_eq!(s.clutch_bite_point, 1.0);
+        assert_eq!(Field::BitePoint.section(), "CLUTCH");
+        let info = ControlsInfo::from_toml("[clutch_paddle]
+axis = 3
+[clutch_bite]
+axis = 4
+");
+        assert_eq!(info.clutch_text(), "two paddles");
     }
 
     #[test]

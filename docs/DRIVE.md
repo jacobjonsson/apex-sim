@@ -347,8 +347,12 @@ Sequential shifting (arrows/paddles) runs R, N, 1, 2, ...: down from 1st
 and from N only when nearly stopped. With an H-pattern shifter configured
 (drive calibrate-shifter) and found, the lever selects the gear instead;
 if it is missing or stops answering, sequential shifting takes over. The
-clutch pedal is used when `drive calibrate` found one, otherwise an
-automatic clutch.
+clutch is a pedal, one or two analog paddles on the rim, or automatic
+when none is calibrated (the Controls screen's Pedals step asks for each;
+`drive calibrate` finds the pedal only). With two paddles the second is
+the bite paddle: pulled fully it holds the clutch at `clutch_bite_point`
+(Settings, CLUTCH; 0..1 of the clutch's travel, default 0.6), and the
+clutch follows whichever pedal or paddle is down furthest (APE-466).
 Each session is logged to out/drive/session.csv at 100 Hz (written as
 it goes, ten seconds at a time; a crash keeps all but the last) and recorded
 as a replay (every step's inputs; the format is documented in

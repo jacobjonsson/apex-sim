@@ -1,4 +1,4 @@
-use crate::dinput::{self, Access, Device, DeviceInfo, DirectInput};
+use crate::dinput::{self, AXIS_COUNT, Access, Device, DeviceInfo, DirectInput};
 use crate::timing::{PreciseSleeper, set_current_thread_time_critical};
 use apex_core::latency::{self, Histogram, NO_STAMP, Summary};
 use apex_core::telemetry::Channel;
@@ -123,15 +123,22 @@ impl fmt::Display for FfbError {
 
 impl std::error::Error for FfbError {}
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WheelSample {
+    pub position: f64,
+    pub buttons: u128,
+    pub axes: [f64; AXIS_COUNT],
+}
+
 pub trait FfbDevice {
-    fn poll(&mut self) -> Result<(f64, u128), FfbError>;
+    fn poll(&mut self) -> Result<WheelSample, FfbError>;
     fn set_force(&mut self, fraction: f64) -> Result<(), FfbError>;
 }
 
 impl FfbDevice for Device {
-    fn poll(&mut self) -> Result<(f64, u128), FfbError> {
+    fn poll(&mut self) -> Result<WheelSample, FfbError> {
         let s = Device::poll(self)?;
-        Ok((s.axes[0], s.button_mask()))
+        Ok(WheelSample { position: s.axes[0], buttons: s.button_mask(), axes: s.axes })
     }
     fn set_force(&mut self, fraction: f64) -> Result<(), FfbError> {
         Ok(Device::set_force(self, fraction)?)
@@ -152,7 +159,7 @@ impl SimulatedAxis {
 
 #[derive(Debug)]
 pub struct SimulatedWheel {
-    pub axis: SimulatedAxis,
+    pub axes: [SimulatedAxis; AXIS_COUNT],
     pub write_time: Duration,
     pub last_force: SimulatedAxis,
     sleeper: Option<PreciseSleeper>,
@@ -160,13 +167,22 @@ pub struct SimulatedWheel {
 
 impl SimulatedWheel {
     pub fn new(axis: SimulatedAxis, write_time: Duration) -> Self {
-        Self { axis, write_time, last_force: SimulatedAxis::default(), sleeper: PreciseSleeper::new().ok() }
+        Self::with_axes(Self::axes_around(axis), write_time)
+    }
+
+    pub fn with_axes(axes: [SimulatedAxis; AXIS_COUNT], write_time: Duration) -> Self {
+        Self { axes, write_time, last_force: SimulatedAxis::default(), sleeper: PreciseSleeper::new().ok() }
+    }
+
+    pub fn axes_around(steering: SimulatedAxis) -> [SimulatedAxis; AXIS_COUNT] {
+        std::array::from_fn(|i| if i == 0 { steering.clone() } else { SimulatedAxis::default() })
     }
 }
 
 impl FfbDevice for SimulatedWheel {
-    fn poll(&mut self) -> Result<(f64, u128), FfbError> {
-        Ok((self.axis.get(), 0))
+    fn poll(&mut self) -> Result<WheelSample, FfbError> {
+        let axes = std::array::from_fn(|i| self.axes[i].get());
+        Ok(WheelSample { position: axes[0], buttons: 0, axes })
     }
     fn set_force(&mut self, fraction: f64) -> Result<(), FfbError> {
         let deadline = Instant::now() + self.write_time;
@@ -216,6 +232,7 @@ struct Shared {
     input_to_write: Histogram,
     set_to_write: Histogram,
     buttons: [AtomicU64; 2],
+    axes: [AtomicF64; AXIS_COUNT],
     stop: AtomicBool,
     ticks: AtomicU64,
     writes: AtomicU64,
@@ -246,7 +263,11 @@ impl ForceFeedback {
     }
 
     pub fn start_simulated(config: FfbConfig, axis: SimulatedAxis, write_time: Duration) -> Result<Self, FfbError> {
-        Self::start_with(config, move || Ok((SimulatedWheel::new(axis, write_time), "simulated wheel".to_string())))
+        Self::start_simulated_axes(config, SimulatedWheel::axes_around(axis), write_time)
+    }
+
+    pub fn start_simulated_axes(config: FfbConfig, axes: [SimulatedAxis; AXIS_COUNT], write_time: Duration) -> Result<Self, FfbError> {
+        Self::start_with(config, move || Ok((SimulatedWheel::with_axes(axes, write_time), "simulated wheel".to_string())))
     }
 
     fn start_with<D: FfbDevice>(
@@ -269,6 +290,7 @@ impl ForceFeedback {
             input_to_write: Histogram::new(),
             set_to_write: Histogram::new(),
             buttons: [AtomicU64::new(0), AtomicU64::new(0)],
+            axes: Default::default(),
             stop: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
             writes: AtomicU64::new(0),
@@ -320,6 +342,10 @@ impl ForceFeedback {
 
     pub fn wheel_position(&self) -> f64 {
         self.shared.position.load()
+    }
+
+    pub fn wheel_axes(&self) -> [f64; AXIS_COUNT] {
+        std::array::from_fn(|i| self.shared.axes[i].load())
     }
 
     pub fn wheel_buttons(&self) -> u128 {
@@ -444,8 +470,11 @@ fn run<D: FfbDevice>(
             dev.poll()
         };
         match poll {
-            Ok((pos, mask)) => {
+            Ok(WheelSample { position: pos, buttons: mask, axes }) => {
                 polled = true;
+                for (shared_axis, v) in shared.axes.iter().zip(axes) {
+                    shared_axis.store(v);
+                }
                 let now = Instant::now();
                 if let Some((t, p)) = last_position {
                     let dt = (now - t).as_secs_f64();
@@ -645,6 +674,23 @@ mod tests {
         assert_eq!(c.force(1e3), -1.0);
         let none = ColumnFeel { friction: 0.02, damping: 0.0, friction_speed: 0.0 };
         assert_eq!(none.force(1.0), 0.0);
+    }
+
+    #[test]
+    fn the_rims_other_axes_come_through_beside_the_steering() {
+        let axes: [SimulatedAxis; AXIS_COUNT] = Default::default();
+        axes[0].set(0.25);
+        axes[3].set(0.8);
+        axes[4].set(-0.4);
+        let ffb = ForceFeedback::start_simulated_axes(FfbConfig { ramp_in: Duration::ZERO, ..Default::default() }, axes.clone(), MS)
+            .expect("simulated FFB thread");
+        let start = Instant::now();
+        while ffb.wheel_axes()[4] != -0.4 && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(MS);
+        }
+        let read = ffb.wheel_axes();
+        assert_eq!((read[0], read[3], read[4], read[5]), (0.25, 0.8, -0.4, 0.0));
+        assert_eq!(ffb.wheel_position(), 0.25);
     }
 
     #[test]

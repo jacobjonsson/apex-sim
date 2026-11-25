@@ -4,7 +4,7 @@ use apex_core::latency::{self, Measured};
 use apex_core::telemetry::CsvRecorder;
 use apex_core::{profile, profile_frame, profile_plot, profile_scope};
 use apex_platform::console;
-use apex_platform::dinput::{Access, DirectInput};
+use apex_platform::dinput::{AXIS_COUNT, Access, DirectInput};
 use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, ForceFeedback, SoftLock};
 use crate::dash;
 use crate::pads;
@@ -26,7 +26,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use super::config::{ButtonMap, CONFIG_PATH, ControlsConfig, ShifterInput, ShifterMap, gear_label};
+use super::config::{ButtonMap, CONFIG_PATH, ControlsConfig, ShifterInput, ShifterMap, clutch_line, gear_label};
 use super::display::DisplayArgs;
 use super::AnyResult;
 use super::render_loop::render_loop;
@@ -216,10 +216,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     println!("brakes: {}", venue.brakes_text());
     println!("wheel:  {} ({} deg rotation, car lock +-{:.0} deg)", ffb.device_name(), cfg.wheel_rotation_deg, car_lock.to_degrees());
     println!("pedals: {}", pedal_info.product_name);
-    match &cfg.clutch {
-        Some(c) => println!("clutch: pedal (axis {})", c.axis),
-        None => println!("clutch: automatic (no clutch axis in {CONFIG_PATH}; `drive calibrate` detects one)"),
-    }
+    println!("clutch: {}", clutch_line(&cfg));
     let mut shifter: Option<(&ShifterMap, ShifterInput)> = match &cfg.shifter {
         None => None,
         Some(map) if pedal_info.product_name.contains(&map.device) => Some((map, ShifterInput::Pedals)),
@@ -347,7 +344,8 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         let pedal_stamp = latency::now();
         controls.throttle = cfg.throttle.read(&p);
         controls.brake = cfg.brake.read(&p);
-        controls.clutch = cfg.clutch.as_ref().map(|c| c.read(&p));
+        let wheel_axes = if cfg.wheel_clutch() { ffb.wheel_axes() } else { [0.0; AXIS_COUNT] };
+        controls.clutch = cfg.read_clutch(&p.axes, &wheel_axes);
         let (wheel, wheel_stamp) = ffb.wheel_position_stamped();
         controls.steering_wheel_angle = -wheel * half_rotation;
         let input_stamp = latency::oldest(wheel_stamp, pedal_stamp);

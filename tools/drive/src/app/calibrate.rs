@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::thread;
 use std::time::{Duration, Instant};
-use super::config::{AudioConfig, ButtonMap, CONFIG_PATH, ControlsConfig, DashConfig, DisplayConfig, PedalAxis, ShifterMap, default_fov, default_pedal_reserve, save_config};
+use super::config::{AudioConfig, ButtonMap, CONFIG_PATH, ControlsConfig, DashConfig, DisplayConfig, PedalAxis, ShifterMap, default_bite_point, default_fov, default_pedal_reserve, save_config};
 use super::AnyResult;
 use super::venue::Venue;
 
@@ -150,6 +150,9 @@ pub(crate) fn calibrate(device: Option<&str>) -> AnyResult<()> {
             throttle: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
             brake: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
             clutch: None,
+            clutch_paddle: None,
+            clutch_bite: None,
+            clutch_bite_point: default_bite_point(),
             buttons: ButtonMap::default(),
             shifter: None,
             display: DisplayConfig::default(),

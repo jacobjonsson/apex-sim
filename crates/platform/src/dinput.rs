@@ -13,7 +13,7 @@ pub use windows::core::Error;
 pub type Result<T> = windows::core::Result<T>;
 
 const AXIS_MAX: i32 = 32767;
-const AXIS_COUNT: usize = 8;
+pub const AXIS_COUNT: usize = 8;
 pub const BUTTON_COUNT: usize = 128;
 const DIDFT_OPTIONAL: u32 = 0x8000_0000;
 
