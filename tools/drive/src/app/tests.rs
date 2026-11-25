@@ -26,6 +26,7 @@ use super::playback::Playback;
 use super::session::{StarterButton, column_feel};
 use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, REPEATABLE_FRAME_STEPS, Shared, handoffs, lockstep_steps, repeatable_steps};
 use super::telemetry::{telemetry_channels, telemetry_row};
+use super::targets::{BAND_PACE_SHARE, CarTargets};
 use super::venue::{PadsArg, Pace, Robot, TireStart, Venue, format_lap, recover, track_mismatch};
 
 #[test]
@@ -100,12 +101,16 @@ fn every_library_track_has_a_valid_robot_lap() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let library = TrackLibrary::load(&data).expect("library");
     let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
+    let targets = CarTargets::for_car(&data, DEFAULT_CAR).expect("target files").expect("the default car's target bands");
     const LEARNED_SLOWER: f64 = 0.05;
     let wall = Instant::now();
     let results: Vec<_> = thread::scope(|s| {
-        let runs: Vec<_> = [(DEFAULT_CAR, None::<Pace>)]
-            .into_iter()
-            .flat_map(|(car_file, pace)| library.tracks.iter().map(move |entry| (car_file, pace, entry)))
+        let band_runs = library.tracks.iter().filter(|e| targets.lap_band(&e.id).is_some()).map(|entry| (DEFAULT_CAR, Some(Pace::Grip(BAND_PACE_SHARE)), entry));
+        let runs: Vec<_> = library
+            .tracks
+            .iter()
+            .map(|entry| (DEFAULT_CAR, None::<Pace>, entry))
+            .chain(band_runs)
             .map(|(car_file, pace, entry)| {
                 let data = &data;
                 let robot = Robot { centreline: false, pace, kerbs: None };
@@ -142,6 +147,13 @@ fn every_library_track_has_a_valid_robot_lap() {
         if laps.len() < LAPS {
             failures.push(format!("{id}: only {} of {LAPS} laps finished", laps.len()));
             continue;
+        }
+        if let (Some(Pace::Grip(_)), Some(band)) = (pace, targets.lap_band(&entry.id)) {
+            match laps.iter().filter(|l| l.valid()).map(|l| l.time).min_by(f64::total_cmp) {
+                Some(best) if band.contains(best) => {}
+                Some(best) => failures.push(format!("{id}: best lap {} outside the lap band {}: {}", format_lap(best), band.text(), band.verdict(best))),
+                None => failures.push(format!("{id}: no valid lap to judge against the lap band {}", band.text())),
+            }
         }
         for (k, lap) in laps.iter().enumerate() {
             if !lap.valid() {

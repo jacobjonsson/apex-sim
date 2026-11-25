@@ -91,6 +91,7 @@ mod app {
     mod steer_stats;
     mod step_meter;
     mod summary;
+    mod targets;
     mod telemetry;
     mod venue;
     mod video;
