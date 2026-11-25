@@ -54,7 +54,7 @@ impl Kind {
                 "Finds the wheelbase: turn the wheel, and the device whose steering turns is the one the steering is read from and force feedback goes to. Then check the angle shown against the rim; if they differ, set Wheel rotation in Settings to the rotation in the wheelbase's own software."
             }
             Kind::Pedals => {
-                "Finds the pedals and how far each travels: feet off first, then each pedal pressed all the way. Press the brake as hard as you would at the limit: that is full braking. The clutch is optional; without one it is automatic."
+                "Finds the pedals and how far each travels: feet off and hands off the clutch paddles first, then each pressed all the way. Press the brake as hard as you would at the limit: that is full braking. The clutch is optional: a pedal, one or two analog paddles on the rim, or none (automatic). With two paddles the second is the bite paddle, held at the bite point set in Settings."
             }
             Kind::Buttons => {
                 "The shift paddles, and the buttons for reset (back on the track), the starter and pause, on the wheel. Press each when asked; Enter, or waiting, keeps the one set now."
@@ -117,16 +117,20 @@ pub enum Pedal {
     Throttle,
     Brake,
     Clutch,
+    ClutchPaddle,
+    BitePaddle,
 }
 
 impl Pedal {
-    pub const ALL: [Pedal; 3] = [Pedal::Throttle, Pedal::Brake, Pedal::Clutch];
+    pub const ALL: [Pedal; 5] = [Pedal::Throttle, Pedal::Brake, Pedal::Clutch, Pedal::ClutchPaddle, Pedal::BitePaddle];
 
     pub fn label(self) -> &'static str {
         match self {
             Pedal::Throttle => "Throttle",
             Pedal::Brake => "Brake",
             Pedal::Clutch => "Clutch",
+            Pedal::ClutchPaddle => "Clutch paddle",
+            Pedal::BitePaddle => "Bite paddle",
         }
     }
 
@@ -135,6 +139,26 @@ impl Pedal {
             Pedal::Throttle => "throttle",
             Pedal::Brake => "brake",
             Pedal::Clutch => "clutch",
+            Pedal::ClutchPaddle => "clutch_paddle",
+            Pedal::BitePaddle => "clutch_bite",
+        }
+    }
+
+    pub fn on_the_wheel(self) -> bool {
+        matches!(self, Pedal::ClutchPaddle | Pedal::BitePaddle)
+    }
+
+    pub fn optional(self) -> bool {
+        matches!(self, Pedal::Clutch | Pedal::ClutchPaddle | Pedal::BitePaddle)
+    }
+
+    fn next(self) -> Option<Pedal> {
+        match self {
+            Pedal::Throttle => Some(Pedal::Brake),
+            Pedal::Brake => Some(Pedal::Clutch),
+            Pedal::Clutch => Some(Pedal::ClutchPaddle),
+            Pedal::ClutchPaddle => Some(Pedal::BitePaddle),
+            Pedal::BitePaddle => None,
         }
     }
 }
@@ -175,7 +199,7 @@ const REST_SMOOTHING: f64 = 0.2;
 pub struct Found {
     pub wheel: Option<String>,
     pub pedal_device: Option<String>,
-    pub pedals: [Option<Axis>; 3],
+    pub pedals: [Option<Axis>; 5],
     pub buttons: Vec<Option<u32>>,
     pub shifter: Option<String>,
     pub gears: Vec<u32>,
@@ -238,7 +262,7 @@ impl Calibration {
     pub fn steps(&self) -> Vec<Step> {
         let mut s = match self.kind {
             Kind::Wheel => vec![Step::Steer],
-            Kind::Pedals => vec![Step::Rest, Step::Pedal(Pedal::Throttle), Step::Pedal(Pedal::Brake), Step::Pedal(Pedal::Clutch)],
+            Kind::Pedals => std::iter::once(Step::Rest).chain(Pedal::ALL.map(Step::Pedal)).collect(),
             Kind::Buttons | Kind::MenuButtons => (0..self.kind.slots().len()).map(Step::Button).collect(),
             Kind::Shifter => (1..=self.max_gears).map(Step::Gear).chain([Step::Gear(0)]).collect(),
         };
@@ -261,13 +285,21 @@ impl Calibration {
 
     pub fn prompt(&self) -> (String, String) {
         let (title, body): (String, String) = match self.step {
-            Step::Rest => ("Feet off".into(), "Take your feet off all the pedals, then press Select.".into()),
+            Step::Rest => ("Feet off".into(), "Take your feet off all the pedals and your hands off the clutch paddles, then press Select.".into()),
             Step::Steer => ("Turn the wheel".into(), "Turn the wheel a quarter turn either way: the device whose steering turns is taken as the wheel.".into()),
             Step::Pedal(Pedal::Throttle) => ("Throttle".into(), "Press the throttle all the way down and let it go, then press Select.".into()),
             Step::Pedal(Pedal::Brake) => ("Brake".into(), "Press the brake as hard as you would at the limit and let it go, then press Select: that is full braking.".into()),
             Step::Pedal(Pedal::Clutch) => (
                 "Clutch".into(),
-                "Press the clutch all the way down and let it go, then press Select. Without a clutch pedal, press Select without touching one: the clutch is then automatic.".into(),
+                "Press the clutch pedal all the way down and let it go, then press Select. Without a clutch pedal, press Select without touching one.".into(),
+            ),
+            Step::Pedal(Pedal::ClutchPaddle) => (
+                "Clutch paddle".into(),
+                "Pull the clutch paddle on the rim all the way and let it go, then press Select: with two paddles, the one that drops the clutch fully. Without clutch paddles, press Select without touching one.".into(),
+            ),
+            Step::Pedal(Pedal::BitePaddle) => (
+                "Bite paddle".into(),
+                "Pull the other clutch paddle all the way and let it go, then press Select: pulled fully, it holds the clutch at the bite point set in Settings. With one paddle, press Select without touching it.".into(),
             ),
             Step::Button(k) => {
                 let s = self.kind.slots()[k];
@@ -366,16 +398,25 @@ impl Calibration {
             .map(|(w, _)| w.name.clone())
     }
 
+    fn taken(&self, device: &str, axis: usize) -> bool {
+        Pedal::ALL.into_iter().zip(self.found.pedals).any(|(p, a)| a.is_some_and(|a| a.axis == axis) && self.device_of(p) == Some(device))
+    }
+
+    fn device_of(&self, p: Pedal) -> Option<&str> {
+        if p.on_the_wheel() { find(&self.devices, &self.wheel).map(|d| d.name.as_str()) } else { self.found.pedal_device.as_deref() }
+    }
+
     pub fn pedal_candidate(&self) -> Option<(String, Axis)> {
         let wheel = find(&self.devices, &self.wheel).map(|d| d.name.as_str());
+        let paddle = matches!(self.step, Step::Pedal(p) if p.on_the_wheel());
         let mut best: Option<(&Watch, Axis, f64)> = None;
         for w in &self.watch {
-            if self.found.pedal_device.as_ref().is_some_and(|p| *p != w.name) {
+            let allowed = if paddle { Some(w.name.as_str()) == wheel } else { self.found.pedal_device.as_ref().is_none_or(|p| *p == w.name) };
+            if !allowed {
                 continue;
             }
             for a in 0..AXIS_COUNT {
-                let taken = self.found.pedal_device.as_ref() == Some(&w.name) && self.found.pedals.iter().flatten().any(|p| p.axis == a);
-                if taken || (a == 0 && Some(w.name.as_str()) == wheel) {
+                if self.taken(&w.name, a) || (a == 0 && Some(w.name.as_str()) == wheel) {
                     continue;
                 }
                 let travel = (w.reach[a] - w.rest[a]).abs();
@@ -399,10 +440,15 @@ impl Calibration {
     }
 
     pub fn pedals_live(&self) -> Vec<(Pedal, f64)> {
-        let Some(d) = self.found.pedal_device.as_ref().and_then(|p| self.devices.iter().find(|d| d.name == *p)) else {
-            return Vec::new();
-        };
-        Pedal::ALL.into_iter().zip(self.found.pedals).filter_map(|(p, a)| a.map(|a| (p, a.read(&d.axes)))).collect()
+        Pedal::ALL
+            .into_iter()
+            .zip(self.found.pedals)
+            .filter_map(|(p, a)| {
+                let name = self.device_of(p)?;
+                let d = self.devices.iter().find(|d| d.name == name)?;
+                a.map(|a| (p, a.read(&d.axes)))
+            })
+            .collect()
     }
 
     fn take_button(&mut self, k: usize, b: u32) {
@@ -466,18 +512,21 @@ impl Calibration {
             (Step::Steer, Input::Select) => self.note = Some("The wheel has not turned yet".into()),
             (Step::Pedal(p), Input::Select) => match self.pedal_candidate() {
                 Some((dev, axis)) => {
-                    self.found.pedal_device = Some(dev);
+                    if !p.on_the_wheel() {
+                        self.found.pedal_device = Some(dev);
+                    }
                     self.found.pedals[p as usize] = Some(axis);
                     self.note = Some(format!("{}: axis {}, {:.3} released, {:.3} pressed", p.label(), AXIS_NAMES[axis.axis], axis.released, axis.pressed));
-                    self.enter(match p {
-                        Pedal::Throttle => Step::Pedal(Pedal::Brake),
-                        Pedal::Brake => Step::Pedal(Pedal::Clutch),
-                        Pedal::Clutch => Step::Review,
-                    });
+                    self.enter(p.next().map_or(Step::Review, Step::Pedal));
                 }
-                None if p == Pedal::Clutch => {
-                    self.note = Some("No clutch pedal: automatic".into());
-                    self.enter(Step::Review);
+                None if p.optional() => {
+                    self.note = Some(match p {
+                        Pedal::Clutch => "No clutch pedal".into(),
+                        Pedal::ClutchPaddle => "No clutch paddles".into(),
+                        _ => "One clutch paddle".into(),
+                    });
+                    let next = if p == Pedal::ClutchPaddle { None } else { p.next() };
+                    self.enter(next.map_or(Step::Review, Step::Pedal));
                 }
                 None => self.note = Some(format!("No pedal has moved far enough yet: press the {} all the way", p.label().to_lowercase())),
             },
@@ -497,7 +546,7 @@ impl Calibration {
                 for (p, a) in Pedal::ALL.into_iter().zip(f.pedals) {
                     let v = match a {
                         Some(a) => format!("axis {} ({:.3} to {:.3})", AXIS_NAMES[a.axis], a.released, a.pressed),
-                        None if p == Pedal::Clutch => "none: automatic".into(),
+                        None if p.optional() => "none".into(),
                         None => "not found".into(),
                     };
                     out.push((p.label().into(), v));
@@ -712,7 +761,7 @@ hud = true\n";
     fn pedals_are_found_by_how_far_they_travel() {
         let mut rig = Rig::new();
         let mut c = Calibration::new(Kind::Pedals, "SIMAGIC", 4);
-        assert_eq!((c.step, c.progress()), (Step::Rest, (1, 5)));
+        assert_eq!((c.step, c.progress()), (Step::Rest, (1, 7)));
         rig.run(&mut c, 0.5);
         c.input(Input::Select);
         assert_eq!(c.step, Step::Pedal(Pedal::Throttle));
@@ -729,14 +778,16 @@ hud = true\n";
         c.input(Input::Select);
         assert_eq!(c.step, Step::Pedal(Pedal::Clutch));
         c.input(Input::Select);
-        assert_eq!(c.step, Step::Review);
+        assert_eq!(c.step, Step::Pedal(Pedal::ClutchPaddle));
+        c.input(Input::Select);
+        assert_eq!(c.step, Step::Review, "no master paddle: no bite paddle asked");
         let f = &c.found;
         assert_eq!(f.pedal_device.as_deref(), Some("PurrPRO FORMULA PEDALS"));
         assert_eq!(f.pedals[0], Some(Axis { axis: 2, released: -1.0, pressed: 1.0 }));
         let brake = f.pedals[1].unwrap();
         assert_eq!(brake.axis, 5);
         assert!((brake.pressed - 0.4).abs() < 1e-9);
-        assert_eq!(f.pedals[2], None);
+        assert_eq!(f.pedals[2..], [None, None, None]);
         assert!((brake.read(&[0.0, 0.0, 0.0, 0.0, 0.0, -0.3, 0.0, 0.0]) - 0.5).abs() < 1e-9);
 
         let text = c.write_into(Some(CONFIG)).unwrap();
@@ -769,6 +820,80 @@ hud = true\n";
         let text = c.write_into(None).unwrap();
         assert!(text.contains("[clutch]\naxis = 4\n"));
         assert!(ControlsInfo::from_toml(&text).clutch);
+    }
+
+    fn pull(rig: &mut Rig, c: &mut Calibration, axis: usize, to: f64) {
+        let rest = rig.wheel.axes[axis];
+        for k in 1..=10 {
+            rig.wheel.axes[axis] = rest + (to - rest) * f64::from(k) / 10.0;
+            rig.run(c, 0.02);
+        }
+        rig.wheel.axes[axis] = rest;
+        rig.run(c, 0.1);
+    }
+
+    #[test]
+    fn clutch_paddles_are_found_on_the_rim_master_then_bite() {
+        let mut rig = Rig::new();
+        rig.wheel.axes[3] = -1.0;
+        rig.wheel.axes[4] = -1.0;
+        let mut c = Calibration::new(Kind::Pedals, "SIMAGIC", 4);
+        rig.run(&mut c, 0.3);
+        c.input(Input::Select);
+        rig.press(&mut c, 2, 1.0);
+        c.input(Input::Select);
+        rig.press(&mut c, 5, 1.0);
+        c.input(Input::Select);
+        c.input(Input::Select);
+        assert_eq!(c.step, Step::Pedal(Pedal::ClutchPaddle));
+        rig.press(&mut c, 4, 1.0);
+        assert_eq!(c.pedal_candidate(), None, "a pedal is not a paddle");
+        rig.wheel.axes[0] = 0.5;
+        rig.run(&mut c, 0.1);
+        assert_eq!(c.pedal_candidate(), None, "nor is the steering");
+        rig.wheel.axes[0] = 0.0;
+        pull(&mut rig, &mut c, 3, 1.0);
+        assert_eq!(c.pedal_candidate().map(|(d, a)| (d, a.axis)), Some(("SIMAGIC Alpha EVO".to_string(), 3)));
+        c.input(Input::Select);
+        assert_eq!(c.step, Step::Pedal(Pedal::BitePaddle));
+        pull(&mut rig, &mut c, 3, 1.0);
+        assert_eq!(c.pedal_candidate(), None, "the master paddle is taken");
+        pull(&mut rig, &mut c, 4, 1.0);
+        c.input(Input::Select);
+        assert_eq!(c.step, Step::Review);
+        let f = c.found.clone();
+        assert_eq!(f.pedal_device.as_deref(), Some("PurrPRO FORMULA PEDALS"), "the paddles leave the pedal device alone");
+        assert_eq!(f.pedals[3], Some(Axis { axis: 3, released: -1.0, pressed: 1.0 }));
+        assert_eq!(f.pedals[4], Some(Axis { axis: 4, released: -1.0, pressed: 1.0 }));
+        rig.wheel.axes[4] = 0.0;
+        rig.run(&mut c, 0.05);
+        let live = c.pedals_live();
+        assert_eq!(live.iter().map(|l| l.0).collect::<Vec<_>>(), [Pedal::Throttle, Pedal::Brake, Pedal::ClutchPaddle, Pedal::BitePaddle]);
+        assert!((live[3].1 - 0.5).abs() < 1e-9, "the bite paddle read off the rim: {live:?}");
+        let summary = c.summary(&ControlsInfo::default());
+        assert_eq!(summary[3], ("Clutch".to_string(), "none".to_string()));
+        assert_eq!(summary[4].0, "Clutch paddle");
+
+        let text = c.write_into(Some(CONFIG)).unwrap();
+        assert!(!text.contains("[clutch]\n"), "the old clutch pedal goes: {text}");
+        assert!(text.contains("[clutch_paddle]\naxis = 3\nreleased = -1.0\npressed = 1.0\n"), "{text}");
+        assert!(text.contains("[clutch_bite]\naxis = 4\nreleased = -1.0\npressed = 1.0\n"), "{text}");
+        let info = ControlsInfo::from_toml(&text);
+        assert_eq!((info.clutch_text(), info.clutch_paddles), ("two paddles", 2));
+        assert_eq!(info.pedal(Pedal::BitePaddle), f.pedals[4]);
+
+        let mut again = Calibration::new(Kind::Pedals, "SIMAGIC", 4);
+        rig.run(&mut again, 0.3);
+        again.input(Input::Select);
+        rig.press(&mut again, 2, 1.0);
+        again.input(Input::Select);
+        rig.press(&mut again, 5, 1.0);
+        for _ in 0..3 {
+            again.input(Input::Select);
+        }
+        assert_eq!(again.step, Step::Review);
+        let back = again.write_into(Some(&text)).unwrap();
+        assert!(!back.contains("clutch"), "paddles taken off: {back}");
     }
 
     #[test]

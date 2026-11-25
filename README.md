@@ -103,9 +103,10 @@ Turn it off with `[dash] enabled = false` in `config/controls.toml` or
 
 ## CI
 
-Every change reaches `main` through a pull request. GitHub Actions
-(`.github/workflows/ci.yml`) checks each PR and each push to `main` on
-two Windows runners side by side:
+Changes reach `main` by a local merge once `cargo xtask verify` passes
+on the PC (no pull requests; CLAUDE.md, "Verify a change"). GitHub
+Actions (`.github/workflows/ci.yml`) checks each push to `main`, and any
+PR, on two Windows runners side by side:
 
 - **Tests and references**: `cargo xtask verify --only test`, the
   workspace's tests and the governed references (`refs`).
@@ -117,7 +118,7 @@ two Windows runners side by side:
 Each check writes its `cargo xtask report` to the run's summary page and
 uploads its `out/` results as the run's artifacts. Exit 3, needs review
 (a baseline, band or reference changed or missing), fails the check with
-"needs review": Jacob approves such a change before the PR merges.
+"needs review": Jacob approves such a change before it merges.
 
 CI does not run the preview shots, the bench or the perf gate (they need
 a GPU and a fixed machine), nor the slower suites: the long-run scenario

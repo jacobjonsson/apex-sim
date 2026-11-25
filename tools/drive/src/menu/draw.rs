@@ -496,7 +496,7 @@ fn settings_screen(ui: &mut Ui, m: &Menu) {
         ("Wheel", c.wheel.clone().unwrap_or_else(|| "not calibrated".into())),
         ("Pedals", c.pedals.clone().unwrap_or_else(|| "not calibrated".into())),
         ("Base peak torque", c.base_max_torque_nm.map_or("-".into(), |t| format!("{t:.0} N m"))),
-        ("Clutch / shifter", format!("{} / {}", if c.clutch { "pedal" } else { "automatic" }, if c.shifter { "H-pattern" } else { "sequential" })),
+        ("Clutch / shifter", format!("{} / {}", c.clutch_text(), if c.shifter { "H-pattern" } else { "sequential" })),
         ("Shift up / down", format!("{} / {}", button(c.buttons[0]), button(c.buttons[1]))),
         ("Reset / starter", format!("{} / {}", button(c.buttons[2]), button(c.buttons[3]))),
     ];
@@ -524,7 +524,11 @@ fn control_status(m: &Menu, kind: Kind) -> String {
         Kind::Wheel => device(&c.wheel, "Not set"),
         Kind::Pedals => {
             let d = device(&c.pedals, "Not calibrated");
-            if c.pedals.as_deref().is_some_and(|p| !p.is_empty()) { format!("{d}{}", if c.clutch { ", clutch" } else { "" }) } else { d }
+            let clutch = match c.clutch_text() {
+                "automatic" => String::new(),
+                t => format!(", clutch {t}"),
+            };
+            if c.pedals.as_deref().is_some_and(|p| !p.is_empty()) { format!("{d}{clutch}") } else { d }
         }
         Kind::Buttons => format!("{} of {} set", set(kind), kind.slots().len()),
         Kind::Shifter => match c.shifter_slots() {
@@ -805,7 +809,7 @@ mod tests {
     #[test]
     fn every_screen_fits_its_screen_and_the_overlay_budget() {
         let mut m = menu();
-        let wheel = calibrate::DeviceSample::new("SIMAGIC Alpha EVO direct drive wheelbase");
+        let mut wheel = calibrate::DeviceSample::new("SIMAGIC Alpha EVO direct drive wheelbase");
         let mut pedals = calibrate::DeviceSample::new("PurrPRO FORMULA PEDALS with a very long product name");
         pedals.axes[2] = -1.0;
         m.poll(vec![wheel.clone(), pedals.clone()], 0.0);
@@ -817,7 +821,7 @@ mod tests {
             &[Input::Back, Input::Down, Input::Select],
             &[Input::Down, Input::Select],
             &[Input::Select],
-            &[Input::Select, Input::Select, Input::Select],
+            &[Input::Select, Input::Select, Input::Select, Input::Select, Input::Select],
             &[Input::Back, Input::Down, Input::Select],
         ];
         let screens = [Screen::Main, Screen::Track, Screen::Car, Screen::Settings, Screen::Controls, Screen::Calibrate, Screen::Calibrate, Screen::Calibrate, Screen::Calibrate];
@@ -827,11 +831,15 @@ mod tests {
                 m.input(input);
                 pedals.axes[2] = if m.calibration.as_ref().is_some_and(|c| c.step == Step::Pedal(Pedal::Throttle)) { 0.8 } else { -1.0 };
                 pedals.axes[5] = if m.calibration.as_ref().is_some_and(|c| c.step == Step::Pedal(Pedal::Brake)) { 0.8 } else { 0.0 };
+                wheel.axes[3] = if m.calibration.as_ref().is_some_and(|c| c.step == Step::Pedal(Pedal::ClutchPaddle)) { 0.9 } else { 0.0 };
                 m.poll(vec![wheel.clone(), pedals.clone()], 0.1 * i as f64);
             }
             assert_eq!(m.screen, screens[i]);
             if i == 7 {
-                assert_eq!(m.calibration.as_ref().map(|c| c.step), Some(Step::Review));
+                let c = m.calibration.as_ref().unwrap();
+                assert_eq!(c.step, Step::Review);
+                assert_eq!(c.found.pedals[Pedal::ClutchPaddle as usize].map(|a| a.axis), Some(3), "the rim's paddle");
+                assert_eq!(c.pedals_live().len(), 3, "throttle, brake and the paddle live");
             }
             for region in [
                 Region { window_width: 1600.0, x0: 0.0, width: 1600.0, height: 900.0 },

@@ -90,6 +90,7 @@ decision, change its record in the same commit.
 - [The robot driver has a racing-line mode and a centreline mode, turns itself round after a spin, and learns its speeds lap to lap](drive/autopilot-robot-driver.md)
 - [Front-end calibration sees only device polls and takes buttons on a press](drive/calibrate-front-end.md)
 - [The drawn car is built once in a ground frame at one level of detail, sized from the car file, and prepared off the render thread](drive/car_model-ground-frame-and-detail.md)
+- [The clutch is the largest of a pedal, a master paddle and a bite paddle scaled to the bite point, read from the rim through the FFB thread](drive/config-clutch-paddles.md)
 - [The wheel's force is the car's rim torque times one gain over the base's peak, clipped at a command of 1 and then scaled by the output cap](drive/config-ffb-scaling.md)
 - [The sky follows the track's place and the clock, rain overcasts it and shortens the view, and the picture is graded to match photographs](drive/config-sky-and-grade.md)
 - [The wheel's dash is fed by posing as Assetto Corsa: its shared-memory pages and a stand-in acs.exe](drive/dash-assetto-corsa-shared-memory.md)

@@ -46,7 +46,7 @@ We track the project in Linear, team **APE**
   try and what to look for, in a few bullets, at the end of your report
   (and in the closing comment when landing). Don't wait on it; finish
   and verify the rest headless.
-- Mention the issue ID (for example `APE-12`) in commit messages and PRs.
+- Mention the issue ID (for example `APE-12`) in commit messages.
 - **Record results in Linear, not in markdown files.** When an issue is
   done, put what was built and measured (numbers, before -> after) in a
   closing comment on the issue, and add a line to its project's "Roadmap
@@ -243,14 +243,16 @@ failed check. `cargo xtask report [PATH|latest]` prints any result or
 bundle (also `out/scenario/result.json` from `drive scenario`); `drive
 preview|bench|lap --summary FILE` writes a single run's raw JSON.
 
-Changes reach `main` through pull requests. CI (README.md, "CI") runs the
-tests, clippy, the FF1600 envelope, `drive scenario all --seeds 4` and
-`apex-props run all` on every PR, each check's report on the run's
-summary page; needs review fails a check there too. It runs no preview
-shots, bench, perf gate, long-run suite or `envelope --twice`, so run
-`cargo xtask verify` (with `--perf`, `--long` or `--envelope` where they
-apply) on the PC before opening the PR. `gh pr checks` shows the PR's
-checks.
+Changes reach `main` by a local merge, not a pull request (Jacob's
+call, 2026-11-25): work on a branch, commit each verified issue, then
+merge it into `main` in the main checkout (`git merge --no-ff BRANCH`,
+or a fast-forward for one commit) once `cargo xtask verify` (with
+`--perf`, `--long` or `--envelope` where they apply) has passed on the
+PC. Don't open PRs, and push only when Jacob asks. CI (README.md, "CI")
+still runs the tests, clippy, the FF1600 envelope, `drive scenario all
+--seeds 4` and `apex-props run all` on each push to `main`, but local
+verify is the gate: it also runs the preview shots, bench, perf gate,
+long-run suite and `envelope --twice`, which CI does not.
 
 - `--perf` for anything touching physics, FFB, rendering or audio: also
   a short `drive bench` and three `preview 12` runs, their
@@ -290,7 +292,7 @@ track, spec files by SHA-256) needs review. `--twice` also checks the
 two runs agree bit for bit; `--save` rewrites the reference. Agents may
 re-save it themselves when a change is meant to move the car (early in
 development, Jacob's call): nothing out of band, and every move listed,
-before -> after, in the issue's closing comment and the PR, in a commit
+before -> after, in the issue's closing comment, in a commit
 of its own that says so; `--only CASE`. `cargo xtask
 verify --envelope` runs it as a step: use it for changes to the car's
 physics, tires, FFB or the robot. The rigs' own `--summary FILE`

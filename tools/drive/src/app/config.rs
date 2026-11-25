@@ -23,8 +23,12 @@ pub(crate) struct PedalAxis {
 
 impl PedalAxis {
     pub(crate) fn read(&self, s: &InputState) -> f64 {
+        self.read_axes(&s.axes)
+    }
+
+    pub(crate) fn read_axes(&self, axes: &[f64]) -> f64 {
         let span = self.pressed - self.released;
-        match s.axes.get(self.axis) {
+        match axes.get(self.axis) {
             Some(&v) if span.abs() >= 1e-6 => ((v - self.released) / span).clamp(0.0, 1.0),
             _ => 0.0,
         }
@@ -89,6 +93,12 @@ pub(crate) struct ControlsConfig {
     pub(crate) throttle: PedalAxis,
     pub(crate) brake: PedalAxis,
     pub(crate) clutch: Option<PedalAxis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) clutch_paddle: Option<PedalAxis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) clutch_bite: Option<PedalAxis>,
+    #[serde(default = "default_bite_point")]
+    pub(crate) clutch_bite_point: f64,
     #[serde(default)]
     pub(crate) buttons: ButtonMap,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +393,33 @@ fn default_on() -> bool {
     true
 }
 
+pub(crate) fn default_bite_point() -> f64 {
+    crate::menu::settings::DEFAULT_BITE_POINT
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClutchSource {
+    Automatic,
+    Pedal,
+    Paddle,
+    TwoPaddles,
+    PedalAndPaddle,
+    PedalAndTwoPaddles,
+}
+
+impl ClutchSource {
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Pedal => "pedal",
+            Self::Paddle => "paddle",
+            Self::TwoPaddles => "two paddles (master and bite)",
+            Self::PedalAndPaddle => "pedal and paddle",
+            Self::PedalAndTwoPaddles => "pedal and two paddles (master and bite)",
+        }
+    }
+}
+
 impl ControlsConfig {
     pub(crate) fn brake_pedal(&self) -> PedalSensor {
         if self.brake_long_pedal { PedalSensor::Travel { reserve: self.brake_pedal_reserve.clamp(0.0, 2.0) } } else { PedalSensor::Force }
@@ -391,6 +428,47 @@ impl ControlsConfig {
     pub(crate) fn driver_aids(&self) -> DriverAids {
         DriverAids { abs: self.abs, tc: self.traction_control, esc: self.stability_control }
     }
+
+    pub(crate) fn clutch_source(&self) -> ClutchSource {
+        let paddles = usize::from(self.clutch_paddle.is_some()) + usize::from(self.clutch_bite.is_some());
+        match (self.clutch.is_some(), paddles) {
+            (false, 0) => ClutchSource::Automatic,
+            (true, 0) => ClutchSource::Pedal,
+            (false, 1) => ClutchSource::Paddle,
+            (false, _) => ClutchSource::TwoPaddles,
+            (true, 1) => ClutchSource::PedalAndPaddle,
+            (true, _) => ClutchSource::PedalAndTwoPaddles,
+        }
+    }
+
+    pub(crate) fn wheel_clutch(&self) -> bool {
+        self.clutch_paddle.is_some() || self.clutch_bite.is_some()
+    }
+
+    pub(crate) fn read_clutch(&self, pedals: &[f64], wheel: &[f64]) -> Option<f64> {
+        let pedal = self.clutch.as_ref().map(|a| a.read_axes(pedals));
+        let paddle = self.clutch_paddle.as_ref().map(|a| a.read_axes(wheel));
+        let bite = self.clutch_bite.as_ref().map(|a| a.read_axes(wheel) * self.clutch_bite_point.clamp(0.0, 1.0));
+        [pedal, paddle, bite].into_iter().flatten().reduce(f64::max)
+    }
+}
+
+pub(crate) fn clutch_line(cfg: &ControlsConfig) -> String {
+    let source = cfg.clutch_source();
+    if source == ClutchSource::Automatic {
+        return format!("automatic (no clutch in {CONFIG_PATH}; the Controls screen's Pedals and Clutch paddles steps find one)");
+    }
+    let mut parts = Vec::new();
+    if let Some(a) = &cfg.clutch {
+        parts.push(format!("pedal axis {}", a.axis));
+    }
+    if let Some(a) = &cfg.clutch_paddle {
+        parts.push(format!("master paddle axis {} on the wheel", a.axis));
+    }
+    if let Some(a) = &cfg.clutch_bite {
+        parts.push(format!("bite paddle axis {} on the wheel, held at {:.0} %", a.axis, cfg.clutch_bite_point * 100.0));
+    }
+    format!("{} ({}; the clutch follows whichever is down furthest)", source.text(), parts.join(", "))
 }
 
 pub(crate) fn check_config(text: &str) -> Result<(), String> {
@@ -426,11 +504,95 @@ pub(crate) fn render_only_config(cfg: Option<&ControlsConfig>) -> ControlsConfig
         throttle: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
         brake: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
         clutch: None,
+        clutch_paddle: None,
+        clutch_bite: None,
+        clutch_bite_point: default_bite_point(),
         buttons: ButtonMap::default(),
         shifter: None,
         display: cfg.map(|c| c.display.clone()).unwrap_or_default(),
         dash: DashConfig { enabled: false },
         audio: cfg.map(|c| c.audio.clone()).unwrap_or_default(),
         menu_buttons: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BEFORE_PADDLES: &str = "wheel_device = \"SIMAGIC\"\n\
+pedal_device = \"PurrPRO\"\n\
+wheel_rotation_deg = 900.0\n\
+base_max_torque_nm = 12.0\n\
+ffb_gain = 0.5\n\
+ffb_max_output = 0.8\n\
+\n\
+[throttle]\n\
+axis = 2\n\
+released = -1.0\n\
+pressed = 1.0\n\
+\n\
+[brake]\n\
+axis = 5\n\
+released = -1.0\n\
+pressed = 0.4\n";
+
+    fn parse(text: &str) -> ControlsConfig {
+        toml::from_str(text).unwrap()
+    }
+
+    fn axes(pairs: &[(usize, f64)]) -> [f64; 8] {
+        let mut a = [-1.0; 8];
+        for &(i, v) in pairs {
+            a[i] = v;
+        }
+        a
+    }
+
+    #[test]
+    fn configs_from_before_the_paddles_load_and_work_unchanged() {
+        let auto = parse(BEFORE_PADDLES);
+        assert_eq!(auto.clutch_source(), ClutchSource::Automatic);
+        assert_eq!(auto.read_clutch(&axes(&[(4, 1.0)]), &axes(&[(3, 1.0)])), None, "no clutch anywhere: automatic");
+        assert!(!auto.wheel_clutch());
+        assert_eq!(auto.clutch_bite_point, 0.6);
+        assert!(clutch_line(&auto).starts_with("automatic"));
+
+        let pedal = parse(&format!("{BEFORE_PADDLES}\n[clutch]\naxis = 4\nreleased = -1.0\npressed = 1.0\n"));
+        assert_eq!(pedal.clutch_source(), ClutchSource::Pedal);
+        assert_eq!(pedal.read_clutch(&axes(&[(4, 0.0)]), &axes(&[(3, 1.0)])), Some(0.5), "the rim is not read");
+        assert!(!pedal.wheel_clutch());
+        let saved = toml::to_string(&pedal).unwrap();
+        assert!(!saved.contains("clutch_paddle") && !saved.contains("clutch_bite]"), "{saved}");
+    }
+
+    #[test]
+    fn the_clutch_follows_whichever_pedal_or_paddle_is_down_furthest() {
+        let both = format!(
+            "clutch_bite_point = 0.65\n{BEFORE_PADDLES}\n[clutch_paddle]\naxis = 3\nreleased = -1.0\npressed = 1.0\n\n[clutch_bite]\naxis = 4\nreleased = -1.0\npressed = 1.0\n"
+        );
+        let cfg = parse(&both);
+        assert_eq!(cfg.clutch_source(), ClutchSource::TwoPaddles);
+        assert!(cfg.wheel_clutch());
+        let pedals = axes(&[]);
+        let read = |master: f64, bite: f64| cfg.read_clutch(&pedals, &axes(&[(3, master), (4, bite)])).unwrap();
+        assert_eq!(read(-1.0, -1.0), 0.0, "both let go: engaged");
+        assert_eq!(read(1.0, -1.0), 1.0, "master pulled: free");
+        assert!((read(-1.0, 1.0) - 0.65).abs() < 1e-12, "bite pulled fully: at the bite point");
+        assert!((read(1.0, 1.0) - 1.0).abs() < 1e-12, "both: the master wins");
+        assert!((read(-1.0, 0.0) - 0.325).abs() < 1e-12, "bite half way: half the bite point");
+        assert!((read(-0.2, 1.0) - 0.65).abs() < 1e-12, "master easing out past the bite: the bite holds");
+        assert!(clutch_line(&cfg).contains("held at 65 %"), "{}", clutch_line(&cfg));
+
+        let one = parse(&format!("{BEFORE_PADDLES}\n[clutch_paddle]\naxis = 3\nreleased = -1.0\npressed = 1.0\n"));
+        assert_eq!(one.clutch_source(), ClutchSource::Paddle);
+        assert_eq!(one.read_clutch(&pedals, &axes(&[(3, 0.0)])), Some(0.5));
+
+        let all = parse(&format!("{both}\n[clutch]\naxis = 6\nreleased = 0.0\npressed = 1.0\n"));
+        assert_eq!(all.clutch_source(), ClutchSource::PedalAndTwoPaddles);
+        assert_eq!(all.read_clutch(&axes(&[(6, 0.9)]), &axes(&[(4, 1.0)])), Some(0.9), "the pedal down past the bite");
+        assert_eq!(all.read_clutch(&axes(&[(6, 0.1)]), &axes(&[(4, 1.0)])), Some(0.65));
+        let saved = parse(&toml::to_string(&all).unwrap());
+        assert_eq!((saved.clutch_source(), saved.clutch_bite_point), (ClutchSource::PedalAndTwoPaddles, 0.65));
     }
 }
