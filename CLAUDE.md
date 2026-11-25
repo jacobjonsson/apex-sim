@@ -287,8 +287,11 @@ minutes, and checks every named metric (~550) against
 `data/reference/ff1600_v1.toml` as approved on main: out of its band
 fails, a value that moved or a changed frozen input (car, tire, wheel,
 track, spec files by SHA-256) needs review. `--twice` also checks the
-two runs agree bit for bit; `--save` rewrites the reference (governed:
-needs Jacob's approval, like a baseline); `--only CASE`. `cargo xtask
+two runs agree bit for bit; `--save` rewrites the reference. Agents may
+re-save it themselves when a change is meant to move the car (early in
+development, Jacob's call): nothing out of band, and every move listed,
+before -> after, in the issue's closing comment and the PR, in a commit
+of its own that says so; `--only CASE`. `cargo xtask
 verify --envelope` runs it as a step: use it for changes to the car's
 physics, tires, FFB or the robot. The rigs' own `--summary FILE`
 (chassis-rig, tire-rig, ffb-replay hands-off|parking) write the named
