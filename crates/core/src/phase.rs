@@ -353,7 +353,9 @@ mod tests {
     fn phases_are_exclusive_and_add_up_to_the_step() {
         record_on_this_thread(true);
         let mut times = PhaseTimes::new();
+        let mut stopwatch = Duration::ZERO;
         for _ in 0..5 {
+            let outside = Instant::now();
             begin_step();
             {
                 let _car = enter(Phase::Car);
@@ -364,12 +366,15 @@ mod tests {
                 }
             }
             end_step(&mut times);
+            stopwatch += outside.elapsed();
         }
         record_on_this_thread(false);
         assert_eq!(times.steps(), 5);
         let (car, ground, total) = (times.spread(Phase::Car), times.spread(Phase::Surface), times.total());
-        assert!(car.mean >= 200.0 && car.mean < 400.0 && car.p50 >= 0.98 * 200.0, "{car:?}");
-        assert!(ground.mean >= 100.0 && ground.mean < 300.0 && ground.p50 >= 0.98 * 100.0, "{ground:?}");
+        assert!(car.mean >= 200.0 && car.p50 >= 0.98 * 200.0, "{car:?}");
+        assert!(ground.mean >= 100.0 && ground.p50 >= 0.98 * 100.0, "{ground:?}");
+        let (phases_ns, stopwatch_ns) = (u128::from(times.sum_ns[COUNT]), stopwatch.as_nanos());
+        assert!(phases_ns <= stopwatch_ns, "phases {phases_ns} ns over the steps, more than the {stopwatch_ns} ns that passed around them");
         let sum: f64 = Phase::ALL.iter().map(|&p| times.spread(p).mean).sum();
         assert!((sum - total.mean).abs() < 1e-6, "{sum} vs {}", total.mean);
         assert_eq!(times.crossings_per_step(), 4.0);
