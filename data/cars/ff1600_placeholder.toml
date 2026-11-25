@@ -439,6 +439,17 @@ heat_capacity = 1600.0              # J/K
 cooling = [2.0, 0.075]              # W/K at rest + per (rad/s)^0.8 of engine speed: ~15 W/K at 6000 rpm, ~110 s to cool
 mu_by_temperature_c = [[20.0, 0.35], [250.0, 0.35], [300.0, 0.32], [350.0, 0.27], [400.0, 0.21], [450.0, 0.16]]
 
+# The lining grips more stuck than sliding (APE-465): a stuck clutch holds
+# static_ratio x the sliding capacity before it breaks away, then slides at
+# max_torque x the sliding curve at its slip speed. An organic facing's
+# static friction is ~0.40 against ~0.35 sliding [est]. A healthy facing's
+# sliding friction holds level or rises with slip speed, so no judder; a
+# curve falling with slip speed would judder at the clutch-side driveline
+# mode (~24 Hz in 1st). Flat here [est].
+[clutch.friction]
+static_ratio = 1.15
+sliding_by_slip_rpm = [[0.0, 1.0]]
+
 # Hewland-style 4-speed dog box (no synchromesh). The rules allow at most four
 # forward gears and a reverse, with an H-pattern gate [reg]; ratios and final
 # drive are free [reg], so these are [est] (club-circuit gearing). The sim also

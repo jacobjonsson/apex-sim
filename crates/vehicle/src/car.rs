@@ -1601,6 +1601,7 @@ pub(crate) mod tests {
 
     pub(crate) fn as_digested(mut def: CarDefinition) -> CarDefinition {
         def.params.clutch.thermal = None;
+        def.params.clutch.friction = None;
         for tire in [&mut def.front_tire, &mut def.rear_tire] {
             let mut t = (**tire).clone();
             t.structure.hysteresis_force_share = 0.1;

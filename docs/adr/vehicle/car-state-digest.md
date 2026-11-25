@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/vehicle/src/car.rs` (`Car::state_digest`, `mod digest`, `Owner`, `Skip`, `as_digested`), `crates/vehicle/src/aids.rs` (`AidsState::legacy_debug`)
-- Issues: APE-392, APE-399, APE-264, APE-385, APE-464
+- Issues: APE-392, APE-399, APE-264, APE-385, APE-464, APE-465
 
 ## Context
 
@@ -28,16 +28,18 @@ it changes how the car drives).
 
 The aids are hashed only where fitted, so a car without them keeps the
 digest it had, and printed with their tables as before APE-399
-(`AidsState::legacy_debug`). The clutch's heat (APE-464) likewise: a car
-without `[clutch.thermal]` hashes the drivetrain's text with the
-`thermal: None` parameter and the `clutch_temperature` state left out
+(`AidsState::legacy_debug`). The clutch's heat and friction (APE-464,
+APE-465) likewise: a car without `[clutch.thermal]` hashes the
+drivetrain's text with the `thermal: None` parameter and the
+`clutch_temperature` state left out, one without `[clutch.friction]` with
+`friction: None` and `clutch_stuck` left out
 (`DrivetrainParams::legacy_debug`, `Drivetrain::legacy_debug`).
 
 The digest tests pin values taken before the moves (car: on main at
 b7ee364; aids: at 5a6f40f). They check the digest's form, not the car's
 data: `as_digested` undoes what has changed in the FF1600's files since
-(APE-385: the tires' `hysteresis_force_share` back to 0.1; APE-464: no
-`[clutch.thermal]`).
+(APE-385: the tires' `hysteresis_force_share` back to 0.1; APE-464 and
+APE-465: no `[clutch.thermal]` or `[clutch.friction]`).
 
 ## Consequences
 

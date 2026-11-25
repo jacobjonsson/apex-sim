@@ -468,6 +468,12 @@ note = "APE-464: lumped heat capacity of a 184 mm racing clutch (pressure plate,
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
+key = "clutch.friction"
+kind = "est"
+note = "APE-465: static over sliding friction of an organic facing (~0.40 / ~0.35); sliding friction flat with slip speed, as a healthy facing; estimated, not measured"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
 key = "gearbox"
 kind = "est"
 note = "ratios and final drive are free (S1 art. 11: at most four forward gears and reverse, H-pattern), so club-circuit gearing; input inertia, drag and dog limit estimated"
