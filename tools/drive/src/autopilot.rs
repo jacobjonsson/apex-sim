@@ -44,9 +44,10 @@ impl CarFeel {
             return feel.clone();
         }
         let static_front = 0.5 * def.params.mass.mass * GRAVITY * def.params.mass.weight_front;
-        let grip = apex_vehicle::validation::ramp_steer(def).max_ay;
+        let ramp = apex_vehicle::validation::ramp_steer(def);
+        let grip = ramp.max_ay;
         let feel = Self {
-            understeer: understeer_gradient(def),
+            understeer: understeer_gradient(def, deg_per_g_to_rad_per_accel(ramp.understeer_gradient)),
             growth: downforce_growth(def),
             front_peak_slip: peak_slip(&def.front_tire, static_front),
             drive: drive_curve(def).into(),
@@ -122,7 +123,7 @@ fn ramp_steer(def: &CarDefinition, until_g: f64, mut each: impl FnMut(f64, &CarO
     }
 }
 
-fn understeer_gradient(def: &CarDefinition) -> f64 {
+fn understeer_gradient(def: &CarDefinition, validated: f64) -> f64 {
     let p = &def.params;
     let mut first: Option<(f64, f64)> = None;
     let mut last = None;
@@ -136,8 +137,13 @@ fn understeer_gradient(def: &CarDefinition) -> f64 {
     });
     match (first, last) {
         (Some(a), Some(b)) if b.0 > a.0 + 0.1 * GRAVITY => ((b.1 - a.1) / (b.0 - a.0)).max(0.0),
-        _ => FALLBACK_UNDERSTEER,
+        _ if validated.is_finite() => validated.max(0.0),
+        _ => 0.0,
     }
+}
+
+fn deg_per_g_to_rad_per_accel(deg_per_g: f64) -> f64 {
+    deg_per_g.to_radians() / GRAVITY
 }
 
 const SCRUB_SHARE: f64 = 0.6;
@@ -152,8 +158,6 @@ fn scrub_slip(def: &CarDefinition, grip: f64) -> f64 {
     });
     slip
 }
-
-const FALLBACK_UNDERSTEER: f64 = 0.36 * std::f64::consts::PI / 180.0 / GRAVITY;
 
 fn downforce_growth(def: &CarDefinition) -> [f64; 2] {
     let a = &def.params.aero;
@@ -898,10 +902,36 @@ mod traction_tests {
         let ff = CarFeel::of(&CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap());
         let ff = CarFeel { drive: Arc::from([]), ..ff };
         println!("FF1600 {ff:?}, {:.3} deg/g", deg_per_g(ff.understeer));
-        assert!((deg_per_g(ff.understeer) - 0.61).abs() < 0.03, "{ff:?}");
+        assert!((deg_per_g(ff.understeer) - 0.64).abs() < 0.02, "{ff:?}");
         assert_eq!(ff.growth, [0.0; 2]);
         assert!((2f64.to_radians()..10f64.to_radians()).contains(&ff.front_peak_slip), "{ff:?}");
         assert!((0.025..0.032).contains(&ff.scrub), "{ff:?}");
+    }
+
+    #[test]
+    fn the_robot_and_the_chassis_rig_measure_one_understeer() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
+        let validated = apex_vehicle::validation::ramp_steer(&def).understeer_gradient;
+        let robot = understeer_gradient(&def, f64::NAN).to_degrees() * GRAVITY;
+        println!("FF1600 understeer: robot {robot:.3}, chassis rig {validated:.3} deg/g");
+        assert!((robot - validated).abs() < 0.05, "robot {robot:.3} vs chassis rig {validated:.3} deg/g");
+    }
+
+    #[test]
+    fn a_car_the_short_ramp_cannot_measure_takes_the_chassis_rigs_understeer() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let mut def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
+        let slower = 15.0;
+        def.params.steering.ratio *= slower;
+        def.params.steering.rack_travel_per_rev = def.params.steering.rack_travel_per_rev.map(|t| t / slower);
+        assert_eq!(understeer_gradient(&def, f64::NAN), 0.0, "the robot's short ramp should fall short on the slow rack");
+        let validated = apex_vehicle::validation::ramp_steer(&def).understeer_gradient;
+        let robot = understeer_gradient(&def, deg_per_g_to_rad_per_accel(validated)).to_degrees() * GRAVITY;
+        println!("slow rack (ratio {}): robot {robot:.3}, chassis rig {validated:.3} deg/g", def.params.steering.ratio);
+        assert!(validated.is_finite(), "the chassis rig measures the slow rack");
+        assert!(validated > 0.3, "chassis rig {validated:.3} deg/g");
+        assert!((robot - validated).abs() < 1e-9, "robot {robot:.3} vs chassis rig {validated:.3} deg/g");
     }
 
     #[test]
@@ -1498,4 +1528,3 @@ mod racing_tests {
         assert!((racing.line_error(&track, loc) - (1.0 - off)).abs() < 1e-9);
     }
 }
-
