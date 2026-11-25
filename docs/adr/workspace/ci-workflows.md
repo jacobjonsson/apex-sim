@@ -1,8 +1,8 @@
-# CI checks the sim on every pull request, on two Windows runners, and leaves the slow suites to a nightly run
+# CI checks the sim on every pull request, on two Windows runners, and leaves the slow suites to the PC
 
 - Status: accepted
-- Code: `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`, `.github/scripts/check.sh`
-- Issues: APE-389, APE-214, APE-387
+- Code: `.github/workflows/ci.yml`, `.github/scripts/check.sh`
+- Issues: APE-389, APE-463, APE-214, APE-387
 
 ## Context
 
@@ -40,8 +40,9 @@ billed.
 - The toolchain stays pinned (APE-214), and the DXC is cached by its pin
   (`crates/render/dxc.toml`), since `apex-render`'s build needs it.
 - The long-run scenario suite, `envelope --twice` and 400 property cases
-  run nightly, only when `main` moved in the last 25 hours (checked on a
-  Linux runner, the cheapest minute), and on demand.
+  are not in CI: they run on the PC (`verify --long`, `envelope
+  --twice`). In CI they cost about 33 Windows minutes (66 billed) a run
+  (measured 2026-11-25), so they are left out to save the minutes.
 - No preview shots, bench or perf gate in CI: they need a GPU and a fixed
   machine. `cargo xtask verify` on the PC runs them.
 - No comments in the workflow files and the script (CLAUDE.md): this
@@ -50,8 +51,7 @@ billed.
 ## Consequences
 
 A PR's slowest check is the test job, about 20 min. Each PR and each push
-to `main` costs about 58 billed Windows minutes; a night with changes adds
-the long and deep jobs. Splitting `apex-drive`'s tests into a third job
+to `main` costs about 76 billed Windows minutes. Splitting `apex-drive`'s tests into a third job
 would roughly halve the wait for one more runner's minutes. Branch
 protection needs a paid GitHub plan for a private repository, so the
 checks are advisory: whoever merges reads them. Shell scripts are checked

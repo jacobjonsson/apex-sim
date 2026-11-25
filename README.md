@@ -119,13 +119,11 @@ uploads its `out/` results as the run's artifacts. Exit 3, needs review
 (a baseline, band or reference changed or missing), fails the check with
 "needs review": Jacob approves such a change before the PR merges.
 
-`.github/workflows/nightly.yml` runs the slower suites at 02:00 UTC when
-`main` moved in the last day, and on demand (Actions > Nightly > Run
-workflow, any branch): the long-run scenario suite (`verify --only
-long`), `envelope --twice` and `apex-props run all --cases 400`.
-
 CI does not run the preview shots, the bench or the perf gate (they need
-a GPU and a fixed machine): `cargo xtask verify` on the PC still does.
+a GPU and a fixed machine), nor the slower suites: the long-run scenario
+suite (`cargo xtask verify --long`), `cargo xtask envelope --twice` and
+more property cases (`apex-props run all --cases 400`). Run those on the
+PC.
 docs/adr/workspace/ci-workflows.md has the reasons.
 
 ## Builds for agents

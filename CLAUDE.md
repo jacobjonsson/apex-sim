@@ -243,11 +243,10 @@ Changes reach `main` through pull requests. CI (README.md, "CI") runs the
 tests, clippy, the FF1600 envelope, `drive scenario all --seeds 4` and
 `apex-props run all` on every PR, each check's report on the run's
 summary page; needs review fails a check there too. It runs no preview
-shots, bench or perf gate, so run `cargo xtask verify` (with `--perf`
-where it applies) on the PC before opening the PR. `gh pr checks` shows
-the PR's checks; the nightly workflow (long-run suite, `envelope
---twice`, more property cases) runs on demand with `gh workflow run
-Nightly --ref BRANCH`.
+shots, bench, perf gate, long-run suite or `envelope --twice`, so run
+`cargo xtask verify` (with `--perf`, `--long` or `--envelope` where they
+apply) on the PC before opening the PR. `gh pr checks` shows the PR's
+checks.
 
 - `--perf` for anything touching physics, FFB, rendering or audio: also
   a short `drive bench` and three `preview 12` runs, their
