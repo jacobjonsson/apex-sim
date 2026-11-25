@@ -85,7 +85,7 @@ fn drive_curve(def: &CarDefinition) -> Vec<f64> {
     while t < 60.0 && t - reached[reached.len() - 1] < 3.0 {
         let spin = (0..4).filter(|&i| driven[i]).map(|i| out.corners[i].wheel.slip_ratio).fold(f64::NEG_INFINITY, f64::max);
         let throttle = pilot.traction(spin, DT);
-        shift(&mut car, &out, throttle);
+        shift(&mut car, &out, throttle, 0.0);
         out = car.step(&Controls { throttle, ..Default::default() }, DT);
         t += DT;
         let v = car.body_velocity().x;
@@ -462,7 +462,7 @@ impl Autopilot {
         let err = target_speed - speed;
         let (throttle, brake) = ((0.4 * err).clamp(0.0, 1.0), (-0.25 * err).clamp(0.0, 1.0));
 
-        shift(inputs, last, throttle);
+        shift(inputs, last, throttle, brake);
         Controls { steering_wheel_angle, throttle, brake, clutch: None }
     }
 
@@ -577,7 +577,7 @@ impl Autopilot {
         throttle *= self.traction(spin, dt);
         self.last_brake = brake;
         self.last_throttle = throttle;
-        shift(inputs, last, throttle);
+        shift(inputs, last, throttle, brake);
         Controls { steering_wheel_angle, throttle, brake, clutch: None }
     }
 
@@ -787,13 +787,34 @@ const HAND: f64 = 0.03;
 const PEDAL_LEAD: f64 = 0.15;
 const SLOW_IN_BRAKING: f64 = 5.0;
 
-fn shift(inputs: &mut impl CarInputs, last: &CarOutput, throttle: f64) {
+fn shift(inputs: &mut impl CarInputs, last: &CarOutput, throttle: f64, brake: f64) {
     let dt = &last.drivetrain;
     inputs.set_starter(dt.stalled && !last.fuel_tank.dry);
-    if dt.gear > 0 && dt.mean_rpm > 6300.0 && throttle > 0.5 {
+    if dt.gear > 0 && dt.mean_rpm > SHIFT_UP_RPM && throttle > 0.5 {
         inputs.shift_up();
-    } else if dt.gear > 1 && dt.mean_rpm < 3000.0 {
+    } else if dt.gear > 1 && wants_lower_gear(inputs.car(), dt.gear, dt.mean_rpm, brake) {
         inputs.shift_down();
+    }
+}
+
+const SHIFT_UP_RPM: f64 = 6300.0;
+const SHIFT_DOWN_RPM: f64 = 5500.0;
+const BRAKING_SHIFT_DOWN_RPM: f64 = 3000.0;
+
+fn wants_lower_gear(car: &Car, gear: i32, rpm: f64, brake: f64) -> bool {
+    if brake > 0.0 {
+        rpm < BRAKING_SHIFT_DOWN_RPM
+    } else {
+        revs_one_down(car, gear, rpm) < SHIFT_DOWN_RPM
+    }
+}
+
+fn revs_one_down(car: &Car, gear: i32, rpm: f64) -> f64 {
+    let ratios = &car.definition().params.gearbox.ratios;
+    let g = gear as usize;
+    match (ratios.get(g - 2), ratios.get(g - 1)) {
+        (Some(lower), Some(&now)) if now > 0.0 => rpm * lower / now,
+        _ => f64::INFINITY,
     }
 }
 
@@ -916,6 +937,43 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn the_robot_shifts_down_while_the_lower_gear_stays_under_its_ceiling() {
+        struct Shifts(Car, i32);
+        impl CarInputs for Shifts {
+            fn car(&self) -> &Car {
+                &self.0
+            }
+            fn shift_up(&mut self) {
+                self.1 += 1;
+            }
+            fn shift_down(&mut self) {
+                self.1 -= 1;
+            }
+            fn set_starter(&mut self, _: bool) {}
+            fn set_lever(&mut self, _: Option<i32>) {}
+        }
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let car = Car::new(CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap());
+        let ratios = car.definition().params.gearbox.ratios.clone();
+        let step = ratios[1] / ratios[2];
+        let mut inputs = Shifts(car, 0);
+        let mut at = |rpm: f64, throttle: f64, brake: f64| {
+            let mut last = CarOutput::default();
+            last.drivetrain.gear = 3;
+            last.drivetrain.mean_rpm = rpm;
+            inputs.1 = 0;
+            shift(&mut inputs, &last, throttle, brake);
+            inputs.1
+        };
+        assert_eq!(at(0.98 * SHIFT_DOWN_RPM / step, 0.0, 0.0), -1, "2nd fits under the ceiling");
+        assert_eq!(at(1.02 * SHIFT_DOWN_RPM / step, 0.0, 0.0), 0, "2nd would rev past the ceiling");
+        assert_eq!(at(SHIFT_UP_RPM / step, 1.0, 0.0), 0, "just after an upshift: no hunting back down");
+        assert_eq!(at(1.01 * SHIFT_UP_RPM, 1.0, 0.0), 1);
+        assert_eq!(at(0.98 * SHIFT_DOWN_RPM / step, 0.0, 0.5), 0, "on the brakes: no early downshift");
+        assert_eq!(at(0.99 * BRAKING_SHIFT_DOWN_RPM, 0.0, 0.5), -1, "on the brakes: down before it lugs");
+    }
+
+    #[test]
     fn a_dry_robot_leaves_the_starter_alone() {
         struct Inputs(Car, Option<bool>);
         impl CarInputs for Inputs {
@@ -933,10 +991,10 @@ mod tests {
         let mut inputs = Inputs(Car::new(CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap()), None);
         let mut last = CarOutput::default();
         last.drivetrain.stalled = true;
-        shift(&mut inputs, &last, 0.0);
+        shift(&mut inputs, &last, 0.0, 0.0);
         assert_eq!(inputs.1, Some(true), "stalled: crank it");
         last.fuel_tank.dry = true;
-        shift(&mut inputs, &last, 0.0);
+        shift(&mut inputs, &last, 0.0, 0.0);
         assert_eq!(inputs.1, Some(false), "dry: leave it");
     }
 
@@ -1366,3 +1424,4 @@ mod racing_tests {
         assert!((racing.line_error(&track, loc) - (1.0 - off)).abs() < 1e-9);
     }
 }
+
