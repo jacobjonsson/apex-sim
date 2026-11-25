@@ -1,8 +1,8 @@
 # A track is built from a closed centreline into cross-sections every metre, with rules for kerbs, run-off, the pit lane and overlapping parts
 
 - Status: accepted
-- Code: `crates/track/src/lib.rs` (`Track::build`, `TrackDefinition`, `RunoffDefinition`, `KerbDefinition`, `curvature_kerbs`, `neighbour_limits`, `pit_lane`, `Triangle::rank`, `Track::data_digest`, `track_render_mesh`, `GRASS_COLOR`, `STRIPE`, `FLAT_KERB_BLOCK`, `KERB_END_RAMP`, `RUNOFF_END_RAMP`)
-- Issues: APE-100, APE-193, APE-347, APE-354, APE-356, APE-358
+- Code: `crates/track/src/lib.rs` (`Track::build`, `TrackDefinition`, `RunoffDefinition`, `KerbDefinition`, `curvature_kerbs`, `neighbour_limits`, `pit_lane`, `Triangle::rank`, `Track::data_digest`, `track_render_mesh`, `Grid`, `Footprint`, `GRASS_COLOR`, `STRIPE`, `FLAT_KERB_BLOCK`, `KERB_END_RAMP`, `RUNOFF_END_RAMP`)
+- Issues: APE-100, APE-193, APE-347, APE-354, APE-356, APE-358, APE-471
 
 ## Context
 
@@ -20,7 +20,14 @@ lines, kerbs, a grass verge that slopes down to the terrain, stopping
 short where another part of the lap passes beside; `[[runoff]]` zones
 put a gravel trap or paved run-off in place of the verge's flat grass),
 triangulated and indexed in a uniform grid so a wheel's ground query
-costs a handful of triangle tests. Small height detail the geometry does
+costs a handful of triangle tests. The grid's cells are 2 m
+(`TRIANGLE_GRID_CELL`) and each triangle's plan-view edges are kept
+beside it (`Footprint`), so a query tests ~13 triangles without reading
+their nodes (APE-471): the tire envelope asks ~80 heights a step, and at
+Zandvoort 4 m cells meant ~31 tests and 200 ns a height (2 m: 130 ns,
+the surface phase 18.7 -> 15.2 us). Any triangle that holds the point is
+in its cell, in triangle order, whatever the size, so the answer does
+not depend on it. Small height detail the geometry does
 not carry (kerb ridges, the roughness of asphalt and grass) is
 deterministic noise.
 

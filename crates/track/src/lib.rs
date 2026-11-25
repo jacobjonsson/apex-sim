@@ -203,6 +203,7 @@ pub struct Runoff {
     pub height: f64,
 }
 
+const TRIANGLE_GRID_CELL: f64 = 2.0;
 const RUNOFF_DEPTH: [f64; 2] = [1.0, 200.0];
 pub const RUNOFF_END_RAMP: f64 = 4.0;
 const RUNOFF_GROUND_BLEND: f64 = 10.0;
@@ -950,7 +951,7 @@ impl Track {
         for (node, sum) in nodes.iter_mut().zip(sums) {
             node.normal = sum.try_normalize().unwrap_or(Vec3::Z);
         }
-        let grid = Grid::build(&nodes, &triangles, 4.0);
+        let grid = Grid::build(&nodes, &triangles, TRIANGLE_GRID_CELL);
         let centres = nearest::StationCentres::build(stations.iter().map(|st| (st.centre.x, st.centre.y)), length / stations.len() as f64);
         let materials = material_table(&def.surface);
         let data_digest = debug_digest(&def);
@@ -1395,9 +1396,9 @@ impl Track {
         let cell = self.grid.cell(p.x, p.y)?;
         let mut best: Option<(&Triangle, [f64; 3], f64)> = None;
         for &t in cell {
+            let Some(w) = self.grid.footprints[t as usize].weights(p) else { continue };
             let tri = &self.triangles[t as usize];
             let [a, b, c] = tri.v.map(|k| self.nodes[k as usize].position);
-            let Some(w) = barycentric(p, a, b, c) else { continue };
             let z = w[0] * a.z + w[1] * b.z + w[2] * c.z;
             let better = match best {
                 None => true,
@@ -1713,19 +1714,34 @@ fn runoff_stations(zones: &[RunoffDefinition], stations: &[Station], length: f64
     Ok(out)
 }
 
-fn barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<[f64; 3]> {
-    let (v0x, v0y) = (b.x - a.x, b.y - a.y);
-    let (v1x, v1y) = (c.x - a.x, c.y - a.y);
-    let (v2x, v2y) = (p.x - a.x, p.y - a.y);
-    let den = v0x * v1y - v1x * v0y;
-    if den.abs() < 1e-12 {
-        return None;
+#[derive(Debug, Clone, Copy)]
+struct Footprint {
+    a: [f64; 2],
+    ab: [f64; 2],
+    ac: [f64; 2],
+    den: f64,
+}
+
+impl Footprint {
+    fn new([a, b, c]: [Vec3; 3]) -> Self {
+        let (ab, ac) = ([b.x - a.x, b.y - a.y], [c.x - a.x, c.y - a.y]);
+        Self { a: [a.x, a.y], ab, ac, den: ab[0] * ac[1] - ac[0] * ab[1] }
     }
-    let v = (v2x * v1y - v1x * v2y) / den;
-    let w = (v0x * v2y - v2x * v0y) / den;
-    let u = 1.0 - v - w;
-    const EPS: f64 = -1e-9;
-    (u >= EPS && v >= EPS && w >= EPS).then_some([u, v, w])
+
+    fn degenerate(&self) -> bool {
+        self.den.abs() < 1e-12
+    }
+
+    #[inline]
+    fn weights(&self, p: Vec3) -> Option<[f64; 3]> {
+        const EPS: f64 = -1e-9;
+        let ([v0x, v0y], [v1x, v1y]) = (self.ab, self.ac);
+        let (v2x, v2y) = (p.x - self.a[0], p.y - self.a[1]);
+        let v = (v2x * v1y - v1x * v2y) / self.den;
+        let w = (v0x * v2y - v2x * v0y) / self.den;
+        let u = 1.0 - v - w;
+        (u >= EPS && v >= EPS && w >= EPS).then_some([u, v, w])
+    }
 }
 
 fn catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
@@ -1767,6 +1783,7 @@ struct Grid {
     dims: (usize, usize),
     starts: Vec<u32>,
     items: Vec<u32>,
+    footprints: Vec<Footprint>,
 }
 
 impl Grid {
@@ -1785,8 +1802,10 @@ impl Grid {
             let y1 = ((p.iter().map(|q| q.y).fold(f64::MIN, f64::max) - lo.1) / cell).floor() as usize;
             (x0..=x1).flat_map(move |x| (y0..=y1).map(move |y| y * dims.0 + x))
         };
+        let footprints: Vec<Footprint> = triangles.iter().map(|t| Footprint::new(t.v.map(|k| nodes[k as usize].position))).collect();
+        let indexed = || triangles.iter().enumerate().filter(|(ti, _)| !footprints[*ti].degenerate());
         let mut counts = vec![0u32; dims.0 * dims.1 + 1];
-        for t in triangles {
+        for (_, t) in indexed() {
             for c in cells_of(t) {
                 counts[c + 1] += 1;
             }
@@ -1797,13 +1816,13 @@ impl Grid {
         let starts = counts.clone();
         let mut fill = counts;
         let mut items = vec![0u32; *starts.last().unwrap_or(&0) as usize];
-        for (ti, t) in triangles.iter().enumerate() {
+        for (ti, t) in indexed() {
             for c in cells_of(t) {
                 items[fill[c] as usize] = ti as u32;
                 fill[c] += 1;
             }
         }
-        Self { min: lo, cell, dims, starts, items }
+        Self { min: lo, cell, dims, starts, items, footprints }
     }
 
     fn cell(&self, x: f64, y: f64) -> Option<&[u32]> {
