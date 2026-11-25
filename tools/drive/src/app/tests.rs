@@ -274,14 +274,18 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     let warm_oil = cold.definition().params.engine.oil.warm;
     assert!(cold.engine_temperature() == ambient.air && cold.drivetrain().stalled());
     assert_eq!(Venue { tires: TireStart { cold_engine: false, ..v.tires }, ..v.clone() }.new_car().engine_temperature(), warm_oil);
-    let reset = v.reset_car(&cold);
+    assert_eq!(cold.clutch_temperature(), ambient.air);
+    let mut cooked = cold.clone();
+    cooked.set_clutch_temperature(ambient.air + 200.0);
+    let reset = v.reset_car(&cooked);
     assert!(reset.engine_temperature() == ambient.air && !reset.drivetrain().stalled());
+    assert_eq!(reset.clutch_temperature(), ambient.air + 200.0, "a reset keeps the clutch's heat");
     assert_eq!(venue(TireStart::default()).new_car().engine_temperature(), warm_oil);
 
     let mut row = Vec::new();
     telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
     let channels = telemetry_channels();
-    assert_eq!(channels.len(), 97);
+    assert_eq!(channels.len(), 99);
     assert_eq!(row.len(), channels.len());
     let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
     assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
@@ -294,8 +298,11 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!((at("brake_pressure_fl"), at("abs_active"), at("tc_torque_cap"), at("esc_active")), (0.0, 0.0, 0.0, 0.0));
     let o = CarOutput { rack_torque: 3.0, assist_torque: 2.0, steering_torque: 1.0, ..CarOutput::default() };
     telemetry_row(&mut row, 0.0, &car, &o, &c, 0.0, None, &mut None);
-    assert_eq!(&channels[channels.len() - 2..].iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), &["rack_torque", "assist_torque"]);
-    assert_eq!(row[row.len() - 2..], [3.0, 2.0]);
+    let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
+    assert_eq!(at("rack_torque"), 3.0);
+    assert_eq!(at("assist_torque"), 2.0);
+    assert_eq!(&channels[channels.len() - 2..].iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), &["clutch_temperature", "clutch_power"]);
+    assert_eq!(at("clutch_temperature"), car.clutch_temperature() - ZERO_CELSIUS);
 }
 
 #[test]

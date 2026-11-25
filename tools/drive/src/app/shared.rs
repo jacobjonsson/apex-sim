@@ -135,6 +135,10 @@ pub(crate) fn hud_data(
         lap: laps::lap_info(timer, sim_time),
         paused: false,
         fuel_l: car.fuel().zip(car.definition().params.fuel).map(|(kg, t)| kg / t.density_kg_per_l),
+        clutch_heat: car.model().drivetrain().clutch.thermal.as_ref().map(|th| {
+            let t = car.clutch_temperature();
+            hud::ClutchHud { temperature_c: t - ZERO_CELSIUS, fade: th.fade(t) }
+        }),
         brakes: brake_hud(car, out),
         aids: car.aids().map(|(fitted, on)| hud::AidsHud { fitted, on, acting: DriverAids { abs: out.aids.abs_active(), tc: out.aids.tc_active, esc: out.aids.esc_active } }),
     }

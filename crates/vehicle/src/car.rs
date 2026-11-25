@@ -445,7 +445,8 @@ impl Car {
         let (m, st) = (&*self.model, &self.state);
         let corners: [_; 4] = std::array::from_fn(|i| digest::Corner::of(&m.corners[i], &st.corners, i));
         let wheels: [_; 4] = std::array::from_fn(|i| st.wheels.legacy_debug(i, m.tire(i), m.wheel_params(i)));
-        let drivetrain = digest::Owner { name: "Drivetrain", field: ("params", &m.drivetrain), state: (&st.drivetrain, "Drivetrain") };
+        let (params, state) = (digest::Text(m.drivetrain.legacy_debug()), digest::Text(st.drivetrain.legacy_debug(&m.drivetrain)));
+        let drivetrain = digest::Owner { name: "Drivetrain", field: ("params", &params), state: (&state, "Drivetrain") };
         let digest = apex_core::digest::debug_digest(&(
             &corners,
             &wheels,
@@ -578,7 +579,9 @@ impl Car {
         self.state.wheels = new;
         self.state.corners = fresh.corners;
         let (auto_start, oil, air) = (self.state.drivetrain.auto_start(), self.state.drivetrain.oil_temperature(), self.state.drivetrain.ambient_temperature());
+        let clutch = self.state.drivetrain.clutch_temperature();
         self.state.drivetrain = fresh.drivetrain;
+        self.state.drivetrain.set_clutch_temperature(clutch);
         self.state.drivetrain.set_auto_start(auto_start);
         self.state.drivetrain.set_oil_temperature(&self.model.drivetrain, oil);
         self.state.drivetrain.set_ambient_temperature(air);
@@ -727,6 +730,14 @@ impl Car {
 
     pub fn engine_temperature(&self) -> f64 {
         self.state.drivetrain.oil_temperature()
+    }
+
+    pub fn set_clutch_temperature(&mut self, temperature: f64) {
+        self.state.drivetrain.set_clutch_temperature(temperature);
+    }
+
+    pub fn clutch_temperature(&self) -> f64 {
+        self.state.drivetrain.clutch_temperature()
     }
 
     pub fn stop_engine(&mut self) {
@@ -1540,6 +1551,14 @@ mod digest {
         }
     }
 
+    pub(super) struct Text(pub String);
+
+    impl fmt::Debug for Text {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
     pub(super) struct Owner<'a, P, S> {
         pub name: &'static str,
         pub field: (&'static str, &'a P),
@@ -1581,6 +1600,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn as_digested(mut def: CarDefinition) -> CarDefinition {
+        def.params.clutch.thermal = None;
         for tire in [&mut def.front_tire, &mut def.rear_tire] {
             let mut t = (**tire).clone();
             t.structure.hysteresis_force_share = 0.1;
@@ -3559,6 +3579,18 @@ pub(crate) mod tests {
         let ts = after_slow.brake_temperatures().unwrap();
         assert!((ts[FL].disc - t[FL].disc).abs() < 0.01 * rise, "{ts:?} vs {t:?}");
         assert!((d_slow - d_cold).abs() < 0.01 * d_cold, "{d_slow} vs {d_cold}");
+    }
+
+    #[test]
+    fn clutch_temperature_is_in_the_digest_where_modelled() {
+        let mut car = new_car();
+        let d0 = car.state_digest();
+        car.set_clutch_temperature(car.clutch_temperature() + 50.0);
+        assert_ne!(car.state_digest(), d0);
+        let mut bare = Car::new(as_digested(new_car().definition().clone()));
+        let d1 = bare.state_digest();
+        bare.set_clutch_temperature(bare.clutch_temperature() + 50.0);
+        assert_eq!(bare.state_digest(), d1, "no clutch heat model: the digest text as before");
     }
 
     #[test]

@@ -469,7 +469,7 @@ impl AxleBrakeParams {
     }
 }
 
-fn by_temperature(pts: &[[f64; 2]], t: f64) -> f64 {
+pub(crate) fn by_temperature(pts: &[[f64; 2]], t: f64) -> f64 {
     let c = t - ZERO_CELSIUS;
     match pts.iter().position(|q| q[0] > c) {
         None => pts[pts.len() - 1][1],
@@ -511,7 +511,7 @@ impl PadParams {
     }
 }
 
-fn relax(t: f64, capacity: f64, power: f64, links: &[(f64, f64)], dt: f64) -> f64 {
+pub(crate) fn relax(t: f64, capacity: f64, power: f64, links: &[(f64, f64)], dt: f64) -> f64 {
     let g: f64 = links.iter().map(|l| l.0).sum();
     if g <= 0.0 {
         return t + power * dt / capacity;

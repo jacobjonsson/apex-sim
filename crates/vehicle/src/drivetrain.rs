@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use crate::brakes::{by_temperature, relax};
 use serde::Deserialize;
 use std::f64::consts::PI;
 
@@ -395,6 +396,56 @@ pub struct ClutchParams {
     pub auto_engage_rpm: [f64; 2],
     #[serde(default = "default_pedal_travel")]
     pub pedal_travel: [f64; 2],
+    #[serde(default)]
+    pub thermal: Option<ClutchThermalParams>,
+}
+
+impl ClutchParams {
+    pub fn fade(&self, temperature: f64) -> f64 {
+        self.thermal.as_ref().map_or(1.0, |t| t.fade(temperature))
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        let Some(t) = &self.thermal else {
+            return Ok(());
+        };
+        let mu = &t.mu_by_temperature_c;
+        let checks = [
+            (t.heat_capacity > 0.0, "clutch.thermal.heat_capacity must be > 0"),
+            (t.cooling.iter().all(|&c| c >= 0.0), "clutch.thermal.cooling must be >= 0"),
+            (!mu.is_empty(), "clutch.thermal.mu_by_temperature_c needs at least one [degC, mu] point"),
+            (mu.windows(2).all(|w| w[1][0] > w[0][0]), "clutch.thermal.mu_by_temperature_c: temperatures must increase"),
+            (mu.iter().all(|q| q[1] > 0.0 && q[1] < 2.0), "clutch.thermal.mu_by_temperature_c: mu must be in (0, 2)"),
+        ];
+        checks.iter().find(|(ok, _)| !ok).map_or(Ok(()), |(_, msg)| Err(*msg))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClutchThermalParams {
+    pub heat_capacity: f64,
+    pub cooling: [f64; 2],
+    pub mu_by_temperature_c: Vec<[f64; 2]>,
+}
+
+impl ClutchThermalParams {
+    pub fn nominal_mu(&self) -> f64 {
+        self.mu_by_temperature_c.iter().map(|q| q[1]).fold(0.0, f64::max)
+    }
+
+    pub fn mu(&self, temperature: f64) -> f64 {
+        by_temperature(&self.mu_by_temperature_c, temperature)
+    }
+
+    pub fn fade(&self, temperature: f64) -> f64 {
+        self.mu(temperature) / self.nominal_mu()
+    }
+
+    pub fn cooling(&self, engine_omega: f64) -> f64 {
+        let [still, spun] = self.cooling;
+        still + spun * engine_omega.abs().powf(0.8)
+    }
 }
 
 fn one() -> f64 {
@@ -752,7 +803,7 @@ impl DrivetrainParams {
         ];
         match checks.iter().find(|(ok, _)| !ok) {
             Some((_, msg)) => Err((*msg).to_owned()),
-            None => Ok(()),
+            None => c.validate().map_err(str::to_owned),
         }
     }
 
@@ -831,6 +882,11 @@ impl DrivetrainParams {
         }
     }
 
+    pub(crate) fn legacy_debug(&self) -> String {
+        let text = format!("{self:?}");
+        if self.clutch.thermal.is_some() { text } else { text.replacen(", thermal: None", "", 1) }
+    }
+
     pub fn pedal_engagement(&self, pedal: f64) -> f64 {
         let [engaged, free] = self.clutch.pedal_travel;
         ((free - pedal) / (free - engaged)).clamp(0.0, 1.0)
@@ -850,6 +906,7 @@ pub struct DrivetrainOutput {
     pub crank_angle: f64,
     pub clutch_torque: f64,
     pub clutch_slip_rpm: f64,
+    pub clutch_power: f64,
     pub input_rpm: f64,
     pub dog_impulse: f64,
     pub dog_energy: f64,
@@ -920,6 +977,7 @@ pub struct Drivetrain {
     dog_ratchets: u32,
     sweeps: Sweeps,
     oil_temperature: f64,
+    clutch_temperature: f64,
     ambient: f64,
     since_tdc: f64,
     wheel_friction: [f64; 4],
@@ -1131,6 +1189,7 @@ impl Drivetrain {
             dog_ratchets: 0,
             sweeps: Sweeps::new(),
             oil_temperature,
+            clutch_temperature: ZERO_CELSIUS + 20.0,
             ambient: ZERO_CELSIUS + 20.0,
             since_tdc: 0.0,
             wheel_friction: [0.0; 4],
@@ -1144,6 +1203,23 @@ impl Drivetrain {
 
     pub fn set_oil_temperature(&mut self, params: &DrivetrainParams, temperature: f64) {
         self.oil_temperature = temperature.min(params.engine.oil.warm);
+    }
+
+    pub fn clutch_temperature(&self) -> f64 {
+        self.clutch_temperature
+    }
+
+    pub(crate) fn legacy_debug(&self, params: &DrivetrainParams) -> String {
+        let text = format!("{self:?}");
+        if params.clutch.thermal.is_some() {
+            text
+        } else {
+            text.replacen(&format!(", clutch_temperature: {:?}", self.clutch_temperature), "", 1)
+        }
+    }
+
+    pub fn set_clutch_temperature(&mut self, temperature: f64) {
+        self.clutch_temperature = temperature;
     }
 
     pub fn set_ambient_temperature(&mut self, temperature: f64) {
@@ -1439,7 +1515,7 @@ impl Drivetrain {
         } else {
             1.0
         };
-        let capacity = p.clutch.max_torque * engagement * ramp;
+        let capacity = p.clutch.max_torque * p.clutch.fade(self.clutch_temperature) * engagement * ramp;
         let clutch_free = !in_gear || capacity <= DOG_FREE_ENGAGEMENT * p.clutch.max_torque;
 
         let cranking = self.starter || (self.auto_start && self.fuel && self.engine != EngineState::Running && clutch_free);
@@ -1727,7 +1803,13 @@ impl Drivetrain {
         self.omega += (crank_torque - clutch) / ie * dt;
         self.input_omega = if in_gear { g * self.gear_node_omega } else { self.input_omega + (clutch - input_drag) / ii * dt };
         self.last_clutch_torque = clutch;
-        out.clutch_slip_rpm = (self.omega - self.input_omega) / RPM_TO_RAD_S;
+        let slip = self.omega - self.input_omega;
+        out.clutch_slip_rpm = slip / RPM_TO_RAD_S;
+        out.clutch_power = (clutch * 0.5 * (omega - input_omega + slip)).abs();
+        if let Some(th) = &p.clutch.thermal {
+            let air = (th.cooling(self.omega), self.ambient);
+            self.clutch_temperature = relax(self.clutch_temperature, th.heat_capacity, out.clutch_power, &[air], dt);
+        }
         if in_gear {
             out.loss_power = (clutch * g - tg) * self.gear_node_omega;
         }
@@ -2475,6 +2557,96 @@ mod tests {
         }
         assert!(out.clutch_slip_rpm.abs() < 1.0, "slip {}", out.clutch_slip_rpm);
         assert!(rig.omegas[0] > 5.0, "moving at {} rad/s", rig.omegas[0]);
+    }
+
+    const CAR_INERTIA: f64 = 0.5 * 560.0 * 0.28 * 0.28;
+
+    fn launch(rig: &mut Rig) -> (f64, f64) {
+        rig.dt.set_lever(Some(1));
+        let (h, mut slipped) = (1e-3, 0.0);
+        for i in 0..4000 {
+            let t = f64::from(i) * h;
+            let pedal = if t < 0.5 { 1.0 } else { (1.0 - (t - 0.5) / 2.5).max(0.0) };
+            let out = rig.step(if t < 0.5 { 0.3 } else { 0.6 }, Some(pedal), [0.0; 2], h);
+            slipped += out.clutch_power * h;
+        }
+        let speed = rig.omegas[0];
+        rig.dt.set_lever(Some(0));
+        while rig.omegas[0].abs() > 1e-3 {
+            let brake = rig.omegas.map(|w| 300.0 * (w / 0.05).tanh());
+            let out = rig.step(0.0, Some(1.0), brake, h);
+            slipped += out.clutch_power * h;
+        }
+        (slipped, speed)
+    }
+
+    #[test]
+    fn a_launch_heats_the_clutch_by_the_energy_it_slips() {
+        let mut p = params();
+        p.clutch.thermal.as_mut().unwrap().cooling = [0.0, 0.0];
+        let c = p.clutch.thermal.as_ref().unwrap().heat_capacity;
+        let mut rig = Rig::new(p, CAR_INERTIA);
+        let before = rig.dt.s.clutch_temperature();
+        let (slipped, speed) = launch(&mut rig);
+        let rise = rig.dt.s.clutch_temperature() - before;
+        assert!((rise - slipped / c).abs() < 1e-9 * rise, "{rise} K against {slipped} J / {c} J/K");
+        let at_lock_up = 2.0 * 0.5 * CAR_INERTIA * speed * speed;
+        assert!(slipped > 0.8 * at_lock_up && slipped < 2.5 * at_lock_up, "{slipped} J slipped, {at_lock_up} J in the car");
+    }
+
+    #[test]
+    fn launches_in_a_row_heat_the_clutch_and_it_cools_between() {
+        let mut rig = Rig::new(params(), CAR_INERTIA);
+        let air = rig.dt.s.ambient_temperature();
+        let mut temperatures = vec![rig.dt.s.clutch_temperature()];
+        for _ in 0..5 {
+            launch(&mut rig);
+            temperatures.push(rig.dt.s.clutch_temperature());
+        }
+        let rises: Vec<f64> = temperatures.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(rises.iter().all(|&r| (10.0..40.0).contains(&r)), "{rises:?} K a launch");
+        let hot = rig.dt.s.clutch_temperature();
+        for _ in 0..120_000 {
+            rig.step(0.0, Some(1.0), rig.omegas.map(|w| 300.0 * (w / 0.05).tanh()), 1e-3);
+        }
+        let cooled = rig.dt.s.clutch_temperature();
+        assert!(cooled < hot - 0.2 * (hot - air) && cooled > air, "{hot} K -> {cooled} K in two minutes at idle");
+    }
+
+    #[test]
+    fn a_hot_clutch_slips_at_less_torque() {
+        let p = params();
+        let mut rig = Rig::new(p.clone(), 1e9);
+        rig.dt.set_lever(Some(1));
+        let pedal = p.clutch.pedal_travel[1] - 0.35 * (p.clutch.pedal_travel[1] - p.clutch.pedal_travel[0]);
+        let full = p.clutch.max_torque * p.pedal_engagement(pedal);
+        for _ in 0..1000 {
+            rig.step(1.0, Some(1.0), [0.0; 2], 1e-3);
+        }
+        let mut least = f64::INFINITY;
+        for _ in 0..30_000 {
+            let t = rig.dt.s.clutch_temperature();
+            let out = rig.step(1.0, Some(pedal), [0.0; 2], 1e-3);
+            assert!(out.clutch_slip_rpm.abs() > 1000.0, "{out:?}");
+            let expected = full * p.clutch.fade(t);
+            assert!((out.clutch_torque.abs() - expected).abs() < 1e-6 * full, "{} N m at {t} K, expected {expected}", out.clutch_torque);
+            least = least.min(out.clutch_torque.abs());
+        }
+        let hot = rig.dt.s.clutch_temperature() - ZERO_CELSIUS;
+        assert!(hot > 350.0, "ridden for 30 s: {hot} degC");
+        assert!(least < 0.8 * full, "slips at {least} N m, {full} N m cold");
+    }
+
+    #[test]
+    fn a_clutch_without_a_thermal_model_never_fades() {
+        let mut p = params();
+        p.clutch.thermal = None;
+        let mut rig = Rig::new(p.clone(), 1e9);
+        rig.dt.set_lever(Some(1));
+        rig.dt.s.set_clutch_temperature(ZERO_CELSIUS + 600.0);
+        let out = rig.step(1.0, Some(0.5), [0.0; 2], 1e-3);
+        assert!((out.clutch_torque.abs() - p.clutch.max_torque * p.pedal_engagement(0.5)).abs() < 1e-9, "{out:?}");
+        assert_eq!(rig.dt.s.clutch_temperature(), ZERO_CELSIUS + 600.0);
     }
 
     #[test]

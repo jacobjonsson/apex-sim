@@ -287,6 +287,7 @@ impl Venue {
             car.place(x, y, yaw);
         }
         car.set_ambient(self.tires.ambient);
+        car.set_clutch_temperature(self.tires.ambient.air);
         car.set_thermal_grip(self.tires.thermal_grip);
         car.set_tire_model(self.tires.model).expect("checked when the venue opened");
         car.set_auto_start(self.auto_start);
@@ -304,6 +305,7 @@ impl Venue {
     pub(crate) fn reset_car(&self, old: &Car) -> Car {
         let mut car = self.driver_car();
         car.set_engine_temperature(old.engine_temperature());
+        car.set_clutch_temperature(old.clutch_temperature());
         car.set_tire_states(old.tire_temperatures());
         car.set_brake_states(old.brake_temperatures());
         car.set_pad_thickness(old.pad_thickness());
