@@ -158,9 +158,9 @@ mod tests {
         assert_eq!(lap.excursions, 1);
 
         let mut car = new_car(0.0);
-        let mut pilot = Autopilot::new();
-        pilot.offset = 4.1;
-        pilot.corner_accel = 0.38 * apex_vehicle::GRAVITY;
+        let def = car.definition().clone();
+        let onto = 0.4;
+        let mut pilot = Autopilot::racing(&track, &def, Autopilot::reference_pace(&def), Some(onto));
         let mut timer = LapTimer::new();
         let mut out = CarOutput::default();
         let (mut t, mut outermost, mut closest) = (0.0, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -180,8 +180,11 @@ mod tests {
             validity_text(&lap),
             -closest
         );
-        assert!(lap.valid());
-        assert!(outermost > 0.5 && closest < -0.15, "{outermost} {closest}");
+        assert!(lap.valid(), "{lap:?}");
+        assert!(outermost > 0.5 * onto, "the kerb line's wheels {outermost:.2} m past the edge, planned up to {onto} m");
+        let narrowest = def.params.geometry.track_front.min(def.params.geometry.track_rear);
+        let inside = 0.5 * (narrowest - onto);
+        assert!(-closest > inside, "the most-inside tire {:.2} m inside the edge, at least {inside:.2} m wanted", -closest);
     }
 
     #[test]
