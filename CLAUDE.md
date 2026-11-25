@@ -279,11 +279,11 @@ checks.
 cargo xtask envelope
 ```
 
-Runs the FF1600's frozen validation cases headless (chassis-rig,
-tire-rig front and rear, ffb-replay hands-off and parking, `drive lap 3`
+Runs the FF1600's frozen validation cases headless (chassis-rig, its
+manoeuvre suite, tire-rig front and rear, ffb-replay hands-off and parking, `drive lap 3`
 at Zandvoort in fixed conditions, the same laps on a line that uses the
 kerbs (`--kerbs 0.4`), the `ff1600_*` scenarios), about 2.5
-minutes, and checks every named metric (~520) against
+minutes, and checks every named metric (~550) against
 `data/reference/ff1600_v1.toml` as approved on main: out of its band
 fails, a value that moved or a changed frozen input (car, tire, wheel,
 track, spec files by SHA-256) needs review. `--twice` also checks the

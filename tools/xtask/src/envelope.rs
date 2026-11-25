@@ -22,6 +22,7 @@ pub(crate) const AIR_C: f64 = 20.0;
 pub(crate) const ROAD_C: f64 = 25.0;
 pub(crate) const KERB_ONTO: f64 = 0.4;
 const SCENARIOS: [&str; 4] = ["ff1600_launch", "ff1600_braking", "ff1600_skidpad", "ff1600_kerb"];
+const MANOEUVRE_BANDS: &str = "data/targets/manoeuvres/ff1600.toml";
 const TRACK_FILES: [&str; 4] = ["data/tracks/zandvoort.toml", "data/tracks/zandvoort.height", "data/tracks/zandvoort.ground", "data/tracks/zandvoort.scenery.toml"];
 const SCENARIO_TRACKS: [&str; 1] = ["data/scenarios/tracks/skidpad.toml"];
 
@@ -32,8 +33,8 @@ const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--only CASE
   Runs the FF1600's frozen validation cases headless and checks their
   numbers against the reference envelope data/reference/ff1600_v1.toml
   as approved on main.
-  cases: chassis, tire_front, tire_rear, hands_off, parking, lap, lap_kerbs,
-         scenarios
+  cases: chassis, manoeuvres, tire_front, tire_rear, hands_off, parking, lap,
+         lap_kerbs, scenarios
   --twice   run every case twice; fail unless both runs agree exactly
   --save    write this run as the working tree's reference (needs review)
   --only    just these cases (the rest of the reference is not judged)
@@ -41,7 +42,7 @@ const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--only CASE
 Results: out/envelope/result.json, out/envelope/envelope.md, logs under
 out/envelope/run-N/, an evidence bundle. Exit 0 pass, 1 fail, 3 needs review.";
 
-const CASES: [&str; 8] = ["chassis", "tire_front", "tire_rear", "hands_off", "parking", "lap", "lap_kerbs", "scenarios"];
+const CASES: [&str; 9] = ["chassis", "manoeuvres", "tire_front", "tire_rear", "hands_off", "parking", "lap", "lap_kerbs", "scenarios"];
 
 #[derive(Debug, Default)]
 struct Options {
@@ -153,6 +154,7 @@ fn case_commands() -> BTreeMap<String, String> {
     let (air, road, onto) = (AIR_C.to_string(), ROAD_C.to_string(), KERB_ONTO.to_string());
     BTreeMap::from([
         ("chassis".into(), s(&["cargo", "run", "--release", "-p", "apex-chassis-rig", "--", CAR, "--summary", "FILE"])),
+        ("manoeuvres".into(), s(&["cargo", "run", "--release", "-p", "apex-chassis-rig", "--", "manoeuvres", CAR, "OUT_DIR", "--summary", "FILE"])),
         ("tire_front".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", "data/tires/ff1600_front_placeholder.toml", "data/wheels/ff1600_front_placeholder.toml", "OUT_DIR", "--summary", "FILE"])),
         ("tire_rear".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", "data/tires/ff1600_rear_placeholder.toml", "data/wheels/ff1600_rear_placeholder.toml", "OUT_DIR", "--summary", "FILE"])),
         ("hands_off".into(), s(&["cargo", "run", "--release", "-p", "apex-ffb-replay", "--", "hands-off", "--car", CAR, "--summary", "FILE"])),
@@ -440,6 +442,7 @@ fn run_cases(o: &Options, exes: &Exes, k: usize) -> Run {
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let (exe, args): (&Path, Vec<String>) = match *case {
             "chassis" => (&exes.chassis, vec![CAR.into(), format!("{dir}/chassis-rig"), "--summary".into(), summary.clone()]),
+            "manoeuvres" => (&exes.chassis, vec!["manoeuvres".into(), CAR.into(), format!("{dir}/manoeuvres"), "--summary".into(), summary.clone()]),
             "tire_front" | "tire_rear" => {
                 let end = if *case == "tire_front" { "front" } else { "rear" };
                 (&exes.tire, vec![format!("data/tires/ff1600_{end}_placeholder.toml"), format!("data/wheels/ff1600_{end}_placeholder.toml"), format!("{dir}/tire-rig-{end}"), "--summary".into(), summary.clone()])
@@ -678,6 +681,7 @@ fn input_digests() -> BTreeMap<String, String> {
             }
         }
     }
+    files.push(MANOEUVRE_BANDS.into());
     files.extend(TRACK_FILES.iter().map(|s| s.to_string()));
     files.extend(SCENARIOS.iter().map(|s| format!("data/scenarios/{s}.toml")));
     files.extend(SCENARIO_TRACKS.iter().map(|s| s.to_string()));
@@ -902,6 +906,18 @@ mod tests {
         let c = judge_case("chassis", &run_of(short), Some(&reference), &approved);
         assert_eq!(c.status, Status::Fail);
         assert!(c.failure.unwrap().contains("chassis.skidpad.lateral"));
+    }
+
+    #[test]
+    fn manoeuvre_metrics_keep_their_names_and_bands() {
+        let doc = json!({ "mode": "chassis-rig", "pass": true, "metrics": [
+            { "name": "manoeuvres.step.yaw_overshoot", "value": 1.08, "unit": "-", "target": { "min": 1.0, "max": 1.3, "basis": "est", "source": "a well-damped yaw mode" } },
+            { "name": "manoeuvres.freq.yaw_phase_1hz", "value": 9.9, "unit": "deg" }
+        ] });
+        let m = flatten("manoeuvres", &doc);
+        let e = &m["manoeuvres.step.yaw_overshoot"];
+        assert_eq!((e.min, e.max, e.basis.as_deref(), e.case.as_str()), (Some(1.0), Some(1.3), Some("est"), "manoeuvres"));
+        assert!(!m["manoeuvres.freq.yaw_phase_1hz"].banded());
     }
 
     #[test]

@@ -1,4 +1,5 @@
-use crate::metric;
+use crate::{judged_metric, metric};
+use apex_core::rig_summary::RigTarget;
 use crate::plot::{Band, Chart, Series};
 use apex_core::telemetry::{Channel, Recorder};
 use apex_vehicle::manoeuvre::{self, BandFile, Check, Sample, Suite};
@@ -29,7 +30,11 @@ pub fn run(car_file: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     fs::write(out_dir.join("report.md"), report(car_file, &suite, &checks, &plots))?;
     println!("\nwrote report.md, {} plots and the traces to {}", plots.len(), out_dir.display());
     for c in &checks {
-        metric(format!("manoeuvres.{}", c.value.key), c.value.unit, c.value.value);
+        let name = format!("manoeuvres.{}", c.value.key);
+        match &c.band {
+            Some(b) => judged_metric(name, c.value.unit, c.value.value, RigTarget { min: b.range[0], max: b.range[1], basis: b.basis.clone(), source: b.source.clone() }),
+            None => metric(name, c.value.unit, c.value.value),
+        }
     }
     let failed = checks.iter().filter(|c| !c.passes()).count();
     if failed > 0 {

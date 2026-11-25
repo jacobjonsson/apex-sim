@@ -18,7 +18,12 @@ basis and source. It takes about 3 s with the release build. It writes:
 The default output folder is `out/chassis-rig/manoeuvres/`. The run exits
 non-zero when a banded metric is out of its band. `--summary FILE` writes
 every metric as `manoeuvres.<key>` in the rig summary JSON
-(`apex_core::rig_summary`).
+(`apex_core::rig_summary`), a banded one with its band, basis and source.
+
+The FF1600 reference envelope runs the suite as its `manoeuvres` case
+(`cargo xtask envelope --only manoeuvres`, APE-467): a metric out of its
+band fails, and any metric that moves from the reference, banded or not,
+needs review. The band file is one of the envelope's frozen inputs.
 
 The measurements live in `crates/vehicle/src/manoeuvre.rs`;
 `chassis-rig` only prints and plots them. `cargo test -p apex-vehicle
