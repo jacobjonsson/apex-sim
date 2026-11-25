@@ -373,8 +373,8 @@ mod tests {
         let (car, ground, total) = (times.spread(Phase::Car), times.spread(Phase::Surface), times.total());
         assert!(car.mean >= 200.0 && car.p50 >= 0.98 * 200.0, "{car:?}");
         assert!(ground.mean >= 100.0 && ground.p50 >= 0.98 * 100.0, "{ground:?}");
-        let stopwatch_mean = stopwatch.as_secs_f64() * 1e6 / 5.0;
-        assert!(total.mean <= stopwatch_mean, "phases {} us per step, more than the {stopwatch_mean} us that passed around it", total.mean);
+        let (phases_ns, stopwatch_ns) = (u128::from(times.sum_ns[COUNT]), stopwatch.as_nanos());
+        assert!(phases_ns <= stopwatch_ns, "phases {phases_ns} ns over the steps, more than the {stopwatch_ns} ns that passed around them");
         let sum: f64 = Phase::ALL.iter().map(|&p| times.spread(p).mean).sum();
         assert!((sum - total.mean).abs() < 1e-6, "{sum} vs {}", total.mean);
         assert_eq!(times.crossings_per_step(), 4.0);
