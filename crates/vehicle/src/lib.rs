@@ -8,6 +8,7 @@ pub mod envelope;
 pub mod fuel;
 pub mod ground;
 pub mod invariants;
+pub mod manoeuvre;
 pub mod model;
 pub mod params;
 pub mod provenance;

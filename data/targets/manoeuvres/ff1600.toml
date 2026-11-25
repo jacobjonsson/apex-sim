@@ -1,0 +1,103 @@
+# The FF1600's manoeuvre bands (APE-337): what `chassis-rig manoeuvres`
+# judges the car against, one band per metric (docs/MANOEUVRES.md has the
+# test set-up, units and signs of each manoeuvre).
+#
+# Every band names its basis, as data/provenance/ff1600_placeholder.toml:
+#   reg   class regulations          pub   published for a real car or part
+#   inf   worked out from physics    est   our estimate, NOT measured
+#   feel  set for how the car drives
+# No measured FF1600 manoeuvre data has been found (no published skidpad,
+# step-steer or frequency-response test of a real car), so apart from the
+# physics identities (inf) every band is an estimate. The bands were set
+# from the reasoning in each source line before the suite first ran, and
+# are not tuned to the car's numbers: a car outside a band gets an issue.
+#
+# from_validation: bands taken as they are from the validation targets
+# (crates/vehicle/src/validation.rs, FF1600_TARGETS), not repeated here.
+# The tires' peak friction is judged against each tire file's own [targets]
+# (value +- tolerance at the target load nearest the static corner load).
+# Metrics the suite measures without a band here are printed, unjudged.
+#
+# This file is governed (data/verify/references.toml): a change needs review.
+
+car = "cars/ff1600_placeholder.toml"
+
+from_validation = [
+  "steady.max_lateral",
+  "steady.understeer_gradient",
+  "braking.distance_100",
+  "braking.mean_decel",
+  "acceleration.zero_to_100",
+]
+
+[[band]]
+metric = "steady.roll_gradient"
+range = [0.5, 2.0]
+basis = "est"
+source = "a wingless single-seater on steel springs and two bars rolls about 1-1.5 deg/g; well under a road car's several deg/g, more than a winged car's stiff set-up"
+
+[[band]]
+metric = "transfer.lateral_vs_theory"
+range = [0.95, 1.05]
+basis = "inf"
+source = "Newton: in a steady turn the axles' transfers times their half-tracks add up to m ay h (h at rest); body roll moving the CG and the tires' lateral give a few per cent"
+
+[[band]]
+metric = "transfer.lateral_front_share_over_static"
+range = [0.0, 12.0]
+basis = "est"
+source = "race-engineering rule of thumb (the 'magic number'): a balanced car carries its lateral load transfer distribution about 5 points ahead of its static front weight; a stable car sits at or above static"
+
+[[band]]
+metric = "transfer.braking_vs_theory"
+range = [0.95, 1.05]
+basis = "inf"
+source = "Newton: m ax h / L of load moves to the front axle under braking (no aero); pitch moving the CG gives a few per cent"
+
+[[band]]
+metric = "transfer.traction_vs_theory"
+range = [0.95, 1.05]
+basis = "inf"
+source = "Newton: m ax h / L of load moves to the rear axle under drive (no aero); pitch moving the CG and the wheels' spin-up give a few per cent"
+
+[[band]]
+metric = "step.yaw_response_time"
+range = [30.0, 150.0]
+basis = "est"
+source = "a light, low-inertia single-seater on short-relaxation tires (0.35 m, ~16 ms at 80 km/h) answers the wheel within a tenth of a second or so; road cars are slower"
+
+[[band]]
+metric = "step.yaw_peak_time"
+range = [60.0, 300.0]
+basis = "est"
+source = "the yaw peak follows the response by about half a yaw period; a yaw mode near 1.5-3 Hz puts it within 0.3 s"
+
+[[band]]
+metric = "step.yaw_overshoot"
+range = [0.0, 30.0]
+basis = "est"
+source = "a well-damped yaw mode, as the validation target for the 3 deg step at 90 km/h"
+
+[[band]]
+metric = "step.lateral_response_time"
+range = [40.0, 250.0]
+basis = "est"
+source = "lateral acceleration lags yaw rate by the time the sideslip takes to build; within a quarter second for a quick single-seater"
+
+[[band]]
+metric = "sweep.yaw_gain_peak_ratio"
+range = [1.0, 1.5]
+basis = "est"
+source = "a well-damped yaw mode: the resonant peak at most 1.5 times the steady gain (a flat gain to the peak is ideal for a driver)"
+
+[[band]]
+metric = "sweep.yaw_phase_1hz"
+range = [0.0, 45.0]
+basis = "est"
+source = "at 1 Hz, well below a quick car's yaw mode, yaw rate lags the wheel by tens of degrees at most"
+
+[[band]]
+metric = "sweep.lateral_phase_1hz"
+range = [0.0, 60.0]
+basis = "est"
+source = "lateral acceleration lags yaw rate by the sideslip's build-up; within 60 deg at 1 Hz for a quick single-seater"

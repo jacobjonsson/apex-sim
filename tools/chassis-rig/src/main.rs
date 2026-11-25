@@ -11,6 +11,9 @@ use apex_vehicle::fuel::TankParams;
 use apex_vehicle::validation;
 use apex_vehicle::{Car, CarDefinition, CarOutput, CarParams, Controls, CornerOutput, DriveLayout, Drivetrain, GRAVITY, PerShaft};
 
+mod manoeuvres;
+mod plot;
+
 const RIG_DT: f64 = 1e-3;
 use std::error::Error;
 use std::fs::{self, File};
@@ -63,6 +66,12 @@ fn main() -> ExitCode {
             }
         };
     }
+    if positional.first().map(String::as_str) == Some("manoeuvres") {
+        let car_file = positional.get(1).cloned().unwrap_or_else(|| DEFAULT_CAR.into());
+        let out_dir = PathBuf::from(positional.get(2).cloned().unwrap_or_else(|| format!("{DEFAULT_OUT}/manoeuvres")));
+        let result = manoeuvres::run(&car_file, &out_dir);
+        return finish(result, summary.as_deref(), &car_file, layout);
+    }
     let mut positional = positional.into_iter();
     let car_file = positional.next().unwrap_or_else(|| DEFAULT_CAR.into());
     let default_out = match layout {
@@ -71,11 +80,15 @@ fn main() -> ExitCode {
     };
     let out_dir = PathBuf::from(positional.next().unwrap_or(default_out));
     let result = run(&car_file, layout, &out_dir, validation_only);
+    finish(result, summary.as_deref(), &car_file, layout)
+}
+
+fn finish(result: Result<(), Box<dyn Error>>, summary: Option<&Path>, car_file: &str, layout: Option<DriveLayout>) -> ExitCode {
     if let Some(path) = summary {
         let failure = result.as_ref().err().map(ToString::to_string);
         let s = SUMMARY.lock().map(|s| s.clone()).unwrap_or_default();
         let layout = layout.map_or("null".to_string(), |l| apex_core::rig_summary::quote(layout_name(l)));
-        match s.write(&path, "chassis-rig", Some(&car_file), failure.as_deref(), &[("layout", layout)]) {
+        match s.write(path, "chassis-rig", Some(car_file), failure.as_deref(), &[("layout", layout)]) {
             Ok(()) => println!("summary: {}", path.display()),
             Err(e) => eprintln!("chassis-rig: writing {}: {e}", path.display()),
         }

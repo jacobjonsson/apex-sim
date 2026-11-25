@@ -126,7 +126,11 @@ We track the project in Linear, team **APE**
     minimal repro in `out/props/<property>/<seed>.toml`. Every
     `drive scenario` run checks the same invariants on every car, every
     step (`--inject nan@1500` shows a break caught)
-  - `chassis-rig`, `tire-rig`, `track-info`: headless rigs
+  - `chassis-rig`, `tire-rig`, `track-info`: headless rigs.
+    `chassis-rig manoeuvres` runs the FF1600's manoeuvre suite against
+    its bands (`data/targets/manoeuvres/ff1600.toml`, governed) and
+    writes plots and `report.md` to `out/chassis-rig/manoeuvres/`
+    (docs/MANOEUVRES.md)
   - The track editor is the one way to import a track (`apex-track-import`
     is its library). `cargo run --release -p apex-track-editor -- build
     TRACK` (an id or a recipe's path) rebuilds a track from its recipe and
