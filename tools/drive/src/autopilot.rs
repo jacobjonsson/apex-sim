@@ -297,6 +297,10 @@ impl Plan {
     }
 }
 
+fn cornering_drag(lateral: f64, slip: [f64; 2], weight_front: f64) -> f64 {
+    lateral.abs() * (weight_front * slip[0] + (1.0 - weight_front) * slip[1])
+}
+
 fn resistance(def: &CarDefinition, v: f64) -> f64 {
     resistance_of(def, v, def.params.mass.mass)
 }
@@ -514,16 +518,20 @@ impl Autopilot {
         self.steer += (p.steering.steering_wheel_for(road_wheel) - self.steer) * (1.0 - (-dt / HAND).exp());
         let steering_wheel_angle = self.steer;
 
-        let ahead = u + PEDAL_LEAD * speed / ds;
-        let (v_plan, a_plan) = plan.speed_at(ahead, car.fuel());
-        let learned = self.learning.factor_at(ahead * ds);
+        let (v_plan, _) = plan.speed_at(u + SPEED_LEAD * speed / ds, car.fuel());
+        let (_, a_plan) = plan.speed_at(u + FEED_LEAD * speed / ds, car.fuel());
+        let learned = self.learning.factor_at(loc.s + SPEED_LEAD * speed);
         let target = v_plan * learned;
         let a_ff = a_plan.min(-0.0);
         let err = target - speed;
         let braking = (a_ff < -0.5 && err < SLOW_IN_BRAKING) || err < -1.0;
         let mass = car.mass_properties().mass;
         let grade = interp(&line.grade, u);
-        let free = resistance_of(car.definition(), speed, mass) + GRAVITY * grade / (1.0 + grade * grade).sqrt();
+        let c = &last.corners;
+        let front = 0.5 * (c[0].wheel.slip_angle.abs() + c[1].wheel.slip_angle.abs());
+        let rear = 0.5 * (c[2].wheel.slip_angle.abs() + c[3].wheel.slip_angle.abs());
+        let scrub = cornering_drag(last.acceleration.y, [front, rear], p.mass.weight_front);
+        let free = resistance_of(car.definition(), speed, mass) + scrub + GRAVITY * grade / (1.0 + grade * grade).sqrt();
         let drive = plan.feel.drive_force(speed).max(1.0);
         let throttle_for = |a: f64| (a + free) * mass / drive;
         let feel = &mut self.brake_feel;
@@ -546,11 +554,8 @@ impl Autopilot {
         } else {
             ((throttle_for(a_plan.max(0.0)).max(0.0) + 0.6 * err).clamp(0.0, 1.0), 0.0)
         };
-        let c = &last.corners;
         let lock = c.iter().map(|c| c.wheel.slip_ratio).fold(0.0, f64::min);
         brake *= self.feather(lock, dt);
-        let front = 0.5 * (c[0].wheel.slip_angle.abs() + c[1].wheel.slip_angle.abs());
-        let rear = 0.5 * (c[2].wheel.slip_angle.abs() + c[3].wheel.slip_angle.abs());
         if rear > front + 0.02 && speed > 5.0 {
             brake *= 0.5;
             throttle *= 0.5;
@@ -784,7 +789,8 @@ const HEADING_GAIN: f64 = 2.2;
 const YAW_DAMPING: f64 = 1.0;
 const LEAD: f64 = 0.12;
 const HAND: f64 = 0.03;
-const PEDAL_LEAD: f64 = 0.15;
+const SPEED_LEAD: f64 = 0.08;
+const FEED_LEAD: f64 = 0.3;
 const SLOW_IN_BRAKING: f64 = 5.0;
 
 fn shift(inputs: &mut impl CarInputs, last: &CarOutput, throttle: f64, brake: f64) {
