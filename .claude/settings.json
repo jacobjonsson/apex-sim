@@ -111,8 +111,18 @@
       "PowerShell(Get-ChildItem *)",
       "PowerShell(Get-Content *)",
       "PowerShell(Select-String *)",
-      "PowerShell(Test-Path *)"
+      "PowerShell(Test-Path *)",
+      "Bash(cargo xtask envelope *)",
+      "Bash(cargo xtask envelope)",
+      "PowerShell(cargo xtask envelope *)",
+      "PowerShell(cargo xtask envelope)"
     ],
     "deny": []
+  },
+  "autoMode": {
+    "allow": [
+      "$defaults",
+      "Re-saving the FF1600 envelope reference with `cargo xtask envelope --save` (data/reference/ff1600_v1.toml) is allowed: the project is early in development and Jacob lets agents update it when a change is meant to move the car, as long as the moves are reported in the issue and PR."
+    ]
   }
 }

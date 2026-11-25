@@ -93,6 +93,8 @@ pub(crate) fn telemetry_channels() -> Vec<Channel> {
     ch.push(Channel::new("esc_active", "-"));
     ch.push(Channel::new("rack_torque", "N m"));
     ch.push(Channel::new("assist_torque", "N m"));
+    ch.push(Channel::new("clutch_temperature", "degC"));
+    ch.push(Channel::new("clutch_power", "kW"));
     ch
 }
 
@@ -157,6 +159,7 @@ pub(crate) fn telemetry_row(
     row.extend(a.pressure);
     row.extend([f64::from(u8::from(a.abs_active())), a.torque_cap, f64::from(u8::from(a.esc_active))]);
     row.extend([out.rack_torque, out.assist_torque]);
+    row.extend([car.clutch_temperature() - ZERO_CELSIUS, out.drivetrain.clutch_power / 1e3]);
 }
 
 pub(crate) fn start_stream(port: Option<u16>, ffb_lane: bool) -> Option<Streamer> {

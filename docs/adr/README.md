@@ -307,6 +307,8 @@ decision, change its record in the same commit.
 - [The car is a 6-DOF rigid body about its real CG with unsprung masses along their travel](vehicle/car-model.md)
 - [The state digest hashes the car's old Debug text, so replays recorded before the parameter split still check](vehicle/car-state-digest.md)
 - [A car meets barriers as capsules against wall slabs with hysteretic penalty contact](vehicle/contact-barrier-model.md)
+- [A stuck clutch holds to its sticking capacity, and a slipping one passes its sliding capacity at its slip speed](vehicle/drivetrain-clutch-friction.md)
+- [The clutch is one lumped thermal mass heated by its slip power, and its torque capacity scales with the lining's friction at that temperature](vehicle/drivetrain-clutch-heat.md)
 - [The whole driveline is solved in closed form each step, implicit in the shafts' springs](vehicle/drivetrain-driveline-solve.md)
 - [A dead engine feels passive cylinder gas forces, and catches by its mean cranking speed over a firing interval](vehicle/drivetrain-engine-cranking-and-oil.md)
 - [A running engine's firing pulses swing about the torque curve's mean, and the ECU reads the mean speed](vehicle/drivetrain-firing-pulses.md)

@@ -24,8 +24,29 @@ pub struct HudData {
     pub lap: LapInfo,
     pub paused: bool,
     pub fuel_l: Option<f64>,
+    pub clutch_heat: Option<ClutchHud>,
     pub brakes: Option<BrakeHud>,
     pub aids: Option<AidsHud>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ClutchHud {
+    pub temperature_c: f64,
+    pub fade: f64,
+}
+
+pub const CLUTCH_FADED: f64 = 0.85;
+
+impl ClutchHud {
+    pub fn color(&self) -> [f32; 4] {
+        if self.fade < CLUTCH_FADED {
+            RED
+        } else if self.fade < 0.999 {
+            AMBER
+        } else {
+            INK
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -229,7 +250,7 @@ impl Layout {
         let k = (height / 1080.0).max(0.4);
         let at = |o: [f32; 2], r: Rect| -> Rect { [o[0] + r[0] * k, o[1] + r[1] * k, r[2] * k, r[3] * k] };
         let lap = [x0 + 30.0 * k, 30.0 * k, 340.0 * k, 240.0 * k];
-        let [cw, ch] = [520.0 * k, 200.0 * k];
+        let [cw, ch] = [520.0 * k, CAR_HEIGHT * k];
         let car = [x0 + width - cw - 30.0 * k, height - ch - 30.0 * k, cw, ch];
         let brakes = [car[0], car[1] - (BRAKES_HEIGHT + 16.0) * k, cw, BRAKES_HEIGHT * k];
         let above = |r: Rect| [r[0], r[1] - (AIDS_HEIGHT + 16.0) * k, r[2], AIDS_HEIGHT * k];
@@ -259,6 +280,9 @@ const BRAKE_CALIPER: f32 = 172.0;
 const BRAKE_PAD: f32 = 245.0;
 
 const AIDS_HEIGHT: f32 = 40.0;
+
+const CAR_HEIGHT: f32 = 226.0;
+const DRIVELINE_ROW: f32 = 202.0;
 
 const GEAR_SIZE: f32 = 84.0;
 const SPEED_SIZE: f32 = 52.0;
@@ -323,6 +347,11 @@ pub fn build(o: &mut Overlay, t: &mut String, d: &HudData, x0: f32, width: f32, 
         let fx = x + 190.0 * k;
         let fw = font::draw_text(o, fx, y + 38.0 * k, rpm_style, text_of(t, format_args!("{litres:.1}")), if litres > 0.0 { INK } else { RED });
         font::draw_text(o, fx + fw + 8.0 * k, y + 38.0 * k + (15.0 - 11.5) * k, label(k), "L FUEL", SOFT);
+    }
+    if let Some(c) = d.clutch_heat {
+        let row = y + DRIVELINE_ROW * k;
+        let lw = font::draw_text(o, x + 20.0 * k, row, label(k), "CLUTCH", SOFT);
+        font::draw_text(o, x + 20.0 * k + lw + 10.0 * k, row - 3.5 * k, rpm_style, text_of(t, format_args!("{:.0}", c.temperature_c)), c.color());
     }
 
     let gear_color = if d.stalled || d.grinding || d.knocked_out { RED } else { INK };
@@ -504,6 +533,7 @@ mod tests {
                 ],
             },
             fuel_l: Some(18.4),
+            clutch_heat: Some(ClutchHud { temperature_c: 84.0, fade: 1.0 }),
             brakes: Some(BrakeHud { caliper_c: [182.0, 121.0], boiling_c: Some(312.0), vapour_cm3: [0.0; 2], pedal_travel: 0.31, pad_mm: Some([11.6, 11.8]), pad_new_mm: [12.0; 2] }),
             aids: Some(AidsHud { fitted: DriverAids::default(), on: DriverAids { abs: true, tc: false, esc: true }, acting: DriverAids { abs: true, tc: false, esc: false } }),
             ..Default::default()
@@ -621,6 +651,8 @@ mod tests {
         let rpm = font::text_width("18000", number(15.0, k)) + 8.0 + font::text_width("RPM", label(k));
         let clip = font::text_width("CLIP 100.0%", label(k));
         assert!(rpm + clip + 24.0 < l.rev[2], "rpm and clip share apart");
+        assert!(l.car[1] + (176.0 + 11.5 + 8.0) * k < l.car[1] + DRIVELINE_ROW * k - 3.5 * k, "the driveline row under the bar labels");
+        assert!(l.car[1] + (DRIVELINE_ROW + 11.5 + 6.0) * k < l.car[1] + l.car[3], "the driveline row inside the panel");
         let parts = [l.gear, l.speed, l.steering, l.bars[0], l.bars[1], l.bars[2], l.bars[3]];
         for (i, a) in parts.iter().enumerate() {
             assert!(within([a[0], a[1]], l.car) && within([a[0] + a[2], a[1] + a[3]], l.car), "{i}");
@@ -630,6 +662,18 @@ mod tests {
         }
         assert!(l.bars[0][1] + l.bars[0][3] + 6.0 < l.car[1] + 176.0 * k);
         assert!(l.car[1] + (176.0 + 11.5) * k < l.car[1] + l.car[3] - 6.0);
+    }
+
+    #[test]
+    fn clutch_temperature_shows_when_modelled_and_warns_as_it_fades() {
+        let l = Layout::new(0.0, 1920.0, 1080.0);
+        let top = [l.car[0], l.car[1] + (DRIVELINE_ROW - 8.0) * l.k, 300.0 * l.k, 30.0 * l.k];
+        let count = |c: Option<ClutchHud>, color| quads_in(&drawn(&HudData { clutch_heat: c, ..sample() }).0, color, top).len();
+        assert_eq!(count(None, INK), 0);
+        let cool = ClutchHud { temperature_c: 84.0, fade: 1.0 };
+        assert!(count(Some(cool), INK) > 0 && count(Some(cool), AMBER) == 0);
+        assert!(count(Some(ClutchHud { temperature_c: 290.0, fade: 0.93 }), AMBER) > 0);
+        assert!(count(Some(ClutchHud { temperature_c: 380.0, fade: 0.7 }), RED) > 0);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use crate::brakes::{by_temperature, relax};
 use serde::Deserialize;
 use std::f64::consts::PI;
 
@@ -15,6 +16,8 @@ const DOG_MATCH_RPM: f64 = 300.0;
 const DOG_FREE_ENGAGEMENT: f64 = 0.05;
 
 const DRAG_SMOOTHING: f64 = 1.0;
+
+const STUCK_SLIP: f64 = 1e-3;
 
 const ZERO_CELSIUS: f64 = 273.15;
 
@@ -395,6 +398,102 @@ pub struct ClutchParams {
     pub auto_engage_rpm: [f64; 2],
     #[serde(default = "default_pedal_travel")]
     pub pedal_travel: [f64; 2],
+    #[serde(default)]
+    pub thermal: Option<ClutchThermalParams>,
+    #[serde(default)]
+    pub friction: Option<ClutchFrictionParams>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClutchFrictionParams {
+    pub static_ratio: f64,
+    pub sliding_by_slip_rpm: Vec<[f64; 2]>,
+}
+
+impl ClutchFrictionParams {
+    pub fn sliding(&self, slip_rpm: f64) -> f64 {
+        let pts = &self.sliding_by_slip_rpm;
+        let x = slip_rpm.abs();
+        match pts.iter().position(|q| q[0] > x) {
+            None => pts[pts.len() - 1][1],
+            Some(0) => pts[0][1],
+            Some(k) => {
+                let ([x0, y0], [x1, y1]) = (pts[k - 1], pts[k]);
+                y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        let pts = &self.sliding_by_slip_rpm;
+        let checks = [
+            (self.static_ratio > 0.0 && self.static_ratio < 3.0, "clutch.friction.static_ratio must be in (0, 3)"),
+            (!pts.is_empty(), "clutch.friction.sliding_by_slip_rpm needs at least one [rpm, ratio] point"),
+            (pts.windows(2).all(|w| w[1][0] > w[0][0]) && pts[0][0] >= 0.0, "clutch.friction.sliding_by_slip_rpm: slip speeds must be >= 0 and increase"),
+            (pts.iter().all(|q| q[1] > 0.0 && q[1] < 3.0), "clutch.friction.sliding_by_slip_rpm: ratios must be in (0, 3)"),
+        ];
+        checks.iter().find(|(ok, _)| !ok).map_or(Ok(()), |(_, msg)| Err(*msg))
+    }
+}
+
+impl ClutchParams {
+    pub fn fade(&self, temperature: f64) -> f64 {
+        self.thermal.as_ref().map_or(1.0, |t| t.fade(temperature))
+    }
+
+    pub fn friction_ratio(&self, stuck: bool, slip_rpm: f64) -> f64 {
+        match &self.friction {
+            None => 1.0,
+            Some(f) if stuck => f.static_ratio,
+            Some(f) => f.sliding(slip_rpm),
+        }
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if let Some(f) = &self.friction {
+            f.validate()?;
+        }
+        let Some(t) = &self.thermal else {
+            return Ok(());
+        };
+        let mu = &t.mu_by_temperature_c;
+        let checks = [
+            (t.heat_capacity > 0.0, "clutch.thermal.heat_capacity must be > 0"),
+            (t.cooling.iter().all(|&c| c >= 0.0), "clutch.thermal.cooling must be >= 0"),
+            (!mu.is_empty(), "clutch.thermal.mu_by_temperature_c needs at least one [degC, mu] point"),
+            (mu.windows(2).all(|w| w[1][0] > w[0][0]), "clutch.thermal.mu_by_temperature_c: temperatures must increase"),
+            (mu.iter().all(|q| q[1] > 0.0 && q[1] < 2.0), "clutch.thermal.mu_by_temperature_c: mu must be in (0, 2)"),
+        ];
+        checks.iter().find(|(ok, _)| !ok).map_or(Ok(()), |(_, msg)| Err(*msg))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClutchThermalParams {
+    pub heat_capacity: f64,
+    pub cooling: [f64; 2],
+    pub mu_by_temperature_c: Vec<[f64; 2]>,
+}
+
+impl ClutchThermalParams {
+    pub fn nominal_mu(&self) -> f64 {
+        self.mu_by_temperature_c.iter().map(|q| q[1]).fold(0.0, f64::max)
+    }
+
+    pub fn mu(&self, temperature: f64) -> f64 {
+        by_temperature(&self.mu_by_temperature_c, temperature)
+    }
+
+    pub fn fade(&self, temperature: f64) -> f64 {
+        self.mu(temperature) / self.nominal_mu()
+    }
+
+    pub fn cooling(&self, engine_omega: f64) -> f64 {
+        let [still, spun] = self.cooling;
+        still + spun * engine_omega.abs().powf(0.8)
+    }
 }
 
 fn one() -> f64 {
@@ -752,7 +851,7 @@ impl DrivetrainParams {
         ];
         match checks.iter().find(|(ok, _)| !ok) {
             Some((_, msg)) => Err((*msg).to_owned()),
-            None => Ok(()),
+            None => c.validate().map_err(str::to_owned),
         }
     }
 
@@ -831,6 +930,17 @@ impl DrivetrainParams {
         }
     }
 
+    pub(crate) fn legacy_debug(&self) -> String {
+        let mut text = format!("{self:?}");
+        if self.clutch.thermal.is_none() {
+            text = text.replacen(", thermal: None", "", 1);
+        }
+        if self.clutch.friction.is_none() {
+            text = text.replacen(", friction: None", "", 1);
+        }
+        text
+    }
+
     pub fn pedal_engagement(&self, pedal: f64) -> f64 {
         let [engaged, free] = self.clutch.pedal_travel;
         ((free - pedal) / (free - engaged)).clamp(0.0, 1.0)
@@ -850,6 +960,7 @@ pub struct DrivetrainOutput {
     pub crank_angle: f64,
     pub clutch_torque: f64,
     pub clutch_slip_rpm: f64,
+    pub clutch_power: f64,
     pub input_rpm: f64,
     pub dog_impulse: f64,
     pub dog_energy: f64,
@@ -909,6 +1020,7 @@ pub struct Drivetrain {
     clutch_ramp: bool,
     lever: Option<i32>,
     last_clutch_torque: f64,
+    clutch_stuck: bool,
     engine: EngineState,
     starter: bool,
     auto_start: bool,
@@ -920,6 +1032,7 @@ pub struct Drivetrain {
     dog_ratchets: u32,
     sweeps: Sweeps,
     oil_temperature: f64,
+    clutch_temperature: f64,
     ambient: f64,
     since_tdc: f64,
     wheel_friction: [f64; 4],
@@ -1120,6 +1233,7 @@ impl Drivetrain {
             clutch_ramp: true,
             lever: None,
             last_clutch_torque: 0.0,
+            clutch_stuck: false,
             engine: EngineState::Running,
             starter: false,
             auto_start: true,
@@ -1131,6 +1245,7 @@ impl Drivetrain {
             dog_ratchets: 0,
             sweeps: Sweeps::new(),
             oil_temperature,
+            clutch_temperature: ZERO_CELSIUS + 20.0,
             ambient: ZERO_CELSIUS + 20.0,
             since_tdc: 0.0,
             wheel_friction: [0.0; 4],
@@ -1144,6 +1259,25 @@ impl Drivetrain {
 
     pub fn set_oil_temperature(&mut self, params: &DrivetrainParams, temperature: f64) {
         self.oil_temperature = temperature.min(params.engine.oil.warm);
+    }
+
+    pub fn clutch_temperature(&self) -> f64 {
+        self.clutch_temperature
+    }
+
+    pub(crate) fn legacy_debug(&self, params: &DrivetrainParams) -> String {
+        let mut text = format!("{self:?}");
+        if params.clutch.thermal.is_none() {
+            text = text.replacen(&format!(", clutch_temperature: {:?}", self.clutch_temperature), "", 1);
+        }
+        if params.clutch.friction.is_none() {
+            text = text.replacen(&format!(", clutch_stuck: {:?}", self.clutch_stuck), "", 1);
+        }
+        text
+    }
+
+    pub fn set_clutch_temperature(&mut self, temperature: f64) {
+        self.clutch_temperature = temperature;
     }
 
     pub fn set_ambient_temperature(&mut self, temperature: f64) {
@@ -1254,6 +1388,7 @@ impl Drivetrain {
         self.input_omega = carrier_omega * params.overall_ratio(gear);
         self.axles = [AxleState::default(); 2];
         self.last_clutch_torque = 0.0;
+        self.clutch_stuck = false;
         self.engine = if self.fuel { EngineState::Running } else { EngineState::Stalled };
         self.bounced_slot = None;
         if self.lever.is_some() {
@@ -1439,8 +1574,12 @@ impl Drivetrain {
         } else {
             1.0
         };
-        let capacity = p.clutch.max_torque * engagement * ramp;
-        let clutch_free = !in_gear || capacity <= DOG_FREE_ENGAGEMENT * p.clutch.max_torque;
+        let clamp = p.clutch.max_torque * p.clutch.fade(self.clutch_temperature) * engagement * ramp;
+        let clutch_free = !in_gear || clamp <= DOG_FREE_ENGAGEMENT * p.clutch.max_torque;
+        let slip_rpm = (self.omega - self.input_omega) / RPM_TO_RAD_S;
+        let slide = clamp * p.clutch.friction_ratio(false, slip_rpm);
+        let hold = clamp * p.clutch.friction_ratio(self.clutch_stuck, slip_rpm);
+        let grip = |lock: f64| if lock.abs() <= hold { lock } else { slide.copysign(lock) };
 
         let cranking = self.starter || (self.auto_start && self.fuel && self.engine != EngineState::Running && clutch_free);
         let st = &p.engine.starter;
@@ -1516,14 +1655,14 @@ impl Drivetrain {
                         tc = lock(gf);
                     }
                 }
-                let tc = tc.clamp(-capacity, capacity);
+                let tc = grip(tc);
                 (tc, gf * tc, 0.0)
             } else {
                 let wi = input_omega;
                 let [da, db] = p.gearbox.input_drag;
                 let input_drag = (da + db * wi.abs()) * (wi / DRAG_SMOOTHING).tanh();
                 let lock = ((omega - wi) / dt + crank_torque / ie + input_drag / ii) / (1.0 / ie + 1.0 / ii);
-                (lock.clamp(-capacity, capacity), 0.0, input_drag)
+                (grip(lock), 0.0, input_drag)
             }
         };
 
@@ -1727,7 +1866,14 @@ impl Drivetrain {
         self.omega += (crank_torque - clutch) / ie * dt;
         self.input_omega = if in_gear { g * self.gear_node_omega } else { self.input_omega + (clutch - input_drag) / ii * dt };
         self.last_clutch_torque = clutch;
-        out.clutch_slip_rpm = (self.omega - self.input_omega) / RPM_TO_RAD_S;
+        let slip = self.omega - self.input_omega;
+        self.clutch_stuck = hold > 0.0 && slip.abs() < STUCK_SLIP;
+        out.clutch_slip_rpm = slip / RPM_TO_RAD_S;
+        out.clutch_power = (clutch * 0.5 * (omega - input_omega + slip)).abs();
+        if let Some(th) = &p.clutch.thermal {
+            let air = (th.cooling(self.omega), self.ambient);
+            self.clutch_temperature = relax(self.clutch_temperature, th.heat_capacity, out.clutch_power, &[air], dt);
+        }
         if in_gear {
             out.loss_power = (clutch * g - tg) * self.gear_node_omega;
         }
@@ -2002,6 +2148,9 @@ mod tests {
             .filter(|(_, w)| (w[0] - mean) <= 0.0 && (w[1] - mean) > 0.0)
             .map(|(i, _)| i)
             .collect();
+        if crossings.len() < 2 {
+            return 0.0;
+        }
         let n = crossings.len() - 1;
         n as f64 / ((crossings[n] - crossings[0]) as f64 * h)
     }
@@ -2475,6 +2624,234 @@ mod tests {
         }
         assert!(out.clutch_slip_rpm.abs() < 1.0, "slip {}", out.clutch_slip_rpm);
         assert!(rig.omegas[0] > 5.0, "moving at {} rad/s", rig.omegas[0]);
+    }
+
+    const CAR_INERTIA: f64 = 0.5 * 560.0 * 0.28 * 0.28;
+
+    fn launch(rig: &mut Rig) -> (f64, f64) {
+        rig.dt.set_lever(Some(1));
+        let (h, mut slipped) = (1e-3, 0.0);
+        for i in 0..4000 {
+            let t = f64::from(i) * h;
+            let pedal = if t < 0.5 { 1.0 } else { (1.0 - (t - 0.5) / 2.5).max(0.0) };
+            let out = rig.step(if t < 0.5 { 0.3 } else { 0.6 }, Some(pedal), [0.0; 2], h);
+            slipped += out.clutch_power * h;
+        }
+        let speed = rig.omegas[0];
+        rig.dt.set_lever(Some(0));
+        while rig.omegas[0].abs() > 1e-3 {
+            let brake = rig.omegas.map(|w| 300.0 * (w / 0.05).tanh());
+            let out = rig.step(0.0, Some(1.0), brake, h);
+            slipped += out.clutch_power * h;
+        }
+        (slipped, speed)
+    }
+
+    #[test]
+    fn a_launch_heats_the_clutch_by_the_energy_it_slips() {
+        let mut p = params();
+        p.clutch.thermal.as_mut().unwrap().cooling = [0.0, 0.0];
+        let c = p.clutch.thermal.as_ref().unwrap().heat_capacity;
+        let mut rig = Rig::new(p, CAR_INERTIA);
+        let before = rig.dt.s.clutch_temperature();
+        let (slipped, speed) = launch(&mut rig);
+        let rise = rig.dt.s.clutch_temperature() - before;
+        assert!((rise - slipped / c).abs() < 1e-9 * rise, "{rise} K against {slipped} J / {c} J/K");
+        let at_lock_up = 2.0 * 0.5 * CAR_INERTIA * speed * speed;
+        assert!(slipped > 0.8 * at_lock_up && slipped < 2.5 * at_lock_up, "{slipped} J slipped, {at_lock_up} J in the car");
+    }
+
+    #[test]
+    fn launches_in_a_row_heat_the_clutch_and_it_cools_between() {
+        let mut rig = Rig::new(params(), CAR_INERTIA);
+        let air = rig.dt.s.ambient_temperature();
+        let mut temperatures = vec![rig.dt.s.clutch_temperature()];
+        for _ in 0..5 {
+            launch(&mut rig);
+            temperatures.push(rig.dt.s.clutch_temperature());
+        }
+        let rises: Vec<f64> = temperatures.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(rises.iter().all(|&r| (10.0..40.0).contains(&r)), "{rises:?} K a launch");
+        let hot = rig.dt.s.clutch_temperature();
+        for _ in 0..120_000 {
+            rig.step(0.0, Some(1.0), rig.omegas.map(|w| 300.0 * (w / 0.05).tanh()), 1e-3);
+        }
+        let cooled = rig.dt.s.clutch_temperature();
+        assert!(cooled < hot - 0.2 * (hot - air) && cooled > air, "{hot} K -> {cooled} K in two minutes at idle");
+    }
+
+    #[test]
+    fn a_hot_clutch_slips_at_less_torque() {
+        let p = params();
+        let mut rig = Rig::new(p.clone(), 1e9);
+        rig.dt.set_lever(Some(1));
+        let pedal = p.clutch.pedal_travel[1] - 0.35 * (p.clutch.pedal_travel[1] - p.clutch.pedal_travel[0]);
+        let full = p.clutch.max_torque * p.pedal_engagement(pedal);
+        for _ in 0..1000 {
+            rig.step(1.0, Some(1.0), [0.0; 2], 1e-3);
+        }
+        let mut least = f64::INFINITY;
+        for _ in 0..30_000 {
+            let t = rig.dt.s.clutch_temperature();
+            let out = rig.step(1.0, Some(pedal), [0.0; 2], 1e-3);
+            assert!(out.clutch_slip_rpm.abs() > 1000.0, "{out:?}");
+            let expected = full * p.clutch.fade(t);
+            assert!((out.clutch_torque.abs() - expected).abs() < 1e-6 * full, "{} N m at {t} K, expected {expected}", out.clutch_torque);
+            least = least.min(out.clutch_torque.abs());
+        }
+        let hot = rig.dt.s.clutch_temperature() - ZERO_CELSIUS;
+        assert!(hot > 350.0, "ridden for 30 s: {hot} degC");
+        assert!(least < 0.8 * full, "slips at {least} N m, {full} N m cold");
+    }
+
+    #[test]
+    fn a_clutch_without_a_thermal_model_never_fades() {
+        let mut p = params();
+        p.clutch.thermal = None;
+        let mut rig = Rig::new(p.clone(), 1e9);
+        rig.dt.set_lever(Some(1));
+        rig.dt.s.set_clutch_temperature(ZERO_CELSIUS + 600.0);
+        let out = rig.step(1.0, Some(0.5), [0.0; 2], 1e-3);
+        assert!((out.clutch_torque.abs() - p.clutch.max_torque * p.pedal_engagement(0.5)).abs() < 1e-9, "{out:?}");
+        assert_eq!(rig.dt.s.clutch_temperature(), ZERO_CELSIUS + 600.0);
+    }
+
+    fn one_level() -> DrivetrainParams {
+        let mut p = smooth();
+        p.clutch.thermal = None;
+        p.clutch.friction = None;
+        p
+    }
+
+    fn with_friction(static_ratio: f64, sliding: &[[f64; 2]]) -> DrivetrainParams {
+        let mut p = smooth();
+        p.clutch.thermal = None;
+        p.clutch.friction = Some(ClutchFrictionParams { static_ratio, sliding_by_slip_rpm: sliding.to_vec() });
+        p
+    }
+
+    struct SlowLaunch {
+        shaft: Vec<f64>,
+        slip_rpm: Vec<f64>,
+        expected_hz: f64,
+    }
+
+    fn slow_launch(mut p: DrivetrainParams, h: f64) -> SlowLaunch {
+        p.engine.inertia = 20.0;
+        let g = p.overall_ratio(1);
+        let mut rig = Rig::new(p.clone(), CAR_INERTIA);
+        let w = 1000.0 * RPM_TO_RAD_S / g;
+        rig.dt.match_speed(w);
+        rig.dt.gear = 1;
+        rig.dt.omega = 1500.0 * RPM_TO_RAD_S;
+        rig.omegas = [w; 2];
+        let [engaged, free] = p.clutch.pedal_travel;
+        let pedal = free - 0.3 * (free - engaged);
+        let plateau = p.clutch.friction_ratio(false, 1000.0);
+        let passed = p.clutch.max_torque * 0.3 * plateau * g * p.driveline.efficiency;
+        let closing = 200.0 * RPM_TO_RAD_S / g;
+        let load = 0.5 * (passed - 2.0 * CAR_INERTIA * closing);
+        let (mut shaft, mut slip_rpm) = (Vec::new(), Vec::new());
+        for _ in 0..(4.0 / h) as usize {
+            let out = rig.step(0.75, Some(pedal), [load; 2], h);
+            shaft.push(out.shaft_torque);
+            slip_rpm.push(out.clutch_slip_rpm);
+        }
+        let node = p.driveline.inertia + g * g * p.gearbox.input_inertia;
+        let k = p.common_stiffness();
+        let expected_hz = (k * (1.0 / node + 1.0 / (2.0 * CAR_INERTIA))).sqrt() / (2.0 * PI);
+        SlowLaunch { shaft, slip_rpm, expected_hz }
+    }
+
+    fn judder_window(r: &SlowLaunch, h: f64) -> (f64, f64) {
+        let settled = (0.5 / h) as usize;
+        let entry = settled + r.slip_rpm[settled..].iter().position(|s| s.abs() < 300.0).unwrap();
+        let w = &r.shaft[entry..entry + (0.3 / h) as usize];
+        let mean = w.iter().sum::<f64>() / w.len() as f64;
+        let rms = (w.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / w.len() as f64).sqrt();
+        (rms, frequency(w, h))
+    }
+
+    #[test]
+    fn a_falling_sliding_friction_judders_at_the_clutch_side_mode_and_a_flat_one_does_not() {
+        let flat = with_friction(1.2, &[[0.0, 1.0]]);
+        let falling = with_friction(1.2, &[[0.0, 1.0], [300.0, 0.7]]);
+        let mut hz = Vec::new();
+        for h in [1e-3, 1.0 / 360.0] {
+            let r = slow_launch(falling.clone(), h);
+            let (rms, f) = judder_window(&r, h);
+            assert!(rms > 50.0, "h {h}: judder {rms:.1} N m rms");
+            assert!((f / r.expected_hz - 1.0).abs() < 0.1, "h {h}: {f:.2} Hz against the clutch-side mode's {:.2} Hz", r.expected_hz);
+            hz.push(f);
+            for p in [&flat, &one_level()] {
+                let r = slow_launch(p.clone(), h);
+                let (rms, _) = judder_window(&r, h);
+                assert!(rms < 1.0, "h {h}: a flat curve slides smoothly, {rms:.2} N m rms");
+                assert!(r.slip_rpm.last().unwrap().abs() < 1.0, "and locks");
+            }
+        }
+        assert!((hz[0] / hz[1] - 1.0).abs() < 0.05, "{hz:?} Hz at 1 kHz and 360 Hz");
+    }
+
+    struct BreakAway {
+        held: f64,
+        sliding: Vec<f64>,
+        resticks: usize,
+        at: f64,
+        clamp: f64,
+    }
+
+    fn break_away(p: DrivetrainParams, h: f64) -> BreakAway {
+        let mut q = p.clone();
+        q.engine.inertia = 20.0;
+        let g = q.overall_ratio(1);
+        let mut rig = Rig::new(q.clone(), CAR_INERTIA);
+        let w = 1000.0 * RPM_TO_RAD_S / g;
+        rig.dt.match_speed(w);
+        rig.dt.gear = 1;
+        rig.dt.omega = 1000.0 * RPM_TO_RAD_S;
+        rig.omegas = [w; 2];
+        let [engaged, free] = q.clutch.pedal_travel;
+        let pedal = free - 0.3 * (free - engaged);
+        let (mut held, mut sliding, mut resticks, mut broke, mut was_slipping, mut at) = (0.0_f64, Vec::new(), 0, false, false, 0.0);
+        for i in 0..(3.0 / h) as usize {
+            let load = 400.0 * i as f64 * h;
+            let out = rig.step(0.0, Some(pedal), [load; 2], h);
+            let slipping = out.clutch_slip_rpm.abs() > 0.01;
+            if !broke && !slipping {
+                held = held.max(out.clutch_torque.abs());
+            }
+            if broke && was_slipping && slipping {
+                sliding.push(out.clutch_torque.abs());
+            }
+            if broke && was_slipping && !slipping {
+                resticks += 1;
+            }
+            if !broke && slipping {
+                at = i as f64 * h;
+            }
+            broke |= slipping;
+            was_slipping = slipping;
+        }
+        BreakAway { held, sliding, resticks, at, clamp: q.clutch.max_torque * 0.3 }
+    }
+
+    #[test]
+    fn a_stuck_clutch_holds_to_its_sticking_capacity_then_slides_at_the_sliding_one() {
+        let mut runs = Vec::new();
+        for h in [1e-3, 1.0 / 360.0] {
+            let r = break_away(with_friction(1.2, &[[0.0, 1.0]]), h);
+            let (held, clamp) = (r.held, r.clamp);
+            assert!(held > 1.19 * clamp && held <= 1.2 * clamp + 1e-9, "h {h}: held {held:.2} N m, sliding {clamp:.2}, sticking {:.2}", 1.2 * clamp);
+            assert!(r.sliding.len() > 100 && r.sliding.iter().all(|t| (t - clamp).abs() < 1e-9), "h {h}: slides at {:?}", r.sliding);
+            let one = break_away(one_level(), h);
+            assert!(one.held <= one.clamp + 1e-9 && one.held > 0.99 * one.clamp, "h {h}: one level, held {:.2} of {:.2}", one.held, one.clamp);
+            assert!(one.sliding.iter().all(|t| (t - one.clamp).abs() < 1e-9) && one.resticks == 0, "h {h}: one level slides without sticking again");
+            assert!(r.at > one.at, "h {h}: sticking holds longer, {} s against {} s", r.at, one.at);
+            runs.push(r);
+        }
+        assert!((runs[0].at - runs[1].at).abs() < 2.0 / 360.0, "breaks away at {} s and {} s", runs[0].at, runs[1].at);
+        assert!(runs[0].resticks.abs_diff(runs[1].resticks) <= 1, "stick-slip cycles {} and {}", runs[0].resticks, runs[1].resticks);
     }
 
     #[test]

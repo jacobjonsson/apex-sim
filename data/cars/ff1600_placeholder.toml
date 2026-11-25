@@ -424,6 +424,32 @@ max_torque = 280.0               # N m, ~2x peak engine torque
 auto_engage_rpm = [1400.0, 2600.0] # automatic clutch bite / full engagement
 pedal_travel = [0.3, 0.7]          # clutch pedal: fully engaged below 30 %, free above 70 %
 
+# The clutch's heat (APE-464): slip power (torque x slip speed) into one
+# lumped mass, the pressure plate, the flywheel's face and the disc, which
+# cools to the air in the bellhousing, faster as the flywheel spins. A
+# 184 mm (7.25 in) racing clutch: ~1.5 kg pressure plate, ~1.5 kg of
+# flywheel face and 0.3 kg disc, steel at ~480 J/(kg K) [est]. One full
+# launch slips ~30 kJ in (the car's kinetic energy at lock-up, ~11 m/s),
+# ~20 K; holding it slipped at 4000 rpm and 100 N m makes ~40 kW, ~25 K/s.
+# An organic lining keeps its friction to ~250 degC and fades above [est],
+# so laps and single launches stay on the flat part; the torque capacity
+# above scales with mu / its peak.
+[clutch.thermal]
+heat_capacity = 1600.0              # J/K
+cooling = [2.0, 0.075]              # W/K at rest + per (rad/s)^0.8 of engine speed: ~15 W/K at 6000 rpm, ~110 s to cool
+mu_by_temperature_c = [[20.0, 0.35], [250.0, 0.35], [300.0, 0.32], [350.0, 0.27], [400.0, 0.21], [450.0, 0.16]]
+
+# The lining grips more stuck than sliding (APE-465): a stuck clutch holds
+# static_ratio x the sliding capacity before it breaks away, then slides at
+# max_torque x the sliding curve at its slip speed. An organic facing's
+# static friction is ~0.40 against ~0.35 sliding [est]. A healthy facing's
+# sliding friction holds level or rises with slip speed, so no judder; a
+# curve falling with slip speed would judder at the clutch-side driveline
+# mode (~24 Hz in 1st). Flat here [est].
+[clutch.friction]
+static_ratio = 1.15
+sliding_by_slip_rpm = [[0.0, 1.0]]
+
 # Hewland-style 4-speed dog box (no synchromesh). The rules allow at most four
 # forward gears and a reverse, with an H-pattern gate [reg]; ratios and final
 # drive are free [reg], so these are [est] (club-circuit gearing). The sim also

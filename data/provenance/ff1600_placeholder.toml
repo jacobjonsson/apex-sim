@@ -462,6 +462,18 @@ note = "the sim's automatic clutch when no pedal is found"
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
+key = "clutch.thermal"
+kind = "est"
+note = "APE-464: lumped heat capacity of a 184 mm racing clutch (pressure plate, flywheel face, disc) from steel masses; cooling and an organic lining's fade above ~250 degC estimated, not measured"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "clutch.friction"
+kind = "est"
+note = "APE-465: static over sliding friction of an organic facing (~0.40 / ~0.35); sliding friction flat with slip speed, as a healthy facing; estimated, not measured"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
 key = "gearbox"
 kind = "est"
 note = "ratios and final drive are free (S1 art. 11: at most four forward gears and reverse, H-pattern), so club-circuit gearing; input inertia, drag and dog limit estimated"
