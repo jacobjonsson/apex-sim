@@ -84,7 +84,7 @@ fn drive_curve(def: &CarDefinition) -> Vec<f64> {
     let mut t = 0.0;
     while t < 60.0 && t - reached[reached.len() - 1] < 3.0 {
         let spin = (0..4).filter(|&i| driven[i]).map(|i| out.corners[i].wheel.slip_ratio).fold(f64::NEG_INFINITY, f64::max);
-        let throttle = pilot.traction(spin, DT);
+        let throttle = pilot.lift_past(spin, TRACTION_SLIP, DT);
         shift(&mut car, &out, throttle, 0.0);
         out = car.step(&Controls { throttle, ..Default::default() }, DT);
         t += DT;
@@ -329,6 +329,8 @@ const SHIFT_RATE: f64 = 3.0;
 const JOIN_SLOPE: f64 = 0.04;
 const TRACTION_SLIP: f64 = 0.1;
 const TRACTION_SQUEEZE: f64 = 0.05;
+const KICK_TIME: f64 = 0.3;
+const KICK_SLIP: f64 = 0.3;
 const LOCK_SLIP: f64 = 0.12;
 const LOCK_SQUEEZE: f64 = 0.05;
 const BRAKE_FEEL_TIME: f64 = 0.3;
@@ -366,12 +368,14 @@ pub struct Autopilot {
     recovery: Option<Recovery>,
     stuck: f64,
     last_throttle: f64,
+    last_gear: i32,
+    since_upshift: f64,
     pub learning: Learning,
 }
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, joined: false, join: None, last_s: None, clock: 0.0, travelled: 0.0, recovery: None, stuck: 0.0, last_throttle: 0.0, learning: Learning::default() }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, joined: false, join: None, last_s: None, clock: 0.0, travelled: 0.0, recovery: None, stuck: 0.0, last_throttle: 0.0, last_gear: 0, since_upshift: f64::INFINITY, learning: Learning::default() }
     }
 
     pub const RACING_PACE: f64 = 1.1;
@@ -415,6 +419,8 @@ impl Autopilot {
         self.integral = 0.0;
         self.lift = 0.0;
         self.ease = 0.0;
+        self.last_gear = 0;
+        self.since_upshift = f64::INFINITY;
         self.shift = 0.0;
         self.joined = false;
         self.join = None;
@@ -579,7 +585,7 @@ impl Autopilot {
         }
         let driven = p.driven_wheels();
         let spin = (0..4).filter(|&i| driven[i]).map(|i| c[i].wheel.slip_ratio).fold(f64::NEG_INFINITY, f64::max);
-        throttle *= self.traction(spin, dt);
+        throttle *= self.traction(spin, last.drivetrain.gear, dt);
         self.last_brake = brake;
         self.last_throttle = throttle;
         shift(inputs, last, throttle, brake);
@@ -721,10 +727,26 @@ impl Autopilot {
         1.0 - self.ease
     }
 
-    fn traction(&mut self, spin: f64, dt: f64) -> f64 {
-        let lift = if spin > TRACTION_SLIP { 1.0 - (TRACTION_SLIP / spin).powi(2) } else { 0.0 };
+    fn traction(&mut self, spin: f64, gear: i32, dt: f64) -> f64 {
+        let allowed = self.spin_allowed(gear, dt);
+        self.lift_past(spin, allowed, dt)
+    }
+
+    fn lift_past(&mut self, spin: f64, allowed: f64, dt: f64) -> f64 {
+        let lift = if spin > allowed { 1.0 - (allowed / spin).powi(2) } else { 0.0 };
         self.lift = if lift > self.lift { lift } else { self.lift + (lift - self.lift) * (1.0 - (-dt / TRACTION_SQUEEZE).exp()) };
         1.0 - self.lift
+    }
+
+    fn spin_allowed(&mut self, gear: i32, dt: f64) -> f64 {
+        if gear > self.last_gear && self.last_gear > 0 {
+            self.since_upshift = 0.0;
+        }
+        if gear > 0 {
+            self.last_gear = gear;
+        }
+        self.since_upshift += dt;
+        if self.since_upshift < KICK_TIME { KICK_SLIP } else { TRACTION_SLIP }
     }
 
     fn ease_to_line(&mut self, speed: f64, dt: f64) {
@@ -917,19 +939,42 @@ mod traction_tests {
     fn wheelspin_lifts_at_once_and_the_foot_comes_back() {
         for dt in [1e-3, 1.0 / 360.0] {
             let mut pilot = Autopilot::new();
-            assert_eq!(pilot.traction(0.05, dt), 1.0, "gripping: all of it");
-            assert!((pilot.traction(0.2, dt) - 0.25).abs() < 1e-12, "twice the slip: a quarter");
-            assert!(pilot.traction(0.4, dt) < pilot.traction(0.2, dt) + 1e-12, "more spin, more lift at once");
+            assert_eq!(pilot.traction(0.05, 2, dt), 1.0, "gripping: all of it");
+            assert!((pilot.traction(0.2, 2, dt) - 0.25).abs() < 1e-12, "twice the slip: a quarter");
+            assert!(pilot.traction(0.4, 2, dt) < pilot.traction(0.2, 2, dt) + 1e-12, "more spin, more lift at once");
             let mut t = 0.0;
             let mut share = 0.0;
             while t < 3.0 * TRACTION_SQUEEZE {
-                share = pilot.traction(0.0, dt);
+                share = pilot.traction(0.0, 2, dt);
                 t += dt;
             }
             assert!((0.94..0.97).contains(&share), "dt {dt}: {share} after 3 time constants");
             pilot.reset();
-            assert_eq!(pilot.traction(0.0, dt), 1.0);
+            assert_eq!(pilot.traction(0.0, 2, dt), 1.0);
         }
+    }
+
+    #[test]
+    fn an_upshifts_kick_spins_the_wheels_without_a_lift() {
+        let dt = 1e-3;
+        let mut pilot = Autopilot::new();
+        pilot.traction(0.0, 2, dt);
+        pilot.traction(0.0, 0, dt);
+        assert_eq!(pilot.traction(0.25, 3, dt), 1.0, "the clutch's spin, not the foot's");
+        assert!(pilot.traction(0.6, 3, dt) < 0.3, "a spin past the kick's still lifts");
+        pilot.reset();
+        pilot.traction(0.0, 2, dt);
+        pilot.traction(0.0, 3, dt);
+        let mut t = 0.0;
+        while t < KICK_TIME {
+            pilot.traction(0.0, 3, dt);
+            t += dt;
+        }
+        assert!(pilot.traction(0.2, 3, dt) < 0.3, "after the kick, the usual lift");
+        pilot.reset();
+        pilot.traction(0.0, 3, dt);
+        pilot.traction(0.0, 0, dt);
+        assert!(pilot.traction(0.2, 2, dt) < 0.3, "a downshift is no kick");
     }
 }
 
