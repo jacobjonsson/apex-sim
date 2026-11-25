@@ -14,6 +14,7 @@ use super::preview::{PREVIEW_GPU_PATH, PREVIEW_LATENCY_PATH};
 use super::render_loop::RenderReport;
 use super::steer_stats::SteeringLap;
 use super::step_meter::{AllocSummary, FrameAllocations, PhaseSummary, StepMeter};
+use super::targets::CarTargets;
 use super::venue::Venue;
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -375,7 +376,8 @@ impl Context {
                 failure = Some(failed.join("; "));
             }
         }
-        let body = serde_json::json!({ "laps_asked": laps_asked, "robot_lap_window_s": window, "checks": checks, "sessions": sessions });
+        let band = venue.track_id.as_deref().and_then(|id| Some(CarTargets::for_car(Path::new("data"), &venue.car_file).ok()??.lap_band(id)?.lap_s));
+        let body = serde_json::json!({ "laps_asked": laps_asked, "robot_lap_window_s": window, "lap_band_s": band, "checks": checks, "sessions": sessions });
         self.write("lap", Some(venue), failure, body, &[("replay", record)])
     }
 }

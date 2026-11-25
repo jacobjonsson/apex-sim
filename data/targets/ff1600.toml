@@ -1,0 +1,25 @@
+# The FF1600's target bands: where a quick driver in a real car lands, per
+# track (APE-351, the first of the single-seater ladder's target bands;
+# docs/VALIDATION.md, "Lap time at Zandvoort").
+#
+# A band is driver pace, not the robot's default pace. `drive lap` prints the
+# car's band beside the robot's laps; `cargo test -p apex-drive` drives the
+# car with the robot cornering at the car's full grip (`--pace grip:1`) and
+# fails if its best lap of 3 is outside the band. No tuning to hit a band: a
+# gap that points at a model fault gets its own issue.
+#
+# Per band:
+#   track   the track library id (data/tracks/library.toml)
+#   lap_s   [fastest, slowest] flying lap [s]
+#   basis   reg, pub, est or feel (as data/provenance/ff1600_placeholder.toml)
+#   source  where the band comes from, in one line
+#
+# This file is governed (data/verify/references.toml): a change needs review.
+
+car = "cars/ff1600_placeholder.toml"
+
+[[lap]]
+track = "zandvoort"
+lap_s = [111.5, 117.5]
+basis = "pub"
+source = "2023 Historic Monoposto Racing, Zandvoort GP 4259 m, FF1600 Division 3 (Van Diemen RF87/RF88) best laps 1:51.890-1:57.286 over 3 meetings (Time Service BV timing sheets, getraceresults.com)"

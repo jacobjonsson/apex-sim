@@ -84,6 +84,13 @@ kind = "mixed"
 about = "where each FF1600 car, tire and wheel parameter comes from (reg, pub, inf, est, model) and the source registry (APE-370; docs/VALIDATION.md)"
 
 [[reference]]
+id = "ff1600_lap_bands"
+path = "data/targets/ff1600.toml"
+format = "file"
+kind = "mixed"
+about = "the FF1600's lap-time bands per track, driver pace, tagged reg, pub, est or feel; the robot at the car's full grip must lap inside them (APE-351; docs/VALIDATION.md)"
+
+[[reference]]
 id = "ff1600_envelope"
 path = "data/reference/ff1600_v1.toml"
 format = "file"

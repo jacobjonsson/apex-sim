@@ -14,7 +14,8 @@ use super::steer_stats::{SteeringLap, SteeringWatch};
 use apex_platform::ffb::FfbConfig;
 use super::step_meter::StepMeter;
 use super::summary::{LapSession, ThermalLap};
-use super::venue::{Robot, Venue, format_lap, marshal_robot, save_replay, surface_text};
+use super::targets::{BAND_PACE_SHARE, CarTargets};
+use super::venue::{Pace, Robot, Venue, format_lap, marshal_robot, save_replay, surface_text};
 
 #[derive(Default)]
 struct FloorWatch {
@@ -60,6 +61,20 @@ impl FloorWatch {
             self.peak
         ))
     }
+}
+
+fn lap_band_text(venue: &Venue, robot: Robot, timer: &LapTimer, pace_g: f64) -> Option<String> {
+    let id = venue.track_id.as_deref()?;
+    let targets = match CarTargets::for_car(Path::new("data"), &venue.car_file) {
+        Ok(t) => t?,
+        Err(e) => return Some(format!("lap band: {e}")),
+    };
+    let band = targets.lap_band(id)?;
+    let judged = robot.pace == Some(Pace::Grip(BAND_PACE_SHARE)) && !robot.centreline;
+    let pace = if judged { format!("at the car's full grip, {pace_g:.2} g: the pace the band is judged at") } else { format!("at {pace_g:.2} g; the band is judged at --pace grip:{BAND_PACE_SHARE}") };
+    let best = timer.laps.iter().filter(|l| l.valid()).map(|l| l.time).min_by(f64::total_cmp);
+    let lap = best.map_or("no valid lap".into(), |b| format!("best lap {}, {}", format_lap(b), band.verdict(b)));
+    Some(format!("lap band at {id}: {} (driver pace; {}); {lap} (robot {pace})", band.text(), band.source))
 }
 
 fn plank_wear_text(car: &Car, start: &[f64], per: &str) -> Option<String> {
@@ -243,6 +258,9 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
         outermost.abs(),
         if outermost > 0.0 { "past" } else { "inside" }
     );
+    if let Some(text) = lap_band_text(venue, robot, &timer, pilot.corner_accel / GRAVITY) {
+        println!("{text}");
+    }
     if let Some(text) = floor.text() {
         println!("{text}");
     }

@@ -641,6 +641,68 @@ The plan predicts the kerb line 0.23 s faster (1:59.219 against
 1:59.453) but the robot laps it 0.16 s slower (APE-444): the speed plan counts a
 kerb's grip and bumps as asphalt's.
 
+## Lap time at Zandvoort (APE-351)
+
+The FF1600's first target band, and the first of the single-seater
+ladder's: a flying lap of Zandvoort's Grand Prix layout (4259 m, the
+banked layout since 2020) by a quick driver. It lives in
+`data/targets/ff1600.toml` (governed), one file per car, one `[[lap]]`
+band per track, each tagged reg, pub, est or feel.
+
+Published times: the Historic Monoposto Racing meetings at Zandvoort in
+2023 run FF1600s in three divisions by age. Division 3 holds the late-80s
+cars (Van Diemen RF87 / RF88), the closest to our car. Best laps from the
+official timing sheets (Time Service BV, getraceresults.com, provisional
+results "per class"):
+
+| Meeting, session | Driver, car | Best lap |
+|---|---|---|
+| Summer Trophy, 14-16 Jul 2023, qualifying 1 | Haeckel, Van Diemen RF88 | 1:51.890 (137.0 km/h) |
+| Trophy of the Dunes, 15-17 Sep 2023, race 1 | Haeckel, Van Diemen RF88 | 1:52.779 |
+| Summer Trophy, race 2 | Haeckel, Van Diemen RF88 | 1:53.759 |
+| Voorjaarsraces, 14-16 Apr 2023, race 2 | Leuber, Van Diemen RF88 | 1:54.862 |
+| Summer Trophy, race 2 | Waalewijn, Van Diemen RF88 | 1:55.056 |
+| Summer Trophy, qualifying 1 | Hauschulte, Van Diemen RF87 | 1:55.897 |
+| Trophy of the Dunes, race 1 | Hauschulte, Van Diemen RF87 | 1:56.492 |
+| Voorjaarsraces, race 2 | Hauschulte, Van Diemen RF87 | 1:57.286 |
+
+Division 2 (late-70s and early-80s cars: PRS RH02, Van Diemen RF80,
+Crosslé 32F) best 1:54.221 to 1:55.907, and Division 1 (Lotus 69F,
+Merlyn Mk11A, late 60s) 1:58.883 to 2:00.574. The band, `[pub]`:
+**1:51.5 to 1:57.5**, the Division 3 spread rounded out. A modern Kent
+FF1600 driven by a national front-runner would sit at its fast end or a
+little under it. The sheets do not give the tires or the weather.
+
+The robot's laps (`drive lap 3`, 20 degC air, tires from ambient) are
+robot pace, not driver pace:
+
+| Run | Lap 3 | Its plan predicts |
+|---|---|---|
+| default, cornering at 1.10 g (0.832 of the car's grip, APE-438) | 2:00.761 | 1:59.499 |
+| `--pace grip:1`, at the car's ramp-steer limit, 1.31 g | **1:56.459** | 1:54.000 |
+
+The band judges the car at the second: `drive lap` prints the band and
+where the best valid lap sits ("lap band at zandvoort: ..."; `lap_band_s`
+in `--summary`), and `cargo test -p apex-drive` (the library track test)
+drives the car at `--pace grip:1` and fails if its best lap of three
+leaves the band. The default robot lap is 3.3 s over it, as it is meant
+to be: it keeps a margin, and its `robot_lap` window in the track library
+is the regression check for it.
+
+What the gap means. At the car's full grip the robot laps 1:56.459,
+inside the band and 4.6 s off the fastest RF88; its plan for the same
+grip, 1:54.000, sits in the middle of the band. So the car itself, as far
+as one lap time can tell, is not too slow: the gap to a quick driver is
+mostly how the robot drives it (2.5 s between its plan and its lap,
+APE-459), then what the plan leaves out and a driver uses: the full width
+of the track and the kerbs (the plan keeps its line 1.21 m inside the
+edge; APE-444's kerb line is 0.2 s faster), trail braking into the
+corners, and tires fully in their window (grip 0.997 / 0.985 of peak by
+lap 3). Nothing here points at a fault in the car's model, so nothing is
+tuned to the time. What would close it: the robot reaching its own plan
+(APE-459), a lap by Jacob on the wheel, and, better than a lap time, a
+logged lap of a real car (speed trace per corner).
+
 ## Validation targets and results
 
 Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig, 2026-11-17):
@@ -668,10 +730,8 @@ tires sliding (35.25 m, 1.05 g); it is still measured, unbanded
 (`validation.braking_distance_100`, `mean_braking_decel`).
 
 **Not validated, for lack of public data:** published skidpad g, step-steer
-response, braking distances and lap times for a real FF1600. Lap records
-exist for real circuits; the sim's only track is Zandvoort (APE-314), and
-checking the robot's lap there (2:00.9 on lap 3, 1:59.1 by lap 8 as the
-tires warm) against published FF1600 times is open (APE-351). Top speed
+response and braking distances for a real FF1600. The lap time at
+Zandvoort has a published band (APE-351, "Lap time at Zandvoort" above). Top speed
 (S5's ~232 km/h) depends on gearing, which is free and set per track. Ours
 is club-circuit gearing at about 195 km/h on the limiter.
 
