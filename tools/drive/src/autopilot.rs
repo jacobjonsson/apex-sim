@@ -30,6 +30,7 @@ pub struct CarFeel {
     pub front_peak_slip: f64,
     pub drive: Arc<[f64]>,
     pub grip: f64,
+    pub scrub: f64,
 }
 
 const FEEL_SPEED: f64 = 20.0;
@@ -43,12 +44,14 @@ impl CarFeel {
             return feel.clone();
         }
         let static_front = 0.5 * def.params.mass.mass * GRAVITY * def.params.mass.weight_front;
+        let grip = apex_vehicle::validation::ramp_steer(def).max_ay;
         let feel = Self {
             understeer: understeer_gradient(def),
             growth: downforce_growth(def),
             front_peak_slip: peak_slip(&def.front_tire, static_front),
             drive: drive_curve(def).into(),
-            grip: apex_vehicle::validation::ramp_steer(def).max_ay,
+            grip,
+            scrub: scrub_slip(def, grip),
         };
         MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((key, feel.clone()));
         feel
@@ -100,14 +103,11 @@ fn drive_curve(def: &CarDefinition) -> Vec<f64> {
     drive
 }
 
-fn understeer_gradient(def: &CarDefinition) -> f64 {
+fn ramp_steer(def: &CarDefinition, until_g: f64, mut each: impl FnMut(f64, &CarOutput)) {
     const RATE: f64 = 8.0;
     const DT: f64 = 1e-3;
-    let p = &def.params;
     let mut car = Car::new(def.clone());
     car.set_speed(FEEL_SPEED);
-    let mut first: Option<(f64, f64)> = None;
-    let mut last = None;
     let mut t = 0.0;
     while t < 10.0 {
         let sw = (RATE * t).to_radians();
@@ -115,20 +115,42 @@ fn understeer_gradient(def: &CarDefinition) -> f64 {
         let (throttle, brake) = ((0.5 * err).clamp(0.0, 1.0), (-0.5 * err).clamp(0.0, 1.0));
         let out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
         t += DT;
-        let ay = out.acceleration.y;
-        if ay >= 0.4 * GRAVITY {
+        if out.acceleration.y >= until_g * GRAVITY {
             break;
         }
+        each(sw, &out);
+    }
+}
+
+fn understeer_gradient(def: &CarDefinition) -> f64 {
+    let p = &def.params;
+    let mut first: Option<(f64, f64)> = None;
+    let mut last = None;
+    ramp_steer(def, 0.4, |sw, out| {
+        let ay = out.acceleration.y;
         if ay >= 0.1 * GRAVITY {
             let excess = p.steering.road_wheel(sw) - (p.geometry.wheelbase * ay / (FEEL_SPEED * FEEL_SPEED)).atan();
             first.get_or_insert((ay, excess));
             last = Some((ay, excess));
         }
-    }
+    });
     match (first, last) {
         (Some(a), Some(b)) if b.0 > a.0 + 0.1 * GRAVITY => ((b.1 - a.1) / (b.0 - a.0)).max(0.0),
         _ => FALLBACK_UNDERSTEER,
     }
+}
+
+const SCRUB_SHARE: f64 = 0.6;
+
+fn scrub_slip(def: &CarDefinition, grip: f64) -> f64 {
+    let mut slip = 0.0;
+    ramp_steer(def, SCRUB_SHARE * grip, |_, out| {
+        let c = &out.corners;
+        let front = 0.5 * (c[0].wheel.slip_angle.abs() + c[1].wheel.slip_angle.abs());
+        let rear = 0.5 * (c[2].wheel.slip_angle.abs() + c[3].wheel.slip_angle.abs());
+        slip = cornering_drag(1.0, [front, rear], def.params.mass.weight_front);
+    });
+    slip
 }
 
 const FALLBACK_UNDERSTEER: f64 = 0.36 * std::f64::consts::PI / 180.0 / GRAVITY;
@@ -258,7 +280,7 @@ impl Plan {
         let power = |v: f64| feel.drive_force(v) / m;
         let drag = |v: f64| resistance_of(def, v, m);
         let top_speed = (60..120).map(f64::from).find(|&v| power(v) <= drag(v)).unwrap_or(120.0).max(60.0);
-        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, front, rear, weight_front: wf, drive_front, crest: CREST, transfer: p.mass.cg_height / p.geometry.wheelbase, brake_front: Some(p.brakes.front_bias()) };
+        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, front, rear, weight_front: wf, drive_front, crest: CREST, transfer: p.mass.cg_height / p.geometry.wheelbase, brake_front: Some(p.brakes.front_bias()), scrub: feel.scrub };
         with(&grip, &power, &drag)
     }
 
@@ -879,6 +901,7 @@ mod traction_tests {
         assert!((deg_per_g(ff.understeer) - 0.61).abs() < 0.03, "{ff:?}");
         assert_eq!(ff.growth, [0.0; 2]);
         assert!((2f64.to_radians()..10f64.to_radians()).contains(&ff.front_peak_slip), "{ff:?}");
+        assert!((0.025..0.032).contains(&ff.scrub), "{ff:?}");
     }
 
     #[test]

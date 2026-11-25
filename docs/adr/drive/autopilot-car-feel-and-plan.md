@@ -1,8 +1,8 @@
 # The robot measures its car before it plans, and plans its speeds from that car's grip, drive and drag
 
 - Status: accepted
-- Code: `tools/drive/src/autopilot.rs` (`CarFeel`, `CarFeel::of`, `drive_curve`, `downforce_growth`, `Plan`, `Plan::limits`, `Plan::profile_at`, `Plan::fuel_per_lap`, `Autopilot::GRIP_SHARE`, `Autopilot::grip_of`, `CREST`)
-- Issues: APE-20, APE-189, APE-215, APE-438, APE-442
+- Code: `tools/drive/src/autopilot.rs` (`CarFeel`, `CarFeel::of`, `drive_curve`, `scrub_slip`, `SCRUB_SHARE`, `downforce_growth`, `Plan`, `Plan::limits`, `Plan::profile_at`, `Plan::fuel_per_lap`, `Autopilot::GRIP_SHARE`, `Autopilot::grip_of`, `CREST`)
+- Issues: APE-20, APE-189, APE-215, APE-438, APE-442, APE-460
 
 ## Context
 
@@ -21,6 +21,7 @@ The robot was first tuned in the FF1600. To drive another car (or the FF1600 aft
 
   - The front tires' peak slip angle at their static load.
   - Its grip [g]: the most lateral acceleration it holds on chassis-rig's slow ramp steer at 72 km/h, tires warm (the `max_lateral` validation target; APE-438, APE-442).
+  - Its scrub (APE-460): on the same ramp steer as the understeer gradient, the axles' slip angles weighted by their weight share when the car reaches `SCRUB_SHARE` = 0.6 of its grip. A cornering tire's force leans back by its slip angle, so the profile takes `scrub * a_y` off the drive where the power limits it (`GripLimits::cornering_drag`); where grip limits it, the friction circle already holds that force. The slip angles grow faster than the lateral acceleration, so `a_y * slip(a_y)` would be quadratic, but the FF1600 at full throttle on lap 3 at grip:1 lost 0.19, 0.34, 0.30, 0.30, 0.41 m/s^2 at 6-8, 8-10, 10-12, 12-14, 14+ m/s^2 against the straights' acceleration in the same gear: about linear, 0.027-0.038 of a_y. The slip at 0.6 of the grip, 0.027 rad for the FF1600, matches that across the range; the quadratic estimate gave twice the loss at 14 m/s^2.
 - **Grip limits** (`Plan::limits`): each axle's downforce per unit of the mass it carries, growing with speed, and its tires' load sensitivity at their static load; the weaker axle for its share sets the cornering limit (APE-215: a car's downforce split need not match its weight split). The pace is the grip at the car file's weight; for a heavier car (fuel aboard) the load sensitivity takes a little off:
 
   ```text
