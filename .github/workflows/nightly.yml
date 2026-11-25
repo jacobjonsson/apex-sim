@@ -1,0 +1,130 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  changed:
+    name: Did main move?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: check
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$(git log -1 --since='25 hours ago' --format=%H)" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Nothing landed on main in the last 25 hours: skipped." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  long:
+    name: Long-run scenario suite
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/cache@v6
+        id: dxc-cache
+        with:
+          path: ~/AppData/Local/apex-sim/dxc
+          key: dxc-${{ hashFiles('crates/render/dxc.toml') }}
+
+      - name: Fetch DXC
+        if: steps.dxc-cache.outputs.cache-hit != 'true'
+        run: cargo xtask dxc fetch --yes
+
+      - name: cargo xtask verify --only long
+        shell: bash
+        run: bash .github/scripts/check.sh "Long-run suite" out/verify/summary.json -- cargo xtask verify --only long
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: long
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            out/verify
+            out/scenario
+            out/evidence
+
+  deep:
+    name: Envelope twice, properties x10
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/cache@v6
+        id: dxc-cache
+        with:
+          path: ~/AppData/Local/apex-sim/dxc
+          key: dxc-${{ hashFiles('crates/render/dxc.toml') }}
+
+      - name: Fetch DXC
+        if: steps.dxc-cache.outputs.cache-hit != 'true'
+        run: cargo xtask dxc fetch --yes
+
+      - name: cargo xtask envelope --twice
+        shell: bash
+        env:
+          DETAILS_MD: out/envelope/envelope.md
+        run: bash .github/scripts/check.sh "FF1600 envelope, twice" out/envelope/result.json -- cargo xtask envelope --twice
+
+      - name: apex-props run all --cases 400
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash .github/scripts/check.sh "Properties, 400 cases" out/props/result.json -- cargo run --release -p apex-props -- run all --cases 400
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: deep
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            out/envelope/*.md
+            out/envelope/*.json
+            out/envelope/*.log
+            out/envelope/run-*/*.log
+            out/props
+            out/evidence

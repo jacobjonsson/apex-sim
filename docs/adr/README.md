@@ -329,6 +329,7 @@ decision, change its record in the same commit.
 
 - [Dev builds optimise dependencies fully, and release keeps line tables for profilers](workspace/cargo-build-profiles.md)
 - [Tracy is pinned to the 0.19 client, and triple_buffer is taken under MPL-2.0](workspace/cargo-dependencies.md)
+- [CI checks the sim on every pull request, on two Windows runners, and leaves the slow suites to a nightly run](workspace/ci-workflows.md)
 
 ### xtask
 

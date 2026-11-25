@@ -10,3 +10,4 @@ data/tracks/**/*.toml text eol=lf
 # Car models (APE-192): glTF binaries, never convert line endings.
 *.glb binary
 
+*.sh text eol=lf

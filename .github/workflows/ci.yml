@@ -16,27 +16,20 @@ env:
 
 jobs:
   test:
-    name: Test and clippy (Windows)
-    # Windows only: DirectInput and Direct3D 12. Tests never open devices;
-    # the GPU screenshot test passes with a note when no adapter is usable.
+    name: Tests and references
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      # Pinned (APE-214): with -D warnings, a new stable's lints would turn
-      # main red with no code change. Bump on purpose and fix the new lints
-      # in the same change.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
-          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      # apex-render's build.rs compiles the shaders with the DXC pinned in
-      # crates/render/dxc.toml (APE-404) and fails without it. Cached by the
-      # pin; a miss downloads it (size and SHA-256 checked by xtask).
       - uses: actions/cache@v6
         id: dxc-cache
         with:
@@ -47,8 +40,79 @@ jobs:
         if: steps.dxc-cache.outputs.cache-hit != 'true'
         run: cargo xtask dxc fetch --yes
 
-      - name: Test
-        run: cargo test --workspace
+      - name: cargo xtask verify --only test
+        shell: bash
+        run: bash .github/scripts/check.sh "Tests and references" out/verify/summary.json -- cargo xtask verify --only test
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: test
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            out/verify
+            out/evidence
+
+  sim:
+    name: Clippy, FF1600 envelope, scenarios and properties
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/cache@v6
+        id: dxc-cache
+        with:
+          path: ~/AppData/Local/apex-sim/dxc
+          key: dxc-${{ hashFiles('crates/render/dxc.toml') }}
+
+      - name: Fetch DXC
+        if: steps.dxc-cache.outputs.cache-hit != 'true'
+        run: cargo xtask dxc fetch --yes
+
+      - name: cargo xtask verify --only clippy
+        shell: bash
+        run: bash .github/scripts/check.sh "Clippy" out/verify/summary.json -- cargo xtask verify --only clippy
+
+      - name: cargo xtask envelope
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          DETAILS_MD: out/envelope/envelope.md
+        run: bash .github/scripts/check.sh "FF1600 envelope" out/envelope/result.json -- cargo xtask envelope
+
+      - name: drive scenario all --seeds 4
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash .github/scripts/check.sh "Scenarios" out/scenario/result.json -- cargo run --release -p apex-drive -- scenario all --seeds 4
+
+      - name: apex-props run all
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash .github/scripts/check.sh "Properties" out/props/result.json -- cargo run --release -p apex-props -- run all
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: sim
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            out/verify
+            out/envelope/*.md
+            out/envelope/*.json
+            out/envelope/*.log
+            out/envelope/run-*/*.log
+            out/scenario
+            out/props
+            out/evidence
