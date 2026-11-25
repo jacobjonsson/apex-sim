@@ -705,6 +705,12 @@ logged lap of a real car (speed trace per corner).
 
 ## Validation targets and results
 
+The manoeuvre suite (`chassis-rig manoeuvres`, docs/MANOEUVRES.md,
+APE-337) goes further than these targets. It covers ISO 4138 steady
+state, the ISO 7401 step steer and frequency response, load transfer
+against Newton, and the tires' slip curves, each with its own band and
+plots.
+
 Measured by `apex_vehicle::validation::measure` at 1 kHz (chassis-rig, 2026-11-17):
 
 The car is measured as its `[mass]` weighs it: with driver, the fuel tank
