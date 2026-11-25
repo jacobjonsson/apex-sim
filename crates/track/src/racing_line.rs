@@ -30,6 +30,7 @@ pub struct GripLimits {
     pub crest: f64,
     pub transfer: f64,
     pub brake_front: Option<f64>,
+    pub scrub: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -54,7 +55,7 @@ impl AxleGrip {
 impl GripLimits {
     pub fn uniform(lateral: f64, braking: f64, traction: f64, top_speed: f64, downforce: f64) -> Self {
         let axle = AxleGrip { downforce, ..AxleGrip::PLAIN };
-        Self { lateral, braking, traction, top_speed, front: axle, rear: axle, weight_front: 0.5, drive_front: 0.0, crest: 1.0, transfer: 0.0, brake_front: None }
+        Self { lateral, braking, traction, top_speed, front: axle, rear: axle, weight_front: 0.5, drive_front: 0.0, crest: 1.0, transfer: 0.0, brake_front: None, scrub: 0.0 }
     }
 
     pub fn loads(&self, line: &RacingLine, i: usize, v: f64) -> [f64; 2] {
@@ -131,6 +132,10 @@ impl GripLimits {
         Self::largest(4.0 * self.traction, |a| {
             self.left(self.loads_at(line, i, v, a), ay).is_some_and(|[f, r]| a <= self.traction * (df * f + (1.0 - df) * r))
         })
+    }
+
+    pub fn cornering_drag(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
+        self.scrub * self.demand(line, i, v)
     }
 
     pub(crate) fn corner_speed(&self, line: &RacingLine, i: usize) -> f64 {
@@ -260,7 +265,7 @@ impl RacingLine {
     }
 
     pub(crate) fn driven(&self, grip: &GripLimits, power: &impl Fn(f64) -> f64, drag: &impl Fn(f64) -> f64, i: usize, v: f64, seg: f64) -> f64 {
-        let a = grip.traction_at(self, i, v).min(power(v)) - drag(v) - self.climb(i);
+        let a = grip.traction_at(self, i, v).min(power(v) - grip.cornering_drag(self, i, v)) - drag(v) - self.climb(i);
         (v * v + 2.0 * a.max(0.0) * seg).sqrt()
     }
 
@@ -598,5 +603,25 @@ mod tests {
         let forward = GripLimits { brake_front: Some(0.7), ..g }.braking_at(&straight, 0, 20.0);
         assert!((matched - ideal).abs() < 0.01 * ideal, "matched {matched} vs ideal {ideal}");
         assert!(forward < 0.95 * ideal, "too far forward {forward} vs {ideal}");
+    }
+
+    #[test]
+    fn cornering_drag_takes_from_the_power_not_the_grip() {
+        let l = ring(100.0);
+        let plain = GripLimits { top_speed: 120.0, ..grip(1.3) };
+        let scrubbing = GripLimits { scrub: 0.03, ..plain };
+        let v = (0.6 * plain.lateral * 100.0).sqrt();
+        let ay = v * v / 100.0;
+        let gain = |g: &GripLimits, power: f64| {
+            let next = l.driven(g, &|_| power, &|_| 0.0, 0, v, 1.0);
+            0.5 * (next * next - v * v)
+        };
+        let short = 0.5;
+        assert!((gain(&plain, short) - gain(&scrubbing, short) - 0.03 * ay).abs() < 1e-9, "power-limited: the drag comes off");
+        let ample = 50.0;
+        assert!((gain(&plain, ample) - gain(&scrubbing, ample)).abs() < 1e-9, "grip-limited: the friction circle already holds it");
+        let mut straight = ring(100.0);
+        straight.curvature.fill(0.0);
+        assert_eq!(scrubbing.cornering_drag(&straight, 0, v), 0.0);
     }
 }
