@@ -104,7 +104,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     let mut barriers = venue.barriers();
     let mut marshal = crate::marshal::Marshal::default();
     let mut worst_line: f64 = 0.0;
-    let mut tires = TireLapStats::default();
+    let mut tires = TireLapStats::new(&car);
     let mut steering = SteeringWatch::new(1.0 / f64::from(PHYSICS_HZ), FfbConfig::default().ramp_in.as_secs_f64());
     let mut steering_laps: Vec<SteeringLap> = Vec::new();
     let mut thermal_laps: Vec<ThermalLap> = Vec::new();
@@ -282,6 +282,13 @@ struct TireLapStats {
     lowest: [f64; 2],
     brakes: Option<BrakeLapStats>,
     plank_at_start: Vec<f64>,
+    pads_at_start: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LapWear {
+    plank: Vec<f64>,
+    pads: Option<[f64; 4]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -293,16 +300,22 @@ struct BrakeLapStats {
     pad_hottest: [f64; 2],
     caliper_hottest: [f64; 2],
     travel: [f64; 2],
-    pads_at_start: Option<[f64; 4]>,
     energy: [f64; 2],
 }
 
 impl TireLapStats {
-    fn add(&mut self, car: &Car, out: &CarOutput) {
-        if self.steps == 0.0 {
-            self.lowest = [f64::INFINITY; 2];
-            self.plank_at_start = car.plank_wear().to_vec();
+    fn new(car: &Car) -> Self {
+        Self { lowest: [f64::INFINITY; 2], plank_at_start: car.plank_wear().to_vec(), pads_at_start: car.pad_thickness(), ..Self::default() }
+    }
+
+    fn wear(&self, car: &Car) -> LapWear {
+        LapWear {
+            plank: car.plank_wear().iter().zip(&self.plank_at_start).map(|(now, start)| now - start).collect(),
+            pads: self.pads_at_start.zip(car.pad_thickness()).map(|(start, now)| [0, 1, 2, 3].map(|i| start[i] - now[i])),
         }
+    }
+
+    fn add(&mut self, car: &Car, out: &CarOutput) {
         self.steps += 1.0;
         for i in [FL, FR, RL, RR] {
             let axle = usize::from(i >= RL);
@@ -328,7 +341,6 @@ impl TireLapStats {
                 pad_hottest: [f64::NEG_INFINITY; 2],
                 caliper_hottest: [f64::NEG_INFINITY; 2],
                 travel: [0.0; 2],
-                pads_at_start: car.pad_thickness(),
                 energy: [0.0; 2],
             });
             for i in [FL, FR, RL, RR] {
@@ -389,11 +401,11 @@ impl TireLapStats {
                 )
             };
             line += &format!("\n         brake discs {} | {}", axle(0), axle(1));
-            let wear = |a: usize| match (b.pads_at_start, car.pad_thickness()) {
-                (Some(s), Some(e)) => {
+            let worn = self.wear(car).pads;
+            let wear = |a: usize| match (worn, car.pad_thickness()) {
+                (Some(w), Some(e)) => {
                     let k = 2 * a;
-                    let worn = (s[k] - e[k]).max(s[k + 1] - e[k + 1]);
-                    format!(", pads -{:.1} um ({:.2} mm left)", worn * 1e6, e[k].min(e[k + 1]) * 1e3)
+                    format!(", pads -{:.1} um ({:.2} mm left)", w[k].max(w[k + 1]) * 1e6, e[k].min(e[k + 1]) * 1e3)
                 }
                 _ => String::new(),
             };
@@ -412,7 +424,60 @@ impl TireLapStats {
         if let Some(text) = plank_wear_text(car, &self.plank_at_start, "laps") {
             line += &format!("\n         plank {text}");
         }
-        *self = Self::default();
+        *self = Self::new(car);
         (line, thermal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apex_vehicle::aero::PlankParams;
+    use apex_vehicle::{CarDefinition, Controls};
+
+    fn ff1600_with_a_low_plank() -> Car {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let mut def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap();
+        def.params.plank = Some(PlankParams {
+            skids: vec![[0.0, 0.0, 0.004]],
+            stiffness: 2e5,
+            damping: 2e3,
+            friction: 0.4,
+            wear_mm3_per_n_m: Some(0.05),
+            skid_area_mm2: Some(2000.0),
+            wear_limit_mm: None,
+        });
+        let mut car = Car::new(def);
+        car.set_speed(30.0);
+        car
+    }
+
+    #[test]
+    fn the_wear_of_each_lap_adds_up_to_the_runs() {
+        let mut car = ff1600_with_a_low_plank();
+        let (plank_before, pads_before) = (car.plank_wear().to_vec(), car.pad_thickness().unwrap());
+        let mut stats = TireLapStats::new(&car);
+        let mut laps = Vec::new();
+        let dt = 1.0 / f64::from(PHYSICS_HZ);
+        for k in 0..6000 {
+            let braking = k % 1500 < 600;
+            let controls = Controls { brake: if braking { 1.0 } else { 0.0 }, throttle: if braking { 0.0 } else { 1.0 }, ..Default::default() };
+            let out = car.step(&controls, dt);
+            stats.add(&car, &out);
+            if k % 1000 == 999 {
+                laps.push(stats.wear(&car));
+                stats.take(&car);
+            }
+        }
+        let plank: Vec<f64> = (0..plank_before.len()).map(|i| laps.iter().map(|l| l.plank[i]).sum()).collect();
+        let pads = [0, 1, 2, 3].map(|i| laps.iter().map(|l| l.pads.unwrap()[i]).sum::<f64>());
+        let total_plank: Vec<f64> = car.plank_wear().iter().zip(&plank_before).map(|(n, s)| n - s).collect();
+        let total_pads = [0, 1, 2, 3].map(|i| pads_before[i] - car.pad_thickness().unwrap()[i]);
+        println!("plank per lap summed {plank:?}, over the run {total_plank:?}; pads {pads:?}, {total_pads:?}");
+        assert!(total_plank.iter().all(|&w| w > 0.0), "the test plank should wear: {total_plank:?}");
+        assert!(total_pads.iter().all(|&w| w > 0.0), "the pads should wear: {total_pads:?}");
+        for (lap, run) in plank.iter().zip(&total_plank).chain(pads.iter().zip(&total_pads)) {
+            assert!((lap - run).abs() <= 1e-12 * run, "laps add up to {lap:e}, the run wore {run:e}");
+        }
     }
 }
