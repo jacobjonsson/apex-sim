@@ -239,6 +239,16 @@ failed check. `cargo xtask report [PATH|latest]` prints any result or
 bundle (also `out/scenario/result.json` from `drive scenario`); `drive
 preview|bench|lap --summary FILE` writes a single run's raw JSON.
 
+Changes reach `main` through pull requests. CI (README.md, "CI") runs the
+tests, clippy, the FF1600 envelope, `drive scenario all --seeds 4` and
+`apex-props run all` on every PR, each check's report on the run's
+summary page; needs review fails a check there too. It runs no preview
+shots, bench or perf gate, so run `cargo xtask verify` (with `--perf`
+where it applies) on the PC before opening the PR. `gh pr checks` shows
+the PR's checks; the nightly workflow (long-run suite, `envelope
+--twice`, more property cases) runs on demand with `gh workflow run
+Nightly --ref BRANCH`.
+
 - `--perf` for anything touching physics, FFB, rendering or audio: also
   a short `drive bench` and three `preview 12` runs, their
   medians gated against this machine's baseline in

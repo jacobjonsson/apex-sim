@@ -101,6 +101,33 @@ which those programs look for. SimPro shows the session as Assetto Corsa.
 Turn it off with `[dash] enabled = false` in `config/controls.toml` or
 `--no-dash`.
 
+## CI
+
+Every change reaches `main` through a pull request. GitHub Actions
+(`.github/workflows/ci.yml`) checks each PR and each push to `main` on
+two Windows runners side by side:
+
+- **Tests and references**: `cargo xtask verify --only test`, the
+  workspace's tests and the governed references (`refs`).
+- **Clippy, FF1600 envelope, scenarios and properties**: `cargo xtask
+  verify --only clippy`, `cargo xtask envelope`, `drive scenario all
+  --seeds 4` and `apex-props run all`. Each step runs even when the one
+  before it failed.
+
+Each check writes its `cargo xtask report` to the run's summary page and
+uploads its `out/` results as the run's artifacts. Exit 3, needs review
+(a baseline, band or reference changed or missing), fails the check with
+"needs review": Jacob approves such a change before the PR merges.
+
+`.github/workflows/nightly.yml` runs the slower suites at 02:00 UTC when
+`main` moved in the last day, and on demand (Actions > Nightly > Run
+workflow, any branch): the long-run scenario suite (`verify --only
+long`), `envelope --twice` and `apex-props run all --cases 400`.
+
+CI does not run the preview shots, the bench or the perf gate (they need
+a GPU and a fixed machine): `cargo xtask verify` on the PC still does.
+docs/adr/workspace/ci-workflows.md has the reasons.
+
 ## Builds for agents
 
 Agents work in git worktrees (`.claude/worktrees/`, `~/.t3/worktrees/`),
