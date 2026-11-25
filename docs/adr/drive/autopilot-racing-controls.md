@@ -1,8 +1,8 @@
 # The racing robot steers by feedforward curvature with damped path feedback, and drives its pedals from the plan with traction and lock control
 
 - Status: accepted
-- Code: `tools/drive/src/autopilot.rs` (`Autopilot::racing_controls`, `feather`, `traction`, `shift`, `TRACTION_SLIP`, `TRACTION_SQUEEZE`, `LOCK_SLIP`, `LOCK_SQUEEZE`, `BRAKE_FEEL_*`, `PUSH_LIFT`, `SPEED_LEAD`, `FEED_LEAD`, `cornering_drag`, `LEAD`, `HAND`, `Join`, `JOIN_SLOPE`, `ease_to_line`)
-- Issues: APE-20, APE-35, APE-176, APE-188, APE-215, APE-376, APE-409, APE-459
+- Code: `tools/drive/src/autopilot.rs` (`Autopilot::racing_controls`, `feather`, `traction`, `lift_past`, `spin_allowed`, `drive_curve`, `shift`, `TRACTION_SLIP`, `TRACTION_SQUEEZE`, `KICK_TIME`, `KICK_SLIP`, `LOCK_SLIP`, `LOCK_SQUEEZE`, `BRAKE_FEEL_*`, `PUSH_LIFT`, `SPEED_LEAD`, `FEED_LEAD`, `cornering_drag`, `LEAD`, `HAND`, `Join`, `JOIN_SLOPE`, `ease_to_line`)
+- Issues: APE-20, APE-35, APE-176, APE-188, APE-215, APE-376, APE-409, APE-459, APE-461
 
 ## Context
 
@@ -24,6 +24,8 @@ The racing robot follows its plan's line and speed profile near the car's limit,
 
   so a wheel just past it costs a little pedal and a sliding one much, and the foot comes back over `LOCK_SQUEEZE` (0.05 s) once the wheel turns. A fixed cut of 40 % at every lock was slower on warm brakes than on cold ones (APE-188).
 - **Wheelspin** (`traction`), at any speed (APE-35 launches; APE-176 a crest, or a corner exit on a light rear), on whichever wheels the car drives: past `TRACTION_SLIP` (0.1, just past the tires' peak of 7-10 %) it lifts at once to (TRACTION_SLIP / spin)^2 of the throttle, and the foot comes back over `TRACTION_SQUEEZE` (0.05 s) rather than stabbing straight back into the spin; a 0.2 s comeback cost ~0.1 s a lap on corner exits.
+- **An upshift's kick** (`spin_allowed`, APE-461): for `KICK_TIME` (0.3 s) after an upshift engages, the robot lets the driven wheels spin to `KICK_SLIP` (0.3) before it lifts. A flat upshift's spin comes from the clutch, not the foot: the closed clutch slips at its capacity while it pulls the engine down to the new gear (`vehicle/drivetrain-gearbox-dogs.md`), and the wheel torque is the clutch's whatever the throttle. The FF1600's 2 -> 3 at Zandvoort's s ~2516 m, at 1.2 g, spins the rears to 0.23 with the usual lift and 0.27 without, and they recover by themselves within 0.3 s either way; the lift held the throttle at 0.1-0.3 for ~0.1 s and took another 0.25 s to come back. Lap 3, Zandvoort: 1:55.494 -> 1:55.360 at the full grip, 2:00.141 -> 2:00.044 at the default pace, 1:59.873 -> 1:59.767 on the kerb line. Holding the gear through the corner instead (no upshift above 0.5-0.85 of the plan's lateral grip, up to 6650 rpm) was 0.9-1.8 s slower.
+- **The drive curve** (`drive_curve`) is measured with the plain lift past `TRACTION_SLIP`, not the kick's allowance. The curve is drive force by speed and the throttle's feedforward divides by it, but a kick is a transient at the shift's speed, not drive the car has there: measured with the allowance, the 1 -> 2 kick's flywheel energy put 100 kW at the wheels into the 20 m/s bin (61 before; the engine makes 80), the robot under-throttled there, and the lap was 0.18 s slower at the full grip (1:55.537); the curve smoothed over 3 m/s, 0.32 s slower (1:55.677).
 - **Understeer**: past the front tires' peak slip angle the front has no more to give, and power only takes load off it; lifting puts load back and slows the car into what grip there is. The throttle is all off `PUSH_LIFT` (0.5 of the peak) past it.
 - **Shifts** go by the ECU's rpm, its mean over a firing interval: on the crank's own speed the firing pulses would pick the shift.
 
