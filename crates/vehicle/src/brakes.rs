@@ -470,13 +470,16 @@ impl AxleBrakeParams {
 }
 
 pub(crate) fn by_temperature(pts: &[[f64; 2]], t: f64) -> f64 {
-    let c = t - ZERO_CELSIUS;
-    match pts.iter().position(|q| q[0] > c) {
+    interpolate(pts, t - ZERO_CELSIUS)
+}
+
+pub(crate) fn interpolate(pts: &[[f64; 2]], x: f64) -> f64 {
+    match pts.iter().position(|q| q[0] > x) {
         None => pts[pts.len() - 1][1],
         Some(0) => pts[0][1],
         Some(k) => {
-            let ([t0, m0], [t1, m1]) = (pts[k - 1], pts[k]);
-            m0 + (m1 - m0) * (c - t0) / (t1 - t0)
+            let ([x0, y0], [x1, y1]) = (pts[k - 1], pts[k]);
+            y0 + (y1 - y0) * (x - x0) / (x1 - x0)
         }
     }
 }

@@ -438,6 +438,19 @@ pedal_travel = [0.3, 0.7]          # clutch pedal: fully engaged below 30 %, fre
 heat_capacity = 1600.0              # J/K
 cooling = [2.0, 0.075]              # W/K at rest + per (rad/s)^0.8 of engine speed: ~15 W/K at 6000 rpm, ~110 s to cool
 mu_by_temperature_c = [[20.0, 0.35], [250.0, 0.35], [300.0, 0.32], [350.0, 0.27], [400.0, 0.21], [450.0, 0.16]]
+# The lining wears with the energy slipped (APE-469): Archard's law, an
+# organic facing at ~2e-13 m^3/(N m) [est] over both faces of the 184 mm
+# disc (~280 cm^2), ~0.02 mm/MJ cool, climbing fast once the resin cooks
+# above ~250 degC [est]. A launch slips ~0.03 MJ, so a cool clutch takes
+# thousands of launches to wear through; a cooked one, a few hundred.
+# lining_mm is the wear allowance down to the rivets, both faces together.
+# As it wears, the pressure plate moves toward the flywheel and the
+# diaphragm spring's clamp load first rises (new is set just short of its
+# Belleville curve's peak) then falls [est], so the torque capacity, and
+# with it the pedal point where the clutch bites, moves.
+lining_mm = 1.5
+wear_mm_per_mj_by_temperature_c = [[20.0, 0.02], [200.0, 0.02], [250.0, 0.03], [300.0, 0.08], [350.0, 0.25], [400.0, 0.8], [450.0, 2.5]]
+clamp_by_wear_mm = [[0.0, 1.0], [0.5, 1.07], [1.0, 1.04], [1.5, 0.88]]
 
 # The lining grips more stuck than sliding (APE-465): a stuck clutch holds
 # static_ratio x the sliding capacity before it breaks away, then slides at

@@ -95,6 +95,7 @@ pub(crate) fn telemetry_channels() -> Vec<Channel> {
     ch.push(Channel::new("assist_torque", "N m"));
     ch.push(Channel::new("clutch_temperature", "degC"));
     ch.push(Channel::new("clutch_power", "kW"));
+    ch.push(Channel::new("clutch_lining", "mm"));
     ch.push(Channel::new("ffb_final", "-"));
     ch.push(Channel::new("ffb_final_min", "-"));
     ch.push(Channel::new("ffb_final_max", "-"));
@@ -176,7 +177,7 @@ pub(crate) fn telemetry_row(
     row.extend(a.pressure);
     row.extend([f64::from(u8::from(a.abs_active())), a.torque_cap, f64::from(u8::from(a.esc_active))]);
     row.extend([out.rack_torque, out.assist_torque]);
-    row.extend([car.clutch_temperature() - ZERO_CELSIUS, out.drivetrain.clutch_power / 1e3]);
+    row.extend([car.clutch_temperature() - ZERO_CELSIUS, out.drivetrain.clutch_power / 1e3, car.clutch_lining().map_or(f64::NAN, |l| l * 1e3)]);
     let w = ffb.thread;
     row.extend([w.last, w.min, w.max, w.soft_lock_peak]);
 }
