@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 pub const VELOCITY_FILTER_TAU: f64 = 0.003;
+pub const SOFT_LOCK_RAMP_DEG: f64 = 12.0;
 pub const FORCE_STEPS: i32 = 10_000;
 
 pub fn quantize_force(fraction: f64) -> i32 {
@@ -23,6 +24,10 @@ impl SoftLock {
         let stiffness = half_rotation / ramp;
         let damping = 0.04 * stiffness;
         Self { position, stiffness, damping }
+    }
+
+    pub fn at_car_lock(lock: f64, half_rotation: f64) -> Self {
+        Self::new(lock, half_rotation, SOFT_LOCK_RAMP_DEG.to_radians())
     }
 
     pub fn force(&self, pos: f64, vel: f64) -> f64 {
@@ -255,7 +260,7 @@ mod tests {
     fn soft_lock_settles_where_the_old_one_chattered() {
         let old = SoftLock { position: 200.0 / 450.0, stiffness: 450.0 / 5.0, damping: 0.0 };
         assert!(bounces(old, 12, 0.010) >= 5, "old wall should chatter");
-        let new = SoftLock::new(200.0, 450.0, 10.0);
+        let new = SoftLock::new(200.0, 450.0, SOFT_LOCK_RAMP_DEG);
         let n = bounces(new, 2, VELOCITY_FILTER_TAU);
         assert!(n <= 1, "new wall reversed {n} times");
     }

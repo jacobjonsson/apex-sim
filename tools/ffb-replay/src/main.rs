@@ -1,3 +1,4 @@
+mod end_stop;
 mod signal;
 mod suite;
 mod track;
@@ -757,6 +758,11 @@ fn try_main() -> AnyResult<()> {
     let mut ambient_c = 20.0;
     let mut summary: Option<PathBuf> = None;
     let mut signal_mode = false;
+    let mut end_stop_mode = false;
+    let mut output_delay_ms = FFB_DELAY_MS;
+    let mut position_delay_ms = 0;
+    let mut lock_ramp_deg = None;
+    let mut lock_damping_s = None;
     let mut session_given = false;
     let mut faults = Vec::new();
     let mut signal_rig = SignalArgs::default();
@@ -769,6 +775,11 @@ fn try_main() -> AnyResult<()> {
         match a.as_str() {
             "hands-off" => hands_off_mode = true,
             "signal" => signal_mode = true,
+            "end-stop" => end_stop_mode = true,
+            "--output-delay" => output_delay_ms = value("--output-delay")? as usize,
+            "--lock-ramp" => lock_ramp_deg = Some(value("--lock-ramp")?),
+            "--lock-damping" => lock_damping_s = Some(value("--lock-damping")?),
+            "--position-delay" => position_delay_ms = value("--position-delay")? as usize,
             "--inject" => faults.push(virtual_wheel::Fault::parse(&args.next().ok_or("--inject needs KIND@SECONDS")?)?),
             "--base" => signal_rig.base_max_torque = value("--base")?,
             "--rotation" => signal_rig.rotation_deg = value("--rotation")?,
@@ -820,6 +831,38 @@ fn try_main() -> AnyResult<()> {
         }
         return Ok(());
     }
+    if end_stop_mode {
+        let scale = RimScale { gain: rig.gain, base_max_torque: signal_rig.base_max_torque, half_rotation: (0.5 * signal_rig.rotation_deg).to_radians() };
+        let mut vrig = virtual_wheel::Rig::for_car(&def, scale, signal_rig.max_output, rig.speed);
+        if let Some(lock) = &mut vrig.policy.soft_lock {
+            if let Some(ramp) = lock_ramp_deg {
+                let damping_s = lock.damping / lock.stiffness;
+                lock.stiffness = scale.half_rotation / ramp.to_radians();
+                lock.damping = damping_s * lock.stiffness;
+            }
+            if let Some(tau) = lock_damping_s {
+                lock.damping = tau * lock.stiffness;
+            }
+        }
+        let base = end_stop::Loop {
+            rim_inertia: rig.rim_inertia,
+            base_max_torque: signal_rig.base_max_torque,
+            output_delay_ms,
+            position_delay_ms,
+            physics_delay_ms: rig.physics_delay_ms,
+            speed: rig.speed,
+        };
+        let chattering = end_stop::run(&def, &vrig, base);
+        if let Some(p) = &summary {
+            write_summary(p, "end-stop", &car_file)?;
+        }
+        if chattering > 0 {
+            return Err(format!("end-stop: {chattering} holds chatter at {output_delay_ms} ms output delay or less").into());
+        }
+        println!("
+end-stop: every hand holds the rim still at {output_delay_ms} ms output delay or less");
+        return Ok(());
+    }
     if signal_mode {
         let scale = RimScale { gain: rig.gain, base_max_torque: signal_rig.base_max_torque, half_rotation: (0.5 * signal_rig.rotation_deg).to_radians() };
         let vrig = virtual_wheel::Rig::for_car(&def, scale, signal_rig.max_output, rig.speed);
@@ -848,7 +891,7 @@ fn try_main() -> AnyResult<()> {
         return Ok(());
     }
     if summary.is_some() {
-        return Err("--summary is for the hands-off, parking and signal rigs".into());
+        return Err("--summary is for the hands-off, parking, signal and end-stop rigs".into());
     }
     if track_mode {
         let sel = apex_track::TrackLibrary::select(Path::new("data"), track_arg.as_deref())?;

@@ -84,7 +84,13 @@ We track the project in Linear, team **APE**
     oscillation (spectra, `out/ffb-replay/signal/`), non-finite, over the
     cap and bit-for-bit reproducibility, each as time windows. Injected
     faults (spike, nan, gap, late, osc, clip, drift) must each be found
-    at their time and nothing else; a clean run must find nothing
+    at their time and nothing else; a clean run must find nothing.
+    `ffb-replay end-stop [--rim-inertia J] [--position-delay MS]
+    [--output-delay MS] [--lock-ramp DEG] [--lock-damping S]` holds a
+    simulated rim on the soft lock with a hand (spring-damper past the
+    lock) and the car's rack torque, in closed loop through the FFB
+    thread's policy, and says for each hand, speed and loop delay
+    whether it holds still or chatters (and at what frequency)
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `cargo run --release -p apex-drive -- scenario NAME|all|list

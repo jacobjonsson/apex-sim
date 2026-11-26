@@ -1,7 +1,7 @@
 use apex_core::latency::{self, Measured};
 use apex_core::telemetry::stream::{Lane, Streamer};
 use apex_core::telemetry::Channel;
-use apex_platform::ffb::{self, FfbConfig, FfbLatency, FfbStats};
+use apex_platform::ffb::{self, FfbConfig, FfbLatency, FfbStats, OutputWindow};
 use apex_track::Track;
 use apex_vehicle::car::{FL, FR, RL, RR};
 use apex_tire::thermal::ZERO_CELSIUS;
@@ -95,7 +95,24 @@ pub(crate) fn telemetry_channels() -> Vec<Channel> {
     ch.push(Channel::new("assist_torque", "N m"));
     ch.push(Channel::new("clutch_temperature", "degC"));
     ch.push(Channel::new("clutch_power", "kW"));
+    ch.push(Channel::new("ffb_final", "-"));
+    ch.push(Channel::new("ffb_final_min", "-"));
+    ch.push(Channel::new("ffb_final_max", "-"));
+    ch.push(Channel::new("ffb_soft_lock_peak", "-"));
     ch
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FfbRow {
+    pub(crate) command: f64,
+    pub(crate) thread: OutputWindow,
+}
+
+impl FfbRow {
+    pub(crate) fn command(command: f64) -> Self {
+        let none = f64::NAN;
+        Self { command, thread: OutputWindow { last: none, min: none, max: none, soft_lock_peak: none } }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -105,7 +122,7 @@ pub(crate) fn telemetry_row(
     car: &Car,
     out: &CarOutput,
     controls: &Controls,
-    ffb_out: f64,
+    ffb: FfbRow,
     track: Option<&Track>,
     hint: &mut Option<usize>,
 ) {
@@ -121,7 +138,7 @@ pub(crate) fn telemetry_row(
         out.acceleration.x / GRAVITY,
         car.state.angular_velocity.z.to_degrees(),
         out.steering_torque,
-        ffb_out,
+        ffb.command,
     ]);
     row.extend([FL, FR, RL, RR].map(|i| out.corners[i].fz));
     row.extend([FL, FR, RL, RR].map(|i| out.corners[i].wheel.slip_angle.to_degrees()));
@@ -160,6 +177,8 @@ pub(crate) fn telemetry_row(
     row.extend([f64::from(u8::from(a.abs_active())), a.torque_cap, f64::from(u8::from(a.esc_active))]);
     row.extend([out.rack_torque, out.assist_torque]);
     row.extend([car.clutch_temperature() - ZERO_CELSIUS, out.drivetrain.clutch_power / 1e3]);
+    let w = ffb.thread;
+    row.extend([w.last, w.min, w.max, w.soft_lock_peak]);
 }
 
 pub(crate) fn start_stream(port: Option<u16>, ffb_lane: bool) -> Option<Streamer> {

@@ -5,7 +5,7 @@ use apex_core::telemetry::CsvRecorder;
 use apex_core::{profile, profile_frame, profile_plot, profile_scope};
 use apex_platform::console;
 use apex_platform::dinput::{AXIS_COUNT, Access, DirectInput};
-use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, ForceFeedback, RimScale, SoftLock};
+use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, ForceFeedback, OutputWindow, RimScale, SoftLock};
 use crate::dash;
 use crate::pads;
 use crate::hud::{self, ClipMeter};
@@ -32,10 +32,8 @@ use super::AnyResult;
 use super::render_loop::render_loop;
 use super::step_meter::StepMeter;
 use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, PhysicsOut, Shared, handoffs, hud_data, steering_lock_deg};
-use super::telemetry::{FFB_LANE, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
+use super::telemetry::{FFB_LANE, FfbRow, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
 use super::venue::{Ended, Venue, format_lap, recover, save_replay, surface_text};
-
-const SOFT_LOCK_RAMP: f64 = 10.0 * std::f64::consts::PI / 180.0;
 
 const STARTER_MAX_CRANK: f64 = 3.0;
 
@@ -198,7 +196,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let ffb = ForceFeedback::start(FfbConfig {
         device: DeviceSelector::ProductNameContains(cfg.wheel_device.clone()),
         max_output: cfg.ffb_max_output,
-        soft_lock: Some(SoftLock::new(car_lock, half_rotation, SOFT_LOCK_RAMP)),
+        soft_lock: Some(SoftLock::at_car_lock(car_lock, half_rotation)),
         column: Some(column_feel(&steering.felt_column(), cfg.ffb_gain, cfg.base_max_torque_nm, half_rotation)),
         output_tap: streamer.as_mut().and_then(|s| s.take_producer(FFB_LANE)),
         ..Default::default()
@@ -303,6 +301,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let mut out = CarOutput::default();
     let mut controls = Controls::default();
     let mut ffb_out = 0.0;
+    let mut ffb_window = OutputWindow::EMPTY;
     let mut clip = ClipMeter::new();
     let mut ffb_meter = None;
     let lock_deg = steering_lock_deg(def);
@@ -421,12 +420,14 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             if log || streamer.is_some() {
                 let _phase = phase::enter(Phase::Telemetry);
                 let t = (now - start).as_secs_f64();
-                telemetry_row(&mut row, t, &car, &out, &controls, ffb_out, venue.track.as_deref(), &mut track_hint);
+                ffb_window = ffb_window.merge(ffb.take_output_window());
+                telemetry_row(&mut row, t, &car, &out, &controls, FfbRow { command: ffb_out, thread: ffb_window }, venue.track.as_deref(), &mut track_hint);
                 if let Some(s) = &streamer {
                     s.push(&row);
                 }
                 if log {
                     rec.record(&row);
+                    ffb_window = OutputWindow::EMPTY;
                 }
             }
             meter.end();

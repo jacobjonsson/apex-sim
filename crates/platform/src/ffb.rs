@@ -1,6 +1,6 @@
 use crate::dinput::{self, AXIS_COUNT, Access, Device, DeviceInfo, DirectInput};
 use crate::timing::{PreciseSleeper, set_current_thread_time_critical};
-pub use crate::ffb_policy::{ColumnFeel, OutputPolicy, RimScale, SoftLock, TickInput, TickOutput, VELOCITY_FILTER_TAU, WheelSpeed};
+pub use crate::ffb_policy::{ColumnFeel, OutputPolicy, RimScale, SOFT_LOCK_RAMP_DEG, SoftLock, TickInput, TickOutput, VELOCITY_FILTER_TAU, WheelSpeed};
 use apex_core::latency::{self, Histogram, NO_STAMP, Summary};
 use apex_core::telemetry::Channel;
 use apex_core::telemetry::stream::Producer;
@@ -195,6 +195,72 @@ impl AtomicF64 {
 
 const NEVER: u64 = u64::MAX;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutputWindow {
+    pub last: f64,
+    pub min: f64,
+    pub max: f64,
+    pub soft_lock_peak: f64,
+}
+
+impl Default for OutputWindow {
+    fn default() -> Self {
+        Self { last: 0.0, min: 0.0, max: 0.0, soft_lock_peak: 0.0 }
+    }
+}
+
+impl OutputWindow {
+    pub const EMPTY: Self = Self { last: f64::NAN, min: f64::INFINITY, max: f64::NEG_INFINITY, soft_lock_peak: 0.0 };
+
+    pub fn merge(self, later: Self) -> Self {
+        let soft_lock_peak = if later.soft_lock_peak.abs() > self.soft_lock_peak.abs() { later.soft_lock_peak } else { self.soft_lock_peak };
+        Self { last: later.last, min: self.min.min(later.min), max: self.max.max(later.max), soft_lock_peak }
+    }
+}
+
+#[derive(Debug)]
+struct OutputSpan {
+    last: AtomicF64,
+    min: AtomicU64,
+    max: AtomicU64,
+    soft_lock_peak: AtomicU64,
+}
+
+impl Default for OutputSpan {
+    fn default() -> Self {
+        Self {
+            last: AtomicF64::default(),
+            min: AtomicU64::new(f64::INFINITY.to_bits()),
+            max: AtomicU64::new(f64::NEG_INFINITY.to_bits()),
+            soft_lock_peak: AtomicU64::new(0f64.to_bits()),
+        }
+    }
+}
+
+fn update_f64(cell: &AtomicU64, keep: impl Fn(f64) -> Option<f64>) {
+    let _ = cell.try_update(Ordering::AcqRel, Ordering::Acquire, |bits| keep(f64::from_bits(bits)).map(f64::to_bits));
+}
+
+impl OutputSpan {
+    fn record(&self, output: f64, soft_lock: f64) {
+        self.last.store(output);
+        update_f64(&self.min, |m| (output < m).then_some(output));
+        update_f64(&self.max, |m| (output > m).then_some(output));
+        update_f64(&self.soft_lock_peak, |p| (soft_lock.abs() > p.abs()).then_some(soft_lock));
+    }
+
+    fn take(&self) -> OutputWindow {
+        let last = self.last.load();
+        let swap = |cell: &AtomicU64, reset: f64| f64::from_bits(cell.swap(reset.to_bits(), Ordering::AcqRel));
+        let (min, max) = (swap(&self.min, f64::INFINITY), swap(&self.max, f64::NEG_INFINITY));
+        let soft_lock_peak = swap(&self.soft_lock_peak, 0.0);
+        if min > max {
+            return OutputWindow { last, min: last, max: last, soft_lock_peak };
+        }
+        OutputWindow { last, min, max, soft_lock_peak }
+    }
+}
+
 #[derive(Debug)]
 struct Shared {
     epoch: Instant,
@@ -215,6 +281,7 @@ struct Shared {
     late: AtomicU64,
     stale: AtomicU64,
     errors: AtomicU64,
+    output: OutputSpan,
 }
 
 impl Shared {
@@ -273,6 +340,7 @@ impl ForceFeedback {
             late: AtomicU64::new(0),
             stale: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            output: OutputSpan::default(),
         });
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread_shared = Arc::clone(&shared);
@@ -308,6 +376,10 @@ impl ForceFeedback {
     pub fn wheel_position_stamped(&self) -> (f64, u64) {
         let stamp = self.shared.position_stamp.load(Ordering::Acquire);
         (self.shared.position.load(), stamp)
+    }
+
+    pub fn take_output_window(&self) -> OutputWindow {
+        self.shared.output.take()
     }
 
     pub fn latency(&self) -> FfbLatency {
@@ -460,6 +532,7 @@ fn run<D: FfbDevice>(
             shared.stale.fetch_add(1, Ordering::Relaxed);
         }
         let TickOutput { output, stale, .. } = tick;
+        shared.output.record(output, tick.soft_lock);
 
         let q = dinput::quantize_force(output);
         let mut written_ns = None;
@@ -588,6 +661,20 @@ mod tests {
         assert!(s.p50 >= MS, "{s}");
         assert!(s.p50 <= 6 * MS, "{s}");
         assert!(lat.set_to_write.p50 >= MS && lat.set_to_write.p50 <= lat.input_to_write.p50, "{lat:?}");
+    }
+
+    #[test]
+    fn the_output_window_spans_every_tick_since_the_last_read() {
+        let span = OutputSpan::default();
+        assert_eq!(span.take(), OutputWindow::default());
+        for (out, lock) in [(0.2, 0.0), (-0.4, -0.6), (0.9, 0.3), (0.1, 0.0)] {
+            span.record(out, lock);
+        }
+        assert_eq!(span.take(), OutputWindow { last: 0.1, min: -0.4, max: 0.9, soft_lock_peak: -0.6 });
+        let later = OutputWindow { last: 0.1, min: 0.1, max: 0.1, soft_lock_peak: 0.0 };
+        assert_eq!(span.take(), later);
+        let first = OutputWindow { last: -0.2, min: -0.3, max: 0.5, soft_lock_peak: 0.4 };
+        assert_eq!(OutputWindow::EMPTY.merge(first).merge(later), OutputWindow { last: 0.1, min: -0.3, max: 0.5, soft_lock_peak: 0.4 });
     }
 
     #[test]

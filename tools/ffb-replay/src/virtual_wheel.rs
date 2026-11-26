@@ -4,7 +4,6 @@ use apex_vehicle::{Car, CarDefinition, Controls};
 use std::f64::consts::TAU;
 use std::time::Duration;
 
-const SOFT_LOCK_RAMP_DEG: f64 = 10.0;
 const SCRIPT_SECONDS: f64 = 10.0;
 const OSCILLATION_SECONDS: f64 = 1.0;
 const OSCILLATION_AMPLITUDE: f64 = 0.1;
@@ -114,7 +113,7 @@ impl Rig {
             max_output,
             stale_timeout: Duration::from_millis(50),
             ramp_in: Duration::from_millis(500),
-            soft_lock: Some(SoftLock::new(steering.lock(), scale.half_rotation, SOFT_LOCK_RAMP_DEG.to_radians())),
+            soft_lock: Some(SoftLock::at_car_lock(steering.lock(), scale.half_rotation)),
             column: Some(ColumnFeel::at_rim(column.friction, column.damping, column.friction_speed, scale)),
         };
         Self { scale, policy, speed }

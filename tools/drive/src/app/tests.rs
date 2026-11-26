@@ -25,7 +25,7 @@ use super::{Cli, DEFAULT_AIR_C, DEFAULT_CAR, FuelArg, Mode, Options, ROAD_ABOVE_
 use super::playback::Playback;
 use super::session::{StarterButton, column_feel};
 use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, REPEATABLE_FRAME_STEPS, Shared, handoffs, lockstep_steps, repeatable_steps};
-use super::telemetry::{telemetry_channels, telemetry_row};
+use super::telemetry::{FfbRow, telemetry_channels, telemetry_row};
 use super::targets::{BAND_PACE_SHARE, CarTargets};
 use super::venue::{PadsArg, Pace, Robot, TireStart, Venue, format_lap, recover, track_mismatch};
 
@@ -283,11 +283,12 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!(venue(TireStart::default()).new_car().engine_temperature(), warm_oil);
 
     let mut row = Vec::new();
-    telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, 0.0, None, &mut None);
+    telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, FfbRow::command(0.0), None, &mut None);
     let channels = telemetry_channels();
-    assert_eq!(channels.len(), 99);
+    assert_eq!(channels.len(), 103);
     assert_eq!(row.len(), channels.len());
     let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
+    assert!(at("ffb_final").is_nan() && at("ffb_soft_lock_peak").is_nan(), "no FFB thread behind a replayed row");
     assert!((at("tire_surface_fl") - (warmed[FL].surface - ZERO_CELSIUS)).abs() < 1e-9);
     assert!((at("brake_disc_fl") - (braked[FL].disc - ZERO_CELSIUS)).abs() < 1e-9);
     assert!((at("tire_pressure_rr") - car.wheel(RR).pressure() / 1e3).abs() < 1e-9);
@@ -297,11 +298,12 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!(at("brake_vapour_rr"), braked[RR].vapour * 1e6);
     assert_eq!((at("brake_pressure_fl"), at("abs_active"), at("tc_torque_cap"), at("esc_active")), (0.0, 0.0, 0.0, 0.0));
     let o = CarOutput { rack_torque: 3.0, assist_torque: 2.0, steering_torque: 1.0, ..CarOutput::default() };
-    telemetry_row(&mut row, 0.0, &car, &o, &c, 0.0, None, &mut None);
+    telemetry_row(&mut row, 0.0, &car, &o, &c, FfbRow::command(0.0), None, &mut None);
     let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
     assert_eq!(at("rack_torque"), 3.0);
     assert_eq!(at("assist_torque"), 2.0);
-    assert_eq!(&channels[channels.len() - 2..].iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), &["clutch_temperature", "clutch_power"]);
+    let last: Vec<&str> = channels[channels.len() - 6..].iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(last, ["clutch_temperature", "clutch_power", "ffb_final", "ffb_final_min", "ffb_final_max", "ffb_soft_lock_peak"]);
     assert_eq!(at("clutch_temperature"), car.clutch_temperature() - ZERO_CELSIUS);
 }
 
@@ -329,7 +331,7 @@ fn aero_channels_reach_the_session_log() {
     for step in 0..1000 {
         last = car.step(&c, 1e-3);
         if step % 10 == 9 {
-            telemetry_row(&mut row, step as f64 * 1e-3, &car, &last, &c, 0.0, None, &mut None);
+            telemetry_row(&mut row, step as f64 * 1e-3, &car, &last, &c, FfbRow::command(0.0), None, &mut None);
             rec.record(&row);
         }
     }
@@ -954,7 +956,7 @@ fn a_steady_robot_step_allocates_nothing() {
         sound.touch(impulse, scrape);
         sound.update(car, out, &c, Some(&track), dt);
         let _phase = phase::enter(Phase::Telemetry);
-        telemetry_row(&mut row, k as f64 * dt, car, out, &c, 0.0, Some(&track), &mut hint);
+        telemetry_row(&mut row, k as f64 * dt, car, out, &c, FfbRow::command(0.0), Some(&track), &mut hint);
     };
     for k in 0..6000 {
         step(k, &mut car, &mut out);

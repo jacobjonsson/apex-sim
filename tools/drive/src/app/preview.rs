@@ -25,7 +25,7 @@ use super::display::{DisplayArgs, Shot, ShotView};
 use super::AnyResult;
 use super::render_loop::{RenderReport, render_loop};
 use super::shared::{PHYSICS_HZ, PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, SIMULATED_WRITE_TIME, Shared, handoffs, hud_data, repeatable_steps, steering_lock_deg};
-use super::telemetry::{FFB_LANE, PhysicsStepTime, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
+use super::telemetry::{FFB_LANE, FfbRow, PhysicsStepTime, ffb_measured, print_ffb_latency, print_ffb_stats, print_stream_stats, start_stream, telemetry_channels, telemetry_row, write_latency_summary};
 use super::venue::{Robot, Venue, marshal_robot, recover, save_replay};
 use super::step_meter::StepMeter;
 use super::summary::{PhysicsCost, RunTiming};
@@ -127,7 +127,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                         let _phase = phase::enter(Phase::Telemetry);
                         let t0 = Instant::now();
                         let t = (now - start).as_secs_f64();
-                        telemetry_row(&mut row, t, &car, &out, &c, device, venue.track.as_deref(), &mut track_hint);
+                        telemetry_row(&mut row, t, &car, &out, &c, FfbRow { command: device, thread: ffb.take_output_window() }, venue.track.as_deref(), &mut track_hint);
                         s.push(&row);
                         stream_time += t0.elapsed();
                     }

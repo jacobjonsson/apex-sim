@@ -22,7 +22,7 @@ use super::display::{DisplayArgs, Shot, ShotView};
 use super::AnyResult;
 use super::render_loop::render_loop;
 use super::shared::{PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, Shared, handoffs, hud_data, steering_lock_deg};
-use super::telemetry::{print_stream_stats, start_stream, telemetry_channels, telemetry_row};
+use super::telemetry::{FfbRow, print_stream_stats, start_stream, telemetry_channels, telemetry_row};
 use super::venue::{Venue, surface_text, track_mismatch};
 
 pub(crate) struct Playback<'a> {
@@ -250,7 +250,7 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
                         if let Some(s) = &streamer {
                             let device = -pb.out.steering_torque * device_scale;
                             let t = pb.time();
-                            telemetry_row(&mut row, t, &pb.car, &pb.out, &pb.controls, device, venue.track.as_deref(), &mut track_hint);
+                            telemetry_row(&mut row, t, &pb.car, &pb.out, &pb.controls, FfbRow::command(device), venue.track.as_deref(), &mut track_hint);
                             s.push(&row);
                         }
                     }
