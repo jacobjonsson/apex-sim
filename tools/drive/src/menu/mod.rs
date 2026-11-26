@@ -497,7 +497,7 @@ impl Menu {
         if kind.needs_wheel() && calibrate::find(&self.devices, &wheel).is_none() {
             return Outcome::Notice(format!("Wheel \"{wheel}\" not connected: calibrate the wheel first"));
         }
-        let mut c = Calibration::new(kind, &wheel, self.max_gears());
+        let mut c = Calibration::new(kind, &wheel, self.max_gears()).seeded(&self.controls);
         c.update(&self.devices, time);
         self.calibration = Some(c);
         self.screen = Screen::Calibrate;
@@ -783,7 +783,7 @@ mod tests {
         assert!(matches!(m.input(Select), Outcome::Notice(n) if n.contains("No wheel")));
         let mut wheel = DeviceSample::new("SIMAGIC Alpha");
         m.poll(vec![wheel.clone()], 0.0);
-        press(&mut m, &[Down, Down]);
+        press(&mut m, &[Down, Down, Down]);
         assert!(matches!(m.input(Select), Outcome::Notice(n) if n.contains("calibrate the wheel first")));
         press(&mut m, &[Home, Select]);
         assert_eq!((m.screen, m.calibration.as_ref().map(|c| c.kind)), (Screen::Calibrate, Some(Kind::Wheel)));
@@ -794,7 +794,7 @@ mod tests {
         let text = m.calibration.as_ref().unwrap().write_into(Some("ffb_gain = 0.5\n")).unwrap();
         m.calibration_saved(&text);
         assert_eq!((m.screen, m.controls.wheel.as_deref()), (Screen::Controls, Some("SIMAGIC Alpha")));
-        press(&mut m, &[Down, Down, Select]);
+        press(&mut m, &[Down, Down, Down, Select]);
         assert!(m.wheel_buttons_taken());
         press(&mut m, &[Back]);
         assert_eq!((m.screen, m.calibration.is_none()), (Screen::Controls, true));

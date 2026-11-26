@@ -105,8 +105,9 @@ fn walk(long: bool) -> Vec<Step> {
     s.extend([Press(Down), Press(Select), Wait(1.0), Shot("13_controls")]);
     s.extend([Press(Select), Wait(0.3), Shot("14_calibrate_wheel"), Axis(0, 0, 0.25), Wait(0.3), Shot("15_calibrate_wheel_found"), Press(Select), Wait(0.3)]);
     s.extend([Press(Down), Press(Select), Wait(0.6), Press(Select), Axis(1, 2, 0.2), Wait(0.3), Shot("16_calibrate_throttle")]);
-    s.extend([Axis(1, 2, 1.0), Wait(0.2), Axis(1, 2, -1.0), Press(Select), Axis(1, 5, 0.3), Wait(0.2), Axis(1, 5, -1.0), Press(Select), Press(Select)]);
+    s.extend([Axis(1, 2, 1.0), Wait(0.2), Axis(1, 2, -1.0), Press(Select), Axis(1, 5, 0.3), Wait(0.2), Axis(1, 5, -1.0), Press(Select)]);
     s.extend([Axis(1, 2, 0.0), Axis(1, 5, -0.5), Wait(0.3), Shot("17_calibrate_pedals_review"), Axis(1, 2, -1.0), Axis(1, 5, -1.0), Press(Select), Wait(0.5), Shot("18_controls_saved")]);
+    s.extend([Press(Down), Press(Select), Wait(0.3), Shot("18b_calibrate_clutch_choice"), Press(Back), Wait(0.3)]);
     s.extend([Press(Down), Press(Select), Buttons(0, 1 << 12), Wait(0.1), Buttons(0, 0), Wait(0.3), Shot("19_calibrate_buttons"), Press(Back), Press(Back)]);
     s.extend([Press(Up), Press(Up), Press(Up), Press(Up), Wait(1.0), Shot("20_main_drive"), Press(Select)]);
     s

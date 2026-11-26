@@ -1,4 +1,4 @@
-use super::calibrate::{self, AXIS_NAMES, Kind, Pedal, Step};
+use super::calibrate::{self, AXIS_NAMES, ClutchChoice, Kind, Pedal, Step};
 use super::settings::Field;
 use super::{CAR_ROWS_SHOWN, CarInfo, MainItem, Menu, Screen, TRACK_ROWS_SHOWN, TrackInfo, TrackOption};
 use apex_render::Overlay;
@@ -522,14 +522,14 @@ fn control_status(m: &Menu, kind: Kind) -> String {
     let set = |kind: Kind| kind.slots().iter().filter(|s| c.button(s.table, s.key).is_some()).count();
     match kind {
         Kind::Wheel => device(&c.wheel, "Not set"),
-        Kind::Pedals => {
-            let d = device(&c.pedals, "Not calibrated");
-            let clutch = match c.clutch_text() {
-                "automatic" => String::new(),
-                t => format!(", clutch {t}"),
-            };
-            if c.pedals.as_deref().is_some_and(|p| !p.is_empty()) { format!("{d}{clutch}") } else { d }
-        }
+        Kind::Pedals => device(&c.pedals, "Not calibrated"),
+        Kind::Clutch => match c.clutch_text() {
+            "automatic" => "None: automatic".into(),
+            "pedal" => "Foot pedal".into(),
+            "paddle" => "One paddle on the wheel".into(),
+            "two paddles" => "Two paddles on the wheel".into(),
+            _ => "Pedal and paddles".into(),
+        },
         Kind::Buttons => format!("{} of {} set", set(kind), kind.slots().len()),
         Kind::Shifter => match c.shifter_slots() {
             Some((_, gears, reverse)) => format!("{gears} gears{}", if reverse { " and reverse" } else { "" }),
@@ -573,13 +573,12 @@ fn live_controls(ui: &mut Ui, m: &Menu, [x, y, w]: [f32; 3]) {
         steering(ui, [x, ry, w], &d.name, d.axes[0], m.settings.wheel_rotation_deg);
         ry += 58.0;
     }
-    if let Some(d) = c.pedals.as_deref().and_then(|n| calibrate::find(&m.devices, n)) {
-        for p in Pedal::ALL {
-            if let Some(a) = c.pedal(p) {
-                let v = a.read(&d.axes);
-                level(ui, [x, ry, w], p.label(), v, &format!("{:.0} %", v * 100.0));
-                ry += 58.0;
-            }
+    for p in Pedal::ALL {
+        let device = if p.on_the_wheel() { &c.wheel } else { &c.pedals };
+        if let (Some(a), Some(d)) = (c.pedal(p), device.as_deref().and_then(|n| calibrate::find(&m.devices, n))) {
+            let v = a.read(&d.axes);
+            level(ui, [x, ry, w], p.label(), v, &format!("{:.0} %", v * 100.0));
+            ry += 58.0;
         }
     }
     if ry == y {
@@ -677,9 +676,20 @@ fn calibrate_screen(ui: &mut Ui, m: &Menu) {
     }
     let wy = ly + 470.0;
     ui.rect(lx + 28.0, wy, lw - 56.0, 1.0, RULE);
-    ui.kicker(lx + 40.0, wy + 24.0, "WATCHING", ACCENT);
+    ui.kicker(lx + 40.0, wy + 24.0, if c.step == Step::Choose { "CLUTCH" } else { "WATCHING" }, ACCENT);
     let row = [lx + 40.0, wy + 60.0, lw - 80.0];
     match c.step {
+        Step::Choose => {
+            let label = ui.style(18.0, 0.12);
+            for (j, choice) in ClutchChoice::ALL.into_iter().enumerate() {
+                let ry = wy + 50.0 + j as f32 * 60.0;
+                let cursor = c.choice == choice;
+                if cursor {
+                    ui.highlight(lx + 12.0, ry, lw - 24.0, 56.0);
+                }
+                ui.text(lx + 40.0, ry + 19.0, label, choice.label(), if cursor { INK } else { SOFT });
+            }
+        }
         Step::Pedal(_) => match c.pedal_live() {
             Some((dev, axis, v)) => level(ui, row, &format!("Axis {} on {dev}", AXIS_NAMES[axis.axis]), v, &format!("{:.0} %", v * 100.0)),
             None => {
@@ -734,7 +744,7 @@ fn calibrate_screen(ui: &mut Ui, m: &Menu) {
                 }
             }
         }
-        Kind::Pedals => {
+        Kind::Pedals | Kind::Clutch => {
             for (j, (p, v)) in c.pedals_live().into_iter().enumerate() {
                 level(ui, [row[0], row[1] + j as f32 * 58.0, row[2]], p.label(), v, &format!("{:.0} %", v * 100.0));
             }
@@ -752,6 +762,7 @@ fn footer(ui: &mut Ui, m: &Menu) {
         Screen::Controls => vec![("\u{2191}\u{2193}", "Select"), ("Enter", "Calibrate"), ("Esc", "Back")],
         Screen::Calibrate => match m.calibration.as_ref().map(|c| c.step) {
             Some(Step::Review) => vec![("Enter", "Save"), ("Esc", "Discard")],
+            Some(Step::Choose) => vec![("\u{2191}\u{2193}", "Select"), ("Enter", "Choose"), ("Esc", "Cancel")],
             Some(Step::Button(_) | Step::Gear(_)) => vec![("Enter", "Skip"), ("Esc", "Cancel")],
             Some(Step::Steer) | None => vec![("Esc", "Cancel")],
             Some(Step::Rest | Step::Pedal(_)) => vec![("Enter", "Next"), ("Esc", "Cancel")],
@@ -813,7 +824,7 @@ mod tests {
         let mut pedals = calibrate::DeviceSample::new("PurrPRO FORMULA PEDALS with a very long product name");
         pedals.axes[2] = -1.0;
         m.poll(vec![wheel.clone(), pedals.clone()], 0.0);
-        let walk: [&[Input]; 9] = [
+        let walk: [&[Input]; 12] = [
             &[],
             &[Input::Down, Input::Select],
             &[Input::Back, Input::Down, Input::Select],
@@ -821,10 +832,14 @@ mod tests {
             &[Input::Back, Input::Down, Input::Select],
             &[Input::Down, Input::Select],
             &[Input::Select],
-            &[Input::Select, Input::Select, Input::Select, Input::Select, Input::Select],
+            &[Input::Select, Input::Select],
+            &[Input::Back, Input::Down, Input::Select],
+            &[Input::Up, Input::Select],
+            &[Input::Select, Input::Select, Input::Select],
             &[Input::Back, Input::Down, Input::Select],
         ];
-        let screens = [Screen::Main, Screen::Track, Screen::Car, Screen::Settings, Screen::Controls, Screen::Calibrate, Screen::Calibrate, Screen::Calibrate, Screen::Calibrate];
+        let mut screens = [Screen::Calibrate; 12];
+        screens[..5].copy_from_slice(&[Screen::Main, Screen::Track, Screen::Car, Screen::Settings, Screen::Controls]);
         let extras = Extras { toast: Some(("Settings saved to config/controls.toml".into(), 1.0)), loading: Some("LOADING TRACK".into()) };
         for (i, inputs) in walk.into_iter().enumerate() {
             for &input in inputs {
@@ -835,11 +850,18 @@ mod tests {
                 m.poll(vec![wheel.clone(), pedals.clone()], 0.1 * i as f64);
             }
             assert_eq!(m.screen, screens[i]);
-            if i == 7 {
-                let c = m.calibration.as_ref().unwrap();
-                assert_eq!(c.step, Step::Review);
-                assert_eq!(c.found.pedals[Pedal::ClutchPaddle as usize].map(|a| a.axis), Some(3), "the rim's paddle");
-                assert_eq!(c.pedals_live().len(), 3, "throttle, brake and the paddle live");
+            let c = m.calibration.as_ref();
+            match i {
+                7 => assert_eq!(c.map(|c| (c.kind, c.step, c.pedals_live().len())), Some((Kind::Pedals, Step::Review, 2)), "throttle and brake live"),
+                8 => assert_eq!(c.map(|c| (c.kind, c.step, c.choice)), Some((Kind::Clutch, Step::Choose, ClutchChoice::Automatic))),
+                10 => {
+                    let c = c.unwrap();
+                    assert_eq!(c.step, Step::Review);
+                    assert_eq!(c.found.pedals[Pedal::ClutchPaddle as usize].map(|a| a.axis), Some(3), "the rim's paddle");
+                    assert_eq!(c.pedals_live().len(), 1, "the paddle live");
+                }
+                11 => assert_eq!(c.map(|c| c.kind), Some(Kind::Buttons)),
+                _ => {}
             }
             for region in [
                 Region { window_width: 1600.0, x0: 0.0, width: 1600.0, height: 900.0 },

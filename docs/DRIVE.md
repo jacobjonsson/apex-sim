@@ -78,7 +78,8 @@ This is `drive`'s manual (APE-443: it was the header of `tools/drive/src/main.rs
                              force feedback) while the menus are up: the
                              wheel's buttons and hat drive them, and the
                              Controls screen calibrates the wheel,
-                             pedals, buttons, shifter and menu buttons
+                             pedals, clutch, buttons, shifter and menu
+                             buttons
                              as the calibrate commands below do
   drive menu-preview         the front end with no devices; settings
                              go to a copy, out/menu-preview/
@@ -348,7 +349,8 @@ and from N only when nearly stopped. With an H-pattern shifter configured
 (drive calibrate-shifter) and found, the lever selects the gear instead;
 if it is missing or stops answering, sequential shifting takes over. The
 clutch is a pedal, one or two analog paddles on the rim, or automatic
-when none is calibrated (the Controls screen's Pedals step asks for each;
+when none is calibrated (the Controls screen's Clutch calibration asks
+which first: a foot pedal, paddles on the wheel or none, APE-473;
 `drive calibrate` finds the pedal only). With two paddles the second is
 the bite paddle: pulled fully it holds the clutch at `clutch_bite_point`
 (Settings, CLUTCH; 0..1 of the clutch's travel, default 0.6), and the

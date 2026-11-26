@@ -1,8 +1,8 @@
 # The clutch is the largest of a pedal, a master paddle and a bite paddle scaled to the bite point, read from the rim through the FFB thread
 
 - Status: accepted
-- Code: `tools/drive/src/app/config.rs` (`ControlsConfig::read_clutch`, `clutch_source`, `clutch_line`), `tools/drive/src/app/session.rs`, `tools/drive/src/menu/calibrate.rs` (`Pedal::ClutchPaddle`, `Pedal::BitePaddle`), `tools/drive/src/menu/settings.rs` (`Field::BitePoint`), `crates/platform/src/ffb.rs` (`WheelSample`, `ForceFeedback::wheel_axes`)
-- Issues: APE-466
+- Code: `tools/drive/src/app/config.rs` (`ControlsConfig::read_clutch`, `clutch_source`, `clutch_line`), `tools/drive/src/app/session.rs`, `tools/drive/src/menu/calibrate.rs` (`Pedal::ClutchPaddle`, `Pedal::BitePaddle`, `Kind::Clutch`, `ClutchChoice`), `tools/drive/src/menu/settings.rs` (`Field::BitePoint`), `crates/platform/src/ffb.rs` (`WheelSample`, `ForceFeedback::wheel_axes`)
+- Issues: APE-466, APE-473
 
 ## Context
 
@@ -35,9 +35,15 @@ and buttons.
   (docs/ARCHITECTURE.md). Opening the wheel a second time from the physics
   thread would need a second DirectInput handle to a device the FFB thread
   holds exclusively.
-- **Calibration** asks for the paddles after the clutch pedal, on the
-  wheel device only (never its steering axis or an axis already taken).
-  The bite paddle is asked only once a master is found. The console
+- **Calibration** is the Controls screen's own Clutch row (APE-473), not
+  steps of Pedals: it first asks for a foot pedal, paddles on the wheel or
+  none, and saving writes that one source and removes the others, so a
+  config never mixes a pedal and paddles from the menu. A foot pedal is
+  found on the configured pedal set only, on an axis the throttle and
+  brake do not use (so the pedals are calibrated first); paddles on the
+  wheel device only (never its steering axis or an axis already taken),
+  the master and then an optional bite paddle. Pedals finds throttle and
+  brake and leaves the clutch tables alone. The console
   `drive calibrate` still finds pedals only and keeps any paddles already
   in the config.
 - The physics sees one `Controls.clutch`, so replays record the combined
