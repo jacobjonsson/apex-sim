@@ -277,7 +277,9 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!(cold.clutch_temperature(), ambient.air);
     let mut cooked = cold.clone();
     cooked.set_clutch_temperature(ambient.air + 200.0);
+    cooked.set_clutch_lining(Some(0.4e-3));
     let reset = v.reset_car(&cooked);
+    assert_eq!(reset.clutch_lining(), Some(0.4e-3), "a reset keeps the clutch's wear");
     assert!(reset.engine_temperature() == ambient.air && !reset.drivetrain().stalled());
     assert_eq!(reset.clutch_temperature(), ambient.air + 200.0, "a reset keeps the clutch's heat");
     assert_eq!(venue(TireStart::default()).new_car().engine_temperature(), warm_oil);
@@ -285,7 +287,7 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     let mut row = Vec::new();
     telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, FfbRow::command(0.0), None, &mut None);
     let channels = telemetry_channels();
-    assert_eq!(channels.len(), 103);
+    assert_eq!(channels.len(), 104);
     assert_eq!(row.len(), channels.len());
     let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
     assert!(at("ffb_final").is_nan() && at("ffb_soft_lock_peak").is_nan(), "no FFB thread behind a replayed row");
@@ -302,9 +304,10 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
     assert_eq!(at("rack_torque"), 3.0);
     assert_eq!(at("assist_torque"), 2.0);
-    let last: Vec<&str> = channels[channels.len() - 6..].iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(last, ["clutch_temperature", "clutch_power", "ffb_final", "ffb_final_min", "ffb_final_max", "ffb_soft_lock_peak"]);
+    let last: Vec<&str> = channels[channels.len() - 7..].iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(last, ["clutch_temperature", "clutch_power", "clutch_lining", "ffb_final", "ffb_final_min", "ffb_final_max", "ffb_soft_lock_peak"]);
     assert_eq!(at("clutch_temperature"), car.clutch_temperature() - ZERO_CELSIUS);
+    assert_eq!(at("clutch_lining"), car.clutch_lining().unwrap() * 1e3);
 }
 
 #[test]

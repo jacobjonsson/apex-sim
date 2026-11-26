@@ -1,6 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
-use crate::brakes::{by_temperature, relax};
+use crate::brakes::{by_temperature, interpolate, relax};
 use serde::Deserialize;
 use std::f64::consts::PI;
 
@@ -413,16 +413,7 @@ pub struct ClutchFrictionParams {
 
 impl ClutchFrictionParams {
     pub fn sliding(&self, slip_rpm: f64) -> f64 {
-        let pts = &self.sliding_by_slip_rpm;
-        let x = slip_rpm.abs();
-        match pts.iter().position(|q| q[0] > x) {
-            None => pts[pts.len() - 1][1],
-            Some(0) => pts[0][1],
-            Some(k) => {
-                let ([x0, y0], [x1, y1]) = (pts[k - 1], pts[k]);
-                y0 + (y1 - y0) * (x - x0) / (x1 - x0)
-            }
-        }
+        interpolate(&self.sliding_by_slip_rpm, slip_rpm.abs())
     }
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -440,6 +431,15 @@ impl ClutchFrictionParams {
 impl ClutchParams {
     pub fn fade(&self, temperature: f64) -> f64 {
         self.thermal.as_ref().map_or(1.0, |t| t.fade(temperature))
+    }
+
+    pub fn capacity(&self, temperature: f64, lining: Option<f64>) -> f64 {
+        let clamp = self.thermal.as_ref().zip(lining).map_or(1.0, |(t, left)| t.clamp(left));
+        self.max_torque * self.fade(temperature) * clamp
+    }
+
+    pub fn new_lining(&self) -> Option<f64> {
+        self.thermal.as_ref().and_then(ClutchThermalParams::lining)
     }
 
     pub fn friction_ratio(&self, stuck: bool, slip_rpm: f64) -> f64 {
@@ -465,7 +465,8 @@ impl ClutchParams {
             (mu.windows(2).all(|w| w[1][0] > w[0][0]), "clutch.thermal.mu_by_temperature_c: temperatures must increase"),
             (mu.iter().all(|q| q[1] > 0.0 && q[1] < 2.0), "clutch.thermal.mu_by_temperature_c: mu must be in (0, 2)"),
         ];
-        checks.iter().find(|(ok, _)| !ok).map_or(Ok(()), |(_, msg)| Err(*msg))
+        checks.iter().find(|(ok, _)| !ok).map_or(Ok(()), |(_, msg)| Err(*msg))?;
+        t.validate_wear()
     }
 }
 
@@ -475,9 +476,53 @@ pub struct ClutchThermalParams {
     pub heat_capacity: f64,
     pub cooling: [f64; 2],
     pub mu_by_temperature_c: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub lining_mm: Option<f64>,
+    #[serde(default)]
+    pub wear_mm_per_mj_by_temperature_c: Option<Vec<[f64; 2]>>,
+    #[serde(default)]
+    pub clamp_by_wear_mm: Option<Vec<[f64; 2]>>,
 }
 
 impl ClutchThermalParams {
+    pub fn wears(&self) -> bool {
+        self.lining_mm.is_some() && self.wear_mm_per_mj_by_temperature_c.is_some()
+    }
+
+    pub fn lining(&self) -> Option<f64> {
+        self.wears().then(|| self.lining_mm.unwrap_or(0.0) * 1e-3)
+    }
+
+    pub fn wear_rate(&self, temperature: f64) -> f64 {
+        self.wear_mm_per_mj_by_temperature_c.as_deref().map_or(0.0, |w| by_temperature(w, temperature) * 1e-9)
+    }
+
+    pub fn clamp(&self, lining_left: f64) -> f64 {
+        let worn_mm = (self.lining_mm.unwrap_or(0.0) - lining_left * 1e3).max(0.0);
+        self.clamp_by_wear_mm.as_deref().map_or(1.0, |c| interpolate(c, worn_mm))
+    }
+
+    fn validate_wear(&self) -> Result<(), &'static str> {
+        let (Some(lining), Some(wear)) = (self.lining_mm, &self.wear_mm_per_mj_by_temperature_c) else {
+            return match (self.lining_mm.is_some(), self.wear_mm_per_mj_by_temperature_c.is_some(), self.clamp_by_wear_mm.is_some()) {
+                (false, false, false) => Ok(()),
+                (false, false, true) => Err("clutch.thermal.clamp_by_wear_mm needs lining_mm and wear_mm_per_mj_by_temperature_c"),
+                _ => Err("give clutch.thermal.lining_mm and wear_mm_per_mj_by_temperature_c together"),
+            };
+        };
+        let clamp = self.clamp_by_wear_mm.as_deref().unwrap_or(&[[0.0, 1.0]]);
+        let checks = [
+            (lining > 0.0 && lining < 20.0, "clutch.thermal.lining_mm must be in (0, 20)"),
+            (!wear.is_empty(), "clutch.thermal.wear_mm_per_mj_by_temperature_c needs at least one [degC, mm/MJ] point"),
+            (wear.windows(2).all(|w| w[1][0] > w[0][0]), "clutch.thermal.wear_mm_per_mj_by_temperature_c: temperatures must increase"),
+            (wear.iter().all(|q| q[1] >= 0.0), "clutch.thermal.wear_mm_per_mj_by_temperature_c: wear must be >= 0"),
+            (!clamp.is_empty(), "clutch.thermal.clamp_by_wear_mm needs at least one [mm, ratio] point"),
+            (clamp.windows(2).all(|w| w[1][0] > w[0][0]) && clamp[0][0] >= 0.0, "clutch.thermal.clamp_by_wear_mm: wear must be >= 0 and increase"),
+            (clamp.iter().all(|q| q[1] > 0.0 && q[1] < 2.0), "clutch.thermal.clamp_by_wear_mm: ratios must be in (0, 2)"),
+        ];
+        checks.iter().find(|(ok, _)| !ok).map_or(Ok(()), |(_, msg)| Err(*msg))
+    }
+
     pub fn nominal_mu(&self) -> f64 {
         self.mu_by_temperature_c.iter().map(|q| q[1]).fold(0.0, f64::max)
     }
@@ -935,6 +980,7 @@ impl DrivetrainParams {
         if self.clutch.thermal.is_none() {
             text = text.replacen(", thermal: None", "", 1);
         }
+        text = text.replacen(", lining_mm: None, wear_mm_per_mj_by_temperature_c: None, clamp_by_wear_mm: None", "", 1);
         if self.clutch.friction.is_none() {
             text = text.replacen(", friction: None", "", 1);
         }
@@ -1033,6 +1079,7 @@ pub struct Drivetrain {
     sweeps: Sweeps,
     oil_temperature: f64,
     clutch_temperature: f64,
+    clutch_lining: Option<f64>,
     ambient: f64,
     since_tdc: f64,
     wheel_friction: [f64; 4],
@@ -1246,6 +1293,7 @@ impl Drivetrain {
             sweeps: Sweeps::new(),
             oil_temperature,
             clutch_temperature: ZERO_CELSIUS + 20.0,
+            clutch_lining: params.clutch.new_lining(),
             ambient: ZERO_CELSIUS + 20.0,
             since_tdc: 0.0,
             wheel_friction: [0.0; 4],
@@ -1270,6 +1318,9 @@ impl Drivetrain {
         if params.clutch.thermal.is_none() {
             text = text.replacen(&format!(", clutch_temperature: {:?}", self.clutch_temperature), "", 1);
         }
+        if self.clutch_lining.is_none() {
+            text = text.replacen(", clutch_lining: None", "", 1);
+        }
         if params.clutch.friction.is_none() {
             text = text.replacen(&format!(", clutch_stuck: {:?}", self.clutch_stuck), "", 1);
         }
@@ -1278,6 +1329,16 @@ impl Drivetrain {
 
     pub fn set_clutch_temperature(&mut self, temperature: f64) {
         self.clutch_temperature = temperature;
+    }
+
+    pub fn clutch_lining(&self) -> Option<f64> {
+        self.clutch_lining
+    }
+
+    pub fn set_clutch_lining(&mut self, lining: Option<f64>) {
+        if let (Some(l), Some(s)) = (&mut self.clutch_lining, lining) {
+            *l = s.max(0.0);
+        }
     }
 
     pub fn set_ambient_temperature(&mut self, temperature: f64) {
@@ -1574,7 +1635,7 @@ impl Drivetrain {
         } else {
             1.0
         };
-        let clamp = p.clutch.max_torque * p.clutch.fade(self.clutch_temperature) * engagement * ramp;
+        let clamp = p.clutch.capacity(self.clutch_temperature, self.clutch_lining) * engagement * ramp;
         let clutch_free = !in_gear || clamp <= DOG_FREE_ENGAGEMENT * p.clutch.max_torque;
         let slip_rpm = (self.omega - self.input_omega) / RPM_TO_RAD_S;
         let slide = clamp * p.clutch.friction_ratio(false, slip_rpm);
@@ -1871,6 +1932,9 @@ impl Drivetrain {
         out.clutch_slip_rpm = slip / RPM_TO_RAD_S;
         out.clutch_power = (clutch * 0.5 * (omega - input_omega + slip)).abs();
         if let Some(th) = &p.clutch.thermal {
+            if let Some(lining) = &mut self.clutch_lining {
+                *lining = (*lining - th.wear_rate(self.clutch_temperature) * out.clutch_power * dt).max(0.0);
+            }
             let air = (th.cooling(self.omega), self.ambient);
             self.clutch_temperature = relax(self.clutch_temperature, th.heat_capacity, out.clutch_power, &[air], dt);
         }
@@ -2692,16 +2756,123 @@ mod tests {
         }
         let mut least = f64::INFINITY;
         for _ in 0..30_000 {
-            let t = rig.dt.s.clutch_temperature();
+            let (t, lining) = (rig.dt.s.clutch_temperature(), rig.dt.s.clutch_lining());
             let out = rig.step(1.0, Some(pedal), [0.0; 2], 1e-3);
             assert!(out.clutch_slip_rpm.abs() > 1000.0, "{out:?}");
-            let expected = full * p.clutch.fade(t);
+            let expected = p.clutch.capacity(t, lining) * p.pedal_engagement(pedal);
             assert!((out.clutch_torque.abs() - expected).abs() < 1e-6 * full, "{} N m at {t} K, expected {expected}", out.clutch_torque);
             least = least.min(out.clutch_torque.abs());
         }
         let hot = rig.dt.s.clutch_temperature() - ZERO_CELSIUS;
         assert!(hot > 350.0, "ridden for 30 s: {hot} degC");
         assert!(least < 0.8 * full, "slips at {least} N m, {full} N m cold");
+    }
+
+    fn cool_wear_rate(p: &DrivetrainParams) -> f64 {
+        p.clutch.thermal.as_ref().unwrap().wear_rate(ZERO_CELSIUS + 20.0)
+    }
+
+    #[test]
+    fn a_launch_wears_the_lining_by_the_energy_it_slips() {
+        let p = params();
+        let rate = cool_wear_rate(&p);
+        let mut rig = Rig::new(p.clone(), CAR_INERTIA);
+        let new = rig.dt.s.clutch_lining().unwrap();
+        assert_eq!(new, 1.5e-3);
+        let (slipped, _) = launch(&mut rig);
+        let worn = new - rig.dt.s.clutch_lining().unwrap();
+        assert!(rig.dt.s.clutch_temperature() < ZERO_CELSIUS + 200.0, "on the curve's flat part");
+        assert!((worn - rate * slipped).abs() < 1e-9 * worn, "{worn} m worn against {slipped} J at {rate} m/J");
+        let launches = new / worn;
+        assert!((1000.0..20_000.0).contains(&launches), "a cool clutch lasts {launches:.0} launches");
+    }
+
+    #[test]
+    fn a_cooked_clutch_wears_many_times_faster() {
+        let p = params();
+        let mut rig = Rig::new(p.clone(), 1e9);
+        rig.dt.set_lever(Some(1));
+        let pedal = p.clutch.pedal_travel[1] - 0.35 * (p.clutch.pedal_travel[1] - p.clutch.pedal_travel[0]);
+        for _ in 0..1000 {
+            rig.step(1.0, Some(1.0), [0.0; 2], 1e-3);
+        }
+        let second = |rig: &mut Rig| {
+            let (before, mut slipped) = (rig.dt.s.clutch_lining().unwrap(), 0.0);
+            for _ in 0..1000 {
+                slipped += rig.step(1.0, Some(pedal), [0.0; 2], 1e-3).clutch_power * 1e-3;
+            }
+            (before - rig.dt.s.clutch_lining().unwrap()) / slipped
+        };
+        let cool = cool_wear_rate(&p);
+        let first = second(&mut rig);
+        assert!((first - cool).abs() < 0.05 * cool, "first second {first} m/J, cool {cool}");
+        let mut seconds = 1;
+        while rig.dt.s.clutch_temperature() < ZERO_CELSIUS + 350.0 && seconds < 60 {
+            second(&mut rig);
+            seconds += 1;
+        }
+        let hot = second(&mut rig);
+        assert!(hot > 10.0 * cool, "past 350 degC after {seconds} s: {hot} m/J against {cool}");
+        for _ in 0..60 {
+            second(&mut rig);
+        }
+        assert_eq!(rig.dt.s.clutch_lining(), Some(0.0), "ridden for a minute more: worn to the rivets");
+    }
+
+    #[test]
+    fn wear_moves_the_clamp_load_up_then_down() {
+        let p = params();
+        let pedal = 0.5 * (p.clutch.pedal_travel[0] + p.clutch.pedal_travel[1]);
+        let torque_at = |worn_mm: f64| {
+            let mut rig = Rig::new(p.clone(), 1e9);
+            rig.dt.set_lever(Some(1));
+            for _ in 0..500 {
+                rig.step(1.0, Some(1.0), [0.0; 2], 1e-3);
+            }
+            rig.dt.s.set_clutch_lining(Some((1.5 - worn_mm) * 1e-3));
+            rig.step(1.0, Some(pedal), [0.0; 2], 1e-3).clutch_torque.abs()
+        };
+        let new = torque_at(0.0);
+        let ratios = [0.5, 1.0, 1.5].map(|w| torque_at(w) / new);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-3;
+        assert!(close(ratios[0], 1.07) && close(ratios[1], 1.04) && close(ratios[2], 0.88), "{ratios:?}");
+        assert!(close(torque_at(3.0) / new, 0.88), "worn through: the clamp at the rivets");
+    }
+
+    #[test]
+    fn a_lining_cannot_wear_below_nothing_and_a_car_without_wear_has_none() {
+        let mut p = params();
+        let mut rig = Rig::new(p.clone(), 1e9);
+        rig.dt.s.set_clutch_lining(Some(-1.0));
+        assert_eq!(rig.dt.s.clutch_lining(), Some(0.0));
+        let t = p.clutch.thermal.as_mut().unwrap();
+        t.lining_mm = None;
+        t.wear_mm_per_mj_by_temperature_c = None;
+        t.clamp_by_wear_mm = None;
+        let mut rig = Rig::new(p.clone(), 1e9);
+        rig.dt.s.set_clutch_lining(Some(1e-3));
+        assert_eq!(rig.dt.s.clutch_lining(), None);
+        assert_eq!(p.clutch.capacity(ZERO_CELSIUS + 20.0, None), p.clutch.max_torque);
+    }
+
+    #[test]
+    fn clutch_wear_needs_its_thickness_and_its_rate_together() {
+        let with = |edit: fn(&mut ClutchThermalParams)| {
+            let mut p = params();
+            edit(p.clutch.thermal.as_mut().unwrap());
+            p.clutch.validate()
+        };
+        assert_eq!(with(|_| ()), Ok(()));
+        assert!(with(|t| t.lining_mm = None).is_err());
+        assert!(with(|t| t.wear_mm_per_mj_by_temperature_c = None).is_err());
+        assert!(with(|t| {
+            t.lining_mm = None;
+            t.wear_mm_per_mj_by_temperature_c = None;
+        })
+        .is_err(), "a clamp curve without wear");
+        assert_eq!(with(|t| t.clamp_by_wear_mm = None), Ok(()), "wear with a constant clamp");
+        assert!(with(|t| t.clamp_by_wear_mm = Some(vec![[0.5, 1.0], [0.2, 1.1]])).is_err());
+        assert!(with(|t| t.lining_mm = Some(0.0)).is_err());
     }
 
     #[test]

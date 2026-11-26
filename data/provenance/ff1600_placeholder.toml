@@ -468,6 +468,24 @@ note = "APE-464: lumped heat capacity of a 184 mm racing clutch (pressure plate,
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
+key = "clutch.thermal.lining_mm"
+kind = "est"
+note = "APE-469: wear allowance of an organic racing disc down to its rivets, both faces together; estimated, not measured"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "clutch.thermal.wear_mm_per_mj_by_temperature_c"
+kind = "est"
+note = "APE-469: Archard's law with an organic facing's specific wear rate (~2e-13 m^3/(N m) [est]) over both faces of a 184 mm disc (~280 cm^2): ~0.02 mm/MJ to 200 degC, rising steeply as the resin cooks above ~250 degC; estimated, not measured"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "clutch.thermal.clamp_by_wear_mm"
+kind = "est"
+note = "APE-469: a diaphragm spring's Belleville load against the pressure plate's travel as the lining wears, new set just short of the peak: +7 % at 0.5 mm, back to new at ~1 mm, -12 % at the rivets; shape typical, values estimated"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
 key = "clutch.friction"
 kind = "est"
 note = "APE-465: static over sliding friction of an organic facing (~0.40 / ~0.35); sliding friction flat with slip speed, as a healthy facing; estimated, not measured"

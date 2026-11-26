@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/vehicle/src/car.rs` (`Car::state_digest`, `mod digest`, `Owner`, `Skip`, `as_digested`), `crates/vehicle/src/aids.rs` (`AidsState::legacy_debug`)
-- Issues: APE-392, APE-399, APE-264, APE-385, APE-464, APE-465
+- Issues: APE-392, APE-399, APE-264, APE-385, APE-464, APE-465, APE-469
 
 ## Context
 
@@ -32,7 +32,9 @@ digest it had, and printed with their tables as before APE-399
 APE-465) likewise: a car without `[clutch.thermal]` hashes the
 drivetrain's text with the `thermal: None` parameter and the
 `clutch_temperature` state left out, one without `[clutch.friction]` with
-`friction: None` and `clutch_stuck` left out
+`friction: None` and `clutch_stuck` left out, one without lining wear
+(APE-469) with the three `None` wear parameters and `clutch_lining: None`
+left out
 (`DrivetrainParams::legacy_debug`, `Drivetrain::legacy_debug`).
 
 The digest tests pin values taken before the moves (car: on main at

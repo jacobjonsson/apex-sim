@@ -306,6 +306,7 @@ impl Venue {
         let mut car = self.driver_car();
         car.set_engine_temperature(old.engine_temperature());
         car.set_clutch_temperature(old.clutch_temperature());
+        car.set_clutch_lining(old.clutch_lining());
         car.set_tire_states(old.tire_temperatures());
         car.set_brake_states(old.brake_temperatures());
         car.set_pad_thickness(old.pad_thickness());

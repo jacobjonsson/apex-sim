@@ -579,9 +579,10 @@ impl Car {
         self.state.wheels = new;
         self.state.corners = fresh.corners;
         let (auto_start, oil, air) = (self.state.drivetrain.auto_start(), self.state.drivetrain.oil_temperature(), self.state.drivetrain.ambient_temperature());
-        let clutch = self.state.drivetrain.clutch_temperature();
+        let (clutch, lining) = (self.state.drivetrain.clutch_temperature(), self.state.drivetrain.clutch_lining());
         self.state.drivetrain = fresh.drivetrain;
         self.state.drivetrain.set_clutch_temperature(clutch);
+        self.state.drivetrain.set_clutch_lining(lining);
         self.state.drivetrain.set_auto_start(auto_start);
         self.state.drivetrain.set_oil_temperature(&self.model.drivetrain, oil);
         self.state.drivetrain.set_ambient_temperature(air);
@@ -738,6 +739,14 @@ impl Car {
 
     pub fn clutch_temperature(&self) -> f64 {
         self.state.drivetrain.clutch_temperature()
+    }
+
+    pub fn clutch_lining(&self) -> Option<f64> {
+        self.state.drivetrain.clutch_lining()
+    }
+
+    pub fn set_clutch_lining(&mut self, lining: Option<f64>) {
+        self.state.drivetrain.set_clutch_lining(lining);
     }
 
     pub fn stop_engine(&mut self) {
@@ -3592,6 +3601,22 @@ pub(crate) mod tests {
         let d1 = bare.state_digest();
         bare.set_clutch_temperature(bare.clutch_temperature() + 50.0);
         assert_eq!(bare.state_digest(), d1, "no clutch heat model: the digest text as before");
+    }
+
+    #[test]
+    fn clutch_lining_is_state_kept_when_placed_and_in_the_digest_where_modelled() {
+        let mut car = new_car();
+        assert_eq!(car.clutch_lining(), Some(1.5e-3));
+        let d0 = car.state_digest();
+        car.set_clutch_lining(Some(0.7e-3));
+        assert_ne!(car.state_digest(), d0);
+        car.place(10.0, 0.0, 0.0);
+        assert_eq!(car.clutch_lining(), Some(0.7e-3));
+        let mut bare = Car::new(as_digested(new_car().definition().clone()));
+        assert_eq!(bare.clutch_lining(), None);
+        let d1 = bare.state_digest();
+        bare.set_clutch_lining(Some(0.7e-3));
+        assert_eq!(bare.state_digest(), d1, "no clutch wear model: the digest text as before");
     }
 
     #[test]
