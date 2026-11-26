@@ -1,7 +1,7 @@
 # The FFB thread owns the safety policy, so the wheel is safe even if physics hangs
 
 - Status: accepted
-- Code: `crates/platform/src/ffb.rs` (`policy`, `ramp`, `FfbConfig::max_output`, `FfbConfig::stale_timeout`, `FfbConfig::ramp_in`, the thread loop), `crates/platform/src/dinput.rs` (`Device` drop), `crates/platform/src/console.rs` (`install_ctrl_c_handler`)
+- Code: `crates/platform/src/ffb_policy.rs` (`OutputPolicy::physics`, `OutputPolicy::ramp`, `OutputPolicy::mix`), `crates/platform/src/ffb.rs` (`FfbConfig::output_policy`, `FfbConfig::max_output`, `FfbConfig::stale_timeout`, `FfbConfig::ramp_in`, the thread loop), `crates/platform/src/dinput.rs` (`Device` drop), `crates/platform/src/console.rs` (`install_ctrl_c_handler`)
 - Issues: none
 
 ## Context
@@ -35,4 +35,6 @@ crash or stop calling `set_torque`, and the user may press Ctrl+C.
 ## Consequences
 
 A physics hang costs at most `stale_timeout` of the last force. The
-policy is tested device-free; changing it needs no wheel.
+policy is tested device-free; changing it needs no wheel. It is pure
+(`ffb_policy.rs`), so `ffb-replay signal` runs the same code on a virtual
+clock and checks its output (`ffb-replay/signal-virtual-wheel.md`).

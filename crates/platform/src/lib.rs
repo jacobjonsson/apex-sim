@@ -10,6 +10,7 @@ pub mod console;
 pub mod dinput;
 #[cfg(windows)]
 pub mod ffb;
+pub mod ffb_policy;
 #[cfg(windows)]
 pub mod gpu_lock;
 #[cfg(windows)]

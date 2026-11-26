@@ -1,5 +1,6 @@
 use crate::dinput::{self, AXIS_COUNT, Access, Device, DeviceInfo, DirectInput};
 use crate::timing::{PreciseSleeper, set_current_thread_time_critical};
+pub use crate::ffb_policy::{ColumnFeel, OutputPolicy, RimScale, SoftLock, TickInput, TickOutput, VELOCITY_FILTER_TAU, WheelSpeed};
 use apex_core::latency::{self, Histogram, NO_STAMP, Summary};
 use apex_core::telemetry::Channel;
 use apex_core::telemetry::stream::Producer;
@@ -62,42 +63,15 @@ impl Default for FfbConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SoftLock {
-    pub position: f64,
-    pub stiffness: f64,
-    pub damping: f64,
-}
-
-impl SoftLock {
-    pub fn new(lock: f64, half_rotation: f64, ramp: f64) -> Self {
-        let position = (lock / half_rotation).clamp(0.0, 1.0);
-        let stiffness = half_rotation / ramp;
-        let damping = 0.04 * stiffness;
-        Self { position, stiffness, damping }
-    }
-
-    pub fn force(&self, pos: f64, vel: f64) -> f64 {
-        let excess = pos.abs() - self.position;
-        if excess <= 0.0 {
-            return 0.0;
+impl FfbConfig {
+    pub fn output_policy(&self) -> OutputPolicy {
+        OutputPolicy {
+            max_output: self.max_output,
+            stale_timeout: self.stale_timeout,
+            ramp_in: self.ramp_in,
+            soft_lock: self.soft_lock,
+            column: self.column,
         }
-        let spring = -pos.signum() * (self.stiffness * excess).min(1.0);
-        (spring - self.damping * vel).clamp(-1.0, 1.0)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ColumnFeel {
-    pub friction: f64,
-    pub damping: f64,
-    pub friction_speed: f64,
-}
-
-impl ColumnFeel {
-    pub fn force(&self, vel: f64) -> f64 {
-        let friction = if self.friction_speed > 0.0 { self.friction * (vel / self.friction_speed).tanh() } else { 0.0 };
-        (-(friction + self.damping * vel)).clamp(-1.0, 1.0)
     }
 }
 
@@ -390,20 +364,6 @@ impl Drop for ForceFeedback {
     }
 }
 
-fn policy(target: f64, target_age: Option<Duration>, running_for: Duration, cfg: &FfbConfig) -> (f64, bool) {
-    let stale = target_age.is_none_or(|age| age > cfg.stale_timeout);
-    if stale || !target.is_finite() {
-        return (0.0, stale);
-    }
-    (target.clamp(-1.0, 1.0) * cfg.max_output * ramp(running_for, cfg), false)
-}
-
-fn ramp(running_for: Duration, cfg: &FfbConfig) -> f64 {
-    if cfg.ramp_in.is_zero() { 1.0 } else { (running_for.as_secs_f64() / cfg.ramp_in.as_secs_f64()).min(1.0) }
-}
-
-const VELOCITY_FILTER_TAU: f64 = 0.003;
-
 fn select(di: &DirectInput, selector: &DeviceSelector) -> Result<DeviceInfo, FfbError> {
     let devices = di.devices()?;
     let found = match selector {
@@ -449,8 +409,8 @@ fn run<D: FfbDevice>(
     let mut deadline = start;
     let mut last_sent: Option<i32> = None;
     let mut consecutive_errors = 0u32;
-    let mut last_position: Option<(Instant, f64)> = None;
-    let mut velocity = 0.0;
+    let policy = cfg.output_policy();
+    let mut wheel = WheelSpeed::default();
     let mut last_recorded_input = NO_STAMP;
 
     let result = loop {
@@ -476,13 +436,7 @@ fn run<D: FfbDevice>(
                     shared_axis.store(v);
                 }
                 let now = Instant::now();
-                if let Some((t, p)) = last_position {
-                    let dt = (now - t).as_secs_f64();
-                    if dt > 0.0 {
-                        velocity += ((pos - p) / dt - velocity) * (1.0 - (-dt / VELOCITY_FILTER_TAU).exp());
-                    }
-                }
-                last_position = Some((now, pos));
+                wheel.update((now - start).as_secs_f64(), pos);
                 shared.position.store(pos);
                 shared.position_stamp.store(latency::stamp(now), Ordering::Release);
                 shared.buttons[0].store(mask as u64, Ordering::Release);
@@ -494,22 +448,18 @@ fn run<D: FfbDevice>(
         let t_ns = shared.target_time_ns.load(Ordering::Acquire);
         let input_stamp = shared.target_input.load(Ordering::Acquire);
         let age = (t_ns != NEVER).then(|| Duration::from_nanos(shared.now_ns().saturating_sub(t_ns)));
-        let (mut output, stale) = policy(shared.target.load(), age, start.elapsed(), &cfg);
-        if stale {
+        let tick = policy.mix(&TickInput {
+            target: shared.target.load(),
+            target_age: age,
+            running_for: start.elapsed(),
+            position: wheel.position(),
+            velocity: wheel.velocity(),
+            polled,
+        });
+        if tick.stale {
             shared.stale.fetch_add(1, Ordering::Relaxed);
         }
-        let physics_part = output;
-        let (mut soft_lock_part, mut column_part) = (0.0, 0.0);
-        if let (Some(lock), Some((_, pos))) = (cfg.soft_lock, last_position) {
-            soft_lock_part = lock.force(pos, velocity) * ramp(start.elapsed(), &cfg);
-            output += soft_lock_part;
-            output = output.clamp(-cfg.max_output, cfg.max_output);
-        }
-        if let (Some(column), true) = (cfg.column, polled) {
-            column_part = column.force(velocity) * ramp(start.elapsed(), &cfg);
-            output += column_part;
-            output = output.clamp(-cfg.max_output, cfg.max_output);
-        }
+        let TickOutput { output, stale, .. } = tick;
 
         let q = dinput::quantize_force(output);
         let mut written_ns = None;
@@ -554,11 +504,11 @@ fn run<D: FfbDevice>(
             tap.push(&[
                 start.elapsed().as_secs_f64(),
                 output,
-                physics_part,
-                soft_lock_part,
-                column_part,
-                last_position.map_or(f64::NAN, |(_, p)| p),
-                velocity,
+                tick.physics,
+                tick.soft_lock,
+                tick.column,
+                wheel.position().unwrap_or(f64::NAN),
+                wheel.velocity(),
                 if written_ns.is_some() { 1.0 } else { 0.0 },
                 written_ns.map_or(0.0, |ns| ns as f64 * 1e-6),
                 if stale { 1.0 } else { 0.0 },
@@ -585,96 +535,6 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
-
-    fn cfg() -> FfbConfig {
-        FfbConfig { max_output: 0.5, stale_timeout: 50 * MS, ramp_in: 500 * MS, ..Default::default() }
-    }
-
-    #[test]
-    fn caps_output() {
-        assert_eq!(policy(1.0, Some(MS), 10 * 500 * MS, &cfg()), (0.5, false));
-        assert_eq!(policy(-3.0, Some(MS), 10 * 500 * MS, &cfg()), (-0.5, false));
-    }
-
-    #[test]
-    fn max_output_scales_the_target() {
-        for max_output in [0.5, 0.8, 1.0] {
-            let cfg = FfbConfig { max_output, ..cfg() };
-            for target in [0.25, 0.5, 0.9, 1.0] {
-                let (out, _) = policy(target, Some(MS), 10 * 500 * MS, &cfg);
-                assert!((out - target * max_output).abs() < 1e-15, "{target} x {max_output} -> {out}");
-            }
-            assert_eq!(policy(1.5, Some(MS), 10 * 500 * MS, &cfg).0, max_output);
-        }
-    }
-
-    #[test]
-    fn ramps_in() {
-        let (out, _) = policy(1.0, Some(MS), 250 * MS, &cfg());
-        assert!((out - 0.25).abs() < 1e-12);
-    }
-
-    #[test]
-    fn stale_or_missing_target_is_zero() {
-        assert_eq!(policy(1.0, None, 10 * 500 * MS, &cfg()), (0.0, true));
-        assert_eq!(policy(1.0, Some(51 * MS), 10 * 500 * MS, &cfg()), (0.0, true));
-    }
-
-    #[test]
-    fn soft_lock_pushes_back_only_past_the_lock() {
-        let lock = SoftLock::new(200.0, 450.0, 10.0);
-        let at = |deg: f64| lock.force(deg / 450.0, 0.0);
-        assert_eq!(at(150.0), 0.0);
-        assert!(at(205.0) < -0.4 && at(205.0) > -0.6, "half force 5 deg in: {}", at(205.0));
-        assert_eq!(at(230.0), -1.0);
-        assert_eq!(at(-230.0), 1.0);
-        assert!(lock.force(205.0 / 450.0, 1.0) < at(205.0));
-    }
-
-    fn bounces(lock: SoftLock, delay_ms: usize, velocity_tau: f64) -> usize {
-        let (inertia, torque, half_rot) = (0.05, 12.0, 450f64.to_radians());
-        let (mut angle, mut speed) = (lock.position * half_rot - 0.01, 3.0);
-        let mut pipeline = vec![0.0; delay_ms + 1];
-        let (mut filtered, mut last_pos) = (0.0, angle / half_rot);
-        let mut reversals = 0;
-        let mut last_sign = 1.0;
-        for ms in 0..2000 {
-            let pos = angle / half_rot;
-            filtered += ((pos - last_pos) / 1e-3 - filtered) * (1.0 - (-1e-3 / velocity_tau).exp());
-            last_pos = pos;
-            pipeline.push(lock.force(pos, filtered));
-            let applied = pipeline[ms] * torque + 2.0;
-            for _ in 0..10 {
-                speed += applied / inertia * 1e-4;
-                angle += speed * 1e-4;
-            }
-            if speed.abs() > 0.05 && speed.signum() != last_sign {
-                reversals += 1;
-                last_sign = speed.signum();
-            }
-        }
-        reversals
-    }
-
-    #[test]
-    fn soft_lock_settles_where_the_old_one_chattered() {
-        let old = SoftLock { position: 200.0 / 450.0, stiffness: 450.0 / 5.0, damping: 0.0 };
-        assert!(bounces(old, 12, 0.010) >= 5, "old wall should chatter");
-        let new = SoftLock::new(200.0, 450.0, 10.0);
-        let n = bounces(new, 2, VELOCITY_FILTER_TAU);
-        assert!(n <= 1, "new wall reversed {n} times");
-    }
-
-    #[test]
-    fn column_feel_opposes_motion() {
-        let c = ColumnFeel { friction: 0.02, damping: 0.05, friction_speed: 0.1 };
-        assert_eq!(c.force(0.0), 0.0);
-        assert!(c.force(0.5) < 0.0 && c.force(-0.5) > 0.0);
-        assert!((c.force(1.0) + 0.02 + 0.05).abs() < 1e-6);
-        assert_eq!(c.force(1e3), -1.0);
-        let none = ColumnFeel { friction: 0.02, damping: 0.0, friction_speed: 0.0 };
-        assert_eq!(none.force(1.0), 0.0);
-    }
 
     #[test]
     fn the_rims_other_axes_come_through_beside_the_steering() {
@@ -731,8 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_target_is_zero() {
-        assert_eq!(policy(f64::NAN, Some(MS), 10 * 500 * MS, &cfg()).0, 0.0);
+    fn non_finite_force_quantizes_to_zero() {
         assert_eq!(dinput::quantize_force(f64::INFINITY), 0);
     }
 

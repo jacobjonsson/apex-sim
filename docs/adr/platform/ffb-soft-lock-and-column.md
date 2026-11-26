@@ -1,7 +1,7 @@
 # The soft lock and the column losses are rendered on the FFB thread
 
 - Status: accepted
-- Code: `crates/platform/src/ffb.rs` (`SoftLock`, `SoftLock::new`, `ColumnFeel`, `VELOCITY_FILTER_TAU`), `tools/ffb-replay/src/main.rs` (`HandsOff`, `PHYSICS_DELAY_MS`, `FFB_DELAY_MS`, `spin_down`, `Placement`)
+- Code: `crates/platform/src/ffb_policy.rs` (`SoftLock`, `SoftLock::new`, `ColumnFeel`, `ColumnFeel::at_rim`, `VELOCITY_FILTER_TAU`), `tools/ffb-replay/src/main.rs` (`HandsOff`, `PHYSICS_DELAY_MS`, `FFB_DELAY_MS`, `spin_down`, `Placement`)
 - Issues: none
 
 ## Context

@@ -76,7 +76,15 @@ We track the project in Linear, team **APE**
     (`out/drive/session.csv`) and splits steering torque by source;
     `ffb-replay parking [--car FILE] [--brake B] [--cycles N]` sweeps the wheel at
     standstill and prints rim torque, body rise and contact-patch motion
-    (`--cycles N`: then lock to lock N times, how far the car walks)
+    (`--cycles N`: then lock to lock N times, how far the car walks).
+    `ffb-replay signal [SESSION] [--inject KIND@S[:SIZE]]... [--summary FILE]`
+    runs the FFB thread's own safety policy, soft lock and column on a
+    virtual wheel (no device) over a scripted drive or a session, twice,
+    and checks the output: timing, stale, discontinuities, clipping,
+    oscillation (spectra, `out/ffb-replay/signal/`), non-finite, over the
+    cap and bit-for-bit reproducibility, each as time windows. Injected
+    faults (spike, nan, gap, late, osc, clip, drift) must each be found
+    at their time and nothing else; a clean run must find nothing
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `cargo run --release -p apex-drive -- scenario NAME|all|list

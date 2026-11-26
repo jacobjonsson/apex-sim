@@ -1,7 +1,11 @@
+mod signal;
+mod suite;
 mod track;
+mod virtual_wheel;
 
 use apex_core::rig_summary::RigSummary;
 use apex_core::telemetry::{Channel, Recorder};
+use apex_platform::ffb_policy::RimScale;
 use apex_tire::thermal::ZERO_CELSIUS;
 use apex_tire::{Ambient, Tire};
 use apex_vehicle::car::{FL, FR};
@@ -711,6 +715,19 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SignalArgs {
+    base_max_torque: f64,
+    rotation_deg: f64,
+    max_output: f64,
+}
+
+impl Default for SignalArgs {
+    fn default() -> Self {
+        Self { base_max_torque: 12.0, rotation_deg: 900.0, max_output: 1.0 }
+    }
+}
+
 fn try_main() -> AnyResult<()> {
     let mut session = DEFAULT_SESSION.to_string();
     let mut car_file = DEFAULT_CAR.to_string();
@@ -739,6 +756,11 @@ fn try_main() -> AnyResult<()> {
     let mut max_offset = 7.0;
     let mut ambient_c = 20.0;
     let mut summary: Option<PathBuf> = None;
+    let mut signal_mode = false;
+    let mut session_given = false;
+    let mut faults = Vec::new();
+    let mut signal_rig = SignalArgs::default();
+    let mut limits = signal::Limits::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = |what: &str| -> AnyResult<f64> {
@@ -746,6 +768,13 @@ fn try_main() -> AnyResult<()> {
         };
         match a.as_str() {
             "hands-off" => hands_off_mode = true,
+            "signal" => signal_mode = true,
+            "--inject" => faults.push(virtual_wheel::Fault::parse(&args.next().ok_or("--inject needs KIND@SECONDS")?)?),
+            "--base" => signal_rig.base_max_torque = value("--base")?,
+            "--rotation" => signal_rig.rotation_deg = value("--rotation")?,
+            "--max-output" => signal_rig.max_output = value("--max-output")?,
+            "--step-limit" => limits.step = value("--step-limit")?,
+            "--osc-limit" => limits.oscillation_amplitude = value("--osc-limit")?,
             "--summary" => summary = Some(PathBuf::from(args.next().ok_or("--summary needs a file")?)),
             "parking" => parking_mode = true,
             "--rate" => parking_rate = value("--rate")?,
@@ -771,7 +800,10 @@ fn try_main() -> AnyResult<()> {
             "--friction" => friction = Some(value("--friction")?),
             "--ambient" => ambient_c = value("--ambient")?,
             "--geometry" => geometry = args.next().ok_or("--geometry needs old or new")?,
-            _ => session = a,
+            _ => {
+                session = a;
+                session_given = true;
+            }
         }
     }
     let mut def = CarDefinition::load(Path::new("data"), &car_file)?;
@@ -788,6 +820,22 @@ fn try_main() -> AnyResult<()> {
         }
         return Ok(());
     }
+    if signal_mode {
+        let scale = RimScale { gain: rig.gain, base_max_torque: signal_rig.base_max_torque, half_rotation: (0.5 * signal_rig.rotation_deg).to_radians() };
+        let vrig = virtual_wheel::Rig::for_car(&def, scale, signal_rig.max_output, rig.speed);
+        let inputs = if session_given { Some(load_inputs(Path::new(&session))?) } else { None };
+        let drive = inputs.as_ref().map_or(virtual_wheel::Drive::Script, virtual_wheel::Drive::Session);
+        let v = suite::run(&def, &vrig, drive, &faults, &limits, Path::new("out/ffb-replay/signal"))?;
+        if let Some(p) = &summary {
+            write_summary(p, "signal", &car_file)?;
+        }
+        if !v.passed() {
+            return Err(format!("signal: {} injected faults missed, {} findings not injected", v.missed.len(), v.unexplained.len()).into());
+        }
+        let verdict = if faults.is_empty() { "clean, reproducible, nothing unsafe" } else { "every injected fault found at its time, nothing else" };
+        println!("\nsignal: {verdict}");
+        return Ok(());
+    }
     if parking_mode {
         let def = variant(&def, &geometry, ambient_c)?.0;
         run_parking(&def, parking_rate, parking_brake);
@@ -800,7 +848,7 @@ fn try_main() -> AnyResult<()> {
         return Ok(());
     }
     if summary.is_some() {
-        return Err("--summary is for the hands-off and parking rigs".into());
+        return Err("--summary is for the hands-off, parking and signal rigs".into());
     }
     if track_mode {
         let sel = apex_track::TrackLibrary::select(Path::new("data"), track_arg.as_deref())?;

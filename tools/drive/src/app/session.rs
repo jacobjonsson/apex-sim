@@ -5,7 +5,7 @@ use apex_core::telemetry::CsvRecorder;
 use apex_core::{profile, profile_frame, profile_plot, profile_scope};
 use apex_platform::console;
 use apex_platform::dinput::{AXIS_COUNT, Access, DirectInput};
-use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, ForceFeedback, SoftLock};
+use apex_platform::ffb::{ColumnFeel, DeviceSelector, FfbConfig, ForceFeedback, RimScale, SoftLock};
 use crate::dash;
 use crate::pads;
 use crate::hud::{self, ClipMeter};
@@ -117,11 +117,7 @@ pub(crate) fn drive(
 const SESSION_CSV: &str = "out/drive/session.csv";
 const SESSION_LATENCY_PATH: &str = "out/drive/session_latency.csv";
 pub(crate) fn column_feel(column: &ColumnParams, gain: f64, base_max_torque: f64, half_rotation: f64) -> ColumnFeel {
-    ColumnFeel {
-        friction: column.friction * gain / base_max_torque,
-        damping: column.damping * half_rotation * gain / base_max_torque,
-        friction_speed: column.friction_speed / half_rotation,
-    }
+    ColumnFeel::at_rim(column.friction, column.damping, column.friction_speed, RimScale { gain, base_max_torque, half_rotation })
 }
 
 const DASH_EVERY: u64 = 10;

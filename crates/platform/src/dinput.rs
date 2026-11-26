@@ -314,12 +314,7 @@ impl Drop for Device {
     }
 }
 
-pub fn quantize_force(fraction: f64) -> i32 {
-    if !fraction.is_finite() {
-        return 0;
-    }
-    (fraction.clamp(-1.0, 1.0) * f64::from(DI_FFNOMINALMAX)).round() as i32
-}
+pub use crate::ffb_policy::quantize_force;
 
 fn effect_params(cf: &mut DICONSTANTFORCE) -> DIEFFECT {
     DIEFFECT {
@@ -390,4 +385,15 @@ fn set_data_format(dev: &IDirectInputDevice8W) -> Result<()> {
 fn wide_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn force_steps_are_directinputs_nominal_max() {
+        assert_eq!(u32::try_from(crate::ffb_policy::FORCE_STEPS), Ok(DI_FFNOMINALMAX));
+        assert_eq!(quantize_force(2.0), 10_000);
+    }
 }

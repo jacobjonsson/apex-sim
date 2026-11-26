@@ -139,6 +139,7 @@ decision, change its record in the same commit.
 ### ffb-replay
 
 - [ffb-replay replays a session open loop and splits the rim torque by physical source](ffb-replay/ffb-replay-open-loop-replay.md)
+- [ffb-replay signal runs the FFB thread's own policy on a virtual clock and judges the output against injected faults](ffb-replay/signal-virtual-wheel.md)
 - [Track replay drives the recorded line with a path follower, not the recorded steering](ffb-replay/track-path-follower.md)
 
 ### ffb-spike

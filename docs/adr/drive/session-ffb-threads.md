@@ -18,7 +18,7 @@
   device_command       = -steering_torque * ffb_gain / base_max_torque_nm
   ```
 
-- The rack force (tires through the kingpins) comes from physics. The end stop (soft lock, full opposing force `SOFT_LOCK_RAMP` = 10 deg past the car's lock) and the column's friction and damping are rendered on the FFB thread (why: `platform/ffb-soft-lock-and-column.md`). The gain and the cap are `config-ffb-scaling.md`'s. `column_feel` converts the car's column (N m and rad/s at the steering wheel, ISO) into the FFB thread's units (output fraction, axis units, + = right) through the same gain as the rack:
+- The rack force (tires through the kingpins) comes from physics. The end stop (soft lock, full opposing force `SOFT_LOCK_RAMP` = 10 deg past the car's lock) and the column's friction and damping are rendered on the FFB thread (why: `platform/ffb-soft-lock-and-column.md`). The gain and the cap are `config-ffb-scaling.md`'s. `column_feel` (through `ColumnFeel::at_rim`, which `ffb-replay signal` shares) converts the car's column (N m and rad/s at the steering wheel, ISO) into the FFB thread's units (output fraction, axis units, + = right) through the same gain as the rack:
 
   ```text
   friction       = column.friction * gain / base_max_torque

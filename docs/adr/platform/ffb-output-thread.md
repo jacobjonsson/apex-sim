@@ -1,7 +1,7 @@
 # The wheelbase is driven from its own 1 kHz thread through latest-value atomics
 
 - Status: accepted
-- Code: `crates/platform/src/ffb.rs` (`ForceFeedback`, `start_with`, `set_torque_stamped`, `wheel_position_stamped`, `SimulatedWheel`, the thread loop), `crates/platform/src/dinput.rs` (`quantize_force`)
+- Code: `crates/platform/src/ffb.rs` (`ForceFeedback`, `start_with`, `set_torque_stamped`, `wheel_position_stamped`, `SimulatedWheel`, the thread loop), `crates/platform/src/ffb_policy.rs` (`quantize_force`, `WheelSpeed`)
 - Issues: APE-12, APE-251
 
 ## Context
