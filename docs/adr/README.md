@@ -338,6 +338,7 @@ decision, change its record in the same commit.
 ### xtask
 
 - [A/B runs alternate sides, fall back to printed numbers, and judge shots against the base's own noise](xtask/ab-runs.md)
+- [The A/B trajectory run replays the base's tape on both sides and reports the first step that differs](xtask/ab-trajectory.md)
 - [An A/B base is a plain copy of the commit in one machine-wide cache, written through a private index](xtask/base-cache.md)
 - [The A/B matches printed numbers by their line's template and reads old bases as they were](xtask/compare-metric-matching.md)
 - [The pinned DXC is unpacked beside its place and renamed in when complete](xtask/dxc-install.md)

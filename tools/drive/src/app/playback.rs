@@ -22,6 +22,7 @@ use super::display::{DisplayArgs, Shot, ShotView};
 use super::AnyResult;
 use super::render_loop::render_loop;
 use super::shared::{PHYSICS_LOOP_SLEEP, PREVIEW_FFB_SCALE, Shared, handoffs, hud_data, steering_lock_deg};
+use super::trajectory::TrajectoryLog;
 use super::telemetry::{FfbRow, print_stream_stats, start_stream, telemetry_channels, telemetry_row};
 use super::venue::{Venue, surface_text, track_mismatch};
 
@@ -133,7 +134,7 @@ fn hardest_slides(tape: &Tape, venue: &Venue, count: usize, gap: f64) -> Vec<(f6
     picked
 }
 
-pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArgs, stream_port: Option<u16>) -> AnyResult<()> {
+pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArgs, stream_port: Option<u16>, trajectory: Option<&Path>) -> AnyResult<()> {
     let tape = Tape::read(path)?;
     let h = &tape.header;
     let venue = Venue::from_replay(h, Path::new("data"))?;
@@ -172,13 +173,20 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
     if headless {
         let wall = Instant::now();
         let mut pb = Playback::new(&tape, &venue);
+        let mut log = trajectory.map(|p| TrajectoryLog::create(p, h.dt, &format!("drive replay {} ({})", path.display(), h.source))).transpose()?;
         let mut lines = Vec::new();
         while pb.step(&mut lines) {
+            if let Some(log) = &mut log {
+                log.push(&pb.car, &pb.out, &pb.controls)?;
+            }
             for line in lines.drain(..) {
                 println!("  {line}");
             }
         }
         println!("{:.0} s played in {:.2} s", pb.time(), wall.elapsed().as_secs_f64());
+        if let (Some(log), Some(p)) = (log, trajectory) {
+            println!("trajectory: {} steps to {}", log.finish()?, p.display());
+        }
         println!("{}", pb.verdict(&tape)?);
         return Ok(());
     }

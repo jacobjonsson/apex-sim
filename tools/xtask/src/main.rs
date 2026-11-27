@@ -52,6 +52,10 @@ Exit 0 pass, 1 fail, 3 needs review.
   before -> after: the same runs on BASE_REF and the working tree
   (`cargo xtask ab --help`).
 
+       cargo xtask trajectory BASE.traj NOW.traj [--out FILE.md]
+  two replayed trajectories step by step: the first divergence and each
+  channel's delta against its tolerance (`cargo xtask trajectory --help`).
+
        cargo xtask envelope [--twice] [--save] [--only CASE[,CASE]]
   the FF1600's frozen validation cases against its reference envelope
   (`cargo xtask envelope --help`).
@@ -80,6 +84,7 @@ fn main() -> ExitCode {
         },
         Some("test") => run_tests::main(&args[1..]),
         Some("ab") => ab::main(&args[1..]),
+        Some("trajectory") => ab::trajectory::main(&args[1..]),
         Some("envelope") => envelope::main(&args[1..]),
         Some("sensitivity") => sensitivity::main(&args[1..]),
         Some("dxc") => dxc::main(&args[1..]),

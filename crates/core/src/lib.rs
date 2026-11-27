@@ -8,3 +8,4 @@ pub mod profile;
 pub mod rig_summary;
 pub mod surface;
 pub mod telemetry;
+pub mod trajectory;

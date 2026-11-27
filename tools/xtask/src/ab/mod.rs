@@ -1,5 +1,6 @@
 mod base;
 mod compare;
+pub(crate) mod trajectory;
 
 use compare::{Class, Row, Sheet, Side};
 use serde_json::{Value, json};
@@ -32,6 +33,14 @@ RUN (default: lap preview):
   chassis-rig         chassis-rig's printed numbers, line by line
   tire-rig            tire-rig's printed numbers, line by line
   parking             ffb-replay parking's printed numbers, line by line
+  trajectory[:LAPS]   the base's robot drives LAPS (1) with --record; both
+                      sides replay that tape (the same inputs, step for
+                      step) with --trajectory, and the runs are compared
+                      step by step: position, attitude, velocities, tire
+                      loads, forces and slips, suspension, steering torque,
+                      powertrain. The first step that differs at all, the
+                      first beyond a channel's tolerance, every channel's
+                      delta there, and per channel where it first moved
 
 Options:
   --repeats N         timed runs (preview, bench, perf) N times on each side,
@@ -139,6 +148,7 @@ enum Kind {
     ChassisRig,
     TireRig,
     Parking,
+    Trajectory,
 }
 
 impl Kind {
@@ -192,11 +202,12 @@ impl RunSpec {
             }
             "chassis-rig" => none(Kind::ChassisRig),
             "tire-rig" => none(Kind::TireRig),
+            "trajectory" => Ok(Self { kind: Kind::Trajectory, param: number("1", true)? }),
             "parking" | "ffb-replay" => match param.as_deref() {
                 None | Some("parking") => Ok(Self { kind: Kind::Parking, param: String::new() }),
                 Some(_) => Err(format!("{s}: only ffb-replay's parking sweep runs here")),
             },
-            other => Err(format!("unknown run {other:?} (lap, preview, bench, perf, scenario, chassis-rig, tire-rig, parking)")),
+            other => Err(format!("unknown run {other:?} (lap, preview, bench, perf, scenario, chassis-rig, tire-rig, parking, trajectory)")),
         }
     }
 
@@ -210,6 +221,7 @@ impl RunSpec {
             Kind::ChassisRig => "chassis-rig",
             Kind::TireRig => "tire-rig",
             Kind::Parking => "parking",
+            Kind::Trajectory => "trajectory",
         };
         if self.param.is_empty() { base.into() } else { format!("{base}:{}", self.param) }
     }
@@ -235,6 +247,7 @@ impl RunSpec {
             Kind::Scenario => vec![s("scenario"), self.param.clone(), s("--trace"), p(&files.trace)],
             Kind::ChassisRig | Kind::TireRig => Vec::new(),
             Kind::Parking => vec![s("parking")],
+            Kind::Trajectory => vec![s("lap"), self.param.clone(), s("--record"), p(&files.tape)],
         };
         if summary && self.kind.summary() {
             a.extend([s("--summary"), p(&files.summary)]);
@@ -250,12 +263,15 @@ struct Files {
     summary: PathBuf,
     shots: PathBuf,
     trace: PathBuf,
+    tape: PathBuf,
+    trajectory: PathBuf,
+    replay_log: PathBuf,
 }
 
 impl Files {
     fn of(dir: &Path, side: Side, rep: usize) -> Self {
         let stem = format!("{}-{rep}", side.name());
-        Self { log: dir.join(format!("{stem}.log")), summary: dir.join(format!("{stem}.json")), shots: dir.join(format!("{stem}-shots")), trace: dir.join(format!("{stem}-trace")) }
+        Self { log: dir.join(format!("{stem}.log")), summary: dir.join(format!("{stem}.json")), shots: dir.join(format!("{stem}-shots")), trace: dir.join(format!("{stem}-trace")), tape: dir.join("inputs.replay"), trajectory: dir.join(format!("{}.traj", side.name())), replay_log: dir.join(format!("{}-replay.log", side.name())) }
     }
 }
 
@@ -397,11 +413,12 @@ struct Outcome {
     error: Option<String>,
     logs: Vec<PathBuf>,
     seconds: f64,
+    trajectory: Option<apex_core::trajectory::Divergence>,
 }
 
 impl Outcome {
     fn flagged(&self) -> usize {
-        self.rows.iter().filter(|r| r.flag.flagged()).count()
+        self.rows.iter().filter(|r| r.flag.flagged()).count() + self.trajectory.as_ref().map_or(0, trajectory::flagged)
     }
 }
 
@@ -426,6 +443,9 @@ fn status(a: &[Attempt], kind: Kind) -> String {
 }
 
 fn run_one(spec: &RunSpec, o: &Options, sides: &[SideSetup; 2], dir: &Path, shots_exe: Option<&Path>) -> Outcome {
+    if spec.kind == Kind::Trajectory {
+        return run_trajectory(spec, o, sides, dir);
+    }
     let t0 = Instant::now();
     let _ = fs::create_dir_all(dir);
     let reps = o.repeats(spec);
@@ -461,6 +481,7 @@ fn run_one(spec: &RunSpec, o: &Options, sides: &[SideSetup; 2], dir: &Path, shot
         error: None,
         logs: base.iter().chain(&now).map(|a| a.log.clone()).collect(),
         seconds: 0.0,
+        trajectory: None,
     };
     let errors: Vec<String> = base.iter().chain(&now).filter_map(|a| a.error.clone()).collect();
     if !errors.is_empty() || base.is_empty() || now.len() != base.len() {
@@ -518,6 +539,79 @@ fn run_one(spec: &RunSpec, o: &Options, sides: &[SideSetup; 2], dir: &Path, shot
         }
         out.shots = diffs;
         out.shots_lonely = lonely;
+    }
+    out.seconds = t0.elapsed().as_secs_f64();
+    out
+}
+
+fn run_trajectory(spec: &RunSpec, o: &Options, sides: &[SideSetup; 2], dir: &Path) -> Outcome {
+    use std::io::Write;
+    let t0 = Instant::now();
+    let _ = fs::create_dir_all(dir);
+    let files = Files::of(dir, Side::Base, 1);
+    let record = spec.args(&files, false, &o.extra);
+    let mut out = Outcome {
+        spec: spec.clone(),
+        command: format!("drive {}, then on each side drive replay <dir>/inputs.replay --headless --trajectory <dir>/<side>.traj", record.join(" ")).replace(&dir.display().to_string(), "<dir>"),
+        repeats: 1,
+        mode: "trajectory",
+        status: (String::new(), String::new()),
+        rows: Vec::new(),
+        only: (Vec::new(), Vec::new()),
+        shots: Vec::new(),
+        shots_lonely: Vec::new(),
+        notes: Vec::new(),
+        error: None,
+        logs: vec![files.log.clone()],
+        seconds: 0.0,
+        trajectory: None,
+    };
+    let fail = |mut out: Outcome, e: String| {
+        out.error = Some(e);
+        out.seconds = t0.elapsed().as_secs_f64();
+        out
+    };
+    let Some(exe) = sides[0].bins.get("drive") else { return fail(out, "no drive built on the base".into()) };
+    let _ = fs::remove_file(&files.tape);
+    print!("    base records lap {} ... ", spec.param);
+    let _ = std::io::stdout().flush();
+    let recorded = exec(exe, sides[0].cwd, &record, &files.log);
+    println!("{}", if files.tape.is_file() { "ok" } else { "no tape" });
+    match recorded {
+        Err(e) => return fail(out, e),
+        Ok(ok) if !files.tape.is_file() => return fail(out, format!("the base's lap wrote no tape (exit {})", if ok { "0" } else { "non-zero" })),
+        Ok(false) => out.notes.push("the base's recorded lap exited non-zero (its checks); its tape is replayed anyway".into()),
+        Ok(true) => {}
+    }
+    let mut verdicts = Vec::new();
+    for s in sides {
+        let f = Files::of(dir, s.side, 1);
+        let _ = fs::remove_file(&f.trajectory);
+        out.logs.push(f.replay_log.clone());
+        let Some(exe) = s.bins.get("drive") else { return fail(out, format!("no drive built on {}", s.side.name())) };
+        let args: Vec<String> = vec!["replay".into(), files.tape.display().to_string(), "--headless".into(), "--trajectory".into(), f.trajectory.display().to_string()];
+        print!("    {} replays it ... ", s.side.name());
+        let _ = std::io::stdout().flush();
+        let ran = exec(exe, s.cwd, &args, &f.replay_log);
+        let log = f.replay_log.to_string_lossy().to_string();
+        println!("{}", if f.trajectory.is_file() { "ok" } else { "no trajectory" });
+        if let Err(e) = ran {
+            return fail(out, e);
+        }
+        if !f.trajectory.is_file() {
+            let why = match refusal(&log) {
+                Some(l) if l.contains("--trajectory") => format!("{} predates `drive replay --trajectory`", s.side.name()),
+                Some(l) => format!("{} refused it: {}", s.side.name(), l.trim()),
+                None => format!("{} wrote no trajectory", s.side.name()),
+            };
+            return fail(out, why);
+        }
+        verdicts.push(trajectory::replay_verdict(&log));
+    }
+    out.status = (verdicts[0].clone(), verdicts[1].clone());
+    match trajectory::compare_files(&Files::of(dir, Side::Base, 1).trajectory, &Files::of(dir, Side::Now, 1).trajectory) {
+        Ok(d) => out.trajectory = Some(d),
+        Err(e) => return fail(out, e),
     }
     out.seconds = t0.elapsed().as_secs_f64();
     out
@@ -710,6 +804,10 @@ fn markdown(h: &Header, outcomes: &[Outcome], rel: &dyn Fn(&Path) -> String) -> 
         for n in &r.notes {
             s += &format!("Note: {n}.\n");
         }
+        if let Some(d) = &r.trajectory {
+            s += &format!("Both sides replay the base's tape, so the inputs are the same step for step.\n\n{}", d.markdown(trajectory::RUN_LIMIT));
+            continue;
+        }
         if r.mode == "text" {
             let changed = r.rows.iter().filter(|x| x.flag != compare::Flag::Same).count();
             s += &format!("Compared the printed output: {} numbers, {changed} differ; {} line(s) only in the base, {} only now.\n", r.rows.len(), r.only.0.len(), r.only.1.len());
@@ -790,6 +888,7 @@ fn run_json(r: &Outcome, rel: &dyn Fn(&Path) -> String) -> Value {
             "error": d.error,
         })).collect::<Vec<_>>(),
         "shots_unpaired": r.shots_lonely,
+        "trajectory": r.trajectory.as_ref().map(trajectory::json),
     })
 }
 
@@ -820,6 +919,8 @@ mod tests {
         assert!(opts(&["--clean"]).unwrap().clean);
         assert!(opts(&["--clean", "main"]).is_err());
         assert_eq!(RunSpec::parse("ffb-replay:parking").unwrap().kind, Kind::Parking);
+        assert_eq!(RunSpec::parse("trajectory").unwrap().name(), "trajectory:1");
+        assert!(RunSpec::parse("trajectory:0").is_err());
     }
 
     #[test]
@@ -844,5 +945,8 @@ mod tests {
         assert_eq!(bench.args(&b, false, &["--skies".into(), "all".into()]), ["bench", "4", "--skies", "all"]);
         assert_eq!(RunSpec::parse("perf").unwrap().args(&b, false, &[]), ["preview", "12", "--volume", "0"]);
         assert_eq!(RunSpec::parse("scenario:a,b").unwrap().dir_name(), "scenario-a-b");
+        let t = RunSpec::parse("trajectory:2").unwrap();
+        assert_eq!(t.args(&b, true, &extra), ["lap".to_string(), "2".into(), "--record".into(), dir.join("inputs.replay").display().to_string(), "--track".into(), "t".into()]);
+        assert_eq!(Files::of(dir, Side::Now, 1).trajectory, dir.join("now.traj"));
     }
 }

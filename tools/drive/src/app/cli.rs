@@ -12,7 +12,8 @@ pub(crate) const USAGE: &str = "usage: drive [COMMAND] [OPTIONS]
   lap [LAPS]                 headless robot laps (default 2)
   audio [SECONDS]            the robot's sound to a WAV (default 70)
   audio FILE [SECONDS]       a recorded session's sound to a WAV
-  replay FILE                plays a recorded session back
+  replay FILE                plays a recorded session back (--headless:
+                             no window; --trajectory OUT: every step to OUT)
   tracks                     lists the track library
   scenario NAME|all|list     headless scenarios, checked, traced [--seeds N]
                              [--jobs N] [--trace PATH] [--set K=V]
