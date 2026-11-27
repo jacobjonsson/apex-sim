@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub const DIR: &str = "scenarios";
+pub const SUITES: [&str; 3] = ["quick", "long", "campaign"];
 
 fn default_car() -> String {
     super::CAR.to_string()
@@ -391,8 +392,8 @@ impl Spec {
         if !(self.limit > 0.0 && self.limit.is_finite()) {
             return Err(format!("limit {}: expected a time over 0 s", self.limit));
         }
-        if !["quick", "long"].contains(&self.suite.as_str()) {
-            return Err(format!("suite {:?}: expected \"quick\" or \"long\"", self.suite));
+        if !SUITES.contains(&self.suite.as_str()) {
+            return Err(format!("suite {:?}: expected one of {SUITES:?}", self.suite));
         }
         if !(self.checkpoint_s >= DT && self.checkpoint_s.is_finite()) {
             return Err(format!("checkpoint_s {}: expected at least {DT} s", self.checkpoint_s));

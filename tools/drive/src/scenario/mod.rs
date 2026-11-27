@@ -1,3 +1,4 @@
+pub mod campaign;
 pub mod list;
 pub mod runner;
 pub mod spec;
@@ -464,6 +465,12 @@ mod tests {
     fn barrier_hit_25_passes() {
         let r = passes("barrier_hit_25", 1);
         assert_eq!(r.named("barrier").count(), 1, "one hit");
+    }
+
+    #[test]
+    fn spin_recovery_passes_on_its_slowest_seed() {
+        let r = passes("spin_recovery", 6);
+        assert_eq!(r.end.as_ref().map(|e| e.rescues), Some(0), "the robot recovered by itself");
     }
 
     #[test]

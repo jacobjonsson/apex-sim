@@ -67,6 +67,70 @@ The suite found that a rear tire spinning against a wall or in a pile
 heats past 600 degC with nothing to stop it (APE-369); the specs brake
 after a hit until that is fixed, and report their hottest tire.
 
+## Campaigns (APE-344)
+
+A campaign sweeps one scenario over a grid of `--set` values and seeds,
+and reports how the car and the robot behave in each cell: where the
+limit is, and a command that reproduces every run that went wrong. The
+files are `data/campaigns/*.toml`; the code is
+`tools/drive/src/scenario/campaign.rs`.
+
+```bash
+cargo run --release -p apex-drive -- campaign list
+cargo run --release -p apex-drive -- campaign ff1600_pace_grip          # one
+cargo run --release -p apex-drive -- campaign all --seeds 4             # every campaign, 4 seeds a cell
+cargo run --release -p apex-drive -- campaign compare BASE_DIR NOW_DIR  # two runs' cells, what moved
+```
+
+| Campaign | Scenario | Sweeps | Found (2 seeds) |
+|---|---|---|---|
+| `ff1600_pace_grip` | `campaign_pace_lap`: one flying lap by the robot | pace 1.0..1.4 g x wetness 0, 0.25, 0.5 | clean dry to 1.2 g (117.9 s), to 1.1 g at 0.25, to 1.0 g at 0.5 |
+| `ff1600_kerb_strikes` | `campaign_kerb_strike`: Tarzan on its apex kerb | speed 0.8..1.1 of the robot's x the wheels 0.4..1.4 m onto the kerb | clean to 1.0 at every overlap; at 1.1 it spins at turn-in |
+| `ff1600_steer_kicks` | `campaign_steer_kick`: a 0.3 s steering kick, the robot driving before and after | 10..90 deg x the main and back straights | main straight clean only at 10 deg; at 60 deg it rolls (APE-484) |
+
+The scenarios a campaign runs are specs with `suite = "campaign"`: `drive
+scenario NAME` runs one alone, `scenario all` and `long` leave them out.
+
+Each run is judged by the spec's assertions and by its incidents: the
+trace's events for car 0 named in `incidents` (by default `spin`, `off`,
+`barrier`, `marshal.reset` and `lap.invalid`). A run is **clean** when
+its checks pass and it has none. Per cell the report gives runs, passed,
+clean, incidents, marshal resets, the median best lap and the median peak
+body slip. Along the first sweep, for each value of the others, it gives
+the **limit**: the last value where every seed is clean before the first
+that is not, and what happened first there. Every run that is not clean
+gets its trace and a `drive scenario NAME --seed K --set ...` line that
+reruns it alone, step for step the same.
+
+`out/campaign/<name>/` holds `report.md` (the tables, limits and
+reproductions), `runs.jsonl` (one line per run: the cell, the seed, the
+behaviour numbers, the spec's metrics, the repro), `runs.csv`, and
+`runs/<cell>/<seed>.trace` (`.min.trace` beside a broken invariant).
+`campaign compare` reads two `runs.jsonl` (or their directories) and
+lists the cells whose clean count, incidents, marshal resets, median lap
+or median slip moved, before -> after.
+
+```toml
+name = "ff1600_pace_grip"        # must be the file's name
+about = "one line"
+scenario = "campaign_pace_lap"   # a scenario by name (a spec or one in code)
+seeds = 2                        # per cell (default 2; --seeds overrides)
+incidents = ["spin", "off"]      # optional: what counts against clean
+
+[[sweep]]                        # the first sweep is the one the limit walks
+name = "pace_g"
+keys = ["start.pace_g"]          # --set keys, all set to each value
+values = [1.0, 1.1, 1.2, 1.3, 1.4]
+
+[[sweep]]
+name = "wetness"
+keys = ["conditions.wetness"]
+values = [0.0, 0.25, 0.5]
+```
+
+The sim has one car (practice only, APE-386), so a disturbance is
+scripted on the car itself (a steering kick, a kerb, water), not traffic.
+
 ## The file
 
 ```toml

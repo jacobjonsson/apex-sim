@@ -1,0 +1,17 @@
+# APE-344: disturbances. The robot lapping is knocked off its line by a
+# steering kick held for kick_s, then drives again: on the main straight
+# (flat out) and the back straight. Where it stops catching the car.
+name = "ff1600_steer_kicks"
+about = "a steering kick of 10 .. 90 deg for 0.3 s on Zandvoort's main and back straights, the robot driving before and after"
+scenario = "campaign_steer_kick"
+seeds = 2
+
+[[sweep]]
+name = "kick_deg"
+keys = ["input.1.steer_deg"]
+values = [10.0, 20.0, 40.0, 60.0, 90.0]
+
+[[sweep]]
+name = "straight"
+keys = ["start.straight"]
+values = [0.0, 1.0]

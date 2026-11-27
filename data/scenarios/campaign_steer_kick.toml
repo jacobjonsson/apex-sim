@@ -1,0 +1,67 @@
+# Campaign scenario (APE-344): a disturbance. The robot drives along a
+# straight at its own speed; at 2 s the timeline takes the wheel and
+# holds steer_deg for 0.3 s with the pedals as they were, then the robot
+# drives again and must catch the car. The kick's size and the straight
+# are set by the campaign (data/campaigns/ff1600_steer_kicks.toml).
+name = "campaign_steer_kick"
+about = "the robot along a straight is knocked by a steering kick of steer_deg for 0.3 s at 2 s, then drives again for 18 s"
+track = "zandvoort"
+limit = 20.0
+suite = "campaign"
+sample_hz = 200.0
+seeds = "where it starts (+-20 m)"
+
+[start]
+straight = 0
+into = 60.0
+speed = "line"
+
+[start.jitter]
+into = 20.0
+
+[[input]]
+t = 0.0
+robot = true
+
+[[input]]
+t = 2.0
+robot = false
+steer_deg = 40.0
+speed = "line"
+
+[[input]]
+t = 2.3
+robot = true
+
+[[assert]]
+name = "upright"
+metric = "min"
+channel = "upright"
+min = 1.0
+source = "policy"
+
+[[assert]]
+name = "peak body slip after the kick"
+metric = "max"
+channel = "abs_slip"
+from = 2.0
+unit = "deg"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "furthest from the centreline after the kick"
+metric = "max"
+channel = "abs_offset"
+from = 2.0
+unit = "m"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "distance after the kick"
+metric = "distance"
+from = 2.3
+unit = "m"
+source = "estimated"
+note = "reported, not judged"

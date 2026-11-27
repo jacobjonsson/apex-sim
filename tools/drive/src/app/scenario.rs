@@ -1,4 +1,4 @@
-use crate::scenario::{self, runner};
+use crate::scenario::{self, campaign, runner};
 use std::path::PathBuf;
 use super::AnyResult;
 use super::cli::parsed;
@@ -80,5 +80,76 @@ pub(crate) fn command(action: &Action) -> AnyResult<()> {
             true => Ok(()),
             false => Err("a scenario failed its checks (FAIL lines above)".into()),
         },
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CampaignAction {
+    List,
+    Run(Vec<campaign::Campaign>, campaign::Options),
+    Compare(PathBuf, PathBuf),
+}
+
+pub(crate) fn parse_campaign(args: &[String]) -> Result<CampaignAction, String> {
+    let data = scenario::default_data();
+    if args.first().map(String::as_str) == Some("compare") {
+        return match &args[1..] {
+            [a, b] => Ok(CampaignAction::Compare(PathBuf::from(a), PathBuf::from(b))),
+            _ => Err("drive campaign compare needs BASE and NOW: two campaign directories or runs.jsonl files".into()),
+        };
+    }
+    let mut names: Option<&str> = None;
+    let mut o = campaign::Options { seeds: None, jobs: std::thread::available_parallelism().map_or(4, |n| n.get()), out: campaign::default_out(), data: data.clone() };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |what: &str| it.next().map(String::as_str).filter(|v| !v.starts_with("--")).ok_or(format!("{a} needs {what}"));
+        match a.as_str() {
+            "--seeds" => {
+                let n: u64 = parsed(a, value("a number of seeds")?, "a number of seeds, 1 or more")?;
+                if n == 0 {
+                    return Err("--seeds 0: expected 1 or more".into());
+                }
+                o.seeds = Some(n);
+            }
+            "--jobs" => o.jobs = parsed::<usize>(a, value("a number of threads")?, "a number of threads")?.max(1),
+            "--out" => o.out = PathBuf::from(value("a directory")?),
+            other if other.starts_with('-') => return Err(format!("unknown option {other:?} for drive campaign")),
+            other if names.is_none() => names = Some(other),
+            other => return Err(format!("unexpected argument {other:?}: give campaigns as one list, NAME,NAME")),
+        }
+    }
+    let campaigns = match names {
+        None => return Err("drive campaign needs `list`, a campaign's name (or several, NAME,NAME), `all` or `compare BASE NOW`".into()),
+        Some("list") => return Ok(CampaignAction::List),
+        Some("all") => campaign::all(&data)?.into_iter().map(|c| c.1).collect(),
+        Some(names) => names.split(',').map(|n| campaign::find(&data, n.trim()).map(|c| c.1)).collect::<Result<Vec<_>, _>>()?,
+    };
+    Ok(CampaignAction::Run(campaigns, o))
+}
+
+pub(crate) fn campaign_command(action: &CampaignAction) -> AnyResult<()> {
+    match action {
+        CampaignAction::List => {
+            print!("{}", campaign::list_text(&scenario::default_data()));
+            Ok(())
+        }
+        CampaignAction::Run(campaigns, o) => {
+            for c in campaigns {
+                let outcome = campaign::run_campaign(c, o)?;
+                println!("\n{}", outcome.report);
+                println!("{}: report.md, runs.jsonl, runs.csv, a trace per run in runs/", apex_evidence::slash(&outcome.dir));
+                let errors = outcome.runs.iter().filter(|b| b.result == "error").count();
+                if errors > 0 {
+                    return Err(format!("campaign {}: {errors} runs did not run (ERROR in the table above)", c.name).into());
+                }
+            }
+            Ok(())
+        }
+        CampaignAction::Compare(base, now) => {
+            let (table, changed) = campaign::compare(&campaign::read_runs(base)?, &campaign::read_runs(now)?);
+            print!("{table}");
+            println!("{changed} cells moved");
+            Ok(())
+        }
     }
 }

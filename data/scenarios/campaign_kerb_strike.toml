@@ -1,0 +1,71 @@
+# Campaign scenario (APE-344): ff1600_kerb's kerb strike at Tarzan with
+# the speed share and the kerb overlap set by the campaign
+# (data/campaigns/ff1600_kerb_strikes.toml). Run by `drive campaign`.
+name = "campaign_kerb_strike"
+about = "FF1600 through Tarzan at speed_share of the robot's speed, its right-hand wheels kerb_overlap m onto the raised apex kerb"
+track = "zandvoort"
+limit = 20.0
+suite = "campaign"
+seeds = "the speed (+-0.5 m/s) and where it starts (+-5 m)"
+
+[start]
+kerb = 1
+into = -60.0
+offset = "line"
+speed = "line"
+speed_share = 0.8
+
+[start.jitter]
+into = 5.0
+speed = 0.5
+
+[[input]]
+t = 0.0
+lane = "kerb"
+kerb_overlap = 0.4
+speed = "line"
+speed_share = 0.8
+shift_up_rpm = 6500.0
+shift_down_rpm = 3500.0
+
+[stop]
+when = "progress >= 150"
+
+[[assert]]
+name = "rides the kerb"
+metric = "max"
+channel = "on_kerb"
+min = 1.0
+source = "policy"
+note = "the scenario happened: a wheel on the kerb"
+
+[[assert]]
+name = "peak wheel load"
+metric = "max"
+channel = "fz_max"
+unit = "N"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "peak bump-stop force"
+metric = "max"
+channel = "stop_force"
+unit = "N"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "upright"
+metric = "min"
+channel = "upright"
+min = 1.0
+source = "policy"
+
+[[assert]]
+name = "time with a wheel on the grass"
+metric = "duration"
+when = "off_track >= 1"
+unit = "s"
+source = "estimated"
+note = "reported, not judged: the campaign counts offs and spins as incidents"
