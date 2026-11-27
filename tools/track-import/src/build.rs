@@ -10,6 +10,7 @@ pub struct Settings {
     pub despike: bool,
     pub forced_edges: Vec<ForcedEdge>,
     pub elevation: Vec<elevation::Edit>,
+    pub barrier_caps: Vec<Vec<(f64, f64)>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +21,10 @@ pub struct ForcedEdge {
 
 pub const FORCED_REACH: f64 = 15.0;
 const FORCED_MIN: f64 = 0.5;
+const FACE_BEFORE: f64 = 2.0;
+const FACE_AFTER: f64 = 0.5;
+const FACE_SETBACK: f64 = 0.4;
+const FACE_LEVEL: f64 = 1.0;
 
 const DS: f64 = 1.0;
 const OUTLINE_SIGMA: f64 = 5.0;
@@ -132,14 +137,15 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     let lefts = left_normals(&pts);
 
     let forced = &settings.forced_edges;
-    let first = edge_pass(&pts, &lefts, edges, intensity, if intensity.is_empty() { forced } else { &[] }, settings.width, n)?;
+    let caps = &settings.barrier_caps;
+    let first = edge_pass(&pts, &lefts, (edges, caps), intensity, if intensity.is_empty() { forced } else { &[] }, settings.width, n)?;
     let (pass, mut shift, pass_base) = if intensity.is_empty() {
         let shift = first.shift.clone();
         (first, shift, (pts.clone(), lefts.clone()))
     } else {
         let base: Vec<P> = (0..n).map(|i| (pts[i].0 + first.shift[i] * lefts[i].0, pts[i].1 + first.shift[i] * lefts[i].1)).collect();
         let base_lefts = left_normals(&base);
-        let mut second = edge_pass(&base, &base_lefts, edges, intensity, forced, settings.width, n)?;
+        let mut second = edge_pass(&base, &base_lefts, (edges, caps), intensity, forced, settings.width, n)?;
         let shift: Vec<f64> = (0..n)
             .map(|i| {
                 let sum = first.shift[i] + second.shift[i];
@@ -152,12 +158,15 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
             .collect();
         (second, shift, (base, base_lefts))
     };
-    let EdgePass { mut width, mut limits, measured_hits, hand, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, hits, sources, .. } = pass;
+    let EdgePass { mut width, mut limits, measured_hits, hand, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, hits, sources, cuts, .. } = pass;
     report.extend(straighten(&pts, &pass_base, &measured_hits, (typical, settings.start), (&mut shift, &mut width, &mut limits)));
     let hand_weight = hand_edges(&pts, &lefts, &pass_base, (&measured_hits, &hand), typical, (&mut shift, &mut width, &mut limits));
-    let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, edges, &EdgeSource::NONE, &[], settings.width, n).ok().map(|g| g.found) };
+    let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, (edges, &[]), &EdgeSource::NONE, &[], settings.width, n).ok().map(|g| g.found) };
     for (f, set) in forced.iter().zip(&forced_set) {
         report.push(format!("edge drawn by hand on the {}: {set} stations", if f.left { "left" } else { "right" }));
+    }
+    if !caps.is_empty() {
+        report.extend(cut_report(&cuts, caps.len(), &pts, settings.start));
     }
     if !intensity.is_empty() {
         report.push(format!(
@@ -601,6 +610,60 @@ struct EdgePass {
     forced_set: Vec<usize>,
     hits: Vec<[Option<f64>; 2]>,
     sources: Vec<[EdgeFrom; 2]>,
+    cuts: Vec<Cut>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Cut {
+    station: usize,
+    left: bool,
+    by: f64,
+    on_photo: bool,
+}
+
+const CUT_RUN_GAP: usize = 5;
+
+fn cut_report(cuts: &[Cut], lines: usize, pts: &[P], start: P) -> Vec<String> {
+    if cuts.is_empty() {
+        return vec![format!("edges at a barrier's inner face: none ({lines} solid barriers by the asphalt in the surface model, none inside the edges found)")];
+    }
+    let n = pts.len();
+    let first = (0..n).min_by(|&a, &b| dist(pts[a], start).total_cmp(&dist(pts[b], start))).unwrap_or(0);
+    let lap_s = |i: usize| ((i + n - first) % n) as f64 * DS;
+    let on_photo = cuts.iter().filter(|c| c.on_photo).count();
+    let mut out = vec![format!(
+        "edges at a barrier's inner face: {} station sides, the face found on the photo (asphalt up to it) at {on_photo}, else cut {FACE_SETBACK} m inside the barrier's line ({lines} solid barriers by the asphalt in the surface model):",
+        cuts.len()
+    )];
+    for left in [true, false] {
+        let mut mine: Vec<&Cut> = cuts.iter().filter(|c| c.left == left).collect();
+        mine.sort_by(|a, b| lap_s(a.station).total_cmp(&lap_s(b.station)));
+        let mut k = 0;
+        while k < mine.len() {
+            let a = k;
+            while k + 1 < mine.len() && lap_s(mine[k + 1].station) - lap_s(mine[k].station) <= CUT_RUN_GAP as f64 * DS {
+                k += 1;
+            }
+            let run = &mine[a..=k];
+            let mut by: Vec<f64> = run.iter().map(|c| c.by).filter(|v| v.is_finite()).collect();
+            by.sort_by(f64::total_cmp);
+            let moved = match (by.first(), by.last()) {
+                (Some(lo), Some(hi)) => format!("the edge found moved in by {:+.2} m (median), {lo:+.2} .. {hi:+.2} m", by[by.len() / 2]),
+                _ => "no edge found, set at the face".to_string(),
+            };
+            let unfound = run.len() - by.len();
+            out.push(format!(
+                "  {} s {:.0}..{:.0} m: {} stations, {moved}{}",
+                if left { "left" } else { "right" },
+                lap_s(run[0].station),
+                lap_s(run[run.len() - 1].station),
+                run.len(),
+                if unfound > 0 && !by.is_empty() { format!("; {unfound} with no edge found set at the face") } else { String::new() }
+            ));
+            k += 1;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,6 +671,7 @@ pub enum EdgeFrom {
     Band,
     Grass,
     Hand,
+    Barrier,
     Filled,
 }
 
@@ -685,12 +749,78 @@ fn ray_crossing(p: P, dir: P, line: &[P]) -> Option<f64> {
     best
 }
 
-fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, forced: &[ForcedEdge], width_setting: Option<f64>, n: usize) -> Result<EdgePass, String> {
+fn barrier_face(p: P, dir: P, line: f64, source: &EdgeSource) -> Option<f64> {
+    const STEP: f64 = 0.25;
+    let sample = |d: f64| source.rasters.iter().find_map(|r| r.sample(p.0 + dir.0 * d, p.1 + dir.1 * d));
+    let from = line - FACE_BEFORE;
+    if from - FACE_LEVEL < INTENSITY_MIN {
+        return None;
+    }
+    let mut before: Vec<f64> = (1..=(FACE_LEVEL / STEP) as usize).map(|k| sample(from - k as f64 * STEP)).collect::<Option<_>>()?;
+    before.sort_by(f64::total_cmp);
+    let level = before[before.len() / 2];
+    let t = source.tuning;
+    if level > t.asphalt_max {
+        return None;
+    }
+    let bright = (t.brighter_factor * level).max(level + t.brighter_by);
+    let steps = ((FACE_BEFORE + FACE_AFTER) / STEP).ceil() as usize;
+    let prof: Vec<(f64, f64)> = (0..=steps).map(|k| from + k as f64 * STEP).map(|d| Some((d, sample(d)?))).collect::<Option<_>>()?;
+    let k = (1..prof.len() - 1).find(|&k| prof[k].1 > bright && prof[k + 1].1 > bright)?;
+    if prof[..k].iter().any(|v| v.1 > bright) {
+        return None;
+    }
+    let half = 0.5 * (level + prof[k].1.min(prof[k + 1].1));
+    let ((d0, a), (d1, b)) = (prof[k - 1], prof[k]);
+    let f = if b > a { ((half - a) / (b - a)).clamp(0.0, 1.0) } else { 1.0 };
+    Some(d0 + f * (d1 - d0))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Face {
+    at: f64,
+    on_photo: bool,
+    cap: usize,
+}
+
+fn face_on_ray(p: P, dir: P, caps: &[Vec<P>], source: &EdgeSource) -> Option<Face> {
+    let (cap, line) = caps.iter().enumerate().filter_map(|(k, c)| ray_crossing(p, dir, c).map(|t| (k, t))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+    if line < INTENSITY_MIN {
+        return None;
+    }
+    Some(match barrier_face(p, dir, line, source) {
+        Some(at) => Face { at, on_photo: true, cap },
+        None => Face { at: line - FACE_SETBACK, on_photo: false, cap },
+    })
+}
+
+fn caps_at_the_edge(looked: &[[(Option<f64>, Option<Face>); 2]], caps: usize) -> Vec<bool> {
+    let mut votes = vec![[0usize; 2]; caps];
+    for (found, face) in looked.iter().flatten() {
+        if let (Some(e), Some(f)) = (found, face) {
+            votes[f.cap][usize::from(*e > f.at)] += 1;
+        }
+    }
+    votes.iter().map(|[short, past]| past > short).collect()
+}
+
+fn at_barrier(found: Option<f64>, face: Option<Face>, edge: bool) -> Option<f64> {
+    let face = face?;
+    match found {
+        Some(e) if e > face.at => Some(face.at),
+        _ if face.on_photo && edge => Some(face.at),
+        _ => None,
+    }
+}
+
+fn edge_pass(base: &[P], lefts: &[P], (edges, caps): (&[(P, P)], &[Vec<P>]), intensity: &EdgeSource, forced: &[ForcedEdge], width_setting: Option<f64>, n: usize) -> Result<EdgePass, String> {
     let mut from_intensity = 0usize;
     let mut forced_set = vec![0usize; forced.len()];
     let mut hand: Vec<[Option<f64>; 2]> = vec![[None; 2]; n];
     let mut band = vec![[false; 2]; n];
-    let measured_hits: Vec<[Option<f64>; 2]> = (0..n)
+    let mut cut = vec![[false; 2]; n];
+    let mut cuts = Vec::new();
+    let looked: Vec<[(Option<f64>, Option<Face>); 2]> = (0..n)
         .map(|i| {
             let (l, p) = (lefts[i], base[i]);
             [(0, l), (1, (-l.0, -l.1))].map(|(side, d)| {
@@ -699,7 +829,7 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
                     forced_set[k] += 1;
                     hand[i][side] = Some(t);
                 }
-                if let Some(e) = intensity_edge(p, d, intensity) {
+                let found = if let Some(e) = intensity_edge(p, d, intensity) {
                     if drawn.is_none() {
                         from_intensity += 1;
                     }
@@ -707,6 +837,23 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
                     Some(e)
                 } else {
                     nearest_edge(p, d, edges)
+                };
+                (found, face_on_ray(p, d, caps, intensity))
+            })
+        })
+        .collect();
+    let edge_caps = caps_at_the_edge(&looked, caps.len());
+    let measured_hits: Vec<[Option<f64>; 2]> = (0..n)
+        .map(|i| {
+            std::array::from_fn(|side| {
+                let (found, face) = looked[i][side];
+                match at_barrier(found, face, face.is_some_and(|f| edge_caps[f.cap])) {
+                    Some(at) => {
+                        cut[i][side] = true;
+                        cuts.push(Cut { station: i, left: side == 0, by: found.map_or(f64::NAN, |e| e - at), on_photo: face.is_some_and(|f| f.on_photo) });
+                        Some(at)
+                    }
+                    None => found,
                 }
             })
         })
@@ -716,6 +863,7 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
         .map(|i| {
             std::array::from_fn(|side| match (hand[i][side], measured_hits[i][side]) {
                 (Some(_), _) => EdgeFrom::Hand,
+                (None, Some(_)) if cut[i][side] => EdgeFrom::Barrier,
                 (None, Some(_)) if band[i][side] => EdgeFrom::Band,
                 (None, Some(_)) => EdgeFrom::Grass,
                 (None, None) => EdgeFrom::Filled,
@@ -784,6 +932,7 @@ fn edge_pass(base: &[P], lefts: &[P], edges: &[(P, P)], intensity: &EdgeSource, 
         forced_set,
         hits,
         sources,
+        cuts,
     })
 }
 
@@ -1498,7 +1647,7 @@ mod tests {
     fn centre_width_height_and_bank_from_synthetic_data() {
         let dtm = raster(|x, _| 100.0 + 0.05 * x);
         let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
-        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation: Vec::new() };
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation: Vec::new(), barrier_caps: Vec::new() };
         let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
         assert!((b.width - 12.0).abs() < 0.1, "width {}", b.width);
         assert!((b.origin.0 - 299.0).abs() < 0.5 && (b.origin.1 - 200.0).abs() < 0.5, "{:?}", b.origin);
@@ -1545,7 +1694,7 @@ mod tests {
         let bank = 17.0f64.to_radians();
         let dtm = raster(|x, y| 100.0 + bank.tan() * ((x - 200.0).hypot(y - 200.0) - 99.0));
         let edges: Vec<(P, P)> = ring_edges(93.0).into_iter().chain(ring_edges(105.0)).collect();
-        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation: Vec::new() };
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation: Vec::new(), barrier_caps: Vec::new() };
         let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
         for k in &b.knots {
             assert!((k[3].abs() - 17.0).abs() < 0.3, "bank {}", k[3]);
@@ -1564,7 +1713,7 @@ mod tests {
             edit("z1", elevation::What::Height, vec![[200.0, 299.0, 103.0], [101.0, 200.0, 102.0]]),
             edit("z2", elevation::What::Bank, vec![[200.0, 101.0, 6.0]]),
         ];
-        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation };
+        let settings = Settings { start: (301.0, 200.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation, barrier_caps: Vec::new() };
         let b = build(&circle(101.0, 64), &edges, &EdgeSource::NONE, &dtm, &settings).unwrap();
         assert!(b.elevation.iter().all(|a| a.result.is_ok()), "{:?}", b.elevation);
         let near = |g: (f64, f64)| b.knots.iter().min_by(|p, q| (p[0] + b.origin.0 - g.0).hypot(p[1] + b.origin.1 - g.1).total_cmp(&(q[0] + b.origin.0 - g.0).hypot(q[1] + b.origin.1 - g.1))).unwrap();
@@ -1736,7 +1885,7 @@ mod tests {
         let mut line: Vec<P> = (0..6).map(|k| (275.0 + 5.0 * f64::from(k), 174.0)).collect();
         line.extend((1..32).map(|k| -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 32.0).map(|a| (300.0 + 16.0 * a.cos(), 190.0 + 16.0 * a.sin())));
         line.extend((0..6).map(|k| (300.0 - 5.0 * f64::from(k), 206.0)));
-        let plain = Settings { start: (200.0, 180.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation: Vec::new() };
+        let plain = Settings { start: (200.0, 180.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation: Vec::new(), barrier_caps: Vec::new() };
         let drawn = Settings { forced_edges: vec![ForcedEdge { left: false, points: line }], ..plain.clone() };
         let a = build(&outline, &edges, &EdgeSource::NONE, &dtm, &plain).unwrap();
         let b = build(&outline, &edges, &EdgeSource::NONE, &dtm, &drawn).unwrap();
@@ -1756,5 +1905,56 @@ mod tests {
         let (wa, wb) = (near(&a.stations, (92.0, 190.0)), near(&b.stations, (92.0, 190.0)));
         assert!((a.stations[wa][4] - b.stations[wb][4]).abs() < 0.02, "{} vs {}", a.stations[wa][4], b.stations[wb][4]);
         assert!(dist((a.stations[wa][0], a.stations[wa][1]), (b.stations[wb][0], b.stations[wb][1])) < 0.6);
+    }
+
+    fn strip(f: impl Fn(f64) -> f64) -> Raster {
+        let (cols, rows, px) = (440, 40, 0.05);
+        let data = (0..rows).flat_map(|r| (0..cols).map(move |c| (c, r))).map(|(c, _)| f((c as f64 + 0.5) * px - 1.0) as f32).collect();
+        Raster { cols, rows, origin: (-1.0, 1.0), pixel: (px, px), data, nodata: None, epsg: Some(28992) }
+    }
+
+    fn photo(r: &Raster) -> EdgeSource<'_> {
+        EdgeSource { rasters: std::slice::from_ref(r), tuning: crate::photo::TUNING, what: "the aerial photo" }
+    }
+
+    #[test]
+    fn a_narrow_wall_is_found_as_the_edge_where_the_search_runs_past_it() {
+        let wall = strip(|x| match x {
+            x if x < 6.0 => 2.0,
+            x if x < 6.6 => 60.0,
+            x if x < 7.0 => 1.0,
+            _ => 30.0,
+        });
+        let (p, dir) = ((0.0, 0.0), (1.0, 0.0));
+        let found = intensity_edge(p, dir, &photo(&wall)).unwrap();
+        assert!(found > 6.6, "the search skips the wall to the grass: {found:.2}");
+        let face = barrier_face(p, dir, 6.4, &photo(&wall)).unwrap();
+        assert!((face - 6.0).abs() < 0.1, "the wall's inner face: {face:.2}");
+        let line = vec![(6.4, -5.0), (6.4, 5.0)];
+        assert_eq!(face_on_ray(p, dir, std::slice::from_ref(&line), &photo(&wall)), Some(Face { at: face, on_photo: true, cap: 0 }));
+        let grass_first = strip(|x| if x < 3.5 { 2.0 } else if (6.0..6.6).contains(&x) { 60.0 } else { 30.0 });
+        assert_eq!(barrier_face(p, dir, 6.4, &photo(&grass_first)), None, "grass before the wall: no asphalt up to its face");
+        assert_eq!(face_on_ray(p, dir, std::slice::from_ref(&line), &photo(&grass_first)), Some(Face { at: 6.0, on_photo: false, cap: 0 }));
+    }
+
+    #[test]
+    fn a_barrier_is_the_edge_where_most_edges_run_past_it() {
+        let face = |cap: usize| Some(Face { at: 6.0, on_photo: true, cap });
+        let looked: Vec<[(Option<f64>, Option<Face>); 2]> = (0..10)
+            .map(|i| {
+                let wall = if i < 7 { Some(7.5) } else { Some(4.0) };
+                let runoff = if i < 2 { Some(7.0) } else { Some(5.0) };
+                [(wall, face(0)), (runoff, face(1))]
+            })
+            .collect();
+        assert_eq!(caps_at_the_edge(&looked, 2), [true, false]);
+        assert_eq!(at_barrier(Some(7.5), face(0), true), Some(6.0), "cut back to the face");
+        assert_eq!(at_barrier(Some(4.0), face(0), true), Some(6.0), "out to the face where the barrier is the edge");
+        assert_eq!(at_barrier(None, face(0), true), Some(6.0));
+        assert_eq!(at_barrier(Some(5.0), face(1), false), None, "paved run-off before it: the edge stays");
+        assert_eq!(at_barrier(Some(7.0), face(1), false), Some(6.0), "but never past it");
+        let unseen = Some(Face { at: 6.0, on_photo: false, cap: 0 });
+        assert_eq!(at_barrier(Some(4.0), unseen, true), None, "not out to a face the photo does not show");
+        assert_eq!(at_barrier(Some(5.0), None, true), None);
     }
 }

@@ -1,48 +1,4 @@
 [[edge]]
-id = "e1"
-note = "APE-411 (findings f42, f43, f45, f46): Arie Luyendykbocht's outside edge, s 3630-3815, on the asphalt's end at the barrier's inner face in the photo (the first bright barrier pixels past the asphalt, every 5 m). The build ran up to 2.1 m past it (s 3675), over the barrier to its back; the AHN4 DSM's ridge stands 0.5-0.9 m beyond the photo face (half height at 5.2-5.6 m left at s 3660-3690, photo face 4.3-4.6 m)"
-side = "left"
-points = [
-    [97317.95, 488841.91],
-    [97308.52, 488846.00],
-    [97303.86, 488848.26],
-    [97299.34, 488850.83],
-    [97294.93, 488853.57],
-    [97290.57, 488856.40],
-    [97286.29, 488859.36],
-    [97282.18, 488862.53],
-    [97278.22, 488865.87],
-    [97274.32, 488869.30],
-    [97270.57, 488872.88],
-    [97267.03, 488876.70],
-    [97263.50, 488880.52],
-    [97260.11, 488884.48],
-    [97257.05, 488888.67],
-    [97254.07, 488892.88],
-    [97251.24, 488897.21],
-    [97248.60, 488901.64],
-    [97246.16, 488906.18],
-    [97243.74, 488910.69],
-    [97241.63, 488915.35],
-    [97239.56, 488920.09],
-    [97237.88, 488924.99],
-    [97236.22, 488929.94],
-    [97234.76, 488934.95],
-    [97233.45, 488940.03],
-    [97232.33, 488945.14],
-    [97231.47, 488950.29],
-    [97230.85, 488955.47],
-    [97230.36, 488960.64],
-    [97230.06, 488965.86],
-    [97229.91, 488971.10],
-    [97230.08, 488976.34],
-    [97230.38, 488981.55],
-    [97230.91, 488986.75],
-    [97231.62, 488991.89],
-    [97232.41, 488996.95],
-]
-
-[[edge]]
 id = "e2"
 note = "APE-384 / APE-360 (finding f33): the left edge of the S after Mastersbocht (T10), s 2420-2525, on the inner side of the painted line and kerb in the photo (asphalt grey ~135, the paint 210-255, every 5 m). The build stopped 1.2-2.7 m short of it (2.68 m at s 2455) and filled the gap with a 3.2 m kerb"
 side = "left"

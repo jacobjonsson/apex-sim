@@ -11,6 +11,7 @@ fn source_name(from: EdgeFrom, what: &str, side_found: bool) -> &'static str {
         EdgeFrom::Band => "intensity",
         EdgeFrom::Grass => "grass",
         EdgeFrom::Hand => "hand",
+        EdgeFrom::Barrier => "barrier",
         EdgeFrom::Filled if side_found => "filled",
         EdgeFrom::Filled => "none",
     }

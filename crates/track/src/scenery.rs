@@ -331,7 +331,7 @@ impl Scenery {
         let mut sc = Scenery::default();
 
         let beside_track = |p: &Vec3| {
-            matches!(track.material_at(Vec3::new(p.x, p.y, 1e6)), crate::Material::Grass | crate::Material::Gravel | crate::Material::RunoffAsphalt) && near.clearance(p.x, p.y, 1.0) >= 0.0
+            matches!(track.material_at(Vec3::new(p.x, p.y, 1e6)), crate::Material::Grass | crate::Material::Gravel | crate::Material::RunoffAsphalt) && near.beyond_asphalt(p.x, p.y, 1.0) >= 0.0
         };
         for def in &file.barrier {
             if def.points.len() < 2 {
@@ -488,6 +488,16 @@ impl<'a> NearTrack<'a> {
             }
         }
         best
+    }
+
+    fn beyond_asphalt(&self, x: f64, y: f64, reach: f64) -> f64 {
+        match self.nearest(x, y, reach + 20.0) {
+            Some((i, d)) => {
+                let st = self.track.stations()[i];
+                (d - st.half_width * st.bank.cos()).min(reach)
+            }
+            None => reach,
+        }
     }
 
     fn clearance(&self, x: f64, y: f64, reach: f64) -> f64 {
@@ -1463,7 +1473,10 @@ mod tests {
         let on_asphalt = |p: Vec3| near.clearance(p.x, p.y, 50.0) < 0.0;
         for b in &sc.barriers {
             assert!(b.points.len() >= 2);
-            let on_asphalt = |p: Vec3| if b.kind == BarrierKind::PitWall { track.material_at(Vec3::new(p.x, p.y, 1e6)) != crate::Material::Grass } else { on_asphalt(p) };
+            let on_asphalt = |p: Vec3| match b.kind {
+                BarrierKind::PitWall => track.material_at(Vec3::new(p.x, p.y, 1e6)) != crate::Material::Grass,
+                _ => !matches!(track.material_at(Vec3::new(p.x, p.y, 1e6)), crate::Material::Grass | crate::Material::Gravel | crate::Material::RunoffAsphalt) || near.beyond_asphalt(p.x, p.y, 50.0) < 0.0,
+            };
             for p in &b.points {
                 assert!(!on_asphalt(*p), "{:?} barrier on the track at {p:?}", b.kind);
                 assert!((p.z - ground_height(track, p.x, p.y)).abs() < 1e-6, "on the ground");

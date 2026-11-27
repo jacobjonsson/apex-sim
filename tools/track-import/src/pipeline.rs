@@ -222,8 +222,15 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     let (forced_edges, edge_ids) = apply::forced_edges(&edits, &mut sum.edits);
     let start_point = edits.start.as_ref().map_or_else(|| to_grid(&start), |e| (e.at[0], e.at[1]));
     let elevation = apply::elevation_edits(&edits, &mut sum.edits);
-    let settings = build::Settings { start: start_point, margin: recipe.margin, cell: recipe.cell, width: recipe.width, despike: recipe.despike, forced_edges, elevation };
+    let mut settings = build::Settings { start: start_point, margin: recipe.margin, cell: recipe.cell, width: recipe.width, despike: recipe.despike, forced_edges, elevation, barrier_caps: Vec::new() };
     let mut built = build::build(&outline, &edges, &edge_source, &dtm, &settings)?;
+    if recipe.barriers == BarrierSource::Measured {
+        let caps = barrier_caps(&recipe, &raw, &source, &built, (&dtm, &to_grid))?;
+        if !caps.is_empty() {
+            settings.barrier_caps = caps;
+            built = build::build(&outline, &edges, &edge_source, &dtm, &settings)?;
+        }
+    }
     built.report.splice(0..0, deck_lines);
     apply::edge_outcomes(&edits, &edge_ids, &built.forced_edges_set, &mut sum.edits);
     apply::elevation_outcomes(&built.elevation, &mut sum.edits);
@@ -808,6 +815,18 @@ fn kerb_outlines(track: &Track, origin: (f64, f64)) -> Vec<diagnostics::Outline>
     out
 }
 
+fn barrier_caps(recipe: &Recipe, raw: &Path, source: &str, first: &build::Built, (dtm, to_grid): (&geotiff::Raster, crate::scenery::ToGrid)) -> Result<Vec<Vec<(f64, f64)>>, String> {
+    let (Ok(dsm), Ok(features)) = (std::fs::read(raw.join(&recipe.dsm)), std::fs::read(raw.join(&recipe.features))) else { return Ok(Vec::new()) };
+    let dsm = geotiff::Raster::read(&dsm).map_err(|e| format!("{}: {e}", recipe.dsm))?;
+    let features = osm::parse(&String::from_utf8_lossy(&features))?;
+    let def: apex_track::TrackDefinition = toml::from_str(&track_file(recipe, source, first, "first-pass.height", None, &[], "")).map_err(|e| format!("the first pass's track: {e}"))?;
+    let terrain = def.heightmap.as_ref().map(|h| apex_track::Terrain::from_heightmap(h, &first.heightmap.bytes())).transpose()?;
+    let track = Track::build_with_terrain(def, terrain).map_err(|e| format!("the first pass's track: {e}"))?;
+    let origin = (first.origin.0, first.origin.1);
+    let inputs = barriers::Inputs { dtm, dsm: &dsm, features: &features, origin, track: &track, to_grid };
+    Ok(barriers::edge_caps(&inputs).into_iter().map(|line| line.iter().map(|p| (p[0] + origin.0, p[1] + origin.1)).collect()).collect())
+}
+
 fn track_file(recipe: &Recipe, source: &str, b: &build::Built, height_name: &str, pit: Option<(&pit::Found, &pit::Built)>, kerbs: &[kerbs::Kerb], runoff: &str) -> String {
     let mut t = String::new();
     for line in &recipe.notes {
@@ -980,16 +999,15 @@ mod tests {
         let scenery = std::fs::read_to_string(tmp.join("edited/zandvoort.scenery.toml")).unwrap();
         assert!(scenery.contains("drawn by hand (edit b1)"));
         apex_track::Scenery::load(&tmp.join("edited"), "zandvoort.toml", &track).unwrap();
-        let before = Track::load(Path::new("../../data"), "tracks/zandvoort.toml").unwrap();
         let shift = [edited.frame.unwrap()[0] - plain.frame.unwrap()[0], edited.frame.unwrap()[1] - plain.frame.unwrap()[1]];
         for s in [3680.0, 3770.0] {
-            let st = before.stations()[before.station_index(s)];
+            let st = plain_track.stations()[plain_track.station_index(s)];
             let left_edge = st.centre + st.left * (st.half_width * st.bank.cos());
             let p = apex_core::math::Vec3::new(left_edge.x - shift[0], left_edge.y - shift[1], 0.0);
             let at = track.locate(p, None);
             let now = track.stations()[at.index];
-            let inside = at.offset - now.half_width * now.bank.cos();
-            assert!(inside > 0.7, "s {s}: the old left edge is only {inside:.2} m outside the new one");
+            let inside = now.half_width * now.bank.cos() - at.offset;
+            assert!((0.2..1.2).contains(&inside), "s {s}: the hand edge 0.2 m inside the wall's foot in the DSM lies {inside:.2} m outside the edge the build cuts at the wall's face in the photo (the ridge stands 0.5-0.9 m beyond the face)");
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
