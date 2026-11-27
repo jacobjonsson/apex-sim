@@ -467,6 +467,12 @@ mod tests {
     }
 
     #[test]
+    fn spin_recovery_passes_on_its_slowest_seed() {
+        let r = passes("spin_recovery", 6);
+        assert_eq!(r.end.as_ref().map(|e| e.rescues), Some(0), "the robot recovered by itself");
+    }
+
+    #[test]
     fn tracing_changes_nothing_and_repeats() {
         let sc = find_in(&data(), "barrier_hit_25").expect("a scenario");
         let params = Params::of(sc, &[]);
