@@ -40,6 +40,23 @@ impl Runs {
         self.previews.iter().chain(self.bench.iter()).find_map(|d| d["track"].as_str()).unwrap_or("none").to_string()
     }
 
+    pub(crate) fn other_processes_cpu(&self) -> BTreeMap<String, f64> {
+        let mut busy: BTreeMap<String, f64> = BTreeMap::new();
+        let mut note = |group: String, share: Option<f64>| {
+            if let Some(x) = share {
+                let e = busy.entry(group).or_insert(0.0);
+                *e = e.max(x);
+            }
+        };
+        for d in &self.previews {
+            note("perf".into(), d["preview"]["other_processes_cpu"].as_f64());
+        }
+        for r in self.bench.as_ref().and_then(|b| b["runs"].as_array()).into_iter().flatten() {
+            note(format!("bench.{}", r["quality"].as_str().unwrap_or("?")), r["other_processes_cpu"].as_f64());
+        }
+        busy
+    }
+
     pub(crate) fn metrics(&self) -> BTreeMap<String, Vec<f64>> {
         let mut m: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for d in &self.previews {
@@ -98,6 +115,17 @@ pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
         add("render_steady_allocations", &r["render_allocations"]["steady"]["allocations"]);
     }
     out
+}
+
+pub(crate) const BUSY_SHARE: f64 = 0.15;
+
+fn run_group(name: &str) -> &str {
+    name.rfind('.').map_or(name, |i| &name[..i])
+}
+
+fn counted(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    matches!(last, "draws" | "shadow_draws" | "triangles_m" | "upload_kb") || last.ends_with("_allocations")
 }
 
 const PHASES: [&str; 10] = ["car", "surface", "tires", "drivetrain", "barriers", "robot", "marshal", "sound", "telemetry", "other"];
@@ -215,9 +243,18 @@ struct Comparison {
     limit: Option<f64>,
     spec: Spec,
     pass: Option<bool>,
+    busy: Option<f64>,
 }
 
 impl Comparison {
+    fn machine_busy(&self) -> bool {
+        self.busy.is_some_and(|b| b > BUSY_SHARE) && !counted(&self.name)
+    }
+
+    fn over_on_a_busy_machine(&self) -> bool {
+        self.pass == Some(false) && self.now.is_some() && self.machine_busy()
+    }
+
     fn change(&self) -> Option<f64> {
         match (self.baseline, self.now) {
             (Some(b), Some(n)) if b != 0.0 => Some((n - b) / b * 100.0),
@@ -236,6 +273,7 @@ impl Comparison {
         let verdict = match (self.pass, self.now) {
             (_, None) => "MISSING",
             (Some(true), _) => "OK",
+            (Some(false), _) if self.machine_busy() => "BUSY",
             (Some(false), _) => "FAIL",
             (None, _) => "new",
         };
@@ -251,6 +289,7 @@ pub(crate) struct Gate {
     comparisons: Vec<Comparison>,
     saved: Option<Result<(), String>>,
     approved_at: Option<String>,
+    busy: BTreeMap<String, f64>,
 }
 
 pub(crate) fn gate(runs: &Runs, save_baseline: bool, approved: &Approved) -> Gate {
@@ -259,6 +298,7 @@ pub(crate) fn gate(runs: &Runs, save_baseline: bool, approved: &Approved) -> Gat
     let mut file = load();
     let baseline = approved.text(BASELINE_PATH).and_then(|t| parse_baselines(&t)).unwrap_or_default().into_iter().find(|b| b.machine == machine && b.track == track);
     let metrics = runs.metrics();
+    let busy = runs.other_processes_cpu();
     let ran = |name: &str| (name.starts_with("perf.") && !runs.previews.is_empty()) || (name.starts_with("bench.") && runs.bench.is_some());
     let mut names: Vec<String> = metrics.keys().cloned().collect();
     if let Some(b) = &baseline {
@@ -280,7 +320,8 @@ pub(crate) fn gate(runs: &Runs, save_baseline: bool, approved: &Approved) -> Gat
                 (Some(l), Some(n)) => Some(if spec.worse == Worse::Up { n <= l } else { n >= l }),
                 (None, _) => None,
             };
-            Comparison { name, baseline: base, now, samples, limit, spec, pass }
+            let busy = busy.get(run_group(&name)).copied();
+            Comparison { name, baseline: base, now, samples, limit, spec, pass, busy }
         })
         .collect();
     let saved = save_baseline.then(|| {
@@ -295,7 +336,7 @@ pub(crate) fn gate(runs: &Runs, save_baseline: bool, approved: &Approved) -> Gat
         file.baseline.push(entry);
         save(&file)
     });
-    Gate { machine, track, baseline, comparisons, saved, approved_at: approved.commit.clone() }
+    Gate { machine, track, baseline, comparisons, saved, approved_at: approved.commit.clone(), busy }
 }
 
 pub(crate) fn today() -> String {
@@ -314,7 +355,15 @@ pub(crate) fn today() -> String {
 
 impl Gate {
     fn failing(&self) -> Vec<&Comparison> {
-        self.comparisons.iter().filter(|c| c.pass == Some(false)).collect()
+        self.comparisons.iter().filter(|c| c.pass == Some(false) && !c.over_on_a_busy_machine()).collect()
+    }
+
+    fn excused(&self) -> Vec<&Comparison> {
+        self.comparisons.iter().filter(|c| c.over_on_a_busy_machine()).collect()
+    }
+
+    fn busy_groups(&self) -> Vec<String> {
+        self.busy.iter().filter(|&(_, &b)| b > BUSY_SHARE).map(|(g, b)| format!("{g} {:.0} %", b * 100.0)).collect()
     }
 
     fn metrics(&self) -> Vec<Metric> {
@@ -329,7 +378,11 @@ impl Gate {
                 };
                 let source = Source::new(SourceKind::Baseline, reference.clone()).at(self.approved_at.clone()).note(tolerance);
                 let threshold = c.limit.map(|l| if c.spec.worse == Worse::Up { Threshold::at_most(round(l, 4), source) } else { Threshold::at_least(round(l, 4), source) });
-                let status = c.pass.map(|p| if p { Status::Pass } else { Status::Fail });
+                let status = c.pass.map(|p| match p {
+                    true => Status::Pass,
+                    false if c.over_on_a_busy_machine() => Status::NeedsReview,
+                    false => Status::Fail,
+                });
                 let unit = if c.spec.unit.is_empty() { "count" } else { c.spec.unit };
                 Metric { name: c.name.clone(), value: c.now.map(|x| round(x, 4)), unit: unit.into(), threshold, status }
             })
@@ -359,6 +412,19 @@ impl Gate {
         if self.baseline.is_some() && !new.is_empty() {
             review.push(format!("{} metrics have no approved baseline: {}", new.len(), new.join(", ")));
         }
+        let excused = self.excused();
+        if !excused.is_empty() {
+            review.push(format!(
+                "the machine was busy (other processes used {} of the CPU, over {:.0} %): {} timings over tolerance are not judged: {}. Rerun `cargo xtask verify --only bench,perf --perf` with nothing else running",
+                self.busy_groups().join(", "),
+                BUSY_SHARE * 100.0,
+                excused.len(),
+                excused.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if matches!(self.saved, Some(Ok(()))) && !self.busy_groups().is_empty() {
+            review.push(format!("the baseline was saved while the machine was busy (other processes used {}): save it again with nothing else running", self.busy_groups().join(", ")));
+        }
         if matches!(self.saved, Some(Ok(()))) {
             review.push(format!("this run wrote its numbers to {BASELINE_PATH} in the working tree: a person approves them; they judge later runs once merged to main"));
         }
@@ -375,7 +441,7 @@ impl Gate {
         Outcome {
             name: "perf-gate",
             pass,
-            numbers: json!({ "judged": judged, "failing": failing.len(), "machine": self.machine, "track": self.track }),
+            numbers: json!({ "judged": judged, "failing": failing.len(), "busy_not_judged": excused.len(), "other_processes_cpu": self.busy, "machine": self.machine, "track": self.track }),
             line,
             log: BASELINE_PATH.into(),
             failure,
@@ -395,6 +461,8 @@ impl Gate {
             "approved_at": self.approved_at,
             "baseline_saved": self.baseline.as_ref().map(|b| format!("{} at {}", b.saved, b.commit)),
             "saved_now": self.saved.as_ref().map(|s| s.is_ok()),
+            "other_processes_cpu": self.busy,
+            "busy_share": BUSY_SHARE,
             "metrics": self.comparisons.iter().map(|c| json!({
                 "name": c.name,
                 "baseline": c.baseline,
@@ -403,6 +471,7 @@ impl Gate {
                 "change_pct": c.change().map(|x| round(x, 1)),
                 "limit": c.limit.map(|x| round(x, 4)),
                 "pass": c.pass,
+                "busy": c.over_on_a_busy_machine(),
             })).collect::<Vec<_>>(),
         })
     }
@@ -410,6 +479,10 @@ impl Gate {
     pub(crate) fn print(&self) {
         let base = self.baseline.as_ref().map_or("none".into(), |b| format!("saved {} at {}", b.saved, b.commit));
         println!("\nperf gate: {}, {}; baseline {base}", self.machine, self.track);
+        if !self.busy.is_empty() {
+            let shares: Vec<String> = self.busy.iter().map(|(g, b)| format!("{g} {:.1} %", b * 100.0)).collect();
+            println!("  other processes' CPU during the runs: {} (over {:.0} % a timing over tolerance needs review, not a fail)", shares.join(", "), BUSY_SHARE * 100.0);
+        }
         println!("  {:<40} {:>9}    {:>9} {:<3} {:>8}", "metric", "baseline", "now", "", "change");
         for c in &self.comparisons {
             println!("  {}", c.text());
@@ -468,6 +541,38 @@ mod tests {
             let s = spec(name);
             assert_eq!((s.worse, s.share, s.floor), (Worse::Up, 0.0, 5.0), "{name}");
         }
+    }
+
+    #[test]
+    fn a_timing_over_tolerance_on_a_busy_machine_needs_review_not_a_fail() {
+        let run = |quality: &str, share: f64, p99: f64| json!({ "quality": quality, "other_processes_cpu": share, "cpu_render_p99_ms": p99, "draws": 1500.0, "gpu_ms": { "passes": {} } });
+        let runs = Runs { previews: vec![], bench: Some(json!({ "runs": [run("low", 0.02, 0.85), run("high", 0.35, 0.85)] })) };
+        assert_eq!(runs.other_processes_cpu(), BTreeMap::from([("bench.high".to_string(), 0.35), ("bench.low".to_string(), 0.02)]));
+        let base = BTreeMap::from([("bench.low.cpu_render_p99_ms".to_string(), 0.70), ("bench.high.cpu_render_p99_ms".to_string(), 0.70), ("bench.high.draws".to_string(), 1400.0), ("bench.low.draws".to_string(), 1500.0)]);
+        let busy = runs.other_processes_cpu();
+        let comparisons = runs
+            .metrics()
+            .into_iter()
+            .map(|(name, samples)| {
+                let spec = spec(&name);
+                let b = base[&name];
+                let limit = b + (b * spec.share).max(spec.floor);
+                let now = median(&samples);
+                let busy = busy.get(run_group(&name)).copied();
+                Comparison { name, baseline: Some(b), now: Some(now), samples, limit: Some(limit), spec, pass: Some(now <= limit), busy }
+            })
+            .collect();
+        let gate = Gate { machine: "m".into(), track: "t".into(), baseline: Some(Baseline { machine: "m".into(), track: "t".into(), saved: String::new(), commit: String::new(), metrics: base }), comparisons, saved: None, approved_at: Some("abc".into()), busy };
+        let failing: Vec<&str> = gate.failing().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(failing, ["bench.high.draws", "bench.low.cpu_render_p99_ms"], "a count is judged however busy; a quiet run's timing is judged");
+        let excused: Vec<&str> = gate.excused().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(excused, ["bench.high.cpu_render_p99_ms"]);
+        let status = |n: &str| gate.metrics().into_iter().find(|m| m.name == n).and_then(|m| m.status);
+        assert_eq!(status("bench.high.cpu_render_p99_ms"), Some(Status::NeedsReview));
+        assert_eq!(status("bench.low.cpu_render_p99_ms"), Some(Status::Fail));
+        let o = gate.outcome(&Options::default());
+        assert!(!o.pass);
+        assert!(o.review.iter().any(|r| r.contains("bench.high 35 %") && r.contains("bench.high.cpu_render_p99_ms")), "{:?}", o.review);
     }
 
     #[test]

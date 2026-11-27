@@ -53,6 +53,7 @@ pub(crate) struct RenderReport {
     pub(crate) scene_profile: Option<SceneProfile>,
     pub(crate) draws: DrawStats,
     pub(crate) cpu_ms: (f64, f64),
+    pub(crate) other_processes_cpu: Option<f64>,
     pub(crate) size: (u32, u32),
     pub(crate) sun_elevation_deg: f64,
     pub(crate) stretches: Vec<Stretch>,
@@ -371,6 +372,7 @@ pub(crate) fn render_loop(
     let mut chase_from = preview_seconds.map(|s| 0.5 * s).filter(|_| recorder.is_none());
     let mut head = Head::new(display.head_movement);
     let start = Instant::now();
+    let cpu_clock = apex_platform::cpu_load::CpuClock::now();
     shared.rendering.store(true, Ordering::SeqCst);
     let mut overlay = Overlay::new();
     let mut hud_text = String::with_capacity(64);
@@ -678,10 +680,14 @@ pub(crate) fn render_loop(
             .collect();
         println!("shadow cascades (car, track, circuit): {}", line.join("; "));
     }
+    let other_processes_cpu = cpu_clock.zip(apex_platform::cpu_load::CpuClock::now()).and_then(|(from, to)| to.other_processes_share_since(&from));
     cpu_ms.sort_by(f32::total_cmp);
     let pct = |q: f64| cpu_ms.get(((cpu_ms.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&v| f64::from(v));
     let cpu = (pct(0.5), pct(0.99));
     println!("cpu: render thread p50 {:.3} ms, p99 {:.3} ms per frame (scene, instances, recording, submit)", cpu.0, cpu.1);
+    if let Some(share) = other_processes_cpu {
+        println!("cpu: other processes used {:.1} % of the machine during the run", share * 100.0);
+    }
     if !shot_cpu_ms.is_empty() {
         println!(
             "cpu: {} screenshot frames left out: {:.3} ms mean, {:.3} max",
@@ -723,6 +729,7 @@ pub(crate) fn render_loop(
         scene_profile: renderer.scene_profile(),
         draws,
         cpu_ms: cpu,
+        other_processes_cpu,
         size: renderer.size(),
         sun_elevation_deg: sky.sun_elevation.to_degrees(),
         stretches,

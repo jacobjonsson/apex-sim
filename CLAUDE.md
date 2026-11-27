@@ -287,7 +287,10 @@ long-run suite and `envelope --twice`, which CI does not.
   a short `drive bench` and three `preview 12` runs, their
   medians gated against this machine's baseline in
   `data/perf/baseline.toml` (FFB and physics p99, GPU ms per frame and
-  pass, fps, audio underruns). `--save-baseline` writes this machine's
+  pass, fps, audio underruns). A timing over its tolerance while other
+  processes used over 15 % of the CPU (another session's cargo build)
+  needs review, not a fail: rerun `--only bench,perf --perf` with
+  nothing else running. `--save-baseline` writes this machine's
   baseline into the working tree: only when a change is meant to cost
   time (or there is none yet), in a commit of its own that says so.
 - Baselines and thresholds are governed (`data/verify/references.toml`):

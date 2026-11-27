@@ -1,8 +1,8 @@
 # The perf gate's tolerances come from the spread measured between runs on an unchanged tree
 
 - Status: accepted
-- Code: `tools/xtask/src/perf.rs` (`spec`, `run_metrics`, `BENCH_SECONDS`, `PERF_SECONDS`)
-- Issues: APE-318, APE-320, APE-326, APE-332, APE-386, APE-401
+- Code: `tools/xtask/src/perf.rs` (`spec`, `run_metrics`, `BENCH_SECONDS`, `PERF_SECONDS`, `BUSY_SHARE`), `crates/platform/src/cpu_load.rs` (`CpuClock`)
+- Issues: APE-318, APE-320, APE-326, APE-332, APE-386, APE-401, APE-481
 
 ## Context
 
@@ -72,6 +72,32 @@ per-view lists the preview's one screen does not.
 
 A GPU pass's mean gets +10 % with a 0.03 ms floor (small numbers).
 
+APE-481: the bench's render thread p99 failed its +15 % on unchanged
+code one night (0.84-0.92 ms against 0.68-0.74) and passed the next
+afternoon. Per-frame times from 10 benches each (Zandvoort, june, 1,920
+frames a preset at 240 fps, 2026-11-27):
+
+- quiet machine, two batches: p99 0.648-0.737 ms over the presets (7-10 %
+  between runs, the worst +4 % over the median), p95 2-4 %, p50 and mean
+  about 2 %. The slowest 1 % of frames are spread over the whole run, not
+  the first second.
+- a cargo build alongside (`-j 16` or `-j 4`): every statistic moves
+  together, p99 0.70 -> 0.85 ms (+22 %), p95 0.62 -> 0.79 ms (+27 %),
+  p50 +3 %. The render thread's own cycles (`QueryThreadCycleTime`,
+  preemption left out) move as much, p99 0.70 -> 0.81 ms (+16 %): the
+  build costs shared cache and SMT siblings, not only time slices.
+
+So no statistic of the render thread survives a busy machine, and on a
+quiet one the p99 and its +15 % hold. The drive records the share of the
+machine's CPU time other processes used during each timed run
+(`other_processes_cpu`: system busy time less its own process's, over
+wall time times logical CPUs). Quiet runs read 8-12 % (the GPU driver
+and compositor serving our 240 fps), a cargo build 18-36 %, a run beside
+an xtask build 30-44 % with p99 0.98-1.16 ms. Over `BUSY_SHARE` (15 %)
+a timing over its tolerance needs review, not a fail, with the shares
+in the report; counts (draws, triangles, uploads, allocations) are
+judged however busy. A pass on a busy machine stays a pass.
+
 The perf preview is 12 s with one car (practice only, APE-386); the bench
 is 8 s a preset under one sky.
 
@@ -80,3 +106,8 @@ is 8 s a preset under one sky.
 The tolerances are governed (`perf_tolerances` in
 `data/verify/references.toml`). A change to the machine, the car count or
 the scenes needs the spread measured again before the tolerances move.
+
+`BUSY_SHARE` is governed with them. It is set for this machine: one
+whose quiet runs read near 15 % (more screens, another GPU driver) needs
+the share measured again. A baseline saved over it says so in the
+review; save it with nothing else running.

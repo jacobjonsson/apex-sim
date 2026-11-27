@@ -440,6 +440,7 @@ pub(crate) fn render_entries(prefix: &str, r: &Value, bench: bool) -> Vec<Entry>
     add("input_to_present_p99_ms", &r["latency_ms"]["input_to_present"]["p99"], Class::Timing);
     add("cpu_render_p99_ms", &r["cpu_render_p99_ms"], Class::Timing);
     add("ffb_late_ticks", &r["ffb"]["late_ticks"], Class::Info);
+    add("other_processes_cpu", &r["other_processes_cpu"], Class::Info);
     add("frames", &r["frames"], Class::Info);
     add("draws", &r["draws"], Class::Info);
     add("triangles_m", &r["triangles_m"], Class::Info);

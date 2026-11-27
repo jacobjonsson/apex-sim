@@ -907,6 +907,7 @@ fn render_metrics(r: &Value) -> Vec<Metric> {
     }
     m.push(Metric::info("physics_busy_p99", r["physics_busy_us"]["p99"].as_f64(), "us"));
     m.push(Metric::info("cpu_render_p99", r["cpu_render_p99_ms"].as_f64(), "ms"));
+    m.push(Metric::info("other_processes_cpu", r["other_processes_cpu"].as_f64(), "share"));
     m.push(Metric::info("ffb_late_ticks", r["ffb"]["late_ticks"].as_f64(), "count"));
     m.push(Metric::info("audio_underruns", r["audio_underruns"].as_f64(), "count"));
     m
