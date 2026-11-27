@@ -53,6 +53,7 @@ pub(crate) struct RenderReport {
     pub(crate) scene_profile: Option<SceneProfile>,
     pub(crate) draws: DrawStats,
     pub(crate) cpu_ms: (f64, f64),
+    pub(crate) cpu_split: CpuSplit,
     pub(crate) other_processes_cpu: Option<f64>,
     pub(crate) size: (u32, u32),
     pub(crate) sun_elevation_deg: f64,
@@ -65,6 +66,71 @@ pub(crate) struct RenderReport {
     pub(crate) audio: Option<apex_platform::audio::AudioStats>,
     pub(crate) timing: super::summary::RunTiming,
     pub(crate) allocations: Option<FrameAllocations>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct CpuSplit {
+    pub(crate) gpu_wait_p99: f64,
+    pub(crate) present_p99: f64,
+    pub(crate) work_p50: f64,
+    pub(crate) work_p99: f64,
+    pub(crate) on_cpu_p99: f64,
+    pub(crate) off_cpu_p99: f64,
+    pub(crate) probe_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct FrameSplit {
+    gpu_wait: f32,
+    present: f32,
+    work: f32,
+    on_cpu: f32,
+    off_cpu: f32,
+}
+
+impl FrameSplit {
+    fn of(wall: f32, waits: apex_render::FrameWaits, on_cpu: Option<f32>) -> Self {
+        let ms = |d: std::time::Duration| (d.as_secs_f64() * 1e3) as f32;
+        let (gpu_wait, present) = (ms(waits.gpu_fence), ms(waits.present));
+        let work = (wall - gpu_wait - present).max(0.0);
+        let on_cpu = on_cpu.unwrap_or(work);
+        Self { gpu_wait, present, work, on_cpu, off_cpu: (work - on_cpu).max(0.0) }
+    }
+}
+
+impl CpuSplit {
+    fn of(frames: &mut [FrameSplit], probe_ms: Option<f64>) -> Self {
+        let mut at = |field: fn(&FrameSplit) -> f32, q: f64| {
+            frames.sort_by(|a, b| field(a).total_cmp(&field(b)));
+            frames.get(((frames.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |f| f64::from(field(f)))
+        };
+        Self {
+            gpu_wait_p99: at(|f| f.gpu_wait, 0.99),
+            present_p99: at(|f| f.present, 0.99),
+            work_p50: at(|f| f.work, 0.5),
+            work_p99: at(|f| f.work, 0.99),
+            on_cpu_p99: at(|f| f.on_cpu, 0.99),
+            off_cpu_p99: at(|f| f.off_cpu, 0.99),
+            probe_ms,
+        }
+    }
+}
+
+const PROBE_STEPS: u64 = 400_000;
+const PROBE_TRIES: usize = 9;
+
+pub(crate) fn cpu_probe_ms() -> f64 {
+    (0..PROBE_TRIES)
+        .map(|_| {
+            let t = Instant::now();
+            let mut x = std::hint::black_box(0x9E37_79B9_7F4A_7C15u64);
+            for k in 0..PROBE_STEPS {
+                x = (x ^ (x >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9).wrapping_add(k);
+            }
+            std::hint::black_box(x);
+            t.elapsed().as_secs_f64() * 1e3
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 pub(crate) const STRETCH: f64 = 2.0;
@@ -361,6 +427,9 @@ pub(crate) fn render_loop(
     );
     let mut meshes = Vec::new();
     let mut cpu_ms: Vec<f32> = Vec::with_capacity(MAX_CPU_FRAMES);
+    let mut split_ms: Vec<FrameSplit> = Vec::with_capacity(MAX_CPU_FRAMES);
+    let cycle_rate = apex_platform::cpu_load::thread_cycles_per_second();
+    let probe_before = cpu_probe_ms();
     let mut shot_cpu_ms: Vec<f32> = Vec::new();
     let fov = cfg.vertical_fov_deg.to_radians();
     let (mut chase, mut tv) = match args.camera.as_deref() {
@@ -463,6 +532,7 @@ pub(crate) fn render_loop(
             shared.wait_for_steps(|| physics_thread.is_finished())?;
         }
         let cpu_start = Instant::now();
+        let cycles_start = apex_platform::cpu_load::ThreadCycles::now();
         let maps = match &track_maps {
             Some(rx) if lockstep.is_some() => rx.recv().ok(),
             Some(rx) => rx.try_recv().ok(),
@@ -582,10 +652,14 @@ pub(crate) fn render_loop(
             },
         })?;
         let cpu = (cpu_start.elapsed().as_secs_f64() * 1e3) as f32;
+        let on_cpu = cycles_start.zip(apex_platform::cpu_load::ThreadCycles::now()).zip(cycle_rate).map(|((a, b), r)| (b.since(&a) as f64 / r * 1e3) as f32);
         let shot_frame = capture || pending_shot.is_some();
         match pending_shot {
             _ if capture => shot_cpu_ms.push(cpu),
-            None if cpu_ms.len() < MAX_CPU_FRAMES => cpu_ms.push(cpu),
+            None if cpu_ms.len() < MAX_CPU_FRAMES => {
+                cpu_ms.push(cpu);
+                split_ms.push(FrameSplit::of(cpu, renderer.last_waits(), on_cpu));
+            }
             Some(_) => shot_cpu_ms.push(cpu),
             None => {}
         }
@@ -684,7 +758,19 @@ pub(crate) fn render_loop(
     cpu_ms.sort_by(f32::total_cmp);
     let pct = |q: f64| cpu_ms.get(((cpu_ms.len().max(1) - 1) as f64 * q).round() as usize).map_or(0.0, |&v| f64::from(v));
     let cpu = (pct(0.5), pct(0.99));
+    let probe_ms = Some(probe_before.max(cpu_probe_ms())).filter(|p| p.is_finite());
+    let cpu_split = CpuSplit::of(&mut split_ms, probe_ms);
     println!("cpu: render thread p50 {:.3} ms, p99 {:.3} ms per frame (scene, instances, recording, submit)", cpu.0, cpu.1);
+    println!(
+        "cpu: of which waiting on the GPU's frame fence p99 {:.3} ms, in Present p99 {:.3} ms; the thread's own work p50 {:.3} ms, p99 {:.3} ms: on the CPU p99 {:.3} ms, off it (preempted) p99 {:.3} ms; CPU probe {:.3} ms",
+        cpu_split.gpu_wait_p99,
+        cpu_split.present_p99,
+        cpu_split.work_p50,
+        cpu_split.work_p99,
+        cpu_split.on_cpu_p99,
+        cpu_split.off_cpu_p99,
+        probe_ms.unwrap_or(f64::NAN)
+    );
     if let Some(share) = other_processes_cpu {
         println!("cpu: other processes used {:.1} % of the machine during the run", share * 100.0);
     }
@@ -729,6 +815,7 @@ pub(crate) fn render_loop(
         scene_profile: renderer.scene_profile(),
         draws,
         cpu_ms: cpu,
+        cpu_split,
         other_processes_cpu,
         size: renderer.size(),
         sun_elevation_deg: sky.sun_elevation.to_degrees(),

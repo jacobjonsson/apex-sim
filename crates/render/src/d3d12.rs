@@ -148,6 +148,12 @@ pub struct DrawStats {
     pub upload_bytes: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameWaits {
+    pub gpu_fence: std::time::Duration,
+    pub present: std::time::Duration,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresentTiming {
     pub present_count: u32,
@@ -1046,6 +1052,7 @@ pub struct Renderer {
     swap_chain: IDXGISwapChain3,
     latency_waitable: HANDLE,
     frame_ready: bool,
+    waits: FrameWaits,
     rtv_heap: ID3D12DescriptorHeap,
     rtv_size: usize,
     dsv_heap: ID3D12DescriptorHeap,
@@ -1529,6 +1536,7 @@ impl Renderer {
                 swap_chain,
                 latency_waitable,
                 frame_ready: false,
+                waits: FrameWaits::default(),
                 rtv_heap,
                 rtv_size,
                 dsv_heap,
@@ -2721,9 +2729,15 @@ impl Renderer {
         }
     }
 
+    pub fn last_waits(&self) -> FrameWaits {
+        self.waits
+    }
+
     pub fn render(&mut self, scene: &Scene) -> Result<()> {
+        let fence_from = std::time::Instant::now();
         self.wait_for_frame();
         self.frame_ready = false;
+        self.waits = FrameWaits::default();
         // SAFETY: command recording and submission on objects owned by self;
         // root constants point at a local that outlives the call.
         unsafe {
@@ -2731,6 +2745,7 @@ impl Renderer {
             {
                 apex_core::profile_scope!("gpu frame fence");
                 self.wait_for(self.frame_fence[idx])?;
+                self.waits.gpu_fence = fence_from.elapsed();
             }
             apex_core::profile_scope!("record");
             self.release_retired();
@@ -3400,7 +3415,9 @@ impl Renderer {
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             if readback.is_none() || shown_capture {
                 apex_core::profile_scope!("present");
+                let present_from = std::time::Instant::now();
                 self.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+                self.waits.present = present_from.elapsed();
                 self.frames += 1;
             } else {
                 self.frame_ready = true;

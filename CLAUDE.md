@@ -297,7 +297,11 @@ long-run suite and `envelope --twice`, which CI does not.
   pass, fps, audio underruns). A timing over its tolerance while other
   processes used over 15 % of the CPU (another session's cargo build)
   needs review, not a fail: rerun `--only bench,perf --perf` with
-  nothing else running. `--save-baseline` writes this machine's
+  nothing else running. So does one whose render thread was preempted
+  (off the CPU over 0.15 ms at p99) or whose CPU ran over 3 % slower
+  than when the baseline was saved (`cpu_probe_ms`); each run's summary
+  splits the render thread's time (GPU wait, Present, on and off the
+  CPU) to say which. `--save-baseline` writes this machine's
   baseline into the working tree: only when a change is meant to cost
   time (or there is none yet), in a commit of its own that says so.
 - Baselines and thresholds are governed (`data/verify/references.toml`):

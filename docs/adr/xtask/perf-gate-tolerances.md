@@ -1,8 +1,8 @@
 # The perf gate's tolerances come from the spread measured between runs on an unchanged tree
 
 - Status: accepted
-- Code: `tools/xtask/src/perf.rs` (`spec`, `run_metrics`, `BENCH_SECONDS`, `PERF_SECONDS`, `BUSY_SHARE`), `crates/platform/src/cpu_load.rs` (`CpuClock`)
-- Issues: APE-318, APE-320, APE-326, APE-332, APE-386, APE-401, APE-481
+- Code: `tools/xtask/src/perf.rs` (`spec`, `run_metrics`, `BENCH_SECONDS`, `PERF_SECONDS`, `BUSY_SHARE`, `OFF_CPU_MS`, `PROBE_SLOWER`, `excuses`), `crates/platform/src/cpu_load.rs` (`CpuClock`, `ThreadCycles`), `tools/drive/src/app/render_loop.rs` (`FrameSplit`, `cpu_probe_ms`), `crates/render/src/d3d12.rs` (`FrameWaits`)
+- Issues: APE-318, APE-320, APE-326, APE-332, APE-386, APE-401, APE-481, APE-483
 
 ## Context
 
@@ -98,6 +98,43 @@ a timing over its tolerance needs review, not a fail, with the shares
 in the report; counts (draws, triangles, uploads, allocations) are
 judged however busy. A pass on a busy machine stays a pass.
 
+APE-483: on 2026-11-27 at 16:15 UTC the bench's render p99 read 0.85-0.95
+ms on main with other processes at 8-12 % (counted quiet), and an hour
+later 0.63-0.64 ms. In those failing runs the p50 (0.55-0.58 ms) and the
+GPU frame times (within 1 % of the quiet runs) had not moved: only the
+tail had. Ten quiet benches the same evening (with the wheel software,
+a Tauri app and two Claude sessions open, 0.6 of a core between them),
+each frame split by where its time went:
+
+- waiting on the GPU's frame fence: p99 0.001 ms; in `Present`: p99
+  0.15-0.19 ms, the same beside a second D3D12 process at 15 % of the
+  GPU. The rest is the thread's own work.
+- that work on the CPU (`QueryThreadCycleTime` over the TSC's rate,
+  4.68 GHz) p99 0.66-0.75 ms; off it (runnable or preempted) p99 0-0.10
+  ms. The slowest frames are slow on the CPU, some at the same frame in
+  every run (the bench's own periodic work).
+- a fixed integer chain timed on the render thread before and after each
+  run (`cpu_probe_ms`, best of 9): 0.535-0.541 ms in every run (the clock
+  held at 110 % of nominal); a 1 MB table walk in its place varied
+  0.68-1.10 ms, so the probe measures the core's clock, not its caches.
+- render p99 0.677-0.838 ms per run (sd 3.2-3.7 %), medians +10 % (low),
+  -3 % (medium), +8 % (high) over the 2026-11-18 baseline; none of the
+  ten over the gate. A wakeup storm (4 threads, 100 us every 2 ms), a
+  memory stream (256 MB, half of one thread) and a second GPU process
+  each moved it under 6 %.
+
+The 16:15 state was not reproduced. Whatever it was showed in no CPU
+share, so the gate now also counts as not quiet a run whose render thread
+was off the CPU more than `OFF_CPU_MS` (0.15 ms) at p99, or whose probe
+ran more than `PROBE_SLOWER` (3 %) slower than the probe saved with the
+baseline (a clock that dropped: power plan, heat, an SMT sibling). The
+probe is saved with the baseline and never judged as a timing. A timing
+over its tolerance on a run that was not quiet needs review, with the
+reason in the report; every run's summary carries the split
+(`cpu_render_gpu_wait_p99_ms`, `_present_p99_ms`, `_on_cpu_p99_ms`,
+`_off_cpu_p99_ms`, `cpu_probe_ms`), so the next slow tail says whether
+it was the GPU, the compositor, preemption, the clock or the work.
+
 The perf preview is 12 s with one car (practice only, APE-386); the bench
 is 8 s a preset under one sky.
 
@@ -107,7 +144,7 @@ The tolerances are governed (`perf_tolerances` in
 `data/verify/references.toml`). A change to the machine, the car count or
 the scenes needs the spread measured again before the tolerances move.
 
-`BUSY_SHARE` is governed with them. It is set for this machine: one
+`BUSY_SHARE`, `OFF_CPU_MS` and `PROBE_SLOWER` are governed with them. It is set for this machine: one
 whose quiet runs read near 15 % (more screens, another GPU driver) needs
 the share measured again. A baseline saved over it says so in the
 review; save it with nothing else running.
