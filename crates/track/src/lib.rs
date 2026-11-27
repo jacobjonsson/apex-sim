@@ -3004,4 +3004,36 @@ mod height_tests {
         }
         assert!(kerbs > 1000, "only {kerbs} points on kerbs");
     }
+
+    #[test]
+    fn the_paved_surface_is_felt_as_before_the_verge_was_split() {
+        let track = zandvoort_with(|_| {});
+        let mut points = vec![];
+        for (k, st) in track.stations().iter().enumerate().step_by(2) {
+            for j in -30..=30 {
+                let across = f64::from(j) * 0.29 + 0.013 * (k % 5) as f64;
+                points.push(st.centre + st.left * across + Vec3::Z * 0.3);
+            }
+        }
+        if let Some(pit) = track.pit_lane() {
+            for st in pit.stations() {
+                for j in -8..=8 {
+                    points.push(st.centre + st.left * (f64::from(j) / 8.0 * 0.95 * st.half_width) + Vec3::Z * 0.3);
+                }
+            }
+        }
+        let mut digest = Fnv64::new();
+        let mut paved = 0;
+        for p in &points {
+            let c = track.contact(*p);
+            if !matches!(track.material_at(*p), Material::Asphalt | Material::Line | Material::Kerb) {
+                continue;
+            }
+            paved += 1;
+            for v in [c.point.z, c.normal.x, c.normal.y, c.normal.z, track.height(*p)] {
+                digest.bytes(&v.to_bits().to_le_bytes());
+            }
+        }
+        assert_eq!((paved, digest.finish()), (103_312, 8_412_897_940_318_176_278), "the asphalt, kerbs and pit lane must feel as they did before APE-475");
+    }
 }
