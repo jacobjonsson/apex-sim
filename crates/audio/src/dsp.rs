@@ -97,13 +97,17 @@ impl DcBlock {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Phase(pub f32);
+pub struct Phase {
+    pub fraction: f32,
+    step: f32,
+}
 
 impl Phase {
     pub fn advance(&mut self, freq: f32, sample_rate: f32) -> bool {
-        self.0 += (freq / sample_rate).max(0.0);
-        if self.0 >= 1.0 {
-            self.0 -= self.0.floor();
+        self.step = (freq / sample_rate).max(0.0);
+        self.fraction += self.step;
+        if self.fraction >= 1.0 {
+            self.fraction -= self.fraction.floor();
             true
         } else {
             false
@@ -111,11 +115,25 @@ impl Phase {
     }
 
     pub fn sin(&self) -> f32 {
-        (TAU * self.0).sin()
+        (TAU * self.fraction).sin()
     }
 
     pub fn saw(&self) -> f32 {
-        2.0 * self.0 - 1.0
+        2.0 * self.fraction - 1.0 - poly_blep(self.fraction, self.step.min(0.5))
+    }
+}
+
+fn poly_blep(t: f32, dt: f32) -> f32 {
+    if dt <= 0.0 {
+        0.0
+    } else if t < dt {
+        let x = t / dt;
+        2.0 * x - x * x - 1.0
+    } else if t > 1.0 - dt {
+        let x = (t - 1.0) / dt;
+        x * x + 2.0 * x + 1.0
+    } else {
+        0.0
     }
 }
 
@@ -187,6 +205,70 @@ mod tests {
         assert!((gain(1000.0) - 1.0).abs() < 0.02);
         assert!(gain(100.0) < 0.05);
         assert!(gain(10_000.0) < 0.05);
+    }
+
+    struct Aliasing {
+        below_4k_db: f64,
+        whole_band_db: f64,
+    }
+
+    fn aliasing(freq: f32, saw: impl Fn(&Phase) -> f32) -> Aliasing {
+        let (sr, n) = (48_000.0, 4_800);
+        let hz_per_bin = sr as f64 / n as f64;
+        let mut ph = Phase::default();
+        let x: Vec<f64> = (0..n)
+            .map(|_| {
+                ph.advance(freq, sr);
+                saw(&ph) as f64
+            })
+            .collect();
+        let harmonic_bin = (freq as f64 / hz_per_bin).round() as usize;
+        let (mut harmonic, mut alias, mut alias_below_4k) = (0.0, 0.0, 0.0);
+        for bin in 1..n / 2 {
+            let w = std::f64::consts::TAU * bin as f64 / n as f64;
+            let (re, im) = x.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
+                (re + v * (w * i as f64).cos(), im - v * (w * i as f64).sin())
+            });
+            let power = re * re + im * im;
+            if bin % harmonic_bin == 0 {
+                harmonic += power;
+            } else {
+                alias += power;
+                if (bin as f64) * hz_per_bin < 4_000.0 {
+                    alias_below_4k += power;
+                }
+            }
+        }
+        let db = |p: f64| 10.0 * (p / harmonic).log10();
+        Aliasing { below_4k_db: db(alias_below_4k), whole_band_db: db(alias) }
+    }
+
+    #[test]
+    fn saw_is_band_limited() {
+        for freq in [70.0, 530.0, 1_230.0] {
+            let naive = aliasing(freq, |p| 2.0 * p.fraction - 1.0);
+            let blep = aliasing(freq, Phase::saw);
+            let report = format!(
+                "{freq} Hz: below 4 kHz naive {:.1} dB, band-limited {:.1} dB; whole band naive {:.1} dB, band-limited {:.1} dB",
+                naive.below_4k_db, blep.below_4k_db, naive.whole_band_db, blep.whole_band_db
+            );
+            assert!(naive.below_4k_db > -40.0, "{report}");
+            assert!(blep.below_4k_db < -60.0, "{report}");
+            assert!(blep.whole_band_db < naive.whole_band_db - 15.0, "{report}");
+        }
+    }
+
+    #[test]
+    fn saw_stays_in_range_and_centred() {
+        let mut ph = Phase::default();
+        let mut sum = 0.0;
+        for _ in 0..48_000 {
+            ph.advance(55.0, 48_000.0);
+            let y = ph.saw();
+            assert!((-1.0..=1.0).contains(&y), "{y}");
+            sum += y as f64;
+        }
+        assert!((sum / 48_000.0).abs() < 0.01, "mean {}", sum / 48_000.0);
     }
 
     #[test]

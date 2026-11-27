@@ -283,14 +283,14 @@ impl Synth {
         if dogs > 0.0 {
             let level = (dogs / 2.0).sqrt().clamp(0.15, 1.0) as f32;
             self.clunk.trigger(level, 0.035, sr);
-            self.clunk_tone.0 = 0.0;
+            self.clunk_tone.fraction = 0.0;
         }
         let knocks = f.dog_knocks - self.knocks_seen;
         self.knocks_seen = f.dog_knocks;
         if knocks > 0.0 {
             let level = (knocks / 1.0).sqrt().clamp(0.3, 1.0) as f32;
             self.clack.trigger(level, 0.05, sr);
-            self.clack_taps.0 = 0.0;
+            self.clack_taps.fraction = 0.0;
         }
         let hit = f.impacts - self.impacts_seen;
         self.impacts_seen = f.impacts;
@@ -386,7 +386,7 @@ impl Synth {
         let sr = self.sample_rate;
         let mesh_freq = f.input_rpm.abs() as f32 / 60.0 * MESH_TEETH;
         self.mesh.advance(mesh_freq, sr);
-        let x = self.mesh.0 * std::f32::consts::TAU;
+        let x = self.mesh.fraction * std::f32::consts::TAU;
         let whine_level = if mesh_freq > 40.0 { 0.012 + 0.035 * (f.shaft_load.abs() as f32).min(1.5) } else { 0.0 };
         let whine = (x.sin() + 0.35 * (2.0 * x).sin()) * whine_level;
 
@@ -401,7 +401,7 @@ impl Synth {
         if k > 0.0 {
             self.clack_taps.advance(40.0, sr);
             self.clack_tone.advance(420.0, sr);
-            let tap = (1.0 - self.clack_taps.0).powi(12);
+            let tap = (1.0 - self.clack_taps.fraction).powi(12);
             clack = k * tap * (self.clack_ring.process(self.noise.sample()) * 3.0 + 0.4 * self.clack_tone.sin());
         } else {
             self.clack_ring.process(0.0);
@@ -442,7 +442,7 @@ impl Synth {
                 if t.ground == Ground::Kerb {
                     let ridge = speed / Synth::KERB_RIDGE_LENGTH as f32;
                     v.kerb_phase.advance(ridge, sr);
-                    let bump = (std::f32::consts::PI * v.kerb_phase.0).sin().powi(6);
+                    let bump = (std::f32::consts::PI * v.kerb_phase.fraction).sin().powi(6);
                     v.kerb_lp.set_cutoff(400.0, sr);
                     surface += v.kerb_lp.process(bump + 0.15 * n2) * (speed / 20.0).min(1.0) * 0.45;
                 }
