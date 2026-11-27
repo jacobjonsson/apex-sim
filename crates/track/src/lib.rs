@@ -453,7 +453,15 @@ struct Triangle {
     material: Material,
     second: bool,
     pit: bool,
+    felt: Felt,
     rank: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Felt {
+    Smooth,
+    Facet,
+    GroundEdge,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -536,7 +544,6 @@ pub struct Track {
     pit_base: usize,
     pit_near: Vec<[f64; 2]>,
     pit_clipped: Vec<[bool; 2]>,
-    pit_shaped: Vec<[bool; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -547,7 +554,10 @@ pub struct VergeSlope {
     pub p95: f64,
 }
 
-const RING: usize = 12;
+const GROUND_STRIPS: usize = 4;
+const GROUND_NODES: usize = GROUND_STRIPS - 1;
+const PLANE_STRIPS: usize = 11;
+const RING: usize = PLANE_STRIPS + 1 + 2 * GROUND_NODES;
 const PROFILE_RING: usize = RING + PROFILE_KNOTS - 2;
 const PROFILE_LIMIT: f64 = 1.0;
 
@@ -800,7 +810,7 @@ impl Track {
                 let d = half * (2.0 * m as f64 / (PROFILE_KNOTS - 1) as f64 - 1.0);
                 let mut p = st.centre + banked_left_of(&st) * d;
                 p.z += st.profile_height(d);
-                ring[5 + m] = p;
+                ring[GROUND_NODES + 5 + m] = p;
             }
             for (side, sign) in [(0usize, -1.0), (1usize, 1.0)] {
                 let kerb_end = half + kerb_strip[i % n][side];
@@ -864,8 +874,20 @@ impl Track {
                         }
                         _ => {}
                     }
-                    let idx = if side == 0 { 5 - j } else { 6 + inside + j };
+                    let idx = match (side, j) {
+                        (0, 5) => 0,
+                        (0, j) => GROUND_NODES + 5 - j,
+                        (_, 5) => ring_len - 1,
+                        (_, j) => GROUND_NODES + 6 + inside + j,
+                    };
                     ring[idx] = p;
+                }
+                let (flat_end, ground) = verge_nodes(ring_len)[side];
+                for m in 1..=GROUND_NODES {
+                    let x = m as f64 / GROUND_STRIPS as f64;
+                    let k = if side == 0 { m } else { ring_len - 1 - m };
+                    let (a, b) = (ring[ground], ring[flat_end]);
+                    ring[k] = Vec3::new(a.x + (b.x - a.x) * x, a.y + (b.y - a.y) * x, 0.0);
                 }
             }
             nodes.extend(ring[..ring_len].iter().map(|&position| Node { position, s, normal: Vec3::Z, render_drop: 0.0 }));
@@ -876,7 +898,7 @@ impl Track {
         } else if def.terrain {
             let stride = (2.0 / ds).round().max(1.0) as usize;
             let mut samples: Vec<Vec3> =
-                (0..n).step_by(stride).flat_map(|i| [nodes[i * ring_len + 1].position, nodes[i * ring_len + ring_len - 2].position]).collect();
+                (0..n).step_by(stride).flat_map(|i| verge_nodes(ring_len).map(|(flat_end, _)| nodes[i * ring_len + flat_end].position)).collect();
             if let Some(p) = &pit {
                 for (k, ps) in p.stations.iter().enumerate().step_by(stride) {
                     if p.near_edge(k) > stations[ps.lap_index].half_width + kerb_strip[ps.lap_index][0].max(kerb_strip[ps.lap_index][1]) {
@@ -890,17 +912,26 @@ impl Track {
         };
         for i in 0..=n {
             let st = &stations[i % n];
-            for (side, k, flat_end) in [(0, i * ring_len, i * ring_len + 1), (1, i * ring_len + ring_len - 1, i * ring_len + ring_len - 2)] {
+            for (side, (flat_end, outer)) in verge_nodes(ring_len).into_iter().enumerate() {
+                let edge = nodes[i * ring_len + flat_end].position.z;
+                let k = i * ring_len + outer;
                 let p = nodes[k].position;
                 let ground = terrain.height(p.x, p.y);
                 nodes[k].position.z = if pit_shaped[i % n][side] {
                     let beyond = (p - st.centre).dot(st.left).abs() - st.half_width;
                     let t = (beyond / PIT_BLEND).clamp(0.0, 1.0);
-                    let edge = nodes[flat_end].position.z;
                     edge + (ground - edge) * t * t * (3.0 - 2.0 * t)
                 } else {
                     ground
                 };
+                let outer_z = nodes[k].position.z;
+                for m in 1..=GROUND_NODES {
+                    let k = i * ring_len + if side == 0 { outer + m } else { outer - m };
+                    let p = nodes[k].position;
+                    let target = if pit_shaped[i % n][side] { outer_z } else { terrain.height(p.x, p.y) };
+                    let x = 1.0 - m as f64 / GROUND_STRIPS as f64;
+                    nodes[k].position.z = edge + (target - edge) * x;
+                }
             }
         }
 
@@ -910,7 +941,7 @@ impl Track {
         }
 
         let mut triangles = Vec::with_capacity(n * (ring_len - 1) * 2);
-        let mut quad = |a: u32, ring: usize, material: Material, pit: bool, rank: u8, nodes: &[Node]| {
+        let mut quad = |a: u32, ring: usize, material: Material, pit: bool, felt: Felt, rank: u8, nodes: &[Node]| {
             let (b, c, d) = (a + 1, a + 1 + ring as u32, a + ring as u32);
             for (second, v) in [(false, [a, b, c]), (true, [a, c, d])] {
                 let [p0, p1, p2] = v.map(|k| nodes[k as usize].position);
@@ -918,21 +949,30 @@ impl Track {
                 if normal.z < 0.0 {
                     normal = -normal;
                 }
-                triangles.push(Triangle { v, normal, material, second, pit, rank });
+                triangles.push(Triangle { v, normal, material, second, pit, felt, rank });
             }
         };
         for (i, &kerb) in kerbs.iter().enumerate() {
             for j in 0..ring_len - 1 {
-                let material = strip_material(plane_strip(j, inside), kerb, runoff[i], i == 0);
+                let strip = plane_strip(j, inside);
+                let material = strip_material(strip, kerb, runoff[i], i == 0);
                 let rank = if matches!(material, Material::Asphalt | Material::Line) { 2 } else { 0 };
-                quad((i * ring_len + j) as u32, ring_len, material, false, rank, &nodes);
+                let on_ground = |side: usize| !pit_shaped[i][side] && !pit_shaped[(i + 1) % n][side];
+                let felt = match (j, strip) {
+                    (0, _) if on_ground(0) => Felt::GroundEdge,
+                    (j, _) if j == ring_len - 2 && on_ground(1) => Felt::GroundEdge,
+                    (_, 0) if on_ground(0) => Felt::Facet,
+                    (_, strip) if strip == PLANE_STRIPS - 1 && on_ground(1) => Felt::Facet,
+                    _ => Felt::Smooth,
+                };
+                quad((i * ring_len + j) as u32, ring_len, material, false, felt, rank, &nodes);
             }
         }
         if let Some(p) = &pit {
             for k in 0..p.stations.len() - 1 {
                 for j in 0..PIT_RING - 1 {
                     let (material, rank) = pit_strip(j);
-                    quad((pit_base + k * PIT_RING + j) as u32, PIT_RING, material, true, rank, &nodes);
+                    quad((pit_base + k * PIT_RING + j) as u32, PIT_RING, material, true, Felt::Smooth, rank, &nodes);
                 }
             }
         }
@@ -977,7 +1017,6 @@ impl Track {
             pit_base,
             pit_near,
             pit_clipped,
-            pit_shaped,
         })
     }
 
@@ -1108,7 +1147,7 @@ impl Track {
         let mut all = Vec::with_capacity(2 * n);
         let mut worst = VergeSlope { max: 0.0, s: 0.0, side: 1.0, p95: 0.0 };
         for i in 0..n {
-            for (side, inner, outer) in [(-1.0, 1, 0), (1.0, self.ring - 2, self.ring - 1)] {
+            for (side, (inner, outer)) in [-1.0, 1.0].into_iter().zip(verge_nodes(self.ring)) {
                 if self.pit_clipped[i][usize::from(side > 0.0)] {
                     continue;
                 }
@@ -1133,16 +1172,16 @@ impl Track {
         let n = self.stations.len();
         let mut worst: f64 = 0.0;
         for i in 0..n {
-            for (side, (inner, outer)) in [(1, 0), (self.ring - 2, self.ring - 1)].into_iter().enumerate() {
-                if (0..4).any(|k| self.pit_clipped[(i + n + k - 1) % n][side]) {
+            for (side, (inner, outer)) in verge_nodes(self.ring).into_iter().enumerate() {
+                if (0..4).any(|k| self.pit_clipped[(i + n + k - 1) % n][side]) || (0..2).any(|k| self.verge_meets_neighbour(i + k)[side]) {
                     continue;
                 }
                 let at = |k: usize| self.nodes[(i + k) * self.ring + outer].position;
                 let edge = (at(0) + at(1)) * 0.5;
                 let inward = (self.nodes[i * self.ring + inner].position - at(0)).try_normalize().unwrap_or(Vec3::ZERO);
                 let p = Vec3::new(edge.x + 1e-3 * inward.x, edge.y + 1e-3 * inward.y, 1e6);
-                let Some((tri, w, _)) = self.triangle_at(p) else { continue };
-                let mesh = self.smooth_height(tri, w, p);
+                let Some((tri, w, flat)) = self.triangle_at(p) else { continue };
+                let mesh = self.felt_height(tri, w, p, flat);
                 worst = worst.max((mesh - self.terrain.height(p.x, p.y)).abs());
             }
         }
@@ -1344,6 +1383,23 @@ impl Track {
         (vertices, indices)
     }
 
+    fn felt_height(&self, tri: &Triangle, w: [f64; 3], p: Vec3, flat: f64) -> f64 {
+        match tri.felt {
+            Felt::Smooth => self.smooth_height(tri, w, p),
+            Felt::Facet => flat,
+            Felt::GroundEdge => flat + self.ground_edge_lift(tri, w),
+        }
+    }
+
+    fn ground_edge_lift(&self, tri: &Triangle, w: [f64; 3]) -> f64 {
+        let a = tri.v[0] as usize;
+        let (u, v) = if tri.second { (w[1], w[1] + w[2]) } else { (w[1] + w[2], w[2]) };
+        let (outer, toward) = if a.is_multiple_of(self.ring) { (a, 1.0 - u) } else { (a + 1, u) };
+        let (e0, e1) = (self.nodes[outer].position, self.nodes[outer + self.ring].position);
+        let e = e0 + (e1 - e0) * v;
+        toward * (self.terrain.height(e.x, e.y) - e.z)
+    }
+
     fn smooth_height(&self, tri: &Triangle, w: [f64; 3], p: Vec3) -> f64 {
         let a = tri.v[0] as usize;
         let (base, ring_len) = if tri.pit { (self.pit_base, PIT_RING) } else { (0, self.ring) };
@@ -1379,14 +1435,7 @@ impl Track {
             let z = |k: isize| self.nodes[base + ring_at(k) * ring_len + j].position.z;
             catmull_rom(z(-1), z(0), z(1), z(2), v)
         };
-        let n = self.stations.len();
-        let on_ground = |side: usize| !tri.pit && !self.pit_shaped[ring % n][side] && !self.pit_shaped[(ring + 1) % n][side];
-        let edge = |j: usize| match j {
-            0 if on_ground(0) => self.terrain.height(p.x, p.y),
-            j if j == ring_len - 1 && on_ground(1) => self.terrain.height(p.x, p.y),
-            j => along(j),
-        };
-        (1.0 - u) * edge(j) + u * edge(j + 1)
+        (1.0 - u) * along(j) + u * along(j + 1)
     }
 
     pub fn render_surface(&self, p: Vec3) -> Option<(f64, Material)> {
@@ -1448,7 +1497,7 @@ impl Track {
 impl Surface for Track {
     fn contact(&self, p: Vec3) -> SurfaceContact {
         let (material, z, normal, s, ridge) = match self.triangle_at(p) {
-            Some((tri, w, _flat)) => {
+            Some((tri, w, flat)) => {
                 let normal = tri
                     .v
                     .iter()
@@ -1456,7 +1505,7 @@ impl Surface for Track {
                     .fold(Vec3::ZERO, |acc, (&k, wk)| acc + self.nodes[k as usize].normal * wk)
                     .try_normalize()
                     .unwrap_or(tri.normal);
-                (tri.material, self.smooth_height(tri, w, p), normal, self.distance_on(tri, w), self.kerb_ridge(tri))
+                (tri.material, self.felt_height(tri, w, p, flat), normal, self.distance_on(tri, w), self.kerb_ridge(tri))
             }
             None => {
                 let (h, gx, gy) = self.terrain.height_and_gradient(p.x, p.y);
@@ -1469,15 +1518,20 @@ impl Surface for Track {
 
     fn height(&self, p: Vec3) -> f64 {
         match self.triangle_at(p) {
-            Some((tri, w, _flat)) => {
-                self.detailed_height(p, tri.material, self.smooth_height(tri, w, p), self.kerb_ridge(tri), || self.distance_on(tri, w))
+            Some((tri, w, flat)) => {
+                self.detailed_height(p, tri.material, self.felt_height(tri, w, p, flat), self.kerb_ridge(tri), || self.distance_on(tri, w))
             }
             None => self.detailed_height(p, Material::Grass, self.terrain.height(p.x, p.y), 0.0, || 0.0),
         }
     }
 }
 
+fn verge_nodes(ring_len: usize) -> [(usize, usize); 2] {
+    [(GROUND_NODES + 1, 0), (ring_len - 2 - GROUND_NODES, ring_len - 1)]
+}
+
 fn plane_strip(j: usize, inside: usize) -> usize {
+    let j = j.saturating_sub(GROUND_NODES).min(PLANE_STRIPS - 1 + inside);
     if j <= 5 {
         j
     } else if j <= 5 + inside {
@@ -2662,7 +2716,7 @@ mod terrain_tests {
         let mut all = Vec::with_capacity(2 * n);
         let mut worst = VergeSlope { max: 0.0, s: 0.0, side: 1.0, p95: 0.0 };
         for i in 0..n {
-            for (k, (side, inner, outer)) in [(-1.0, 1, 0), (1.0, t.ring - 2, t.ring - 1)].into_iter().enumerate() {
+            for (k, (side, (inner, outer))) in [-1.0, 1.0].into_iter().zip(verge_nodes(t.ring)).enumerate() {
                 if t.pit_clipped[i][k] || t.verge_meets_neighbour(i)[k] {
                     continue;
                 }
@@ -2840,8 +2894,8 @@ mod pit_tests {
                 assert!((a[side] - b[side]).abs() <= PIT_VERGE_TAPER + 0.2, "verge's reach {:.2} -> {:.2} m at s = {:.0}", a[side], b[side], track.stations()[i].s);
                 assert!(track.pit_near[i][1 - side].is_infinite(), "the lane counted on the far side at s = {:.0}", track.stations()[i].s);
                 let ring = track.ring;
-                let outer = track.nodes[i * ring + if side == 0 { 0 } else { ring - 1 }].position.z;
-                let flat_end = track.nodes[i * ring + if side == 0 { 1 } else { ring - 2 }].position.z;
+                let (flat_end, outer) = verge_nodes(ring)[side];
+                let (outer, flat_end) = (track.nodes[i * ring + outer].position.z, track.nodes[i * ring + flat_end].position.z);
                 assert!(outer > flat_end - 1.0, "verge's outer edge {:.2} m below its flat at s = {:.0}", flat_end - outer, track.stations()[i].s);
             }
         }

@@ -739,7 +739,7 @@ impl Track {
         findings.extend(mesh("terrain", &terrain_v, &terrain_i, limits, |_| false));
         findings.extend(profile(&self.stations, limits));
         let (on_track, track_samples) = surface("track", &track_v, &track_i, limits.track_mismatch, limits.cluster, |p| match self.triangle_at(p) {
-            Some((tri, w, _)) => Collision::Height(self.smooth_height(tri, w, p) - self.render_sink(tri, w)),
+            Some((tri, w, flat)) => Collision::Height(self.felt_height(tri, w, p, flat) - self.render_sink(tri, w)),
             None => Collision::Missing,
         });
         findings.extend(on_track);

@@ -1,8 +1,8 @@
 # The surface a tire feels is smoothed across facet edges, picked by rank, and queried bit for bit the same way
 
 - Status: accepted
-- Code: `crates/track/src/lib.rs` (`Track::build` vertex normals, `smooth_height`, `render_surface`, `Surface::contact`, `Track::height`, `Track::locate`)
-- Issues: APE-391, APE-409
+- Code: `crates/track/src/lib.rs` (`Track::build` vertex normals, `felt_height`, `smooth_height`, `ground_edge_lift`, `GROUND_STRIPS`, `render_surface`, `Surface::contact`, `Track::height`, `Track::locate`)
+- Issues: APE-391, APE-409, APE-475
 
 ## Context
 
@@ -33,16 +33,27 @@ the quad's bilinear map in plan view (Newton, from the triangle's
 estimate, exact for a parallelogram): the estimate alone kinks across the
 diagonal of a tapered quad, as on a tight bend.
 
-**Outer edge of the verge** (APE-409). In the outermost strip of the
-verge, where its outer nodes stand on the ground, the outer side of that
-blend is the ground's own height under the point, not the cubic through
-the outer nodes. The cubic left the ground between cross-sections by up
-to 0.19 m on Hugenholtzbocht's dune embankment: an edge a wheel would
-drop off where the contact query switches to the ground. Now the verge
-meets the ground at every point along its edge, wherever the
-cross-sections fall. Where the verge is shaped to meet the pit lane, its
-outer nodes are not on the ground and the cubic stays (up to 0.04 m off
-the ground at Zandvoort's pit entry and exit).
+**Outer slope of the verge** (APE-409, APE-475). The verge's slope from
+its flat to the ground is `GROUND_STRIPS` = 4 strips. Its nodes stand on
+the surface APE-409 chose for the tire there: the flat's height blended
+linearly across to the ground's own height under each node. A single
+strip drawn straight across the 5 m to the ground sat up to 2.2 m off
+that surface on Zandvoort's dunes (s 3605), where the ground the tire
+felt was not the ground drawn. On these strips the tire feels the drawn
+facet itself (`Felt::Facet`, no cubic: the ground has no smooth line to
+follow), so the drawn and felt slopes agree. The outermost strip, where
+the verge meets the ground, adds the ground's distance from the straight
+outer edge between two cross-sections, fading in from its inner nodes
+(`Felt::GroundEdge`): at Zandvoort the ground strays up to 0.19 m from
+that straight line (s 750, s 3966), and without it a wheel would drop
+off the verge's edge onto the ground. There the drawn and felt track
+then differ by at most 0.14 m (was 2.22 m; that much only near the
+outer edge, where the lift fades in), and the verge meets the ground at
+every point along its edge. Where the verge is shaped to meet the pit lane, its outer nodes
+are not on the ground: there the strips keep the cubic (`Felt::Smooth`)
+and their nodes lie straight between the flat and the outer node, so the
+surface is the single strip's (up to 0.04 m off the ground at Zandvoort's
+pit entry and exit).
 
 **Which surface.** Of the surfaces not far above the query point, the
 highest ranked (the lap's asphalt over the pit lane over grass), then the

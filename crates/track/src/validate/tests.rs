@@ -195,5 +195,5 @@ fn zandvoort_validates_the_same_twice_with_every_finding_placed() {
     assert!(r.findings.iter().filter(|f| f.mesh == "track").all(|f| t.locate(f.at, None).offset.abs() < 250.0), "{}", r.text());
     assert!(r.of(Kind::Crack).filter(|f| f.severity == Severity::Info).count() > 10, "the seams under the pit wall are found and called covered");
     let worst_verge = r.of(Kind::SurfaceMismatch).filter(|f| f.mesh == "track").map(|f| f.value).fold(0.0, f64::max);
-    assert!(worst_verge > 0.5, "the outer verge strip sits off the ground the tires feel: {worst_verge}");
+    assert!(worst_verge < 0.15, "the drawn track sits off the ground the tires feel by {worst_verge} m: {}", r.text());
 }
