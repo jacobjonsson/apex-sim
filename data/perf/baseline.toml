@@ -12,7 +12,7 @@ commit = "24d7a67"
 
 [baseline.metrics]
 "bench.high.cpu_render_p99_ms" = 0.7165
-"bench.high.draws" = 1396.0927
+"bench.high.draws" = 1503.1
 "bench.high.gpu_ao_ms" = 0.0967
 "bench.high.gpu_depth_ms" = 0.04
 "bench.high.gpu_effects_ms" = 0.0254
@@ -29,7 +29,7 @@ commit = "24d7a67"
 "bench.high.triangles_m" = 5.485
 "bench.high.upload_kb" = 192.7884
 "bench.low.cpu_render_p99_ms" = 0.6786
-"bench.low.draws" = 1269.0745
+"bench.low.draws" = 1380.8
 "bench.low.gpu_ao_ms" = 0.0
 "bench.low.gpu_depth_ms" = 0.0001
 "bench.low.gpu_effects_ms" = 0.0249
@@ -46,7 +46,7 @@ commit = "24d7a67"
 "bench.low.triangles_m" = 4.398
 "bench.low.upload_kb" = 192.7805
 "bench.medium.cpu_render_p99_ms" = 0.7415
-"bench.medium.draws" = 1341.7616
+"bench.medium.draws" = 1449.5
 "bench.medium.gpu_ao_ms" = 0.0877
 "bench.medium.gpu_depth_ms" = 0.018
 "bench.medium.gpu_effects_ms" = 0.0249

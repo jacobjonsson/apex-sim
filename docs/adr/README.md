@@ -234,6 +234,7 @@ decision, change its record in the same commit.
 
 ### track
 
+- [A cross-section stops short of where it would meet a neighbouring one, so tight bends keep their width and inside run-off without folding](track/bends-fold-limits.md)
 - [The ground casts shadows through a coarse caster that never rises above the ground drawn](track/caster-ground-shadow-caster.md)
 - [Measured far land is a drawn-only grid file on its source's datum, shared by a venue's layouts](track/far-measured-far-land-format.md)
 - [The land beyond a track's ground is measured where a far file exists and made up from noise elsewhere](track/horizon-far-land-model.md)
@@ -242,6 +243,7 @@ decision, change its record in the same commit.
 - [The robot's line is a minimum-curvature line and its speeds a two-pass profile on per-axle friction ellipses](track/racing_line-min-curvature-speed-profile.md)
 - [Scenery is measured where the scenery file has it and placed from the track's geometry everywhere else](track/scenery-sources-and-placement.md)
 - [The centreline is a closed centripetal Catmull-Rom spline resampled at even arc length](track/spline-centripetal-catmull-rom.md)
+- [The ground is drawn in 4 m cells, split down to 0.5 m only where a cell misses the felt ground](track/terrain_mesh-refined-ground-cells.md)
 - [Without measured ground, the terrain is a Shepard blend of the track's edge heights fading to z = 0](track/terrain-blended-heightfield.md)
 - [Laps are timed at interpolated line crossings, with track limits judged on all four tires' tread](track/timing-sectors-and-track-limits.md)
 - [The surface a tire feels is smoothed across facet edges, picked by rank, and queried bit for bit the same way](track/track-contact-surface-smoothing.md)

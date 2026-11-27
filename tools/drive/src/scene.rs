@@ -4,7 +4,10 @@ use apex_track::Track;
 use crate::head::HeadPose;
 use crate::hud::HudData;
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls};
+use std::collections::HashMap;
 use std::f64::consts::TAU;
+
+const GROUND_TILE: f64 = 128.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct WheelState {
@@ -180,29 +183,33 @@ pub fn track_meshes(track: &Track) -> Vec<StaticMesh> {
         color: v.color,
         uv: [v.offset as f32, v.s as f32],
     };
-    apex_track::Material::ALL
-        .iter()
-        .map(|&surface| {
-            let mut remap = vec![u32::MAX; vertices.len()];
-            let cast_shadows = surface != apex_track::Material::Grass;
-            let mut mesh = StaticMesh { origin, material: surface_material(surface), cast_shadows, ..StaticMesh::default() };
-            for tri in indices.as_chunks::<3>().0 {
-                if vertices[tri[0] as usize].material != surface {
-                    continue;
-                }
-                for &i in tri {
-                    let i = i as usize;
-                    if remap[i] == u32::MAX {
-                        remap[i] = mesh.vertices.len() as u32;
-                        mesh.vertices.push(vertex(&vertices[i]));
-                    }
-                    mesh.indices.push(remap[i]);
-                }
+    let tile_of = |tri: &[u32; 3]| {
+        let c = tri.iter().fold(Vec3::ZERO, |a, &k| a + vertices[k as usize].position) * (1.0 / 3.0);
+        ((c.x / GROUND_TILE).floor() as i64, (c.y / GROUND_TILE).floor() as i64)
+    };
+    let mut meshes = Vec::new();
+    for &surface in &apex_track::Material::ALL {
+        let tiled = surface == apex_track::Material::Grass;
+        let mut by_tile: HashMap<(i64, i64), Vec<[u32; 3]>> = HashMap::new();
+        for tri in indices.as_chunks::<3>().0.iter().filter(|t| vertices[t[0] as usize].material == surface) {
+            by_tile.entry(if tiled { tile_of(tri) } else { (0, 0) }).or_default().push(*tri);
+        }
+        let mut tiles: Vec<_> = by_tile.into_iter().collect();
+        tiles.sort_unstable_by_key(|(k, _)| *k);
+        for (_, list) in tiles {
+            let mut remap = HashMap::new();
+            let mut mesh = StaticMesh { origin, material: surface_material(surface), cast_shadows: !tiled, ..StaticMesh::default() };
+            for &i in list.iter().flatten() {
+                let slot = *remap.entry(i).or_insert_with(|| {
+                    mesh.vertices.push(vertex(&vertices[i as usize]));
+                    mesh.vertices.len() as u32 - 1
+                });
+                mesh.indices.push(slot);
             }
-            mesh
-        })
-        .filter(|m| !m.indices.is_empty())
-        .collect()
+            meshes.push(mesh);
+        }
+    }
+    meshes
 }
 
 #[derive(Debug, Clone, Copy)]

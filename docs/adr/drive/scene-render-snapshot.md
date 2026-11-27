@@ -1,8 +1,8 @@
 # The render snapshot smooths the driver's specific force and measures skids in energy per metre
 
 - Status: accepted
-- Code: `tools/drive/src/scene.rs` (`Snapshot::of`, `WheelState::skid`, `ACCELERATION_SMOOTHING`, `surface_material`, `track_meshes`)
-- Issues: APE-222
+- Code: `tools/drive/src/scene.rs` (`Snapshot::of`, `WheelState::skid`, `ACCELERATION_SMOOTHING`, `surface_material`, `track_meshes`, `GROUND_TILE`)
+- Issues: APE-222, APE-478
 
 ## Context
 
@@ -31,6 +31,13 @@ skid = P_friction / v_patch   [W / (m/s) = J/m = N]
 - **Grass shadows.** The track's grass casts no shadow: the ground's
   coarse caster stands in for it in the cascades that need it
   (`horizon::ground_caster`).
+- **Grass in tiles** (APE-478). The grass (the track's verges and the
+  ground round it, ~1 M triangles at Zandvoort since the ground is drawn
+  finer near the track) is cut into square meshes `GROUND_TILE` = 128 m
+  across by each triangle's centroid, so a view and each mirror draw
+  only the tiles in their frustum. At Zandvoort's preview: 55 more draws
+  a frame, triangles drawn 3.61 M -> 2.63 M, the mirrors 0.117 -> 0.070
+  ms, the frame 0.484 -> 0.431 ms. The other surfaces stay one mesh each.
 
 ## Consequences
 

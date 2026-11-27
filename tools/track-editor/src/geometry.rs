@@ -306,7 +306,7 @@ fn build_json(t: &TrackInfo, build: Build, track: &Track, frame: Option<Frame>, 
         .map(|k| json!({ "side": k.side.name(), "from": cm(k.from), "to": cm(k.to), "width": k.width.unwrap_or(def.kerb_width), "kind": k.kind.name() }))
         .collect();
     let runoff: Vec<Value> =
-        def.runoff.iter().map(|r| json!({ "side": r.side.name(), "from": cm(r.from), "to": cm(r.to), "depth": r.depth, "surface": r.surface.name() })).collect();
+        def.runoff.iter().map(|r| json!({ "side": r.side.name(), "from": cm(r.from), "to": cm(r.to), "depth": r.depth.deepest(), "paved": r.paved.as_ref().map(apex_track::RunoffProfile::deepest), "surface": r.surface.name() })).collect();
     let pit = track.pit_lane().map(|p| {
         let ps = p.stations();
         json!({

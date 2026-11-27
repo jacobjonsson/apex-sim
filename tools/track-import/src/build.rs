@@ -1276,7 +1276,7 @@ fn interp_closed(v: &[f64], u: f64) -> f64 {
     v[i] * (1.0 - f) + v[(i + 1) % n] * f
 }
 
-const BEND_SHARE: f64 = 0.75;
+const BEND_SHARE: f64 = 0.85;
 const BEND_ROOM: f64 = 1.5;
 const BEND_REACH: isize = 30;
 const BEND_EASE: f64 = 5.0;
@@ -1724,36 +1724,36 @@ mod tests {
     fn a_folding_hand_edge_keeps_its_line_and_the_inside_gives_way() {
         let dtm = raster(|_, _| 100.0);
         let stadium = |off: f64| -> Vec<P> {
-            let mut p: Vec<P> = (0..200).map(|k| (100.0 + f64::from(k), 180.0 - off)).collect();
-            p.extend((0..64).map(|k| -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 64.0).map(|a| (300.0 + (10.0 + off) * a.cos(), 190.0 + (10.0 + off) * a.sin())));
-            p.extend((0..200).map(|k| (300.0 - f64::from(k), 200.0 + off)));
-            p.extend((0..64).map(|k| std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 64.0).map(|a| (100.0 + (10.0 + off) * a.cos(), 190.0 + (10.0 + off) * a.sin())));
+            let mut p: Vec<P> = (0..200).map(|k| (100.0 + f64::from(k), 182.0 - off)).collect();
+            p.extend((0..64).map(|k| -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 64.0).map(|a| (300.0 + (8.0 + off) * a.cos(), 190.0 + (8.0 + off) * a.sin())));
+            p.extend((0..200).map(|k| (300.0 - f64::from(k), 198.0 + off)));
+            p.extend((0..64).map(|k| std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 64.0).map(|a| (100.0 + (8.0 + off) * a.cos(), 190.0 + (8.0 + off) * a.sin())));
             p
         };
         let ring = |p: Vec<P>| -> Vec<(P, P)> { (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).collect() };
         let edges: Vec<(P, P)> = ring(stadium(-6.0)).into_iter().chain(ring(stadium(6.0))).collect();
         let outline = stadium(0.0);
-        let mut line: Vec<P> = (0..6).map(|k| (275.0 + 5.0 * f64::from(k), 171.0)).collect();
-        line.extend((1..32).map(|k| -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 32.0).map(|a| (300.0 + 19.0 * a.cos(), 190.0 + 19.0 * a.sin())));
-        line.extend((0..6).map(|k| (300.0 - 5.0 * f64::from(k), 209.0)));
+        let mut line: Vec<P> = (0..6).map(|k| (275.0 + 5.0 * f64::from(k), 174.0)).collect();
+        line.extend((1..32).map(|k| -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(k) / 32.0).map(|a| (300.0 + 16.0 * a.cos(), 190.0 + 16.0 * a.sin())));
+        line.extend((0..6).map(|k| (300.0 - 5.0 * f64::from(k), 206.0)));
         let plain = Settings { start: (200.0, 180.0), margin: 40.0, cell: 2.0, width: None, despike: false, forced_edges: Vec::new(), elevation: Vec::new() };
         let drawn = Settings { forced_edges: vec![ForcedEdge { left: false, points: line }], ..plain.clone() };
         let a = build(&outline, &edges, &EdgeSource::NONE, &dtm, &plain).unwrap();
         let b = build(&outline, &edges, &EdgeSource::NONE, &dtm, &drawn).unwrap();
         assert!(b.forced_edges_set[0] > 50, "{:?}", b.forced_edges_set);
         let near = |st: &[[f64; 5]], q: P| (0..st.len()).min_by(|&i, &j| dist((st[i][0], st[i][1]), q).total_cmp(&dist((st[j][0], st[j][1]), q))).unwrap();
-        let apex = near(&b.stations, (311.0, 190.0));
+        let apex = near(&b.stations, (309.0, 190.0));
         let st = b.stations[apex];
         let r = dist((st[0], st[1]), (300.0, 190.0));
         let outer = r + 0.5 * st[4];
         let inner = r - 0.5 * st[4];
-        assert!((outer - 19.0).abs() < 0.8, "outer edge at radius {outer:.2} (centre {r:.2}, width {:.2})", st[4]);
-        assert!(inner > 4.5 && st[4] < 15.0, "inner edge at radius {inner:.2}, width {:.2}", st[4]);
+        assert!((outer - 16.0).abs() < 1.0, "outer edge at radius {outer:.2} (centre {r:.2}, width {:.2})", st[4]);
+        assert!(inner > 2.5 && st[4] < 14.0, "inner edge at radius {inner:.2}, width {:.2}", st[4]);
         assert!(b.provenance.limit[apex].has(Limits::FOLD), "{:?}", b.provenance.limit[apex]);
         assert!(b.report.iter().any(|l| l.starts_with("the inside gave way at")), "{:?}", b.report);
-        let plain_apex = near(&a.stations, (311.0, 190.0));
+        let plain_apex = near(&a.stations, (308.0, 190.0));
         assert!(a.stations[plain_apex][4] <= 12.05 && !a.provenance.limit[plain_apex].has(Limits::FOLD));
-        let (wa, wb) = (near(&a.stations, (89.0, 190.0)), near(&b.stations, (89.0, 190.0)));
+        let (wa, wb) = (near(&a.stations, (92.0, 190.0)), near(&b.stations, (92.0, 190.0)));
         assert!((a.stations[wa][4] - b.stations[wb][4]).abs() < 0.02, "{} vs {}", a.stations[wa][4], b.stations[wb][4]);
         assert!(dist((a.stations[wa][0], a.stations[wa][1]), (b.stations[wb][0], b.stations[wb][1])) < 0.6);
     }

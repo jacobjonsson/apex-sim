@@ -1,3 +1,4 @@
+mod bends;
 pub mod caster;
 pub mod far;
 mod library;
@@ -8,10 +9,13 @@ pub mod racing_line;
 pub mod scenery;
 mod spline;
 mod terrain;
+mod terrain_mesh;
+mod runoff;
 mod timing;
 pub mod validate;
 
 pub use library::{Selection, TrackEntry, TrackLibrary};
+pub use runoff::{Runoff, RunoffProfile};
 pub use min_time::Refinement;
 pub use racing_line::{AxleGrip, GripLimits, RacingLine, SpeedProfile};
 pub use scenery::Scenery;
@@ -93,7 +97,9 @@ pub struct RunoffDefinition {
     pub side: RunoffSide,
     pub from: f64,
     pub to: f64,
-    pub depth: f64,
+    pub depth: RunoffProfile,
+    #[serde(default)]
+    pub paved: Option<RunoffProfile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -197,12 +203,6 @@ impl KerbKind {
 
 pub const KERB_WIDTH: [f64; 2] = [0.3, 4.0];
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Runoff {
-    pub material: Material,
-    pub depth: f64,
-    pub height: f64,
-}
 
 const TRIANGLE_GRID_CELL: f64 = 2.0;
 const RUNOFF_DEPTH: [f64; 2] = [1.0, 200.0];
@@ -343,7 +343,6 @@ const ROUGH_GRASS_COLOR: [f32; 3] = [0.066, 0.09, 0.026];
 const TERRAIN_COLOR: [f32; 3] = ROUGH_GRASS_COLOR;
 const WORN_COLOR: [f32; 3] = [0.10, 0.092, 0.058];
 const STRIPE: f64 = 1.0;
-const INNER_LIMIT: f64 = 0.8;
 pub(crate) const PIT_SKIRT: f64 = 1.0;
 const PIT_WALL_ROOM: f64 = PIT_SKIRT;
 const PIT_MIN_STRIP: f64 = 0.5;
@@ -546,6 +545,9 @@ pub struct Track {
     pit_base: usize,
     pit_near: Vec<[f64; 2]>,
     pit_clipped: Vec<[bool; 2]>,
+    inner_limit: Vec<[f64; 2]>,
+    band: usize,
+    ground_edge: Vec<[bool; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -561,7 +563,12 @@ const GROUND_NODES: usize = GROUND_STRIPS - 1;
 const PLANE_STRIPS: usize = 11;
 const RING: usize = PLANE_STRIPS + 1 + 2 * GROUND_NODES;
 const PROFILE_RING: usize = RING + PROFILE_KNOTS - 2;
+const MAX_RING: usize = PROFILE_RING + 2;
 const PROFILE_LIMIT: f64 = 1.0;
+const ACROSS_ABEAM: f64 = 0.5;
+const GROUND_EDGE_LIFT: f64 = 0.03;
+const GROUND_EDGE_STEP: f64 = 0.5;
+const GROUND_EDGE_PIECES: f64 = 8.0;
 
 
 fn digest_text(digest: &mut Fnv64, text: &str) {
@@ -704,9 +711,9 @@ impl Track {
         }
         let kerbs: Vec<[bool; 2]> = kerb_kinds.iter().map(|k| k.map(|k| k.is_some())).collect();
 
-        let runoff = runoff_stations(&def.runoff, &stations, length).map_err(TrackError::Invalid)?;
+        let runoff = runoff::runoff_stations(&def.runoff, &stations, length).map_err(TrackError::Invalid)?;
         let verge_slope = def.verge_width - VERGE_FLAT;
-        let deepest = def.runoff.iter().map(|z| z.depth).fold(VERGE_FLAT, f64::max);
+        let deepest = def.runoff.iter().map(|z| z.depth.deepest()).fold(VERGE_FLAT, f64::max);
 
         let ramp = (KERB_END_RAMP / ds).ceil() as isize;
         let kerb_height: Vec<[f64; 2]> = (0..n as isize)
@@ -732,37 +739,23 @@ impl Track {
 
         let widest = stations.iter().map(|st| st.half_width).fold(0.0, f64::max);
         let outer = widest + widest_strip + deepest + verge_slope;
-        let span = (outer / ds).ceil() as isize;
-        let reach = |i: usize, side: usize| widest + widest_strip + runoff[i][side].map_or(VERGE_FLAT, |r| r.depth.max(VERGE_FLAT)) + verge_slope;
-        let mut inner_limit = vec![[f64::INFINITY; 2]; n];
-        for i in 0..n as isize {
-            let own = [0, 1].map(|side| (reach(i as usize, side) / ds).ceil() as isize);
-            for k in -span..=span {
-                let c = stations[(i + k).rem_euclid(n as isize) as usize].curvature;
-                if c.abs() > 1e-6 {
-                    let side = usize::from(c > 0.0);
-                    if k.abs() > own[side] {
-                        continue;
-                    }
-                    let lim = &mut inner_limit[i as usize][side];
-                    *lim = lim.min(INNER_LIMIT / c.abs());
-                }
-            }
-        }
 
+        let verge_reach = widest + widest_strip + VERGE_FLAT + verge_slope;
+        let own_reach: Vec<[f64; 2]> = (0..n)
+            .map(|i| std::array::from_fn(|side| stations[i].half_width + kerb_strip[i][side] + runoff[i][side].map_or(VERGE_FLAT, |r| r.depth.max(VERGE_FLAT)) + verge_slope))
+            .collect();
+        let inner_limit = bends::fold_limits(&stations, &own_reach, (4.0 * verge_reach.min(outer) / ds).ceil() as usize);
         for (i, lim) in inner_limit.iter().enumerate() {
             let tight = lim[0].min(lim[1]);
             if tight < stations[i].half_width + kerb_strip[i][0].max(kerb_strip[i][1]) {
                 return invalid(format!(
-                    "bend at s = {:.0} m is too tight: radius ~{:.1} m for a {:.1} m wide track",
+                    "bend at s = {:.0} m is too tight: its cross-sections cross {:.1} m out for a {:.1} m wide track",
                     stations[i].s,
-                    tight / INNER_LIMIT,
+                    tight / bends::FOLD_SHARE,
                     2.0 * stations[i].half_width
                 ));
             }
         }
-
-        let verge_reach = widest + widest_strip + VERGE_FLAT + verge_slope;
         let mut neighbour_limit = neighbour_limits(&stations, ds, &kerb_strip, outer, verge_reach);
         let mut pit_clipped = vec![[false; 2]; n];
         for i in 0..n {
@@ -799,38 +792,46 @@ impl Track {
         }
 
         let profiled = stations.iter().any(Station::has_profile);
-        let ring_len = if profiled { PROFILE_RING } else { RING };
-        let inside = ring_len - RING;
+        let band = usize::from(def.runoff.iter().any(|z| z.paved.is_some()));
+        let ring_len = if profiled { PROFILE_RING } else { RING } + 2 * band;
+        let inside = ring_len - RING - 2 * band;
         let mut nodes = Vec::with_capacity((n + 1) * ring_len);
         for i in 0..=n {
             let st = stations[i % n];
             let s = if i == n { length } else { st.s };
             let half = st.half_width;
             let raise = kerb_height[i % n];
-            let mut ring = [Vec3::ZERO; PROFILE_RING];
+            let mut ring = [Vec3::ZERO; MAX_RING];
             for m in 1..=inside {
                 let d = half * (2.0 * m as f64 / (PROFILE_KNOTS - 1) as f64 - 1.0);
                 let mut p = st.centre + banked_left_of(&st) * d;
                 p.z += st.profile_height(d);
-                ring[GROUND_NODES + 5 + m] = p;
+                ring[GROUND_NODES + 5 + band + m] = p;
             }
             for (side, sign) in [(0usize, -1.0), (1usize, 1.0)] {
                 let kerb_end = half + kerb_strip[i % n][side];
                 let kerb_top = kerb_kinds[i % n][side].map_or(0.0, KerbKind::height);
                 let zone = runoff[i % n][side];
                 let flat = zone.map_or(VERGE_FLAT, |r| r.depth);
+                let banded = zone.is_some_and(|r| r.paved > 0.0);
                 let (own_flat, own_strip) = match zone.map(|r| r.material) {
-                    Some(Material::Gravel) => (GRAVEL_DROP, GRASS_DROP),
+                    Some(Material::Gravel) => (GRAVEL_DROP, if banded { 0.0 } else { GRASS_DROP }),
                     Some(Material::RunoffAsphalt) => (0.0, 0.0),
                     _ => (GRASS_DROP, GRASS_DROP),
                 };
                 let height = zone.map_or(0.0, |r| r.height);
                 let flat_drop = GRASS_DROP + (own_flat - GRASS_DROP) * height;
                 let strip_drop = GRASS_DROP + (own_strip - GRASS_DROP) * height;
-                let offsets = [half - LINE_WIDTH, half, half + KERB_RAMP, kerb_end, kerb_end + flat, kerb_end + flat + verge_slope];
+                let (flat, slope) = bends::fit_verge(flat, verge_slope, inner_limit[i % n][side] - kerb_end);
+                let band_width = zone.map_or(0.0, |r| r.paved).min(flat);
                 let floor = if pit_clipped[i % n][side] { half + PIT_MIN_STRIP } else { kerb_end + 0.1 };
                 let near = neighbour_limit[i % n][side].max(floor);
                 let strip_end = kerb_end.min(near - 0.1);
+                let mut across = [half - LINE_WIDTH, half, half + KERB_RAMP, kerb_end.min(strip_end), kerb_end + flat, kerb_end + flat + slope, 0.0];
+                across[4] = across[4].min((near - 0.5).max(strip_end));
+                across[5] = across[5].min(near);
+                across[6] = (kerb_end + band_width).clamp(across[3], across[4]);
+                let across = across.map(|d| d.min(inner_limit[i % n][side]));
                 let rise = |d: f64| {
                     if d <= half {
                         st.profile_height(sign * d)
@@ -838,49 +839,53 @@ impl Track {
                         st.profile_height(sign * half) + st.profile_edge_slope(sign) * (d.min(kerb_end) - half)
                     }
                 };
+                let on_the_flat = |d: f64, drop: f64| {
+                    let banked = d.min(kerb_end + VERGE_FLAT);
+                    let mut p = st.centre + banked_left_of(&st) * (sign * banked) + st.left * (sign * (d - banked));
+                    p.z -= drop;
+                    if profiled {
+                        p.z += rise(d);
+                    }
+                    if let Some(ground) = terrain.as_ref().filter(|_| d > banked) {
+                        let x = ((d - banked) / RUNOFF_GROUND_BLEND).clamp(0.0, 1.0);
+                        p.z += (ground.height(p.x, p.y) - p.z) * x * x * (3.0 - 2.0 * x);
+                    }
+                    p
+                };
+                let order: &[usize] = if band == 1 { &[0, 1, 2, 3, 6, 4, 5] } else { &[0, 1, 2, 3, 4, 5] };
                 let mut kerb_edge = (0.0, 0.0);
-                for (j, &d0) in offsets.iter().enumerate() {
-                    let d0 = match j {
-                        3 => d0.min(strip_end),
-                        4 => d0.min((near - 0.5).max(strip_end)),
-                        5 => d0.min(near),
-                        _ => d0,
-                    };
-                    let d = d0.min(inner_limit[i % n][side]);
+                for &j in order {
+                    let d = across[j];
                     let mut p = st.centre + banked_left_of(&st) * (sign * d);
                     if profiled && j < 4 {
                         p.z += rise(d);
                     }
                     match j {
                         2 | 3 => p.z += -strip_drop + (kerb_top + strip_drop) * raise[side],
-                        4 => {
-                            let banked = d.min(kerb_end + VERGE_FLAT);
-                            p = st.centre + banked_left_of(&st) * (sign * banked) + st.left * (sign * (d - banked));
-                            p.z -= flat_drop;
-                            if profiled {
-                                p.z += rise(d);
-                            }
-                            if let Some(ground) = terrain.as_ref().filter(|_| d > banked) {
-                                let x = ((d - banked) / RUNOFF_GROUND_BLEND).clamp(0.0, 1.0);
-                                p.z += (ground.height(p.x, p.y) - p.z) * x * x * (3.0 - 2.0 * x);
-                            }
-                        }
+                        4 => p = on_the_flat(d, flat_drop),
+                        6 => p = on_the_flat(d, strip_drop),
                         5 => p = Vec3::new(st.centre.x + st.left.x * sign * d, st.centre.y + st.left.y * sign * d, 0.0),
                         _ => {}
                     }
                     match j {
                         3 => kerb_edge = (d, p.z),
-                        4 => {
+                        4 | 6 => {
                             let w = ((d - kerb_edge.0) / VERGE_DROP_MIN_WIDTH).clamp(0.0, 1.0);
                             p.z = kerb_edge.1 + (p.z - kerb_edge.1) * w;
+                            kerb_edge = (d, p.z);
                         }
                         _ => {}
                     }
+                    let left = GROUND_NODES + 6 + band + inside;
                     let idx = match (side, j) {
                         (0, 5) => 0,
-                        (0, j) => GROUND_NODES + 5 - j,
+                        (0, 4) => GROUND_NODES + 1,
+                        (0, 6) => GROUND_NODES + 2,
+                        (0, j) => GROUND_NODES + 5 + band - j,
                         (_, 5) => ring_len - 1,
-                        (_, j) => GROUND_NODES + 6 + inside + j,
+                        (_, 4) => left + 4 + band,
+                        (_, 6) => left + 4,
+                        (_, j) => left + j,
                     };
                     ring[idx] = p;
                 }
@@ -946,6 +951,9 @@ impl Track {
             nodes.extend(pit_nodes(p, &stations, &terrain));
         }
 
+        let ground_edge: Vec<[bool; 2]> = (0..n)
+            .map(|i| std::array::from_fn(|side| !pit_shaped[i][side] && !pit_shaped[(i + 1) % n][side] && !slope_short[i][side] && !slope_short[i + 1][side]))
+            .collect();
         let mut triangles = Vec::with_capacity(n * (ring_len - 1) * 2);
         let mut quad = |a: u32, ring: usize, material: Material, pit: bool, felt: Felt, rank: u8, nodes: &[Node]| {
             let (b, c, d) = (a + 1, a + 1 + ring as u32, a + ring as u32);
@@ -960,14 +968,13 @@ impl Track {
         };
         for (i, &kerb) in kerbs.iter().enumerate() {
             for j in 0..ring_len - 1 {
-                let strip = plane_strip(j, inside);
-                let material = strip_material(strip, kerb, runoff[i], i == 0);
+                let (strip, in_band) = plane_strip(j, inside, band);
+                let material = strip_material(strip, in_band, kerb, runoff[i], i == 0);
                 let rank = if matches!(material, Material::Asphalt | Material::Line) { 2 } else { 0 };
                 let faceted = |side: usize| !pit_shaped[i][side] && !pit_shaped[(i + 1) % n][side];
-                let on_ground = |side: usize| faceted(side) && !slope_short[i][side] && !slope_short[i + 1][side];
                 let felt = match (j, strip) {
-                    (0, _) if on_ground(0) => Felt::GroundEdge,
-                    (j, _) if j == ring_len - 2 && on_ground(1) => Felt::GroundEdge,
+                    (0, _) if ground_edge[i][0] => Felt::GroundEdge,
+                    (j, _) if j == ring_len - 2 && ground_edge[i][1] => Felt::GroundEdge,
                     (_, 0) if faceted(0) => Felt::Facet,
                     (_, strip) if strip == PLANE_STRIPS - 1 && faceted(1) => Felt::Facet,
                     _ => Felt::Smooth,
@@ -1024,6 +1031,9 @@ impl Track {
             pit_base,
             pit_near,
             pit_clipped,
+            inner_limit,
+            band,
+            ground_edge,
         };
         track.sink_lane_under_the_lap();
         Ok(track)
@@ -1149,11 +1159,7 @@ impl Track {
         let flat = |side: usize| self.runoff[i][side].map_or(VERGE_FLAT, |r| r.depth);
         let full = |side: usize| st.half_width + self.kerb_strip[i][side] + flat(side) + self.definition.verge_width - VERGE_FLAT;
         let outer = self.verge_outer(i);
-        std::array::from_fn(|side| {
-            let inside = (st.curvature > 0.0) == (side == 1) && st.curvature.abs() > 1e-6;
-            let bend = if inside { INNER_LIMIT / st.curvature.abs() } else { f64::INFINITY };
-            outer[side] < full(side) - 0.01 && outer[side] < bend - 0.01 && !self.pit_clipped[i][side]
-        })
+        std::array::from_fn(|side| outer[side] < full(side) - 0.01 && outer[side] < self.inner_limit[i][side] - 0.01 && !self.pit_clipped[i][side])
     }
 
     pub fn pit_lane(&self) -> Option<&PitLane> {
@@ -1306,88 +1312,24 @@ impl Track {
         (vertices, indices)
     }
 
-    pub fn terrain_render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {
-        let (mut vertices, mut indices) = (Vec::new(), Vec::new());
-        let (cols, rows, origin, cell) = self.terrain.grid();
-        if cols < 2 || rows < 2 {
-            return (vertices, indices);
-        }
-        let k = ((RENDER_TERRAIN_CELL / cell).round() as usize).max(1);
-        let raised = |ix: usize, iy: usize| self.terrain.node_height(ix, iy).abs() > 1e-4;
-        let mut index = vec![u32::MAX; cols * rows];
-        for iy in (0..rows - 1).step_by(k) {
-            for ix in (0..cols - 1).step_by(k) {
-                let (x1, y1) = ((ix + k).min(cols - 1), (iy + k).min(rows - 1));
-                let corners = [(ix, iy), (x1, iy), (x1, y1), (ix, y1)];
-                if !corners.iter().any(|&(x, y)| raised(x, y)) {
-                    continue;
-                }
-                let ids = corners.map(|(x, y)| {
-                    let k = y * cols + x;
-                    if index[k] == u32::MAX {
-                        index[k] = vertices.len() as u32;
-                        let (px, py) = (origin.0 + x as f64 * cell, origin.1 + y as f64 * cell);
-                        let z = self.render_node_height(x, y);
-                        let normal = self.terrain.normal(px, py);
-                        vertices.push(RenderVertex {
-                            position: Vec3::new(px, py, z),
-                            normal,
-                            color: TERRAIN_COLOR,
-                            material: Material::Grass,
-                            offset: 0.0,
-                            s: 0.0,
-                        });
-                    }
-                    index[k]
-                });
-                indices.extend([ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]);
-            }
-        }
-        (vertices, indices)
-    }
-
-    fn render_node_height(&self, ix: usize, iy: usize) -> f64 {
-        let (_, _, origin, cell) = self.terrain.grid();
-        let (px, py) = (origin.0 + ix as f64 * cell, origin.1 + iy as f64 * cell);
-        let z = self.terrain.node_height(ix, iy);
-        match self.triangle_at(Vec3::new(px, py, 1e6)) {
-            Some((_, _, road)) => z.min(road) - TERRAIN_UNDER_TRACK,
-            None => z,
-        }
-    }
-
-    pub fn terrain_render_lattice(&self) -> Option<Lattice> {
-        let (cols, rows, origin, cell) = self.terrain.grid();
-        if cols < 2 || rows < 2 {
-            return None;
-        }
-        let k = ((RENDER_TERRAIN_CELL / cell).round() as usize).max(1);
-        let (n, m) = ((cols - 1) / k + 1, (rows - 1) / k + 1);
-        let z = (0..m).flat_map(|j| (0..n).map(move |i| (i * k, j * k))).map(|(x, y)| self.render_node_height(x, y)).collect();
-        Some(Lattice { origin, step: k as f64 * cell, cols: n, rows: m, z })
-    }
-
     pub fn track_render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {
         let n = self.stations.len();
         let ring = self.ring;
-        let inside = ring - RING;
+        let inside = ring - RING - 2 * self.band;
         let mut vertices = Vec::with_capacity(n * (ring - 1) * 4);
         let mut indices = Vec::with_capacity(n * (ring - 1) * 6);
         let map_edge = self.track_map_half_width();
         for i in 0..n {
             let s = self.stations[i].s;
             for j in 0..ring - 1 {
-                let strip = plane_strip(j, inside);
-                let material = strip_material(strip, self.kerbs[i], self.runoff[i], i == 0);
+                let (strip, in_band) = plane_strip(j, inside, self.band);
+                let material = strip_material(strip, in_band, self.kerbs[i], self.runoff[i], i == 0);
                 let k = [i * ring + j, i * ring + j + 1, (i + 1) * ring + j + 1, (i + 1) * ring + j];
                 if material != Material::Asphalt && material != Material::Line && self.under_the_lane(i, k) {
                     continue;
                 }
                 let q = k.map(|k| self.nodes[k].position);
-                let raw = (q[2] - q[0]).cross(q[3] - q[1]).try_normalize().unwrap_or(Vec3::Z);
-                let (normal, order) = if raw.z < 0.0 { (-raw, [0, 2, 1, 0, 3, 2]) } else { (raw, [0, 1, 2, 0, 2, 3]) };
-                let base = vertices.len() as u32;
-                vertices.extend((0..4).map(|c| {
+                let corner = |c: usize| {
                     let station = &self.stations[(i + usize::from(c >= 2)) % n];
                     let d = q[c] - station.centre;
                     let mut offset = d.x * station.left.x + d.y * station.left.y;
@@ -1399,9 +1341,22 @@ impl Track {
                         Material::Kerb => kerb_color(self.kerb_kinds[i][usize::from(strip > 5)].unwrap_or_default(), s),
                         _ => strip_color(strip, material, s),
                     };
-                    RenderVertex { position: q[c], normal, color, material, offset, s: self.nodes[k[c]].s }
-                }));
-                indices.extend(order.map(|k| base + k));
+                    RenderVertex { position: q[c], normal: Vec3::Z, color, material, offset, s: self.nodes[k[c]].s }
+                };
+                let corners = [0, 1, 2, 3].map(corner);
+                let outer = match j {
+                    0 if self.ground_edge[i][0] => Some([0, 3]),
+                    j if j == ring - 2 && self.ground_edge[i][1] => Some([1, 2]),
+                    _ => None,
+                };
+                for piece in self.along_the_ground(corners, outer) {
+                    let p = piece.map(|v| v.position);
+                    let raw = (p[2] - p[0]).cross(p[3] - p[1]).try_normalize().unwrap_or(Vec3::Z);
+                    let (normal, order) = if raw.z < 0.0 { (-raw, [0, 2, 1, 0, 3, 2]) } else { (raw, [0, 1, 2, 0, 2, 3]) };
+                    let base = vertices.len() as u32;
+                    vertices.extend(piece.map(|v| RenderVertex { normal, ..v }));
+                    indices.extend(order.map(|k| base + k));
+                }
             }
         }
         if let Some(p) = &self.pit {
@@ -1424,6 +1379,54 @@ impl Track {
             }
         }
         (vertices, indices)
+    }
+
+    fn along_the_ground(&self, corners: [RenderVertex; 4], outer: Option<[usize; 2]>) -> Vec<[RenderVertex; 4]> {
+        let Some([a, b]) = outer else { return vec![corners] };
+        let (inner_a, inner_b) = if a == 0 { (1, 2) } else { (0, 3) };
+        let (pa, pb) = (corners[a].position, corners[b].position);
+        let mid = (pa + pb) * 0.5;
+        if (self.terrain.height(mid.x, mid.y) - mid.z).abs() <= GROUND_EDGE_LIFT {
+            return vec![corners];
+        }
+        let pieces = ((pa.x - pb.x).hypot(pa.y - pb.y) / GROUND_EDGE_STEP).ceil().clamp(2.0, GROUND_EDGE_PIECES) as usize;
+        let at = |from: RenderVertex, to: RenderVertex, t: f64, on_ground: bool| {
+            let mut v = from;
+            v.position = from.position + (to.position - from.position) * t;
+            if on_ground {
+                v.position.z = self.terrain.height(v.position.x, v.position.y);
+            }
+            v.offset = from.offset + (to.offset - from.offset) * t;
+            v.s = from.s + (to.s - from.s) * t;
+            v
+        };
+        let split: Vec<[RenderVertex; 4]> = (0..pieces)
+            .map(|m| {
+                let (t0, t1) = (m as f64 / pieces as f64, (m + 1) as f64 / pieces as f64);
+                let mut piece = corners;
+                for (slot, t) in [(a, t0), (b, t1)] {
+                    piece[slot] = at(corners[a], corners[b], t, t > 0.0 && t < 1.0);
+                }
+                for (slot, t) in [(inner_a, t0), (inner_b, t1)] {
+                    piece[slot] = at(corners[inner_a], corners[inner_b], t, false);
+                }
+                piece
+            })
+            .collect();
+        if self.worst_off_felt(&split) < self.worst_off_felt(&[corners]) { split } else { vec![corners] }
+    }
+
+    fn worst_off_felt(&self, pieces: &[[RenderVertex; 4]]) -> f64 {
+        let mut worst = 0.0f64;
+        for piece in pieces {
+            for tri in [[0, 1, 2], [0, 2, 3]] {
+                let c = tri.iter().fold(Vec3::ZERO, |acc, &k| acc + piece[k].position) * (1.0 / 3.0);
+                if let Some((t, w, flat)) = self.triangle_at(Vec3::new(c.x, c.y, c.z + 0.5)) {
+                    worst = worst.max((self.felt_height(t, w, c, flat) - c.z).abs());
+                }
+            }
+        }
+        worst
     }
 
     fn felt_height(&self, tri: &Triangle, w: [f64; 3], p: Vec3, flat: f64) -> f64 {
@@ -1518,7 +1521,7 @@ impl Track {
     fn kerb_ridge(&self, tri: &Triangle) -> f64 {
         if tri.material == Material::Kerb && !tri.pit {
             let a = tri.v[0] as usize;
-            self.kerb_kinds[(a / self.ring) % self.stations.len()][usize::from(plane_strip(a % self.ring, self.ring - RING) > 5)].map_or(0.0, KerbKind::ridge)
+            self.kerb_kinds[(a / self.ring) % self.stations.len()][usize::from(plane_strip(a % self.ring, self.ring - RING - 2 * self.band, self.band).0 > 5)].map_or(0.0, KerbKind::ridge)
         } else {
             0.0
         }
@@ -1573,25 +1576,35 @@ fn verge_nodes(ring_len: usize) -> [(usize, usize); 2] {
     [(GROUND_NODES + 1, 0), (ring_len - 2 - GROUND_NODES, ring_len - 1)]
 }
 
-fn plane_strip(j: usize, inside: usize) -> usize {
-    let j = j.saturating_sub(GROUND_NODES).min(PLANE_STRIPS - 1 + inside);
-    if j <= 5 {
-        j
-    } else if j <= 5 + inside {
+fn plane_strip(j: usize, inside: usize, band: usize) -> (usize, bool) {
+    let last = PLANE_STRIPS - 1 + inside + 2 * band;
+    let mut k = j.saturating_sub(GROUND_NODES).min(last);
+    if band == 1 {
+        if k == 2 || k == last - 2 {
+            return (if k == 2 { 1 } else { PLANE_STRIPS - 2 }, true);
+        }
+        k -= if k > last - 2 { 2 } else { usize::from(k > 2) };
+    }
+    let k = if k <= 5 {
+        k
+    } else if k <= 5 + inside {
         5
     } else {
-        j - inside
-    }
+        k - inside
+    };
+    (k, false)
 }
 
-fn strip_material(j: usize, kerb: [bool; 2], runoff: [Option<Runoff>; 2], start: bool) -> Material {
+fn strip_material(j: usize, in_band: bool, kerb: [bool; 2], runoff: [Option<Runoff>; 2], start: bool) -> Material {
     let zone = |side: usize| runoff[side].map(|r| r.material);
-    let kerb_strip = |side: usize| match (kerb[side], zone(side)) {
+    let paved = |side: usize| runoff[side].is_some_and(|r| r.material == Material::RunoffAsphalt || r.paved > 0.0);
+    let kerb_strip = |side: usize| match (kerb[side], paved(side)) {
         (true, _) => Material::Kerb,
-        (false, Some(Material::RunoffAsphalt)) => Material::RunoffAsphalt,
-        (false, _) => Material::Grass,
+        (false, true) => Material::RunoffAsphalt,
+        (false, false) => Material::Grass,
     };
     match j {
+        1 | 9 if in_band => Material::RunoffAsphalt,
         0 | 10 => Material::Grass,
         1 => zone(0).unwrap_or(Material::Grass),
         9 => zone(1).unwrap_or(Material::Grass),
@@ -1778,38 +1791,6 @@ fn strip_color(j: usize, material: Material, s: f64) -> [f32; 3] {
         Material::Gravel => GRAVEL_COLOR,
         Material::RunoffAsphalt => RUNOFF_ASPHALT_COLOR,
     }
-}
-
-fn runoff_stations(zones: &[RunoffDefinition], stations: &[Station], length: f64) -> Result<Vec<[Option<Runoff>; 2]>, String> {
-    let mut out = vec![[None; 2]; stations.len()];
-    for (k, z) in zones.iter().enumerate() {
-        let [shallowest, deepest] = RUNOFF_DEPTH;
-        if !((0.0..length).contains(&z.from) && (0.0..length).contains(&z.to) && z.from != z.to) {
-            return Err(format!("[[runoff]] {k}: from {} and to {} must differ, each in [0, {length:.0}) m", z.from, z.to));
-        }
-        if !(shallowest..=deepest).contains(&z.depth) {
-            return Err(format!("[[runoff]] {k}: depth {} must be in [{shallowest}, {deepest}] m", z.depth));
-        }
-        let span = (z.to - z.from).rem_euclid(length);
-        for (i, st) in stations.iter().enumerate() {
-            let into = (st.s - z.from).rem_euclid(length);
-            if into > span {
-                continue;
-            }
-            let end = into.min(span - into);
-            let depth = if z.depth <= VERGE_FLAT { z.depth } else { z.depth.min(VERGE_FLAT + end) };
-            let x = (end / RUNOFF_END_RAMP).min(1.0);
-            let height = x * x * (3.0 - 2.0 * x);
-            for &side in z.side.sides() {
-                if out[i][side].is_some() {
-                    let name = if side == 0 { "right" } else { "left" };
-                    return Err(format!("[[runoff]] {k}: overlaps another zone on the {name} at s = {:.0} m", st.s));
-                }
-                out[i][side] = Some(Runoff { material: z.surface.material(), depth, height });
-            }
-        }
-    }
-    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2060,6 +2041,12 @@ fn neighbour_limits(stations: &[Station], ds: f64, kerb_strip: &[[f64; 2]], reac
                     }
                     let d = Vec3::new(b.centre.x - a.centre.x, b.centre.y - a.centre.y, 0.0);
                     if d.dot(forward).abs() > ds {
+                        let toward = d.dot(a.left);
+                        let midway = d.length_squared() / (2.0 * toward.abs().max(1e-9));
+                        if midway < reach && d.dot(forward).abs() > ACROSS_ABEAM * d.length() {
+                            let side = usize::from(toward > 0.0);
+                            limits[i][side] = limits[i][side].min(bends::FOLD_SHARE * midway);
+                        }
                         continue;
                     }
                     let lateral = d.dot(a.left);
@@ -2798,7 +2785,7 @@ mod terrain_tests {
         println!("steepest terrain off the track {:.2} deg at ({x:.0}, {y:.0})", steepest.to_degrees());
         let (lo, hi) = terrain.terrain().range();
         assert!(after.max.to_degrees() < 16.0 && after.p95.to_degrees() < 4.0);
-        assert!(steepest.to_degrees() < 13.5);
+        assert!(steepest.to_degrees() < 14.0, "made-up ground {:.2} deg steep: its samples are the verges' flat ends, out to 46 m since run-off zones follow the photo's outline (APE-363; 12.74 deg before)", steepest.to_degrees());
         assert!(lo > -0.1 && hi < 12.5, "{lo} {hi}");
     }
 
@@ -3077,6 +3064,6 @@ mod height_tests {
                 digest.bytes(&v.to_bits().to_le_bytes());
             }
         }
-        assert_eq!((paved, digest.finish()), (103_312, 8_412_897_940_318_176_278), "the asphalt, kerbs and pit lane must feel as they did before APE-475");
+        assert_eq!((paved, digest.finish()), (103_313, 8_209_479_591_603_735_046), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet)");
     }
 }
