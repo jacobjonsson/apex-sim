@@ -31,6 +31,8 @@ pub(crate) struct Scene {
     pub(crate) size: [u32; 2],
     #[serde(default = "default_settle")]
     pub(crate) settle: f64,
+    #[serde(default = "default_buffers")]
+    pub(crate) buffers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -133,6 +135,10 @@ fn default_settle() -> f64 {
     1.0
 }
 
+fn default_buffers() -> Vec<String> {
+    apex_render::Diagnostic::ALL.iter().map(|d| d.name().to_string()).collect()
+}
+
 fn default_look_height() -> f64 {
     0.5
 }
@@ -154,6 +160,25 @@ fn default_textures() -> String {
 }
 
 impl Scene {
+    pub(crate) fn diagnostics(&self) -> Result<Vec<apex_render::Diagnostic>, String> {
+        let known = || apex_render::Diagnostic::ALL.iter().map(|d| d.name()).collect::<Vec<_>>().join(", ");
+        let mut out: Vec<apex_render::Diagnostic> = Vec::new();
+        for b in &self.buffers {
+            let d = apex_render::Diagnostic::parse(b).ok_or_else(|| match apex_render::Diagnostic::UNAVAILABLE.iter().find(|u| u.0 == b) {
+                Some((_, why)) => format!("fixture {:?}: buffer {b:?} is not available: {why}", self.name),
+                None => format!("fixture {:?}: no buffer {b:?} (known: {})", self.name, known()),
+            })?;
+            if out.contains(&d) {
+                return Err(format!("fixture {:?}: buffer {b:?} twice", self.name));
+            }
+            out.push(d);
+        }
+        if out.first() != Some(&apex_render::Diagnostic::Beauty) {
+            return Err(format!("fixture {:?}: buffers start with \"beauty\"", self.name));
+        }
+        Ok(out)
+    }
+
     fn check(&self) -> Result<(), String> {
         let bad = |what: &str| Err(format!("fixture {:?}: {what}", self.name));
         if self.name.is_empty() || !self.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -166,6 +191,7 @@ impl Scene {
             return bad("size 64 .. 7680 x 4320");
         }
         crate::quality::Quality::parse(&self.settings.quality).map_err(|e| format!("fixture {:?}: {e}", self.name))?;
+        self.diagnostics()?;
         let w = &self.weather;
         if !(0.0..=1.0).contains(&w.clouds) || !(0.0..=1.0).contains(&w.rain) || !(0.0..=1.0).contains(&w.wetness) || w.visibility_km.is_nan() || w.visibility_km <= 0.0 {
             return bad("clouds, rain and wetness 0 .. 1, visibility over 0 km");
@@ -297,6 +323,12 @@ mod tests {
         assert!(parse(&one.replace("about = \"x\"", "about = \"x\"\nsize = [10, 10]"), "t").is_err());
         assert!(parse(&one.replace("about = \"x\"", "about = \"x\"\nsettings = { quality = \"ultra\" }"), "t").is_err());
         assert!(parse(&one.replace("about = \"x\"", "about = \"x\"\nwobble = 1"), "t").is_err());
+        assert_eq!(s.diagnostics().unwrap(), apex_render::Diagnostic::ALL.to_vec());
+        let with = |b: &str| parse(&one.replace("about = \"x\"", &format!("about = \"x\"\nbuffers = {b}")), "t");
+        assert_eq!(with("[\"beauty\", \"depth\"]").unwrap()[0].diagnostics().unwrap().len(), 2);
+        assert!(with("[\"beauty\", \"motion\"]").unwrap_err().contains("not available"));
+        assert!(with("[\"depth\"]").unwrap_err().contains("start with"));
+        assert!(with("[\"beauty\", \"depth\", \"depth\"]").unwrap_err().contains("twice"));
     }
 
     #[test]

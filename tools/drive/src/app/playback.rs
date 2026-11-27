@@ -1,3 +1,4 @@
+use apex_render::Diagnostic;
 use apex_core::math::Vec3;
 use apex_core::latency;
 use apex_core::profile;
@@ -202,7 +203,7 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
                     let at = (t + 0.6) / speed.max(1e-3);
                     println!("  shot {}: slide of {:.0} kW at {t:.1} s", k + 1, power / 1e3);
                     let view = ShotView::Orbit { bearing: PI, distance: 9.0, height: 7.0, target: Vec3::ZERO };
-                    Shot { at, until: at, min_steer: 0.0, path: dir.join(format!("replay_slide_{}.png", k + 1)), view, wheel_left: false }
+                    Shot { at, until: at, min_steer: 0.0, path: dir.join(format!("replay_slide_{}.png", k + 1)), view, wheel_left: false, diagnostic: Diagnostic::Beauty }
                 })
                 .collect()
         }

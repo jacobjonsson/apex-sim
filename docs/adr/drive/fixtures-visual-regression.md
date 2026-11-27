@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `tools/drive/src/fixtures.rs` (the spec), `tools/drive/src/app/fixtures.rs` (`shoot`, `place`, `track_camera`, the manifest); `data/visual/fixtures.toml`; `crates/render/src/lib.rs` (`AdapterInfo`, `driver_version`), `crates/render/src/d3d12.rs` (`Renderer::adapter_info`)
-- Issues: APE-339
+- Issues: APE-339, APE-340
 
 ## Context
 
@@ -40,10 +40,17 @@ difference is the renderer's.
   user-mode driver version (`CheckInterfaceSupport(IDXGIDevice)`'s
   64-bit value as four 16-bit words, as Windows shows it).
 - `--twice` renders every scene again and compares file by file.
+- **Buffers.** Each scene shoots its `buffers` (all by default: the
+  picture, then depth, normals, albedo, material, shadow, occlusion,
+  object; ADR render/shaders-diagnostic-buffers.md) on consecutive frames
+  of the parked car, the picture first, so it is the same frame with or
+  without them. `shots fixtures` compares two runs (ADR
+  shots/fixtures-compare.md).
 
 ## Consequences
 
-- On the RTX machine all eight scenes agree bit for bit between two
+- On this PC (GeForce RTX 5070 Ti, driver 32.0.16.1742) all eight
+  scenes, every buffer (64 images), agree bit for bit between two
   runs, auto exposure included (~3.7 s a scene with the startup).
 - Across GPUs or drivers pictures will differ in rounding: compare a
   run against a reference from the same adapter and driver (the

@@ -70,7 +70,11 @@ This is `drive`'s manual (APE-443: it was the header of `tools/drive/src/main.rs
                              weather, quality, textures, exposure, size),
                              each rendered with the car parked and the
                              physics in lockstep with the frames, to
-                             out/fixtures/<name>/beauty.png, and
+                             out/fixtures/<name>/beauty.png and its
+                             diagnostic buffers (`buffers`, all by
+                             default: depth.png, normals, albedo,
+                             material, shadow, occlusion, object; motion
+                             vectors are not available), and
                              out/fixtures/manifest.json (every setting,
                              the GPU, its vendor and device ids and
                              driver version, each file's SHA-256).

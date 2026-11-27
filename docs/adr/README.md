@@ -189,6 +189,7 @@ decision, change its record in the same commit.
 - [Detail kinds read their parameters from detail_params and the vertex uv by a fixed encoding](render/render-detail-params.md)
 - [The track-replacement GPU tests run one at a time](render/replace-serial-gpu-tests.md)
 - [Each sample is tone mapped with ACES before the resolve, lamps keep their hue, and the image is graded and dithered](render/shaders-composite-tonemap.md)
+- [A frame can be drawn as one diagnostic buffer instead of the picture, through the same passes, switched by one frame constant](render/shaders-diagnostic-buffers.md)
 - [Lit meshes are drawn in groups, each with a specialised pixel shader entry point written for DXC's codegen](render/shaders-entry-points-compile.md)
 - [Trees are leaf cards up close, cut crowns between and hazes far off, with coverage hashed where they stand](render/shaders-foliage.md)
 - [A frame runs its passes in a fixed order over a camera-relative HDR scene whose alpha carries what the later passes need](render/shaders-frame-pipeline.md)
@@ -206,6 +207,7 @@ decision, change its record in the same commit.
 ### shots
 
 - [shots writes its PNGs with its own compressing encoder](shots/encode-compressing-png.md)
+- [Fixture runs are compared image by image against the base's own rerun, and a scene's suspected pass is the earliest buffer that changed](shots/fixtures-compare.md)
 - [shots holds its output to 2,000 px on the long side](shots/shots-output-size.md)
 
 ### telemetry-plot

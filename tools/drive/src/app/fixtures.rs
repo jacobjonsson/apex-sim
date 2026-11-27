@@ -19,7 +19,7 @@ use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, Shared, handoffs, repeatable_ste
 use super::venue::{TireStart, Venue};
 
 pub(crate) const MANIFEST: &str = "manifest.json";
-const SHOT_FRAMES: f64 = 4.0;
+const SPARE_FRAMES: f64 = 4.0;
 
 pub(crate) fn command(action: &Action) -> AnyResult<()> {
     match action {
@@ -122,9 +122,13 @@ fn adapter_json(r: &RenderReport) -> Value {
 }
 
 fn scene_json(scene: &Scene, dir: &Path, r: &RenderReport) -> AnyResult<Value> {
-    let name = "beauty.png";
-    let bytes = std::fs::read(dir.join(name))?;
-    let files = [json!({ "buffer": "beauty", "file": name, "sha256": apex_evidence::sha256::of_bytes(&bytes), "bytes": bytes.len() })];
+    let mut files = Vec::new();
+    for d in scene.diagnostics()? {
+        let name = format!("{}.png", d.name());
+        let bytes = std::fs::read(dir.join(&name))?;
+        files.push(json!({ "buffer": d.name(), "what": d.what(), "file": name, "sha256": apex_evidence::sha256::of_bytes(&bytes), "bytes": bytes.len() }));
+    }
+    let unavailable: Vec<Value> = apex_render::Diagnostic::UNAVAILABLE.iter().map(|(b, why)| json!({ "buffer": b, "why": why })).collect();
     Ok(json!({
         "name": scene.name,
         "about": scene.about,
@@ -140,6 +144,7 @@ fn scene_json(scene: &Scene, dir: &Path, r: &RenderReport) -> AnyResult<Value> {
         "sun_elevation_deg": r.sun_elevation_deg,
         "frames": r.frames,
         "files": files,
+        "unavailable": unavailable,
     }))
 }
 
@@ -201,7 +206,8 @@ fn shoot(scene: &Scene, dir: &Path) -> AnyResult<RenderReport> {
     let display = display_args(scene, dir)?;
     let (spot, yaw) = place(&track, scene.at.s, scene.at.offset);
     let steer = scene.at.steer_deg.to_radians();
-    let seconds = scene.settle + SHOT_FRAMES / f64::from(REPEATABLE_FPS);
+    let diagnostics = scene.diagnostics()?;
+    let seconds = scene.settle + (diagnostics.len() as f64 + SPARE_FRAMES) / f64::from(REPEATABLE_FPS);
     let shared = Arc::new(Shared::default());
     let (mut to_render, from_physics) = handoffs();
     let physics = {
@@ -231,7 +237,11 @@ fn shoot(scene: &Scene, dir: &Path) -> AnyResult<RenderReport> {
             Ok(())
         })?
     };
-    let shots = [Shot { at: scene.settle, until: scene.settle, min_steer: 0.0, path: dir.join("beauty.png"), view: view(scene, &track), wheel_left: false }];
+    let shot_view = view(scene, &track);
+    let shots: Vec<Shot> = diagnostics
+        .iter()
+        .map(|&d| Shot { at: scene.settle, until: scene.settle, min_steer: 0.0, path: dir.join(format!("{}.png", d.name())), view: shot_view, wheel_left: false, diagnostic: d })
+        .collect();
     let report = render_loop(&render_only_config(None), &venue, &shared, from_physics, &physics, &display, &shots, Some(seconds));
     shared.stop.store(true, Ordering::SeqCst);
     physics.join().map_err(|_| "the fixture's physics thread panicked")??;

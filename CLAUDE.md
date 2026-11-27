@@ -95,8 +95,14 @@ We track the project in Linear, team **APE**
     [--twice] [--out DIR]`: the visual regression fixtures
     (`data/visual/fixtures.toml`): the FF1600 and Zandvoort scenes at a
     fixed camera, clock, weather, settings and size, the car parked,
-    to `out/fixtures/<name>/` with `manifest.json` (settings, GPU and
-    driver, SHA-256 per file); `--twice` checks two runs agree
+    to `out/fixtures/<name>/` (the picture and its diagnostic buffers:
+    depth, normals, albedo, material, shadow, occlusion, object) with
+    `manifest.json` (settings, GPU and driver, SHA-256 per file);
+    `--twice` checks two runs agree. `apex-shots -- fixtures BASE NOW
+    OUT [--noise BASE/twice]` compares two runs: per image identical,
+    within noise or changed, base | now | heat map, mask, PSNR, SSIM,
+    and the suspected render pass; `cargo xtask ab main fixtures` does
+    both sides
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `cargo run --release -p apex-drive -- scenario NAME|all|list
@@ -137,7 +143,8 @@ We track the project in Linear, team **APE**
     2,000 px). `crop IN OUT --rect x,y,w,h [--zoom N]`; `side OUT IN1 IN2
     [--rect R] [--labels a,b]` (before / after of one detail); `diff A B
     OUT [--side]` (heat map; mean / max difference, share changed, bbox);
-    `sheet DIR OUT`. Rects in pixels or fractions (`0.4,0.3,0.2,0.2`,
+    `sheet DIR OUT`; `fixtures BASE NOW OUT` (two `drive fixtures`
+    runs). Rects in pixels or fractions (`0.4,0.3,0.2,0.2`,
     `0,0,1,1`; `px` forces pixels)
   - `cargo run --release -p apex-props -- run all [--cases N]`: property
     and metamorphic tests of the car's physics (docs/PROPERTIES.md):
@@ -357,7 +364,9 @@ the issue's closing comment (`ab.json` beside it). Runs: `lap[:N]`,
 `preview[:S]` (each shot pair as one PNG, base | now | heat map, most
 changed first), `bench[:S]`, `perf` (verify's perf previews),
 `scenario[:NAMES]`, `chassis-rig`, `tire-rig`, `parking`,
-`trajectory[:LAPS]` (both sides replay the base's robot tape, the same
+`fixtures[:NAMES]` (the visual fixtures and their diagnostic
+buffers, judged against the base's own rerun, with the suspected render
+pass), `trajectory[:LAPS]` (both sides replay the base's robot tape, the same
 inputs step for step, and the step-by-step trajectories are compared:
 the first step any channel differs, the first beyond its tolerance, and
 every channel's delta there; `cargo xtask trajectory A.traj B.traj`

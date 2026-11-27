@@ -1,3 +1,4 @@
+use apex_render::Diagnostic;
 use apex_core::math::Vec3;
 use apex_core::latency;
 use apex_core::{profile, profile_frame, profile_plot, profile_scope};
@@ -170,9 +171,9 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
             if display.test_scene {
                 let anchor = test_scene::anchor(venue.track.as_deref());
                 let [wide, close, discs] = test_scene::cameras(&anchor, cfg_for_render.vertical_fov_deg.to_radians());
-                shots.push(Shot { at: 0.05 * seconds, path: dir.join("preview_test_scene.png"), view: ShotView::Fixed(wide), min_steer: 0.0, until: 0.0, wheel_left: false });
-                shots.push(Shot { at: 0.08 * seconds, path: dir.join("preview_test_scene_close.png"), view: ShotView::Fixed(close), min_steer: 0.0, until: 0.0, wheel_left: false });
-                shots.push(Shot { at: 0.09 * seconds, path: dir.join("preview_test_scene_discs.png"), view: ShotView::Fixed(discs), min_steer: 0.0, until: 0.0, wheel_left: false });
+                shots.push(Shot { at: 0.05 * seconds, path: dir.join("preview_test_scene.png"), view: ShotView::Fixed(wide), min_steer: 0.0, until: 0.0, wheel_left: false, diagnostic: Diagnostic::Beauty });
+                shots.push(Shot { at: 0.08 * seconds, path: dir.join("preview_test_scene_close.png"), view: ShotView::Fixed(close), min_steer: 0.0, until: 0.0, wheel_left: false, diagnostic: Diagnostic::Beauty });
+                shots.push(Shot { at: 0.09 * seconds, path: dir.join("preview_test_scene_discs.png"), view: ShotView::Fixed(discs), min_steer: 0.0, until: 0.0, wheel_left: false, diagnostic: Diagnostic::Beauty });
             }
             let cg = venue.def.params.mass.cg_height;
             let front_axle = venue.def.params.geometry.wheelbase * (1.0 - venue.def.params.mass.weight_front);
@@ -192,32 +193,32 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                 (0.0, 0.99, 0.0, "preview_sparks_side.png", ShotView::Sparks { bearing: FRAC_PI_2 + 0.5, distance: 3.0, height: 0.1, target: Vec3::new(-0.8, 0.0, -0.25) }),
             ];
             for (at, until, min_steer, name, view) in views {
-                shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view, wheel_left: false });
+                shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view, wheel_left: false, diagnostic: Diagnostic::Beauty });
             }
             let cockpit = [(0.15, 0.97, 0.7, true, "preview_cockpit_left.png"), (0.15, 0.97, -0.35, false, "preview_cockpit_right.png")];
             for (at, until, min_steer, wheel_left, name) in cockpit {
-                shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view: ShotView::Cockpit, wheel_left });
+                shots.push(Shot { at: at * seconds, until: until * seconds, min_steer, path: dir.join(name), view: ShotView::Cockpit, wheel_left, diagnostic: Diagnostic::Beauty });
             }
             if venue.track.is_some() {
                 let view = ShotView::Scenery("preview_scenery_gantry.png");
-                shots.push(Shot { at: 4.4, until: 4.4, min_steer: 0.0, path: dir.join("preview_scenery_gantry.png"), view, wheel_left: false });
+                shots.push(Shot { at: 4.4, until: 4.4, min_steer: 0.0, path: dir.join("preview_scenery_gantry.png"), view, wheel_left: false, diagnostic: Diagnostic::Beauty });
                 let names = ["preview_scenery_pits.png", "preview_scenery_bend.png", "preview_scenery_overview.png", "preview_scenery_trees.png", "preview_scenery_horizon.png", "preview_scenery_conifer.png"];
                 for (k, name) in names.into_iter().enumerate() {
                     let at = (0.10 + 0.02 * k as f64) * seconds;
-                    shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view: ShotView::Scenery(name), wheel_left: false });
+                    shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view: ShotView::Scenery(name), wheel_left: false, diagnostic: Diagnostic::Beauty });
                 }
             }
             for (k, deg) in [90, -90, 180].into_iter().enumerate() {
                 let name = format!("preview_cockpit_posed{deg:+}.png");
                 let view = ShotView::CockpitPosed(f64::from(deg).to_radians());
                 let at = (0.20 + 0.02 * k as f64) * seconds;
-                shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view, wheel_left: false });
+                shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view, wheel_left: false, diagnostic: Diagnostic::Beauty });
             }
             for (k, deg) in [0, 40, 90, 180].into_iter().enumerate() {
                 let name = format!("preview_hands{deg:+}.png");
                 let view = ShotView::HandsPosed(f64::from(deg).to_radians());
                 let at = (0.27 + 0.02 * k as f64) * seconds;
-                shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view, wheel_left: false });
+                shots.push(Shot { at, until: at, min_steer: 0.0, path: dir.join(name), view, wheel_left: false, diagnostic: Diagnostic::Beauty });
             }
             shots
         }

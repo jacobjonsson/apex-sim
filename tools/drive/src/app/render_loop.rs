@@ -561,6 +561,7 @@ pub(crate) fn render_loop(
         let visor = view.map_or(!chase, |v| v.visor() || (matches!(v, ShotView::Live) && !chase));
         let moving = view.is_none_or(|v| v.moves_with_the_car());
         profile_scope!("render submit");
+        renderer.set_diagnostic(pending_shot.map_or(apex_render::Diagnostic::Beauty, |s| s.diagnostic));
         renderer.render(&Scene {
             camera,
             boxes: &boxes,

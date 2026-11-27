@@ -1,6 +1,6 @@
 use crate::effects::{Effects, MAX_MIRRORS, MAX_RAIN_DROPS, MAX_VISOR_CELLS, MIRROR_SIZE, RAIN_BOX, rain_offset, visor_drops};
 use crate::exposure::{AutoExposure, BASE_EXPOSURE, GRID};
-use crate::{AdapterInfo, driver_version};
+use crate::{AdapterInfo, Diagnostic, driver_version};
 use crate::gpu_stats::{FrameStats, GpuTimes, SCENE_GROUPS, SPANS, SceneProfile, SceneStats};
 use crate::particles::MAX_PARTICLES;
 use crate::shadow::{CASCADES, Cascade, GROUND_BELOW, GROUND_CASCADES, SHADOW_MAP_SIZE, SHARP_LEAVES};
@@ -331,7 +331,7 @@ struct EffectConstants {
 }
 
 impl EffectConstants {
-    fn new(e: &Effects, camera: Vec3, visor_drops: u32, grade: Grade) -> Self {
+    fn new(e: &Effects, camera: Vec3, visor_drops: u32, grade: Grade, diagnostic: Diagnostic) -> Self {
         let v = e.camera_velocity;
         let o = rain_offset(camera, e.time);
         let w = e.weather;
@@ -340,7 +340,7 @@ impl EffectConstants {
             motion: [v.x as f32, v.y as f32, v.z as f32, v.length() as f32],
             rain_box: [o[0], o[1], o[2], RAIN_BOX as f32],
             visor: [visor_drops as f32, 0.0, 0.0, 0.0],
-            grade: [grade.contrast.clamp(0.0, 1.0), grade.saturation.clamp(0.0, 2.0), 0.0, 0.0],
+            grade: [grade.contrast.clamp(0.0, 1.0), grade.saturation.clamp(0.0, 2.0), diagnostic.index() as f32, 0.0],
         }
     }
 }
@@ -1087,6 +1087,7 @@ pub struct Renderer {
     ambient_occlusion: bool,
     reflections: bool,
     grade: Grade,
+    diagnostic: Diagnostic,
     ssr_history: SsrHistory,
     srv_cpu_heap: ID3D12DescriptorHeap,
     srv_heap: ID3D12DescriptorHeap,
@@ -1569,6 +1570,7 @@ impl Renderer {
                 ambient_occlusion: options.ambient_occlusion,
                 reflections: options.reflections,
                 grade: options.grade,
+                diagnostic: Diagnostic::Beauty,
                 ssr_history: SsrHistory::default(),
                 srv_cpu_heap,
 
@@ -1689,6 +1691,14 @@ impl Renderer {
 
     pub fn set_grade(&mut self, grade: Grade) {
         self.grade = grade;
+    }
+
+    pub fn set_diagnostic(&mut self, diagnostic: Diagnostic) {
+        self.diagnostic = diagnostic;
+    }
+
+    pub fn diagnostic(&self) -> Diagnostic {
+        self.diagnostic
     }
 
     pub fn grade(&self) -> Grade {
@@ -2326,7 +2336,7 @@ impl Renderer {
             lighting: self.lighting,
             surfaces,
             atmosphere: self.atmosphere.at(camera, self.sky.clouds.offset),
-            effects: EffectConstants::new(effects, camera, visor_drops, self.grade),
+            effects: EffectConstants::new(effects, camera, visor_drops, self.grade, self.diagnostic),
         };
         let bytes = as_bytes(std::slice::from_ref(&c));
         let offset = idx * FRAME_CONSTANTS_STRIDE as usize;
@@ -3247,7 +3257,9 @@ impl Renderer {
                 list.SetPipelineState(&self.visor_pso);
                 list.DrawInstanced(6, visor, 0, 0);
             }
-            if let Some(m) = &mut self.metering {
+            if self.diagnostic == Diagnostic::Beauty
+                && let Some(m) = &mut self.metering
+            {
                 let lum_rtv = self.rtv_heap.GetCPUDescriptorHandleForHeapStart();
                 let lum_rtv = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: lum_rtv.ptr + LUMINANCE_RTV * self.rtv_size };
                 list.OMSetRenderTargets(1, Some(&lum_rtv), false, None);
