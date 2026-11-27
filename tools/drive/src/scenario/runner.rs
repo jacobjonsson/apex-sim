@@ -35,46 +35,21 @@ pub fn check_set(scenarios: &[&'static Scenario], set: &[(String, f64)]) -> Resu
 
 pub fn run_batch(batch: &Batch) -> Result<bool, String> {
     check_set(&batch.scenarios, &batch.set)?;
-    let jobs: Vec<(&'static Scenario, u64)> = batch.scenarios.iter().flat_map(|&s| batch.seeds.iter().map(move |&k| (s, k))).collect();
-    let workers = batch.jobs.clamp(1, jobs.len().max(1));
-    if let Ok(def) = apex_vehicle::CarDefinition::load(&batch.data, super::CAR) {
-        crate::autopilot::CarFeel::of(&def);
-    }
-    println!("{} runs ({} scenarios x {} seeds) on {workers} threads", jobs.len(), batch.scenarios.len(), batch.seeds.len());
-    let wall = Instant::now();
-    let next = Arc::new(AtomicUsize::new(0));
-    let results: Arc<Mutex<Vec<Option<Run>>>> = Arc::new(Mutex::new((0..jobs.len()).map(|_| None).collect()));
-    let jobs = Arc::new(jobs);
-    let threads: Vec<_> = (0..workers)
-        .map(|w| {
-            let (next, results, jobs, set, data, inject) = (Arc::clone(&next), Arc::clone(&results), Arc::clone(&jobs), batch.set.clone(), batch.data.clone(), batch.inject);
-            std::thread::Builder::new()
-                .name(format!("scenario {w}"))
-                .stack_size(16 << 20)
-                .spawn(move || {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(scenario, seed)) = jobs.get(i) else { break };
-                        let mut params = Params::of(scenario, &set);
-                        params.inject = inject;
-                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(scenario, seed, params.clone(), &data))).unwrap_or_else(|p| {
-                            let what = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-                            Run { error: Some(format!("panicked: {what}")), ..empty(scenario, seed, params) }
-                        });
-                        eprintln!("  {:<18} seed {:<3} {}  ({:.1} s simulated in {:.1} s)", scenario.name, seed, verdict(&r), r.t, r.wall);
-                        if let Ok(mut all) = results.lock() {
-                            all[i] = Some(r);
-                        }
-                    }
-                })
-                .expect("a scenario thread")
+    let jobs: Vec<Job> = batch
+        .scenarios
+        .iter()
+        .flat_map(|&s| batch.seeds.iter().map(move |&k| (s, k)))
+        .map(|(scenario, seed)| {
+            let mut params = Params::of(scenario, &batch.set);
+            params.inject = batch.inject;
+            Job { scenario, seed, params }
         })
         .collect();
-    for t in threads {
-        let _ = t.join();
-    }
+    let workers = batch.jobs.clamp(1, jobs.len().max(1));
+    println!("{} runs ({} scenarios x {} seeds) on {workers} threads", jobs.len(), batch.scenarios.len(), batch.seeds.len());
+    let wall = Instant::now();
+    let runs = run_jobs(jobs, workers, &batch.data)?;
     let wall = wall.elapsed().as_secs_f64();
-    let runs: Vec<Run> = Arc::try_unwrap(results).map_err(|_| "results still shared")?.into_inner().map_err(|e| e.to_string())?.into_iter().flatten().collect();
     let table = table(&runs);
     println!("\n{table}");
     let failures = failures(&runs);
@@ -91,11 +66,56 @@ pub fn run_batch(batch: &Batch) -> Result<bool, String> {
     Ok(runs.iter().all(Run::passed))
 }
 
-fn empty(scenario: &'static Scenario, seed: u64, params: Params) -> Run {
-    Run::new(scenario, seed, params)
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub scenario: &'static Scenario,
+    pub seed: u64,
+    pub params: Params,
 }
 
-fn verdict(r: &Run) -> String {
+pub fn run_jobs(jobs: Vec<Job>, workers: usize, data: &Path) -> Result<Vec<Run>, String> {
+    let workers = workers.clamp(1, jobs.len().max(1));
+    if let Ok(def) = apex_vehicle::CarDefinition::load(data, super::CAR) {
+        crate::autopilot::CarFeel::of(&def);
+    }
+    let next = Arc::new(AtomicUsize::new(0));
+    let results: Arc<Mutex<Vec<Option<Run>>>> = Arc::new(Mutex::new((0..jobs.len()).map(|_| None).collect()));
+    let jobs = Arc::new(jobs);
+    let threads: Vec<_> = (0..workers)
+        .map(|w| {
+            let (next, results, jobs, data) = (Arc::clone(&next), Arc::clone(&results), Arc::clone(&jobs), data.to_path_buf());
+            std::thread::Builder::new()
+                .name(format!("scenario {w}"))
+                .stack_size(16 << 20)
+                .spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else { break };
+                        let r = run_one(job, &data);
+                        let set = if r.params.set.is_empty() { String::new() } else { format!(" {}", r.params.changed()) };
+                        eprintln!("  {:<18} seed {:<3} {}{set}  ({:.1} s simulated in {:.1} s)", r.scenario.name, r.seed, verdict(&r), r.t, r.wall);
+                        if let Ok(mut all) = results.lock() {
+                            all[i] = Some(r);
+                        }
+                    }
+                })
+                .expect("a scenario thread")
+        })
+        .collect();
+    for t in threads {
+        let _ = t.join();
+    }
+    Ok(Arc::try_unwrap(results).map_err(|_| "results still shared")?.into_inner().map_err(|e| e.to_string())?.into_iter().flatten().collect())
+}
+
+pub fn run_one(job: &Job, data: &Path) -> Run {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job.scenario, job.seed, job.params.clone(), data))).unwrap_or_else(|p| {
+        let what = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        Run { error: Some(format!("panicked: {what}")), ..Run::new(job.scenario, job.seed, job.params.clone()) }
+    })
+}
+
+pub fn verdict(r: &Run) -> String {
     match &r.error {
         Some(e) => format!("ERROR {e}"),
         None if r.passed() => "pass".into(),
@@ -284,13 +304,13 @@ fn write_files(batch: &Batch, runs: &[Run], table: &str, started_utc: &str, wall
 
 const CSV_HZ: f64 = 100.0;
 
-fn command<S: AsRef<str>>(args: &[S]) -> String {
+pub fn command<S: AsRef<str>>(args: &[S]) -> String {
     let mut all: Vec<String> = ["cargo", "run", "--release", "-p", "apex-drive", "--", "scenario"].iter().map(|s| s.to_string()).collect();
     all.extend(args.iter().map(|a| a.as_ref().to_string()));
     shell_join(&all)
 }
 
-fn set_args(set: &[(String, f64)]) -> Vec<String> {
+pub fn set_args(set: &[(String, f64)]) -> Vec<String> {
     set.iter().flat_map(|(k, v)| ["--set".to_string(), format!("{k}={v}")]).collect()
 }
 

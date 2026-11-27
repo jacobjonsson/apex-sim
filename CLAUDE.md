@@ -125,6 +125,13 @@ We track the project in Linear, team **APE**
     long-run suite, ~2 min: laps, rests, resets, barrier strikes, wet
     and dry, each run twice and compared; a failing run
     leaves `<seed>.min.trace`
+  - `cargo run --release -p apex-drive -- campaign NAME|all|list
+    [--seeds N]`: seeded sweeps of a scenario over `--set` values
+    (`data/campaigns/`, docs/SCENARIOS.md): per cell the incidents, laps
+    and peak slip, the limit along the first sweep, and a `drive
+    scenario ... --set` line for every run that was not clean, in
+    `out/campaign/<name>/`; `campaign compare BASE NOW` lists the cells
+    that moved
   - `cargo run --release -p apex-drive -- tracks`: lists the track
     library (`data/tracks/library.toml`) and exits; touches no devices.
     `cargo test` checks every library track (loads, no self-overlap,

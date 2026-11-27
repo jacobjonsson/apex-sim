@@ -1,3 +1,4 @@
+pub mod campaign;
 pub mod list;
 pub mod runner;
 pub mod spec;

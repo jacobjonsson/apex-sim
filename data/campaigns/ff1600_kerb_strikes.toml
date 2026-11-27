@@ -1,0 +1,17 @@
+# APE-344: kerb strikes. The FF1600 through Tarzan with its right-hand
+# wheels this far onto the raised apex kerb, at this share of the robot's
+# speed there: where it stops riding the kerb cleanly.
+name = "ff1600_kerb_strikes"
+about = "Tarzan's apex kerb, the wheels 0.4 .. 1.4 m onto it, at 0.8 .. 1.1 of the robot's speed"
+scenario = "campaign_kerb_strike"
+seeds = 2
+
+[[sweep]]
+name = "speed_share"
+keys = ["start.speed_share", "input.0.speed_share"]
+values = [0.8, 0.9, 1.0, 1.1]
+
+[[sweep]]
+name = "overlap_m"
+keys = ["input.0.kerb_overlap"]
+values = [0.4, 0.7, 1.0, 1.4]

@@ -1,0 +1,18 @@
+# APE-344: the robot's pace against the track's grip. One flying lap of
+# Zandvoort per run, the robot planning at pace_g on a track dry, damp
+# or half wet: where it starts to spin, run off, lose the lap or need the
+# marshal, and what each step of pace buys in lap time.
+name = "ff1600_pace_grip"
+about = "the robot's planned pace (1.0 .. 1.4 g) against the track's water (dry, 0.25, 0.5): one flying lap of Zandvoort each"
+scenario = "campaign_pace_lap"
+seeds = 2
+
+[[sweep]]
+name = "pace_g"
+keys = ["start.pace_g"]
+values = [1.0, 1.1, 1.2, 1.3, 1.4]
+
+[[sweep]]
+name = "wetness"
+keys = ["conditions.wetness"]
+values = [0.0, 0.25, 0.5]

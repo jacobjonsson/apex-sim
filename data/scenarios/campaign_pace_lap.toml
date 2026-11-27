@@ -1,0 +1,46 @@
+# Campaign scenario (APE-344): one flying lap of Zandvoort by the robot
+# alone, its plan's pace and the track's water set by the campaign
+# (data/campaigns/). Run by `drive campaign`, not by `scenario all`.
+name = "campaign_pace_lap"
+about = "the robot alone for one flying lap of Zandvoort, planned at pace_g, on a track this wet"
+track = "zandvoort"
+limit = 200.0
+suite = "campaign"
+sample_hz = 50.0
+seeds = "where the lap starts (+-10 m) and how fast (+-1 m/s)"
+
+[conditions]
+wetness = 0.0
+
+[start]
+s = 4180.0
+speed = "line"
+pace_g = 1.1
+
+[start.jitter]
+into = 10.0
+speed = 1.0
+
+[[input]]
+t = 0.0
+robot = true
+
+[stop]
+when = "laps >= 1.05"
+
+[[assert]]
+name = "a lap"
+metric = "final"
+channel = "laps"
+min = 1.0
+unit = "laps"
+source = "policy"
+note = "the robot got round in the time limit"
+
+[[assert]]
+name = "marshal resets"
+metric = "final"
+channel = "rescues"
+unit = "count"
+source = "estimated"
+note = "reported, not judged"
