@@ -269,6 +269,7 @@ const TYRE_WALL_EXTEND: f64 = 20.0;
 const TYRE_WALL_DEPTH: f64 = 1.25;
 const MARSHAL_SPACING: f64 = 280.0;
 const MARSHAL_BEHIND: f64 = 2.5;
+const MARSHAL_BARRIER_REACH: f64 = 60.0;
 const PIT_WALL_HALF: f64 = 0.15;
 const PIT_STRAIGHT: f64 = 1.0 / 400.0;
 const PIT_BEFORE: f64 = 220.0;
@@ -1157,10 +1158,16 @@ fn place_marshal_posts(track: &Track, near: &NearTrack, sc: &Scenery) -> Vec<Pla
             let i = track.station_index(s);
             let Some(offset) = barrier_offset(track, i, side).filter(|_| !track.verge_meets_neighbour(i)[side.index()]) else { continue };
             let t = st[i];
-            let o = offset + MARSHAL_BEHIND;
-            let (x, y) = (t.centre.x + t.left.x * side.sign() * o, t.centre.y + t.left.y * side.sign() * o);
-            let own = o - t.half_width - track.kerb_strip(i)[side.index()];
-            if track.on_mesh(x, y) || near.clearance(x, y, own + 20.0) < own - 0.5 || blocked.hits(x, y, 2.0) {
+            let edge = t.half_width + track.kerb_strip(i)[side.index()];
+            let outward = t.left * side.sign();
+            let from = t.centre + outward * edge;
+            let o = match first_solid_barrier(&sc.barriers, from, outward, MARSHAL_BARRIER_REACH) {
+                Some(d) => edge + d + MARSHAL_BEHIND,
+                None => offset + MARSHAL_BEHIND,
+            };
+            let (x, y) = (t.centre.x + outward.x * o, t.centre.y + outward.y * o);
+            let own = o - edge;
+            if track.material_at(Vec3::new(x, y, 1e6)) != crate::Material::Grass || near.clearance(x, y, own + 20.0) < own - 0.5 || blocked.hits(x, y, 2.0) {
                 continue;
             }
             let facing = (t.left * -side.sign()).with_z(0.0).normalized();
@@ -1169,6 +1176,28 @@ fn place_marshal_posts(track: &Track, near: &NearTrack, sc: &Scenery) -> Vec<Pla
         }
     }
     out
+}
+
+fn first_solid_barrier(barriers: &[Barrier], from: Vec3, dir: Vec3, reach: f64) -> Option<f64> {
+    barriers
+        .iter()
+        .filter(|b| b.solid)
+        .flat_map(|b| b.points.windows(2))
+        .filter_map(|w| ray_meets_segment(from, dir, w[0], w[1]))
+        .filter(|&d| d <= reach)
+        .min_by(f64::total_cmp)
+}
+
+fn ray_meets_segment(from: Vec3, dir: Vec3, a: Vec3, b: Vec3) -> Option<f64> {
+    let e = [b.x - a.x, b.y - a.y];
+    let denom = dir.x * e[1] - dir.y * e[0];
+    if denom.abs() < 1e-12 {
+        return None;
+    }
+    let w = [a.x - from.x, a.y - from.y];
+    let along_ray = (w[0] * e[1] - w[1] * e[0]) / denom;
+    let along_segment = (w[0] * dir.y - w[1] * dir.x) / denom;
+    (along_ray >= 0.0 && (0.0..=1.0).contains(&along_segment)).then_some(along_ray)
 }
 
 fn place_brake_boards(track: &Track, near: &NearTrack) -> Vec<BrakeBoard> {
@@ -1587,6 +1616,45 @@ mod tests {
                 sc.brake_boards.len()
             );
         }
+    }
+
+    fn posts_in_front_of_a_barrier(track: &Track, sc: &Scenery) -> Vec<(f64, f64)> {
+        let near = NearTrack::new(track);
+        sc.marshal_posts
+            .iter()
+            .filter_map(|p| {
+                let (i, _) = near.nearest(p.position.x, p.position.y, 500.0)?;
+                let st = track.stations()[i];
+                let side = if (p.position - st.centre).dot(st.left) > 0.0 { Side::Left } else { Side::Right };
+                let from = st.centre + st.left * (side.sign() * (st.half_width + track.kerb_strip(i)[side.index()]));
+                let to_post = (p.position - from).with_z(0.0);
+                let reach = to_post.length();
+                let first = first_solid_barrier(&sc.barriers, from, to_post.normalized(), reach + 30.0)?;
+                (first > reach).then_some((st.s, (p.position - st.centre).with_z(0.0).length()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn marshal_posts_stand_behind_their_barriers() {
+        let lib = crate::TrackLibrary::load(&data()).expect("library");
+        for t in &lib.tracks {
+            let track = Track::load(&data(), &t.file).unwrap();
+            let sc = Scenery::build(&track, &Scenery::load_file(&data(), &t.file).unwrap());
+            let bad = posts_in_front_of_a_barrier(&track, &sc);
+            println!("{}: {} of {} marshal posts in front of a barrier {bad:.0?}", t.id, bad.len(), sc.marshal_posts.len());
+            assert!(bad.is_empty(), "{}: marshal posts between the track and its barrier at (s, m from the centreline) {bad:.1?}", t.id);
+        }
+    }
+
+    #[test]
+    fn a_ray_meets_a_segment_where_it_crosses() {
+        let (a, b) = (Vec3::new(5.0, -1.0, 0.0), Vec3::new(5.0, 1.0, 0.0));
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(ray_meets_segment(Vec3::ZERO, x, a, b), Some(5.0));
+        assert_eq!(ray_meets_segment(Vec3::ZERO, x * -1.0, a, b), None, "behind the ray");
+        assert_eq!(ray_meets_segment(Vec3::new(0.0, 2.0, 0.0), x, a, b), None, "past the segment's end");
+        assert_eq!(ray_meets_segment(Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), a, b), None, "parallel");
     }
 
     #[test]
