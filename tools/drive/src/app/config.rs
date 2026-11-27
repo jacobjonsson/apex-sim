@@ -76,8 +76,6 @@ pub(crate) struct ControlsConfig {
     pub(crate) base_max_torque_nm: f64,
     pub(crate) ffb_gain: f64,
     pub(crate) ffb_max_output: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ffb_damping: Option<f64>,
     #[serde(default = "default_fov")]
     pub(crate) vertical_fov_deg: f64,
     #[serde(default)]
@@ -471,8 +469,35 @@ pub(crate) fn clutch_line(cfg: &ControlsConfig) -> String {
     format!("{} ({}; the clutch follows whichever is down furthest)", source.text(), parts.join(", "))
 }
 
+struct RetiredKey {
+    key: &'static str,
+    replaced_by: &'static str,
+}
+
+const RETIRED_KEYS: &[RetiredKey] = &[RetiredKey { key: "ffb_damping", replaced_by: "the car's [steering.column] replaces it" }];
+
+fn without_retired_keys(text: &str) -> Result<(toml::Table, Vec<&'static RetiredKey>), toml::de::Error> {
+    let mut table: toml::Table = toml::from_str(text)?;
+    let retired = RETIRED_KEYS.iter().filter(|r| table.remove(r.key).is_some()).collect();
+    Ok((table, retired))
+}
+
+pub(crate) fn parse_config(text: &str) -> Result<ControlsConfig, toml::de::Error> {
+    let (table, _) = without_retired_keys(text)?;
+    toml::Value::Table(table).try_into()
+}
+
+pub(crate) fn retired_key_notes(text: &str) -> Vec<String> {
+    let retired = without_retired_keys(text).map(|(_, r)| r).unwrap_or_default();
+    retired.iter().map(|r| format!("{} in {CONFIG_PATH} is ignored now: {}; the line can go", r.key, r.replaced_by)).collect()
+}
+
+pub(crate) fn read_config_file() -> Option<ControlsConfig> {
+    fs::read_to_string(CONFIG_PATH).ok().and_then(|s| parse_config(&s).ok())
+}
+
 pub(crate) fn check_config(text: &str) -> Result<(), String> {
-    toml::from_str::<ControlsConfig>(text).map(|_| ()).map_err(|e| e.to_string())
+    parse_config(text).map(|_| ()).map_err(|e| e.to_string())
 }
 
 pub(crate) fn save_config(cfg: &ControlsConfig) -> AnyResult<()> {
@@ -494,7 +519,6 @@ pub(crate) fn render_only_config(cfg: Option<&ControlsConfig>) -> ControlsConfig
         base_max_torque_nm: 1.0,
         ffb_gain: 0.0,
         ffb_max_output: 0.0,
-        ffb_damping: None,
         vertical_fov_deg: cfg.map_or(default_fov(), |c| c.vertical_fov_deg),
         brake_long_pedal: false,
         brake_pedal_reserve: default_pedal_reserve(),
@@ -594,5 +618,19 @@ pressed = 0.4\n";
         assert_eq!(all.read_clutch(&axes(&[(6, 0.1)]), &axes(&[(4, 1.0)])), Some(0.65));
         let saved = parse(&toml::to_string(&all).unwrap());
         assert_eq!((saved.clutch_source(), saved.clutch_bite_point), (ClutchSource::PedalAndTwoPaddles, 0.65));
+    }
+
+    #[test]
+    fn an_old_config_with_ffb_damping_loads_with_a_note_and_saves_without_it() {
+        let old = BEFORE_PADDLES.replace("ffb_max_output = 0.8\n", "ffb_max_output = 0.8\nffb_damping = 0.015\n");
+        let cfg = parse_config(&old).unwrap();
+        assert_eq!(cfg.ffb_max_output, 0.8);
+        assert!(check_config(&old).is_ok());
+        let notes = retired_key_notes(&old);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("ffb_damping in config/controls.toml is ignored"), "{}", notes[0]);
+        assert!(!toml::to_string(&cfg).unwrap().contains("ffb_damping"));
+        assert!(retired_key_notes(BEFORE_PADDLES).is_empty());
+        assert!(check_config(&format!("ffb_dampin = 0.015\n{BEFORE_PADDLES}")).is_err(), "other unknown keys still fail");
     }
 }

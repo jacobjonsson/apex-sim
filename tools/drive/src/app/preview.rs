@@ -20,7 +20,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use super::config::{CONFIG_PATH, ControlsConfig, render_only_config};
+use super::config::{ControlsConfig, read_config_file, render_only_config};
 use super::display::{DisplayArgs, Shot, ShotView};
 use super::AnyResult;
 use super::render_loop::{RenderReport, render_loop};
@@ -35,7 +35,7 @@ pub(crate) const PREVIEW_LATENCY_PATH: &str = "out/drive/preview_latency.csv";
 
 pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<(RenderReport, Vec<Check>)> {
     let gpu = apex_platform::gpu_lock::acquire("drive preview")?;
-    let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
+    let cfg: Option<ControlsConfig> = read_config_file();
     let ffb_scale = cfg.as_ref().map(|c| c.ffb_gain / c.base_max_torque_nm);
     let shared = Arc::new(Shared::default());
     let (mut to_render, from_physics) = handoffs();

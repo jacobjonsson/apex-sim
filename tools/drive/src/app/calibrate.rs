@@ -4,13 +4,13 @@ use std::fs;
 use std::io::Write;
 use std::thread;
 use std::time::{Duration, Instant};
-use super::config::{AudioConfig, ButtonMap, CONFIG_PATH, ControlsConfig, DashConfig, DisplayConfig, PedalAxis, ShifterMap, default_bite_point, default_fov, default_pedal_reserve, save_config};
+use super::config::{AudioConfig, ButtonMap, CONFIG_PATH, ControlsConfig, parse_config, read_config_file, DashConfig, DisplayConfig, PedalAxis, ShifterMap, default_bite_point, default_fov, default_pedal_reserve, save_config};
 use super::AnyResult;
 use super::venue::Venue;
 
 pub(crate) fn calibrate_menu() -> AnyResult<()> {
     let text = fs::read_to_string(CONFIG_PATH).map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
-    let mut cfg: ControlsConfig = toml::from_str(&text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
+    let mut cfg = parse_config(&text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
     let di = DirectInput::new()?;
     let info = di
         .devices()?
@@ -126,8 +126,7 @@ pub(crate) fn calibrate(device: Option<&str>) -> AnyResult<()> {
     print!("4/4");
     let clutch = detect("CLUTCH", &[throttle.axis, brake.axis], true)?;
 
-    let previous: Option<ControlsConfig> =
-        fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
+    let previous = read_config_file();
     let cfg = ControlsConfig {
         pedal_device: info.product_name.clone(),
         throttle,
@@ -140,7 +139,6 @@ pub(crate) fn calibrate(device: Option<&str>) -> AnyResult<()> {
             base_max_torque_nm: 12.0,
             ffb_gain: 0.5,
             ffb_max_output: 0.8,
-            ffb_damping: None,
             vertical_fov_deg: default_fov(),
             brake_long_pedal: false,
             brake_pedal_reserve: default_pedal_reserve(),
@@ -169,7 +167,7 @@ pub(crate) fn calibrate(device: Option<&str>) -> AnyResult<()> {
 pub(crate) fn calibrate_buttons() -> AnyResult<()> {
     let text = fs::read_to_string(CONFIG_PATH)
         .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
-    let mut cfg: ControlsConfig = toml::from_str(&text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
+    let mut cfg = parse_config(&text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
     let di = DirectInput::new()?;
     let info = di
         .devices()?
@@ -242,7 +240,7 @@ pub(crate) const BUTTON_PROMPTS: [ButtonPrompt; 5] = [
 pub(crate) fn calibrate_shifter(venue: &Venue) -> AnyResult<()> {
     let text = fs::read_to_string(CONFIG_PATH)
         .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
-    let mut cfg: ControlsConfig = toml::from_str(&text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
+    let mut cfg = parse_config(&text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
     let di = DirectInput::new()?;
     let mut devices: Vec<(String, Device)> = di
         .devices()?

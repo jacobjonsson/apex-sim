@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use super::config::{CONFIG_PATH, ControlsConfig, render_only_config};
+use super::config::{ControlsConfig, read_config_file, render_only_config};
 use super::display::{DisplayArgs, Shot, ShotView};
 use super::AnyResult;
 use super::render_loop::render_loop;
@@ -208,7 +208,7 @@ pub(crate) fn play(path: &Path, headless: bool, speed: f64, display: &DisplayArg
         }
         None => Vec::new(),
     };
-    let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
+    let cfg: Option<ControlsConfig> = read_config_file();
     let device_scale = cfg.as_ref().map_or(PREVIEW_FFB_SCALE, |c| c.ffb_gain / c.base_max_torque_nm);
     let shared = Arc::new(Shared::default());
     let (mut to_render, from_physics) = handoffs();

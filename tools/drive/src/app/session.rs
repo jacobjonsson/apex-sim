@@ -26,7 +26,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use super::config::{ButtonMap, CONFIG_PATH, ControlsConfig, ShifterInput, ShifterMap, clutch_line, gear_label};
+use super::config::{ButtonMap, CONFIG_PATH, ControlsConfig, ShifterInput, ShifterMap, clutch_line, gear_label, parse_config, retired_key_notes};
 use super::display::DisplayArgs;
 use super::AnyResult;
 use super::render_loop::render_loop;
@@ -73,7 +73,10 @@ pub(crate) fn drive(
 ) -> AnyResult<Ended> {
     let cfg_text = fs::read_to_string(CONFIG_PATH)
         .map_err(|_| format!("no {CONFIG_PATH} yet: run `drive calibrate` first"))?;
-    let mut cfg: ControlsConfig = toml::from_str(&cfg_text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
+    let mut cfg = parse_config(&cfg_text).map_err(|e| format!("{CONFIG_PATH}: {e}"))?;
+    for note in retired_key_notes(&cfg_text) {
+        println!("config: {note}");
+    }
     if let Some(g) = gain_override {
         cfg.ffb_gain = g;
     }
@@ -241,9 +244,6 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         steering.felt_column().friction,
         steering.felt_column().damping,
     );
-    if cfg.ffb_damping.is_some() {
-        println!("        (ffb_damping in {CONFIG_PATH} is ignored now: the car's [steering.column] replaces it)");
-    }
     let mut dash_out = if cfg.dash.enabled {
         match dash::Publisher::start(&dash_session(venue, car_file)) {
             Ok((p, note)) => {

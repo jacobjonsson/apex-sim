@@ -3,12 +3,12 @@ use crate::frontend::{self, FrontEnd};
 use std::fs;
 use std::path::PathBuf;
 use super::bench::BENCH_SIZE;
-use super::config::{CONFIG_PATH, ControlsConfig, TripleScreenConfig, check_config};
+use super::config::{CONFIG_PATH, ControlsConfig, TripleScreenConfig, check_config, read_config_file};
 use super::display::DisplayArgs;
 use super::AnyResult;
 
 fn front_end_settings(display: &DisplayArgs, track: Option<&str>, config: PathBuf) -> AnyResult<FrontEnd> {
-    let cfg: Option<ControlsConfig> = fs::read_to_string(CONFIG_PATH).ok().and_then(|s| toml::from_str(&s).ok());
+    let cfg: Option<ControlsConfig> = read_config_file();
     let d = display.apply(cfg.as_ref().map(|c| c.display.clone()).unwrap_or_default());
     let triple = if d.triple_screen.enabled { Some(d.triple_screen.geometry()?) } else { None };
     Ok(FrontEnd {
