@@ -1860,11 +1860,12 @@ mod tests {
         assert!(land.len() > 50, "{} land meshes", land.len());
         let mut lifted = 0;
         let lowest = (built.horizon.plane_level() - crate::horizon::SKIRT - 0.6) as f32;
-        assert!(built.horizon.plane_level() <= 0.0);
+        let plane = built.horizon.plane_level();
+        assert!((-8.0..-5.0).contains(&plane), "the plane {plane:.2} m, 2 m under the polders' -4.9 m NAP");
         for m in &land {
             assert!(!m.cast_shadows);
             for v in &m.vertices {
-                assert!(v.position[2] > lowest && v.normal[2] > 0.2, "ground on or above the plane, facing up: {v:?}");
+                assert!(v.position[2] > lowest && v.normal[2] > 0.8, "ground on or above the plane, no steeper than the dunes: {v:?}");
             }
         }
         let h = &built.horizon;
@@ -1874,6 +1875,6 @@ mod tests {
                 lifted += 1;
             }
         }
-        assert!(lifted > 100, "{lifted} trees in the rim");
+        assert!(lifted > 300, "{lifted} trees in the rim");
     }
 }

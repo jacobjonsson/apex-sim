@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/track/src/validate.rs` (`mesh`, `profile`, `surface`, `Track::validate`, `Limits`); `tools/track-import/src/diagnostics.rs` (the checklist line, `geometry.txt`); `tools/track-editor/src/cli.rs` (`validate`)
-- Issues: APE-342, APE-347
+- Issues: APE-342, APE-347, APE-475, APE-476
 
 ## Context
 
@@ -28,7 +28,15 @@ needs a place along the lap and a severity, the same on every run.
   hole) and fails as inverted; one within 80 degrees of vertical
   (normal z under 0.17) is a sliver (a step), a warning.
 - **Cracks** are open edges with another piece's open edge within 5 cm in
-  plan: a gap of 2 cm or more fails, less warns. Where the lap's verge
+  plan: a gap of 2 cm or more fails, less warns. An edge that touches one
+  of the vertex's own open neighbours is the same boundary going on, not
+  a second one (the verge's narrow ground strips have open boundaries of
+  3 cm edges, which read as cracks along themselves, APE-476). And where
+  the gap is wider in plan than the weld, the point halfway across must be
+  drawn on by no triangle: two boundaries that cross over each other's
+  surface (the pit lane's skirt past the lap verge's edge at the lane's
+  ends) cover the ground between them. A vertical step has nothing in
+  plan to test and stays a crack. Where the lap's verge
   stops at the pit wall the pit lane's own verge starts beside it, and
   the scenery's wall stands on that seam, so a crack within 0.75 m of
   `Track::pit_wall_offset` is information only.
@@ -44,8 +52,8 @@ needs a place along the lap and a severity, the same on every run.
   0.23 deg/m and 0.003 /m.
 - **Drawn against felt.** At each triangle's centroid and three inner
   points the drawn height is compared with the collision surface's
-  (`smooth_height` of the triangle `triangle_at` picks, less the pit
-  lane's intended render sink): 5 cm warns and 15 cm fails on the track
+  (`felt_height` of the triangle `triangle_at` picks, less its nodes'
+  intended render sink): 5 cm warns and 15 cm fails on the track
   mesh, and a drawn track point with no collision triangle fails. The
   terrain mesh (a 4 m lattice over the measured ground) is compared with
   `Terrain::height` only where no track lies within 6 m (it is sunk
@@ -64,11 +72,15 @@ needs a place along the lap and a severity, the same on every run.
   felt and clear of Zandvoort's design (its smooth profile, its pit lane
   sunk under the lap). A tighter band, or a new kind, is a change here
   and in `Limits::default`.
-- On Zandvoort it finds the outer verge strip drawn up to ~2 m off the
-  ground the tires feel (APE-475), lap verge grass within 1 cm of the pit lane's
-  asphalt at the pit entry and exit, one crack at the pit entry and two
-  sliver clusters near s 3060 m (APE-476); `cargo test` pins that the report is
-  reproducible and free of the topology and profile kinds, not that it
-  is empty.
-- About 1.9 s for Zandvoort in the dev profile (140 k track and 282 k
-  terrain triangles, 1.6 M height samples).
+- On Zandvoort it found the outer verge strip drawn up to ~2 m off the
+  ground the tires feel (APE-475), lap verge grass within 1 cm of the pit
+  lane's asphalt at the pit entry and exit, one crack at the pit entry and
+  two sliver clusters near s 3060 m (APE-476). With those fixed, `cargo
+  test` pins that the report is reproducible, free of the topology and
+  profile kinds, of overlaps, cracks and slivers above information, and
+  that the track is drawn within 15 cm of the felt surface. It is not
+  empty: the terrain lattice away from the track (APE-478) and the pit
+  lane's asphalt sunk under the lap's, compared with the lap's surface,
+  remain.
+- About 2 s for Zandvoort in the dev profile (188 k track and 282 k
+  terrain triangles, 1.8 M height samples).

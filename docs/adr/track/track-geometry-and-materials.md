@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/track/src/lib.rs` (`Track::build`, `TrackDefinition`, `RunoffDefinition`, `KerbDefinition`, `curvature_kerbs`, `neighbour_limits`, `pit_lane`, `Triangle::rank`, `Track::data_digest`, `track_render_mesh`, `Grid`, `Footprint`, `GRASS_COLOR`, `STRIPE`, `FLAT_KERB_BLOCK`, `KERB_END_RAMP`, `RUNOFF_END_RAMP`)
-- Issues: APE-100, APE-193, APE-347, APE-354, APE-356, APE-358, APE-471
+- Issues: APE-100, APE-193, APE-347, APE-354, APE-356, APE-358, APE-471, APE-476
 
 ## Context
 
@@ -73,7 +73,12 @@ which a real trap's bed is part of.
 its inside, the tightest curvature within its reach along the track.
 Each side looks as far along as it reaches across (APE-356): one window
 for all, widened by the deepest zone, moved the limit's steps past tight
-bends round the lap and folded the verge at Hans Ernst.
+bends round the lap and folded the verge at Hans Ernst. Where the limit
+leaves the verge's slope to the ground narrower than
+`VERGE_SLOPE_MIN_WIDTH` = 0.5 m, its outer edge goes only that share of
+the way to the ground (APE-476): at s 3056 the flat's end and the ground
+edge were 3 cm apart with 5.6 cm between their heights, a vertical step
+of 48 slivers. The flat and the kerbs are not moved.
 
 **Neighbour limit.** Where another part of the lap passes beside a
 station (more than twice the grass verge's reach both ways along the
@@ -101,7 +106,17 @@ station further on is taken when it is `PIT_JUMP_NEARER` nearer.
 **Layering** where surfaces overlap (`Track::triangle_at`): the lap's
 asphalt and lines rank 2, the pit lane 1, kerbs and grass 0, so where the
 lane joins the lap the lap's asphalt wins and the lane wins over the
-lap's kerbs and verge.
+lap's kerbs and verge. The render mesh draws what wins (APE-476). A lap
+verge quad with a corner over the lane's asphalt is not drawn: where the
+lane runs on or beside the lap, the verge's 0.5 m minimum strip lay
+within 1 cm of the lane's asphalt, above it in places, and z-fought it
+over 110 m at both ends. The lane's skirt covers the strip between the two
+edges. Every lane node under the lap's asphalt or lines, by the lap's own
+triangles rather than its nearest station, is drawn `PIT_RENDER_SINK` =
+5 cm low, eased out to nothing `PIT_RENDER_SINK_REACH` = 10 cm past the
+lap's edge, so its skirt and edge do not touch the lap's edge line where
+the two edges meet. Neither changes the surface the tires feel: the
+lane already outranks the verge, and the lap the lane.
 
 **Render mesh.** Every triangle is wound counter-clockwise seen from the
 side its normal points to (up): the renderer culls the others. Vertices

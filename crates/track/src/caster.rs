@@ -254,7 +254,7 @@ mod tests {
         }
         let mean = gap / checked.max(1) as f64;
         eprintln!("{id}: {checked} points, the caster {mean:.2} m under the far land on average, {worst:.2} m at most");
-        assert!(checked > 300 && mean < 2.0, "{id}: {checked} points, {mean:.2} m under on average");
+        assert!(checked > 5000 && mean < 1.5 && worst < 2.5, "{id}: {checked} points, {mean:.2} m under on average, {worst:.2} m at most");
     }
 
     #[test]

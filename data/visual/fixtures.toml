@@ -70,3 +70,15 @@ camera = { kind = "track", s = 1170, offset = 9, height = 2.5, look_s = 1212, lo
 clock = { date = "08-20", time = "19:45" }
 weather = { clouds = 0.3 }
 settings = { auto_exposure = true }
+
+[[scene]]
+name = "zandvoort_pit_entry"
+about = "the pit lane leaving the lap before the main straight (APE-476): the lap's verge, the lane's asphalt and skirt where they meet"
+at = { s = 3930 }
+camera = { kind = "track", s = 4010, offset = -3, height = 3.0, look_s = 4060, look_offset = -7, look_height = 0.0, fov_deg = 50 }
+
+[[scene]]
+name = "zandvoort_pit_exit"
+about = "the pit lane rejoining the lap after Tarzan (APE-476): the lane's asphalt meeting the lap's edge line"
+at = { s = 520 }
+camera = { kind = "track", s = 480, offset = -15, height = 4.5, look_s = 440, look_offset = -6, look_height = 0.0, fov_deg = 50 }
