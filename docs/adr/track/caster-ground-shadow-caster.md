@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/track/src/caster.rs` (`ground_caster`, `CasterTile`, `CasterSurface`, `COARSE`, `TILE`, `BEYOND`, `MARGIN`, `FAR_DROP`, `LEVEL`)
-- Issues: APE-144
+- Issues: APE-144, APE-478
 
 ## Context
 
@@ -26,7 +26,10 @@ those it reaches.
   vertices), and by `MARGIN` = 0.15 m. The coarse grid is aligned with the
   terrain's render lattice and its cells split along the same diagonal
   ((0, 0) - (1, 1)), so every lattice triangle lies in one coarse
-  triangle and checking the lattice's vertices is enough. The far land,
+  triangle and checking the lattice's vertices is enough. Where the
+  ground is drawn finer than the lattice (APE-478,
+  `terrain_mesh-refined-ground-cells.md`), the lattice itself is lowered
+  by the most its cells rise above a vertex drawn inside them. The far land,
   drawn from its own coarser fields (~60 m grids, a few decimetres off the
   hills' smooth surface), is followed `FAR_DROP` = 1 m lower.
 - **Only what can cast.** A heightfield shadows itself only where the

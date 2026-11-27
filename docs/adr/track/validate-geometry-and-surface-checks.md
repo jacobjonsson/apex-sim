@@ -55,9 +55,11 @@ needs a place along the lap and a severity, the same on every run.
   (`felt_height` of the triangle `triangle_at` picks, less its nodes'
   intended render sink): 5 cm warns and 15 cm fails on the track
   mesh, and a drawn track point with no collision triangle fails. The
-  terrain mesh (a 4 m lattice over the measured ground) is compared with
-  `Terrain::height` only where no track lies within 6 m (it is sunk
-  under the track on purpose): 25 cm warns, 50 cm fails.
+  terrain mesh is compared with `Terrain::height` only where no track
+  lies within 6 m (it is sunk under the track on purpose) and within
+  `GROUND_REACH` = 40 m of the track mesh, where a car that leaves the
+  track can land (beyond it the ground is drawn in plain 4 m cells,
+  APE-478): 25 cm warns, 50 cm fails.
 - **Clustering.** Raw defects of one kind within 5 m (25 m on the
   terrain) merge into one finding at the worst, with its count, so a
   report lists places, not triangles. Everything is visited in index or
@@ -78,9 +80,9 @@ needs a place along the lap and a severity, the same on every run.
   two sliver clusters near s 3060 m (APE-476). With those fixed, `cargo
   test` pins that the report is reproducible, free of the topology and
   profile kinds, of overlaps, cracks and slivers above information, and
-  that the track is drawn within 15 cm of the felt surface. It is not
-  empty: the terrain lattice away from the track (APE-478) and the pit
-  lane's asphalt sunk under the lap's, compared with the lap's surface,
-  remain.
-- About 2 s for Zandvoort in the dev profile (188 k track and 282 k
-  terrain triangles, 1.8 M height samples).
+  that the track is drawn within 15 cm of the felt surface and the
+  ground within reach in the terrain's band (APE-478: 183 findings within
+  40 m, up to 1.88 m, to none). It is not empty: the pit lane's asphalt
+  sunk under the lap's, compared with the lap's surface, remains.
+- About 2 s for Zandvoort in the dev profile (188 k track and 365 k
+  terrain triangles, 1.1 M height samples).

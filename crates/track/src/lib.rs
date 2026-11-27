@@ -8,6 +8,7 @@ pub mod racing_line;
 pub mod scenery;
 mod spline;
 mod terrain;
+mod terrain_mesh;
 mod timing;
 pub mod validate;
 
@@ -1304,67 +1305,6 @@ impl Track {
         vertices.extend(terrain);
         indices.extend(terrain_indices.iter().map(|i| i + base));
         (vertices, indices)
-    }
-
-    pub fn terrain_render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {
-        let (mut vertices, mut indices) = (Vec::new(), Vec::new());
-        let (cols, rows, origin, cell) = self.terrain.grid();
-        if cols < 2 || rows < 2 {
-            return (vertices, indices);
-        }
-        let k = ((RENDER_TERRAIN_CELL / cell).round() as usize).max(1);
-        let raised = |ix: usize, iy: usize| self.terrain.node_height(ix, iy).abs() > 1e-4;
-        let mut index = vec![u32::MAX; cols * rows];
-        for iy in (0..rows - 1).step_by(k) {
-            for ix in (0..cols - 1).step_by(k) {
-                let (x1, y1) = ((ix + k).min(cols - 1), (iy + k).min(rows - 1));
-                let corners = [(ix, iy), (x1, iy), (x1, y1), (ix, y1)];
-                if !corners.iter().any(|&(x, y)| raised(x, y)) {
-                    continue;
-                }
-                let ids = corners.map(|(x, y)| {
-                    let k = y * cols + x;
-                    if index[k] == u32::MAX {
-                        index[k] = vertices.len() as u32;
-                        let (px, py) = (origin.0 + x as f64 * cell, origin.1 + y as f64 * cell);
-                        let z = self.render_node_height(x, y);
-                        let normal = self.terrain.normal(px, py);
-                        vertices.push(RenderVertex {
-                            position: Vec3::new(px, py, z),
-                            normal,
-                            color: TERRAIN_COLOR,
-                            material: Material::Grass,
-                            offset: 0.0,
-                            s: 0.0,
-                        });
-                    }
-                    index[k]
-                });
-                indices.extend([ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]]);
-            }
-        }
-        (vertices, indices)
-    }
-
-    fn render_node_height(&self, ix: usize, iy: usize) -> f64 {
-        let (_, _, origin, cell) = self.terrain.grid();
-        let (px, py) = (origin.0 + ix as f64 * cell, origin.1 + iy as f64 * cell);
-        let z = self.terrain.node_height(ix, iy);
-        match self.triangle_at(Vec3::new(px, py, 1e6)) {
-            Some((_, _, road)) => z.min(road) - TERRAIN_UNDER_TRACK,
-            None => z,
-        }
-    }
-
-    pub fn terrain_render_lattice(&self) -> Option<Lattice> {
-        let (cols, rows, origin, cell) = self.terrain.grid();
-        if cols < 2 || rows < 2 {
-            return None;
-        }
-        let k = ((RENDER_TERRAIN_CELL / cell).round() as usize).max(1);
-        let (n, m) = ((cols - 1) / k + 1, (rows - 1) / k + 1);
-        let z = (0..m).flat_map(|j| (0..n).map(move |i| (i * k, j * k))).map(|(x, y)| self.render_node_height(x, y)).collect();
-        Some(Lattice { origin, step: k as f64 * cell, cols: n, rows: m, z })
     }
 
     pub fn track_render_mesh(&self) -> (Vec<RenderVertex>, Vec<u32>) {

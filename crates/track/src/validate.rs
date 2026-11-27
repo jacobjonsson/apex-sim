@@ -798,8 +798,9 @@ impl Track {
         let on_track = |x: f64, y: f64| self.triangle_at(Vec3::new(x, y, 1e6)).is_some();
         let reach = 1.5 * RENDER_TERRAIN_CELL;
         let near_track = |p: Vec3| [(0.0, 0.0), (reach, 0.0), (-reach, 0.0), (0.0, reach), (0.0, -reach)].iter().any(|&(dx, dy)| on_track(p.x + dx, p.y + dy));
+        let reach = crate::terrain_mesh::TrackBlocks::build(self);
         let (off_track, terrain_samples) = surface("terrain", &terrain_v, &terrain_i, limits.terrain_mismatch, limits.terrain_cluster, |p| {
-            if near_track(p) { Collision::Skip } else { Collision::Height(self.terrain.height(p.x, p.y)) }
+            if near_track(p) || !reach.within_reach(p.x, p.y) { Collision::Skip } else { Collision::Height(self.terrain.height(p.x, p.y)) }
         });
         findings.extend(off_track);
         findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.kind.cmp(&b.kind)).then(a.at.x.total_cmp(&b.at.x)).then(a.at.y.total_cmp(&b.at.y)));
