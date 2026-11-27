@@ -803,6 +803,9 @@ fn the_documented_command_lines_parse() {
 
     let (mode, o) = runs(&["replay", "out/drive/session.replay", "--headless", "--speed", "4"]);
     assert!(mode == Mode::Replay { file: PathBuf::from("out/drive/session.replay") } && o.headless && o.speed == 4.0);
+    assert_eq!(runs(&["replay", "x.replay", "--headless", "--trajectory", "out/x.traj"]).1.trajectory, Some(PathBuf::from("out/x.traj")));
+    assert!(refused(&["replay", "x.replay", "--trajectory", "t"]).contains("--headless"));
+    assert!(refused(&["lap", "--trajectory", "t"]).contains("drive replay"));
 
     assert_eq!(runs(&["menu"]).0, Mode::Menu);
     assert_eq!(runs(&["menu", "--track", "zandvoort", "--triple"]).0, Mode::Menu);
@@ -986,4 +989,57 @@ fn a_steady_robot_step_allocates_nothing() {
     for p in [Phase::Car, Phase::Surface, Phase::Tires, Phase::Drivetrain, Phase::Barriers, Phase::Robot, Phase::Marshal, Phase::Sound, Phase::Telemetry] {
         assert!(times.spread(p).mean > 0.0, "{p:?} timed");
     }
+}
+
+fn replayed_trajectory(tape: &Tape, venue: &Venue, nudge_at: Option<usize>) -> apex_core::trajectory::Trajectory {
+    let mut t = apex_core::trajectory::Trajectory::new(tape.header.dt, "test", super::trajectory::trajectory_channels());
+    let mut pb = Playback::new(tape, venue);
+    let (mut lines, mut row, mut yaw) = (Vec::new(), Vec::new(), None);
+    let mut step = 0;
+    loop {
+        if nudge_at == Some(step) {
+            pb.car.state.angular_velocity.z += 1e-3;
+        }
+        if !pb.step(&mut lines) {
+            break;
+        }
+        super::trajectory::trajectory_row(&mut row, &pb.car, &pb.out, &pb.controls, &mut yaw);
+        t.push(&row);
+        step += 1;
+    }
+    t
+}
+
+#[test]
+fn a_replayed_trajectory_finds_the_step_a_nudge_was_given_and_what_it_moved_first() {
+    use apex_core::trajectory::compare;
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let (sel, track) = Track::open(&data, Some("zandvoort")).unwrap();
+    let v = Venue { track: Some(Arc::new(track)), track_file: Some(sel.file), track_id: sel.id, ..venue(TireStart::default()) };
+    let mut car = v.new_car();
+    let mut tape = TapeWriter::new(&v.replay_header("test"));
+    let mut pilot = Autopilot::new();
+    let mut out = CarOutput::default();
+    let track = v.track.clone().unwrap();
+    for _ in 0..6000 {
+        let c = pilot.controls(&track, &mut Taped { car: &mut car, tape: &mut tape }, &out, 1e-3);
+        tape.step(&c);
+        out = car.step(&c, 1e-3);
+    }
+    let tape = Tape::parse(tape.finish(&car)).unwrap();
+    let base = replayed_trajectory(&tape, &v, None);
+    assert_eq!(base.rows(), 6000);
+    assert!(compare(&base, &replayed_trajectory(&tape, &v, None)).unwrap().identical(), "a replay is bit for bit");
+
+    let d = compare(&base, &replayed_trajectory(&tape, &v, Some(4200))).unwrap();
+    let first = d.first_difference.as_ref().unwrap();
+    assert_eq!(first.step, 4200, "{}", d.headline());
+    assert!(first.deltas.iter().all(|x| x.group != "input"), "the inputs are the tape's: {:?}", first.groups());
+    assert!(first.deltas.iter().any(|x| x.name == "yaw_rate"));
+    let beyond = d.first_beyond.as_ref().unwrap();
+    assert_eq!(beyond.step, 4200, "a 0.057 deg/s nudge is beyond yaw rate's 0.05");
+    assert_eq!(beyond.deltas[0].name, "yaw_rate", "{}", d.markdown(8));
+    assert!(d.channels.iter().filter(|c| c.group == "input").all(|c| c.first_difference.is_none()));
+    assert!(d.channels.iter().filter(|c| c.first_difference.is_some()).all(|c| c.first_difference >= Some(4200)));
+    assert!(d.markdown(8).contains("step 4201 (4.201 s)"));
 }

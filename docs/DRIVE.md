@@ -96,7 +96,11 @@ This is `drive`'s manual (APE-443: it was the header of `tools/drive/src/main.rs
                              Checks that it ends bit-identical to the
                              recording (`--headless`: no window, as fast
                              as the CPU allows; `--speed X`: X times real
-                             time). `--camera tv` starts on the TV
+                             time; `--trajectory OUT`, headless only:
+                             every step's position, attitude, tire,
+                             suspension, steering and powertrain values
+                             to OUT, for `cargo xtask trajectory` and
+                             `cargo xtask ab trajectory`). `--camera tv` starts on the TV
                              cameras, `chase` behind the car (any
                              mode); C cycles cockpit, chase and TV
                              cameras, P pauses, F5 plays it again from

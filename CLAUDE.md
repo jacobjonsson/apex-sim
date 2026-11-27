@@ -348,7 +348,13 @@ the before -> after tables to `out/ab/<id>/ab.md`, Markdown to paste into
 the issue's closing comment (`ab.json` beside it). Runs: `lap[:N]`,
 `preview[:S]` (each shot pair as one PNG, base | now | heat map, most
 changed first), `bench[:S]`, `perf` (verify's perf previews),
-`scenario[:NAMES]`, `chassis-rig`, `tire-rig`, `parking`; arguments after
+`scenario[:NAMES]`, `chassis-rig`, `tire-rig`, `parking`,
+`trajectory[:LAPS]` (both sides replay the base's robot tape, the same
+inputs step for step, and the step-by-step trajectories are compared:
+the first step any channel differs, the first beyond its tolerance, and
+every channel's delta there; `cargo xtask trajectory A.traj B.traj`
+compares two files from `drive replay FILE --headless --trajectory
+OUT`); arguments after
 `--` go to every run (`-- --track zandvoort`). Lap, scenario and
 rig numbers are deterministic, so any change is flagged; timing is flagged
 beyond the perf gate's tolerances, so give timed runs `--repeats 3`

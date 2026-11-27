@@ -93,6 +93,7 @@ mod app {
     mod summary;
     mod targets;
     mod telemetry;
+    mod trajectory;
     mod venue;
     mod video;
     #[cfg(test)]
@@ -162,6 +163,7 @@ mod app {
         robot: Robot,
         wet: Option<f64>,
         record: Option<PathBuf>,
+        trajectory: Option<PathBuf>,
         summary: Option<PathBuf>,
         headless: bool,
         speed: f64,
@@ -217,6 +219,7 @@ mod app {
         let mut kerbs = None;
         let mut wet = None;
         let mut record = None;
+        let mut trajectory = None;
         let mut summary = None;
         let mut headless = false;
         let mut speed = 1.0;
@@ -330,6 +333,7 @@ mod app {
                 "--kerbs" => kerbs = Some(real(flag, value(&mut it, flag, "metres onto the kerb")?, "0 .. 2 m past the asphalt's edge", |m| (0.0..=2.0).contains(&m))?),
                 "--gain" => gain = Some(real(flag, value(&mut it, flag, "a value")?, "a number", |_| true)?),
                 "--record" => record = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
+                "--trajectory" => trajectory = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
                 "--summary" => summary = Some(PathBuf::from(value(&mut it, flag, "a file")?)),
                 "--headless" => headless = true,
                 "--speed" => speed = real(flag, value(&mut it, flag, "a factor")?, "a positive factor", |s| s > 0.0)?,
@@ -387,6 +391,9 @@ mod app {
             };
             return Err(format!("unexpected argument {extra:?} after {after}{hint}"));
         }
+        if trajectory.is_some() && !(headless && matches!(mode, Mode::Replay { .. })) {
+            return Err("--trajectory is for drive replay FILE --headless".into());
+        }
         let rec = &display.record;
         if rec.on() {
             let Mode::Preview { seconds } = mode else {
@@ -416,6 +423,7 @@ mod app {
                 robot: Robot { centreline, pace, kerbs },
                 wet,
                 record,
+                trajectory,
                 summary,
                 headless,
                 speed,
@@ -487,7 +495,7 @@ mod app {
                 }
                 result
             }
-            Mode::Replay { file } => play(&file, o.headless, o.speed, display, o.stream_port),
+            Mode::Replay { file } => play(&file, o.headless, o.speed, display, o.stream_port, o.trajectory.as_deref()),
             Mode::Audio { file, seconds } => {
                 let out = o.record.clone().unwrap_or_else(|| PathBuf::from("out/audio/robot.wav"));
                 match file {
