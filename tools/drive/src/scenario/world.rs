@@ -4,7 +4,6 @@ use crate::laps::wheel_contacts;
 use crate::marshal::Marshal;
 use crate::trace::{self, What};
 use crate::walls::Barriers;
-use apex_core::math::Vec3;
 use apex_track::{LapTimer, Track};
 use apex_vehicle::contact::ContactParams;
 use apex_vehicle::invariants::{self, Limits};
@@ -59,6 +58,12 @@ impl Setup {
 
     pub fn script(&mut self, script: impl FnMut(&mut Ctx<'_>) -> Option<Controls> + 'static) {
         self.script = Some(Box::new(script));
+    }
+
+    pub fn turn_over(&mut self, roll: f64, lift: f64) {
+        let car = &mut self.focus;
+        car.state.orientation = car.state.orientation * apex_core::math::Quat::from_axis_angle(apex_core::math::Vec3::X, roll);
+        car.state.position.z += lift;
     }
 
     pub fn marshal_scripted(&mut self, on: bool) {
@@ -292,7 +297,7 @@ impl World {
     }
 
     pub fn upright(&self) -> bool {
-        self.focus.state.orientation.rotate(Vec3::Z).z > 0.5
+        self.focus.upright()
     }
 }
 

@@ -1,8 +1,8 @@
 # The marshal puts the robot back only after it has given up getting going itself
 
 - Status: accepted
-- Code: `tools/drive/src/marshal.rs` (`Marshal::step`, `rejoin`, `STUCK_*`, `OFF_*`, `WRONG_TIME`, `SETTLE`)
-- Issues: APE-36, APE-234
+- Code: `tools/drive/src/marshal.rs` (`Marshal::step`, `rejoin`, `STUCK_*`, `OFF_*`, `WRONG_TIME`, `OVER_TIME`, `SETTLE`)
+- Issues: APE-36, APE-234, APE-484
 
 ## Context
 
@@ -19,7 +19,11 @@ The marshal watches the car and steps in when it is:
 - **off and slow**: more than `OFF_BY` beyond the edge and under
   `OFF_SPEED` for `OFF_TIME` (it would only dig in further);
 - **the wrong way**: pointing more than 120 deg from the lap's direction
-  for `WRONG_TIME` (spun round).
+  for `WRONG_TIME` (spun round);
+- **turned over**: not upright (`Car::upright`) and under `OFF_SPEED`
+  for `OVER_TIME` (2 s), even in the start's first `SETTLE` seconds and
+  even while the robot is recovering: nothing the robot does rights a
+  car on its roof, so it keeps off the pedals and waits (APE-484).
 
 It puts the car back on the centreline where it is, facing along the lap,
 at rest. A car that can still drive off by itself is left to its

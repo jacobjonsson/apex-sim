@@ -36,6 +36,8 @@ pub struct CarParams {
     #[serde(default)]
     pub plank: Option<crate::aero::PlankParams>,
     #[serde(default)]
+    pub rollover: Option<crate::rollover::RolloverParams>,
+    #[serde(default)]
     pub fuel: Option<FuelParams>,
     #[serde(default)]
     pub robot: Option<RobotParams>,
@@ -672,6 +674,9 @@ impl CarParams {
         }
         if let Some(plank) = &self.plank {
             plank.validate()?;
+        }
+        if let Some(rollover) = &self.rollover {
+            rollover.validate()?;
         }
         if let Some(f) = &self.fuel {
             let g = &self.geometry;

@@ -31,6 +31,7 @@ the band's source.
 | `ff1600_braking` | 100 km/h held for 1 s on the main straight, then the best constant pedal (0.85) to a stop, measured from the pedal (APE-410) | 26..36 m [est], mean 90-20 km/h -1.55..-1.1 g [est] |
 | `ff1600_skidpad` | a 40 m skidpad (`data/scenarios/tracks/skidpad.toml`), speed rising until the car runs wide | 1.2..1.5 g [est] |
 | `ff1600_kerb` | Tarzan at 80 % of the robot's speed, the right wheels 0.4 m onto the raised apex kerb | rides it, upright, < 0.05 s on the grass, no spin [policy] |
+| `ff1600_rollover` | dropped on its roof on the main straight at 5 m/s, full throttle, the robot from 1 s (APE-484) | rear wheels <= 10 N and no faster than dropped on its roof, the robot off the pedals with no spin recovery, <= 4 s on its roof, righted by the marshal [policy] |
 | `wall_burnout` | into the fence after the back straight, held at full throttle: the inside rear spins at the limiter | tire surface <= 300 degC pinned (from 30 s), <= 320 degC through the spin [est] (APE-369) |
 
 The physical bands are the FF1600 validation targets
@@ -174,6 +175,7 @@ trace's header says which), plus:
 | `warm` | true | tires and brakes warm, else at the air's temperature |
 | `grid` | false | stay in grid slot 1 rather than be placed |
 | `pace_g` | | car 0's robot plans at this pace [g] |
+| `roll_deg`, `lift` | 0 | rolled about its length this far (180: on its roof) and lifted this far [m] once placed, to drop it |
 | `[start.jitter]` | | `into`, `across`, `yaw_deg`, `speed`: seeds other than 1 move the start by up to +- this |
 
 ### `[[input]]`: the timeline
@@ -229,8 +231,10 @@ Conditions are `CHANNEL OP NUMBER` with `>=`, `<=`, `>` or `<`
 `vx`, `long_g`, `lat_g`, `yaw_rate`, `slip_deg`, `abs_slip`, `lap_s`,
 `offset`, `abs_offset`, `progress`, `laps`, `rescues`, `distance`, `rpm`, `gear`,
 `throttle`, `brake`, `steer_deg` (as applied, the robot's too), `fz_min`,
-`fz_max`, `airborne`, `on_kerb`, `off_track`, `stop_force`, `pitch_deg`,
-`roll_deg`, `upright`, `wetness`, `rim_torque`, `slip_max`, `tire_temp`.
+`fz_max`, `fz_fl`, `fz_fr`, `fz_rl`, `fz_rr`, `airborne`, `on_kerb`,
+`off_track`, `stop_force`, `pitch_deg`, `roll_deg`, `upright`,
+`rollover_force` (the ground on the roll hoop, nose and gearbox),
+`wetness`, `rim_torque`, `slip_max`, `tire_temp`.
 
 While the timeline drives car 0 the marshal leaves it alone (the
 timeline has `reset`; `marshal = true` changes that); once `robot =

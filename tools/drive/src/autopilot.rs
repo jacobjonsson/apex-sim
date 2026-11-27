@@ -393,6 +393,7 @@ pub struct Autopilot {
     travelled: f64,
     recovery: Option<Recovery>,
     stuck: f64,
+    over: bool,
     last_throttle: f64,
     last_gear: i32,
     since_upshift: f64,
@@ -401,7 +402,7 @@ pub struct Autopilot {
 
 impl Autopilot {
     pub fn new() -> Self {
-        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, joined: false, join: None, last_s: None, clock: 0.0, travelled: 0.0, recovery: None, stuck: 0.0, last_throttle: 0.0, last_gear: 0, since_upshift: f64::INFINITY, learning: Learning::default() }
+        Self { hint: None, steer: 0.0, corner_accel: 0.8 * GRAVITY, max_speed: 45.0, offset: 0.0, plan: None, integral: 0.0, lift: 0.0, ease: 0.0, brake_feel: 0.0, last_brake: 0.0, shift: 0.0, joined: false, join: None, last_s: None, clock: 0.0, travelled: 0.0, recovery: None, stuck: 0.0, over: false, last_throttle: 0.0, last_gear: 0, since_upshift: f64::INFINITY, learning: Learning::default() }
     }
 
     pub const RACING_PACE: f64 = 1.1;
@@ -452,6 +453,7 @@ impl Autopilot {
         self.join = None;
         self.recovery = None;
         self.stuck = 0.0;
+        self.over = false;
     }
 
     pub fn self_help(&self) -> bool {
@@ -621,6 +623,18 @@ impl Autopilot {
     fn recover(&mut self, plan: &Plan, track: &Track, inputs: &mut impl CarInputs, last: &CarOutput, loc: apex_track::Location, dt: f64) -> Option<Controls> {
         let car = inputs.car();
         let v = car.body_velocity().x;
+        if !car.upright() {
+            if !self.over {
+                trace::emit(0, What::TurnedOver { speed: car.state.velocity.length() });
+            }
+            self.over = true;
+            self.recovery = None;
+            self.stuck = 0.0;
+            self.last_throttle = 0.0;
+            self.last_brake = 1.0;
+            return Some(Controls { steering_wheel_angle: 0.0, throttle: 0.0, brake: 1.0, clutch: None });
+        }
+        self.over = false;
         let forward = car.pose().transform_vector(Vec3::new(1.0, 0.0, 0.0));
         let st = track.stations()[loc.index];
         let psi = (st.tangent.x * forward.y - st.tangent.y * forward.x).atan2(st.tangent.x * forward.x + st.tangent.y * forward.y);

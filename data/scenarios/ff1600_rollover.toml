@@ -1,0 +1,135 @@
+# A car on its roof (APE-484). The FF1600 is dropped upside down onto
+# Zandvoort's main straight at 5 m/s, the driver's foot flat on the
+# throttle. It must lie on its roll hoop and the front tyres' tops with
+# the rear (driven) wheels clear of the ground, so the throttle cannot
+# move it. From 1 s the robot drives: it must keep off the pedals and
+# not try to turn the car round, and the marshal must put the car back
+# on its wheels within a few seconds.
+name = "ff1600_rollover"
+about = "FF1600 dropped on its roof on the main straight at 5 m/s, full throttle, then the robot: the rear wheels carry nothing, the throttle does not move it, the marshal rights it"
+track = "zandvoort"
+limit = 10.0
+seeds = "where it starts (+-20 m)"
+
+[start]
+straight = 0
+into = 200.0
+offset = "centre"
+speed = 5.0
+roll_deg = 180.0
+lift = 0.9
+
+[start.jitter]
+into = 20.0
+
+[[input]]
+t = 0.0
+throttle = 1.0
+brake = 0.0
+steer_deg = 0.0
+
+[[input]]
+t = 1.0
+robot = true
+
+[[assert]]
+name = "turned over"
+metric = "min"
+channel = "upright"
+max = 0.0
+source = "policy"
+note = "the scenario happened: the car on its roof"
+
+[[assert]]
+name = "rear left load on its roof"
+metric = "max"
+channel = "fz_rl"
+from = 0.5
+when = "upright < 1"
+max = 10.0
+unit = "N"
+source = "policy"
+note = "the hoop holds the rear wheels clear of the ground (the airborne threshold)"
+
+[[assert]]
+name = "rear right load on its roof"
+metric = "max"
+channel = "fz_rr"
+from = 0.5
+when = "upright < 1"
+max = 10.0
+unit = "N"
+source = "policy"
+note = "as the left"
+
+[[assert]]
+name = "front left load on its roof"
+metric = "mean"
+channel = "fz_fl"
+from = 0.5
+when = "upright < 1"
+unit = "N"
+source = "estimated"
+note = "reported, not judged: the car lies on the hoop and the front tyres' tops"
+
+[[assert]]
+name = "hoop, nose and gearbox load on its roof"
+metric = "mean"
+channel = "rollover_force"
+from = 0.5
+when = "upright < 1"
+unit = "N"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "fastest on its roof under full throttle"
+metric = "max"
+channel = "speed"
+from = 0.5
+when = "upright < 1"
+max = 5.0
+unit = "m/s"
+source = "policy"
+note = "no faster than it was dropped: the throttle cannot drive it"
+
+[[assert]]
+name = "robot's throttle on its roof"
+metric = "max"
+channel = "throttle"
+from = 1.0
+when = "upright < 1"
+max = 0.0
+source = "policy"
+note = "the robot keeps off the throttle on an inverted car"
+
+[[assert]]
+name = "robot's spin recoveries"
+metric = "count"
+event = "recover"
+max = 0.0
+source = "policy"
+note = "it does not try to turn an inverted car round"
+
+[[assert]]
+name = "time on its roof"
+metric = "duration"
+when = "upright < 1"
+max = 4.0
+unit = "s"
+source = "policy"
+note = "the robot takes over at 1 s; the marshal rights a slow car on its roof after 2 s (marshal::OVER_TIME)"
+
+[[assert]]
+name = "marshal rights it"
+metric = "max"
+channel = "rescues"
+min = 1.0
+source = "policy"
+
+[[assert]]
+name = "upright at the end"
+metric = "final"
+channel = "upright"
+min = 1.0
+source = "policy"

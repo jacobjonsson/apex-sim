@@ -519,3 +519,25 @@ spider_inertia = 0.002 # kg m^2
 [aero]
 drag_area = 0.55     # m^2, Cd * frontal area [est]
 # No downforce_front / downforce_rear: aerofoils are prohibited [reg].
+
+# The structure a car on its roof or side rests on (APE-484): points on
+# the body that meet the ground only when the car has turned over, each a
+# spring-damper with sliding friction along the ground's normal, as the
+# plank is. Upright, every point stays above the ground. x behind the
+# front axle, y to the left, height above the ground at rest (m), placed
+# where the drawn car has them (tools/drive/src/car_model.rs): the roll
+# hoop's top either side (1.02 m, 2.10 m behind the axle), the front roll
+# bar at the scuttle, the nose's tip and the gearbox's back. On its roof
+# the car lies on the hoop and the front tyres' tops; the rear (driven)
+# wheels are clear of the ground.
+[rollover]
+points = [
+  [2.10, 0.12, 1.02],
+  [2.10, -0.12, 1.02],
+  [1.25, 0.0, 0.60],
+  [-0.65, 0.0, 0.22],
+  [2.96, 0.0, 0.42],
+]
+stiffness = 300000.0 # N/m per point [model]
+damping = 6000.0     # N s/m per point [model]
+friction = 0.5       # steel and carbon sliding on asphalt [est]
