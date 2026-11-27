@@ -91,6 +91,18 @@ We track the project in Linear, team **APE**
     lock) and the car's rack torque, in closed loop through the FFB
     thread's policy, and says for each hand, speed and loop delay
     whether it holds still or chatters (and at what frequency)
+  - `cargo run --release -p apex-drive -- fixtures NAME|all|list
+    [--twice] [--out DIR]`: the visual regression fixtures
+    (`data/visual/fixtures.toml`): the FF1600 and Zandvoort scenes at a
+    fixed camera, clock, weather, settings and size, the car parked,
+    to `out/fixtures/<name>/` (the picture and its diagnostic buffers:
+    depth, normals, albedo, material, shadow, occlusion, object) with
+    `manifest.json` (settings, GPU and driver, SHA-256 per file);
+    `--twice` checks two runs agree. `apex-shots -- fixtures BASE NOW
+    OUT [--noise BASE/twice]` compares two runs: per image identical,
+    within noise or changed, base | now | heat map, mask, PSNR, SSIM,
+    and the suspected render pass; `cargo xtask ab main fixtures` does
+    both sides
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `cargo run --release -p apex-drive -- scenario NAME|all|list
@@ -131,7 +143,9 @@ We track the project in Linear, team **APE**
     2,000 px). `crop IN OUT --rect x,y,w,h [--zoom N]`; `side OUT IN1 IN2
     [--rect R] [--labels a,b]` (before / after of one detail); `diff A B
     OUT [--side]` (heat map; mean / max difference, share changed, bbox);
-    `sheet DIR OUT`. Rects in pixels or fractions (`0.4,0.3,0.2,0.2`)
+    `sheet DIR OUT`; `fixtures BASE NOW OUT` (two `drive fixtures`
+    runs). Rects in pixels or fractions (`0.4,0.3,0.2,0.2`,
+    `0,0,1,1`; `px` forces pixels)
   - `cargo run --release -p apex-props -- run all [--cases N]`: property
     and metamorphic tests of the car's physics (docs/PROPERTIES.md):
     seeded random cases on the flat proving ground, the invariants every
@@ -168,11 +182,12 @@ We track the project in Linear, team **APE**
     help`): find it, its laps, the terrain sources, then write
     `data/tracks/import/<id>.toml` (the far land too); then `fetch`,
     `build`, `build --apply` and `drive lap 3`
-  - `cargo run --release -p apex-track-editor -- render|sheet|notes|note|findings|at|where|kerbs|edits|preview|lap|geometry TRACK ...`:
+  - `cargo run --release -p apex-track-editor -- render|sheet|notes|note|findings|validate|at|where|kerbs|edits|preview|lap|geometry TRACK ...`:
     the track editor's command line (docs/TRACK_EDITOR.md; the
     `track-editor` skill has the loop for Jacob's notes): `render` a
     picture of the map (Read it), `sheet` crops all along the lap,
-    `findings` suspicious places, `at S` / `where E,N` lap distance and
+    `findings` suspicious places, `validate` the mesh and surface
+    checks (folds, cracks, drawn against felt heights), `at S` / `where E,N` lap distance and
     grid point, `kerbs` the kerb list and straightened strip, `notes` his
     notes with a picture each, `note TRACK reply NID "..." --edits e3`,
     `preview` a build of the edits into `out/` with before/after
@@ -349,7 +364,9 @@ the issue's closing comment (`ab.json` beside it). Runs: `lap[:N]`,
 `preview[:S]` (each shot pair as one PNG, base | now | heat map, most
 changed first), `bench[:S]`, `perf` (verify's perf previews),
 `scenario[:NAMES]`, `chassis-rig`, `tire-rig`, `parking`,
-`trajectory[:LAPS]` (both sides replay the base's robot tape, the same
+`fixtures[:NAMES]` (the visual fixtures and their diagnostic
+buffers, judged against the base's own rerun, with the suspected render
+pass), `trajectory[:LAPS]` (both sides replay the base's robot tape, the same
 inputs step for step, and the step-by-step trajectories are compared:
 the first step any channel differs, the first beyond its tolerance, and
 every channel's delta there; `cargo xtask trajectory A.traj B.traj`

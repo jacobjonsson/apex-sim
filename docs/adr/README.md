@@ -98,6 +98,7 @@ decision, change its record in the same commit.
 - [The front end is laid out on a 1920 x 1080 grid in one restrained style](drive/draw-front-end-style.md)
 - [The drive binary checks its whole command line before it opens any device](drive/drive-process.md)
 - [What the wheels throw is emitted from the car's state on the simulation's clock, within a budget, and the plank's sparks follow its wear](drive/effects-particle-budget-and-sparks.md)
+- [Visual fixtures are named scenes rendered with the car parked and the physics in lockstep, so two runs on one machine agree bit for bit](drive/fixtures-visual-regression.md)
 - [The front end opens every game controller shared, never for force feedback, and drops the devices before DirectInput](drive/front_end-shared-devices.md)
 - [The front end builds each backdrop on a worker thread and the render thread only swaps it in](drive/frontend-backdrop-worker.md)
 - [The driver's head is a stiff, well-damped mass on a spring, pushed by the specific force, on the display only](drive/head-neck-model.md)
@@ -188,6 +189,7 @@ decision, change its record in the same commit.
 - [Detail kinds read their parameters from detail_params and the vertex uv by a fixed encoding](render/render-detail-params.md)
 - [The track-replacement GPU tests run one at a time](render/replace-serial-gpu-tests.md)
 - [Each sample is tone mapped with ACES before the resolve, lamps keep their hue, and the image is graded and dithered](render/shaders-composite-tonemap.md)
+- [A frame can be drawn as one diagnostic buffer instead of the picture, through the same passes, switched by one frame constant](render/shaders-diagnostic-buffers.md)
 - [Lit meshes are drawn in groups, each with a specialised pixel shader entry point written for DXC's codegen](render/shaders-entry-points-compile.md)
 - [Trees are leaf cards up close, cut crowns between and hazes far off, with coverage hashed where they stand](render/shaders-foliage.md)
 - [A frame runs its passes in a fixed order over a camera-relative HDR scene whose alpha carries what the later passes need](render/shaders-frame-pipeline.md)
@@ -205,6 +207,7 @@ decision, change its record in the same commit.
 ### shots
 
 - [shots writes its PNGs with its own compressing encoder](shots/encode-compressing-png.md)
+- [Fixture runs are compared image by image against the base's own rerun, and a scene's suspected pass is the earliest buffer that changed](shots/fixtures-compare.md)
 - [shots holds its output to 2,000 px on the long side](shots/shots-output-size.md)
 
 ### telemetry-plot
@@ -244,6 +247,7 @@ decision, change its record in the same commit.
 - [The surface a tire feels is smoothed across facet edges, picked by rank, and queried bit for bit the same way](track/track-contact-surface-smoothing.md)
 - [A track is built from a closed centreline into cross-sections every metre, with rules for kerbs, run-off, the pit lane and overlapping parts](track/track-geometry-and-materials.md)
 - [Surface grip is a dry value per material scaled towards a wet ratio by a quadratic wetness blend](track/track-surface-grip.md)
+- [A track's meshes and surfaces are checked by welding the render mesh, judging each defect against a band, and comparing the drawn height with the felt height](track/validate-geometry-and-surface-checks.md)
 
 ### track-editor
 
@@ -270,8 +274,8 @@ decision, change its record in the same commit.
 - [Dips and spikes in the lap's heights are bridged where they stand off a running median](track-import/build-despike.md)
 - [An asphalt edge is the half-way crossing of the step from dark asphalt to its brighter border](track-import/build-intensity-edges.md)
 - [A track is built from a smoothed OpenStreetMap outline, measured asphalt edges and a plane fitted to the LiDAR](track-import/build-pipeline.md)
-- [The road surface is fitted robustly, and its cross-section as a piecewise-linear profile](track-import/build-surface-fit.md)
 - [On a long straight the asphalt edges are straight lines fitted to the photo's edge hits](track-import/build-straight-edges.md)
+- [The road surface is fitted robustly, and its cross-section as a piecewise-linear profile](track-import/build-surface-fit.md)
 - [The width is capped where a bend would fold the track's inside](track-import/build-tight-bends.md)
 - [A Copernicus file that S3 answers 403 for is open sea, as one it answers 404 for](track-import/copernicus-s3-missing-tiles.md)
 - [The ground's cover is sorted from the aerial photo's colours, and beyond it from the far land's land use](track-import/cover-classification.md)

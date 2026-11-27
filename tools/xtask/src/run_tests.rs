@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -59,6 +59,25 @@ impl Options {
             self.packages.iter().flat_map(|p| ["-p".to_string(), p.clone()]).collect()
         }
     }
+
+    fn doc_selection(&self, with_library: &BTreeSet<String>) -> Option<Vec<String>> {
+        if self.packages.is_empty() {
+            return Some(vec!["--workspace".into()]);
+        }
+        let named: Vec<String> = self.packages.iter().filter(|p| with_library.contains(*p)).flat_map(|p| ["-p".to_string(), p.clone()]).collect();
+        (!named.is_empty()).then_some(named)
+    }
+}
+
+fn packages_with_library() -> BTreeSet<String> {
+    let out = super::cargo().args(["metadata", "--no-deps", "--format-version", "1"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let Some(v) = out.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) else { return BTreeSet::new() };
+    v["packages"].as_array().into_iter().flatten().filter(|p| has_library(&p["targets"])).filter_map(|p| p["name"].as_str().map(str::to_string)).collect()
+}
+
+fn has_library(targets: &Value) -> bool {
+    let library = |k: &Value| k.as_str().is_some_and(|k| matches!(k, "lib" | "rlib" | "dylib" | "proc-macro"));
+    targets.as_array().into_iter().flatten().any(|t| t["kind"].as_array().into_iter().flatten().any(library))
 }
 
 #[derive(Debug)]
@@ -74,7 +93,7 @@ struct Binary {
 #[derive(Debug)]
 enum Job {
     Binaries(Vec<Binary>),
-    Doc,
+    Doc(Vec<String>),
 }
 
 impl Job {
@@ -82,21 +101,21 @@ impl Job {
         let t = |key: &str| last.get(key).copied().unwrap_or(f64::INFINITY);
         match self {
             Job::Binaries(bs) => bs.iter().map(|b| t(&b.key)).sum(),
-            Job::Doc => t(DOC),
+            Job::Doc(_) => t(DOC),
         }
     }
 }
 
 const DOC: &str = "doc-tests";
 
-fn jobs(binaries: Vec<Binary>, doc: bool) -> Vec<Job> {
+fn jobs(binaries: Vec<Binary>, doc: Option<Vec<String>>) -> Vec<Job> {
     let (gpu, rest): (Vec<Binary>, Vec<Binary>) = binaries.into_iter().partition(|b| b.gpu);
     let mut jobs: Vec<Job> = rest.into_iter().map(|b| Job::Binaries(vec![b])).collect();
     if !gpu.is_empty() {
         jobs.push(Job::Binaries(gpu));
     }
-    if doc {
-        jobs.push(Job::Doc);
+    if let Some(selection) = doc {
+        jobs.push(Job::Doc(selection));
     }
     jobs
 }
@@ -129,13 +148,18 @@ pub fn main(args: &[String]) -> ExitCode {
     let built = started.elapsed().as_secs_f64();
     let last: BTreeMap<String, f64> = std::fs::read_to_string(TIMES).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let (count, gpu) = (binaries.len(), binaries.iter().filter(|b| b.gpu).count());
-    let mut jobs = jobs(binaries, o.doc);
+    let doc = if o.doc { o.doc_selection(&packages_with_library()) } else { None };
+    if o.doc && doc.is_none() {
+        eprintln!("xtask test: no doc tests: none of {} has a library", o.packages.join(", "));
+    }
+    let doc_tests = doc.is_some();
+    let mut jobs = jobs(binaries, doc);
     jobs.sort_by(|a, b| b.last(&last).total_cmp(&a.last(&last)));
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
     let workers = o.jobs.unwrap_or((threads / 2).max(1)).min(jobs.len().max(1));
     eprintln!(
         "xtask test: {count} test binaries ({gpu} on the GPU, one after another){}, {workers} at a time",
-        if o.doc { " and the doc tests" } else { "" }
+        if doc_tests { " and the doc tests" } else { "" }
     );
 
     let next = AtomicUsize::new(0);
@@ -148,7 +172,7 @@ pub fn main(args: &[String]) -> ExitCode {
                 while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let sent = match job {
                         Job::Binaries(bs) => bs.iter().all(|b| tx.send(run_binary(b, o)).is_ok()),
-                        Job::Doc => tx.send(run_doc(o)).is_ok(),
+                        Job::Doc(selection) => tx.send(run_doc(selection, o)).is_ok(),
                     };
                     if !sent {
                         break;
@@ -240,10 +264,10 @@ fn run_binary(b: &Binary, o: &Options) -> Done {
     done(&b.key, ok, seconds, head, body)
 }
 
-fn run_doc(o: &Options) -> Done {
+fn run_doc(selection: &[String], o: &Options) -> Done {
     let t0 = Instant::now();
     let mut cmd = super::cargo();
-    cmd.args(["test", "--doc"]).args(o.selection());
+    cmd.args(["test", "--doc"]).args(selection);
     if !o.test_args.is_empty() {
         cmd.arg("--").args(&o.test_args);
     }
@@ -317,5 +341,23 @@ mod tests {
         assert_eq!(o.selection(), ["-p", "apex-core"]);
         assert_eq!(Options::parse(&[]).unwrap().selection(), ["--workspace"]);
         assert!(Options::parse(&args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn doc_tests_only_for_packages_with_a_library() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let libs: BTreeSet<String> = ["apex-core".to_string()].into();
+        let o = Options::parse(&args(&["-p", "xtask", "-p", "apex-chassis-rig"])).unwrap();
+        assert_eq!(o.doc_selection(&libs), None);
+        let o = Options::parse(&args(&["-p", "xtask", "-p", "apex-core"])).unwrap();
+        assert_eq!(o.doc_selection(&libs), Some(args(&["-p", "apex-core"])));
+        assert_eq!(Options::parse(&[]).unwrap().doc_selection(&BTreeSet::new()), Some(args(&["--workspace"])));
+    }
+
+    #[test]
+    fn library_target_kinds() {
+        assert!(has_library(&serde_json::json!([{"kind": ["bin"]}, {"kind": ["lib"]}])));
+        assert!(has_library(&serde_json::json!([{"kind": ["proc-macro"]}])));
+        assert!(!has_library(&serde_json::json!([{"kind": ["bin"]}, {"kind": ["test"]}])));
     }
 }

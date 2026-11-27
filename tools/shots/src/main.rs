@@ -1,4 +1,5 @@
 mod encode;
+mod fixtures;
 mod font;
 mod image;
 
@@ -44,9 +45,22 @@ and any numbers.
   shots sheet DIR OUT [--cols N] [--width W]
       every PNG in DIR (by name), shrunk into a labelled contact sheet,
       N columns (default 4), each thumbnail W px wide (default: what fits)
+  shots fixtures BASE NOW OUT [--noise DIR] [--threshold T]
+      two `drive fixtures` runs (their output directories) compared image
+      by image, buffer by buffer: identical (SHA-256), within the noise
+      (a second run of the base, --noise BASE/twice: changed pixels and
+      mean difference at most twice its, past small floors) or changed;
+      for each image that moved, base | now | heat map and a mask of the
+      changed pixels (past T, default 2 of 255) under OUT/<scene>/, its
+      mean, max, share changed, PSNR and SSIM, and per scene the suspected
+      render pass (the earliest buffer that changed: depth, object,
+      normals, albedo, material, shadow, occlusion, beauty). OUT/report.md
+      and report.json; exits 1 when any image changed
 
 R is x,y,w,h in pixels, or fractions of the image's size when any value
-has a decimal point (`--rect 0.4,0.3,0.2,0.2`). Output's longest side is
+has a decimal point (`--rect 0.4,0.3,0.2,0.2`) or every value is 0 or 1
+(`--rect 0,0,1,1` is the whole image); a px suffix forces pixels
+(`--rect 0,0,1,1px`). Output's longest side is
 held to 2,000 px, what an agent sees unshrunk (`--max N` changes it,
 `--max 0` lifts it); a zoom that would pass it is reduced, and the zoom
 used is printed.";
@@ -66,6 +80,7 @@ struct Args {
     width: Option<usize>,
     max_side: Option<usize>,
     side: bool,
+    noise: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -93,6 +108,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--width" => out.width = Some(count(value("a width in pixels")?)?.max(1)),
             "--max" => out.max_side = Some(count(value("a size in pixels")?)?),
             "--side" => out.side = true,
+            "--noise" => out.noise = Some(PathBuf::from(value("a directory")?)),
             s if s.starts_with("--") => return Err(format!("unknown option {s} (see --help)")),
             _ => out.paths.push(PathBuf::from(a)),
         }
@@ -127,7 +143,17 @@ fn run(args: &[String]) -> Result<(), String> {
             paths(2, "DIR OUT")?;
             sheet(&a.paths[0], &a.paths[1], &a, max_side)
         }
-        other => Err(format!("unknown command {other:?}: crop, side, diff or sheet (see --help)")),
+        "fixtures" => {
+            paths(3, "BASE NOW OUT")?;
+            let threshold = a.threshold.unwrap_or(fixtures::DEFAULT_THRESHOLD);
+            let report = fixtures::compare(&a.paths[0], &a.paths[1], &a.paths[2], a.noise.as_deref(), threshold)?;
+            fixtures::print(&report, &a.paths[2]);
+            match report.changed() {
+                0 => Ok(()),
+                n => Err(format!("{n} image(s) changed beyond the noise (see {})", a.paths[2].join("report.md").display())),
+            }
+        }
+        other => Err(format!("unknown command {other:?}: crop, side, diff, sheet or fixtures (see --help)")),
     }
 }
 

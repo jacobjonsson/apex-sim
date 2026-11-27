@@ -9,6 +9,7 @@ pub mod scenery;
 mod spline;
 mod terrain;
 mod timing;
+pub mod validate;
 
 pub use library::{Selection, TrackEntry, TrackLibrary};
 pub use min_time::Refinement;
@@ -1997,7 +1998,7 @@ pub(crate) fn try_zandvoort_with(edit: impl FnOnce(&mut TrackDefinition)) -> Res
 mod tests {
     use super::*;
 
-    const OVAL: &str = r#"
+    pub(crate) const OVAL: &str = r#"
         name = "test oval"
         width = 10.0
         roughness = 0.0

@@ -417,7 +417,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
             let off = p.stations().iter().filter(|ps| !matches!(track.material_at(apex_core::math::Vec3::new(ps.centre.x, ps.centre.y, 1e6)), Material::Asphalt | Material::Line)).count();
             (p.length(), off)
         });
-        diagnostics::TrackFacts { length: track.length(), stations: track.stations().len(), width: (2.0 * lo, 2.0 * hi), asphalt_overlaps, kerb_overlaps, centre_off_mesh, z_min, pit }
+        diagnostics::TrackFacts { length: track.length(), stations: track.stations().len(), width: (2.0 * lo, 2.0 * hi), asphalt_overlaps, kerb_overlaps, centre_off_mesh, z_min, pit, geometry: track.validate(&apex_track::validate::Limits::default()) }
     });
 
     let far_ref = match &recipe.far {
@@ -922,7 +922,7 @@ mod tests {
         let committed = std::fs::read_to_string("../../data/tracks/zandvoort.toml").unwrap();
         let preview = std::fs::read_to_string(tmp.join("plain/zandvoort.toml")).unwrap().replace("../../data/tracks/import/", "data/tracks/import/");
         assert!(preview == committed, "a preview without edits differs from data/tracks/zandvoort.toml");
-        assert!(tmp.join("plain/zandvoort.far.toml").exists() && tmp.join("plain/diagnostics/report.txt").exists());
+        assert!(tmp.join("plain/zandvoort.far.toml").exists() && tmp.join("plain/diagnostics/report.txt").exists() && tmp.join("plain/diagnostics/geometry.txt").exists());
         let csv = std::fs::read_to_string(tmp.join("plain/diagnostics/stations.csv")).unwrap();
         assert!(csv.starts_with(crate::provenance::HEADER) && csv.lines().count() > 4000, "{} rows", csv.lines().count());
 

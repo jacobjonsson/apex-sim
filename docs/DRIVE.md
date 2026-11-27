@@ -63,6 +63,28 @@ This is `drive`'s manual (APE-443: it was the header of `tools/drive/src/main.rs
                              PATH`); `--set K=V` a parameter. No window,
                              no GPU, no devices (app/scenario.rs,
                              scenario/, trace.rs)
+  drive fixtures NAME|all|list   visual regression fixtures (APE-339):
+                             the named scenes in data/visual/fixtures.toml
+                             (where the car stands, the camera: orbit,
+                             cockpit or a camera on the track, the clock,
+                             weather, quality, textures, exposure, size),
+                             each rendered with the car parked and the
+                             physics in lockstep with the frames, to
+                             out/fixtures/<name>/beauty.png and its
+                             diagnostic buffers (`buffers`, all by
+                             default: depth.png, normals, albedo,
+                             material, shadow, occlusion, object; motion
+                             vectors are not available), and
+                             out/fixtures/manifest.json (every setting,
+                             the GPU, its vendor and device ids and
+                             driver version, each file's SHA-256).
+                             `--twice` renders them all again into
+                             out/fixtures/twice/ and says, per file,
+                             whether the two are identical bit for bit
+                             (or by how much they differ); `--out DIR`,
+                             `--file SPEC`. A window and the GPU (it
+                             queues on the GPU lock), no devices
+                             (app/fixtures.rs, fixtures.rs)
   drive textures            lists the photo-scanned texture sets
                              (data/textures/manifest.toml) and whether
                              they are fetched; `textures fetch

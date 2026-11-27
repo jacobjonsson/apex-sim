@@ -116,6 +116,45 @@ static const uint LAYER_SOIL = 3;
 static const uint LAYER_GRAVEL = 4;
 static const uint LAYER_MACRO = 5;
 
+static const uint VIEW_BEAUTY = 0;
+static const uint VIEW_DEPTH = 1;
+static const uint VIEW_NORMALS = 2;
+static const uint VIEW_ALBEDO = 3;
+static const uint VIEW_MATERIAL = 4;
+static const uint VIEW_SHADOW = 5;
+static const uint VIEW_OCCLUSION = 6;
+static const uint VIEW_OBJECT = 7;
+static const float VIEW_DEPTH_FAR = 20000.0;
+
+uint diagnostic_view()
+{
+    return (uint)(grade.z + 0.5);
+}
+
+bool diagnosing()
+{
+    return diagnostic_view() != VIEW_BEAUTY;
+}
+
+uint object_hash(uint v)
+{
+    uint s = v * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+float3 object_colour()
+{
+    uint h = object_hash(asuint(base.x));
+    h = object_hash(h ^ asuint(base.y));
+    h = object_hash(h ^ asuint(base.z));
+    h = object_hash(h ^ asuint(emissive.w));
+    h = object_hash(h ^ asuint(world._m03));
+    h = object_hash(h ^ asuint(world._m13));
+    h = object_hash(h ^ asuint(world._m23));
+    return float3(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u) / 255.0;
+}
+
 float tile_inv(uint layer)
 {
     return tiles[layer / 4][layer % 4];
@@ -393,8 +432,29 @@ float3 fresnel(float3 f0, float c)
     return f0 + (1.0 - f0) * k;
 }
 
+float4 diagnostic_texel(float3 albedo, float roughness, float metallic, float clearcoat, float3 wpos, float3 ng, float3 ns, float occlusion)
+{
+    uint view = diagnostic_view();
+    float3 c = 0.0;
+    if (view == VIEW_NORMALS)
+        c = normalize(ns) * 0.5 + 0.5;
+    else if (view == VIEW_ALBEDO)
+        c = albedo;
+    else if (view == VIEW_MATERIAL)
+        c = float3(saturate(roughness), saturate(metallic), saturate(clearcoat));
+    else if (view == VIEW_SHADOW)
+        c = dot(ng, sun_dir.xyz) > 0.0 ? sun_visibility(wpos, ng) * cloud_shadow(wpos) : 0.0;
+    else if (view == VIEW_OCCLUSION)
+        c = occlusion;
+    else if (view == VIEW_OBJECT)
+        c = object_colour();
+    return float4(c, 0.0);
+}
+
 float4 shade_detailed(float3 albedo, float roughness, float metallic, float clearcoat, float3 emitted, float3 wpos, float3 ng, float3 ns, float occlusion)
 {
+    [branch] if (diagnosing())
+        return diagnostic_texel(albedo, roughness, metallic, clearcoat, wpos, ng, ns, occlusion);
     float distance = length(wpos);
     float3 v = -wpos / max(distance, 1e-6);
     float3 l = sun_dir.xyz;
@@ -1314,6 +1374,8 @@ PSHazeIn vs_haze(VSColoredIn i)
 
 float4 ps_haze(PSHazeIn i, out uint coverage : SV_Coverage) : SV_Target
 {
+    if (diagnosing())
+        discard;
     float3 p = i.wpos + float3(camera.xy, camera.z);
     float footprint = length(fwidth(p));
     float3 v = -i.wpos / max(length(i.wpos), 1e-6);
@@ -1447,6 +1509,8 @@ float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, f
     float g = 0.65 * brush_noise(across / BRUSH_GRAIN) + 0.35 * brush_noise(across / (12.0 * BRUSH_GRAIN));
     float3 albedo = col * (1.0 + 0.25 * g);
     roughness = clamp(roughness * (1.0 + 0.6 * g), 0.03, 1.0);
+    [branch] if (diagnosing())
+        return diagnostic_texel(albedo, roughness, metallic, 0.0, wpos, ng, ng, 1.0);
 
     float distance = length(wpos);
     float3 v = -wpos / max(distance, 1e-6);
@@ -1664,6 +1728,8 @@ float3 unproject(float2 ndc, float depth)
 
 float4 ps_sky(PSFull i) : SV_Target
 {
+    [branch] if (diagnosing())
+        return float4(0.0, 0.0, 0.0, 0.0);
     float3 d = normalize(unproject(i.ndc, 1.0));
     float3 c = clear_sky(d);
     float t = layer_distance(max(d.z, 0.002));
@@ -2093,6 +2159,8 @@ float spoke_coverage(float angle, float radius, float count, float half_width, f
 
 float4 shade_glass(float roughness, float3 wpos, float3 nrm)
 {
+    if (diagnosing())
+        discard;
     float3 v = -wpos / max(length(wpos), 1e-6);
     float3 n = normalize(nrm);
     if (dot(n, v) < 0.0)
@@ -2273,6 +2341,8 @@ PSParticleIn vs_particle(VSParticleIn i)
 
 float4 ps_particle(PSParticleIn i) : SV_Target
 {
+    if (diagnosing())
+        discard;
     uint kind = (uint)(i.info.x + 0.5);
     float seed = i.info.y;
     float radius = i.info.z;
@@ -2353,6 +2423,8 @@ PSRainIn vs_rain(uint corner : SV_VertexID, uint drop : SV_InstanceID)
 
 float4 ps_rain(PSRainIn i) : SV_Target
 {
+    if (diagnosing())
+        discard;
     float profile = 1.0 - abs(i.uv.x);
     return float4(i.color, saturate(i.alpha * profile * 2.0));
 }
@@ -2437,6 +2509,8 @@ PSVisorIn vs_visor_drop(uint corner : SV_VertexID, uint id : SV_InstanceID)
 
 float4 ps_visor_drop(PSVisorIn i) : SV_Target
 {
+    if (diagnosing())
+        discard;
     float2 e = i.e;
     float dd = dot(e, e);
     if (dd >= 1.0)
@@ -2490,6 +2564,23 @@ float3 reflection_at(Texture2D<float4> tex, int2 p, float d, float2 rate)
     return sum / weight;
 }
 
+float4 diagnostic_pixel(int2 p, float d0, float ao)
+{
+    uint view = diagnostic_view();
+    if (view == VIEW_DEPTH)
+    {
+        float v = d0 > 0.0 ? saturate(log2(1.0 / d0) / log2(VIEW_DEPTH_FAR / NEAR)) : 1.0;
+        return float4(v, v, v, 1.0);
+    }
+    float3 c = 0.0;
+    [unroll] for (int s = 0; s < MSAA_SAMPLES; ++s)
+        c += LOAD_HDR(p, s).rgb;
+    c /= MSAA_SAMPLES;
+    if (view == VIEW_OCCLUSION && d0 > 0.0)
+        c *= ao;
+    return float4(saturate(c), 1.0);
+}
+
 float4 ps_composite(float4 pos : SV_Position) : SV_Target
 {
     int2 p = int2(pos.xy);
@@ -2515,6 +2606,8 @@ float4 ps_composite(float4 pos : SV_Position) : SV_Target
             }
         ao = sum / weight;
     }
+    [branch] if (diagnosing())
+        return diagnostic_pixel(p, d0, ao);
     float4 h0 = LOAD_HDR(p, 0);
     float3 reflection = 0.0;
     [branch] if (surface.x > 0.5 && h0.a >= 2.0)

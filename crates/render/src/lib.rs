@@ -49,6 +49,73 @@ pub struct Camera {
     pub vertical_fov: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum Diagnostic {
+    #[default]
+    Beauty,
+    Depth,
+    Normals,
+    Albedo,
+    Material,
+    Shadow,
+    Occlusion,
+    Object,
+}
+
+impl Diagnostic {
+    pub const ALL: [Diagnostic; 8] =
+        [Diagnostic::Beauty, Diagnostic::Depth, Diagnostic::Normals, Diagnostic::Albedo, Diagnostic::Material, Diagnostic::Shadow, Diagnostic::Occlusion, Diagnostic::Object];
+
+    pub const UNAVAILABLE: [(&'static str, &'static str); 1] = [("motion", "no motion vectors: the renderer keeps no velocity buffer (it has no temporal passes)")];
+
+    pub fn index(self) -> u32 {
+        self as u32
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Diagnostic::Beauty => "beauty",
+            Diagnostic::Depth => "depth",
+            Diagnostic::Normals => "normals",
+            Diagnostic::Albedo => "albedo",
+            Diagnostic::Material => "material",
+            Diagnostic::Shadow => "shadow",
+            Diagnostic::Occlusion => "occlusion",
+            Diagnostic::Object => "object",
+        }
+    }
+
+    pub fn what(self) -> &'static str {
+        match self {
+            Diagnostic::Beauty => "the finished picture: lit, tone mapped and graded",
+            Diagnostic::Depth => "distance from the eye, log scale from 5 cm (black) to 20 km (white), the sky white",
+            Diagnostic::Normals => "the shading normal in world axes, x y z as red green blue (0.5 is zero)",
+            Diagnostic::Albedo => "the surface's base colour before lighting",
+            Diagnostic::Material => "roughness, metallic and clearcoat as red, green and blue",
+            Diagnostic::Shadow => "sunlight reaching the surface: the shadow map and the clouds' shadow (white is full sun)",
+            Diagnostic::Occlusion => "ambient occlusion: the material's own times the screen-space pass",
+            Diagnostic::Object => "a colour per draw, from its material and placement",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Diagnostic> {
+        Diagnostic::ALL.into_iter().find(|d| d.name() == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver: Option<String>,
+}
+
+pub fn driver_version(umd: i64) -> String {
+    let v = umd as u64;
+    format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Grade {
     pub contrast: f32,
@@ -547,6 +614,23 @@ fn views(scene: &Scene, width: u32, height: u32, out: &mut Vec<(u32, u32, Mat4)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_have_distinct_names_and_indices_in_order() {
+        for (k, d) in Diagnostic::ALL.into_iter().enumerate() {
+            assert_eq!(d.index() as usize, k);
+            assert_eq!(Diagnostic::parse(d.name()), Some(d));
+        }
+        assert_eq!(Diagnostic::default(), Diagnostic::Beauty);
+        assert_eq!(Diagnostic::parse("motion"), None);
+    }
+
+    #[test]
+    fn the_driver_version_reads_as_four_words() {
+        let umd = (32i64 << 48) | (1i64 << 32) | (15i64 << 16) | 6094;
+        assert_eq!(driver_version(umd), "32.1.15.6094");
+        assert_eq!(driver_version(-1), "65535.65535.65535.65535");
+    }
 
     fn front_facing(vp: &Mat4, tri: [[f64; 3]; 3]) -> bool {
         let ndc = tri.map(|p| {

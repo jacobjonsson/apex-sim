@@ -59,6 +59,8 @@ pub(crate) struct RenderReport {
     pub(crate) frames: u64,
     pub(crate) quality: &'static str,
     pub(crate) adapter: Option<String>,
+    pub(crate) adapter_info: Option<apex_render::AdapterInfo>,
+    pub(crate) msaa: u32,
     pub(crate) audio: Option<apex_platform::audio::AudioStats>,
     pub(crate) timing: super::summary::RunTiming,
     pub(crate) allocations: Option<FrameAllocations>,
@@ -559,6 +561,7 @@ pub(crate) fn render_loop(
         let visor = view.map_or(!chase, |v| v.visor() || (matches!(v, ShotView::Live) && !chase));
         let moving = view.is_none_or(|v| v.moves_with_the_car());
         profile_scope!("render submit");
+        renderer.set_diagnostic(pending_shot.map_or(apex_render::Diagnostic::Beauty, |s| s.diagnostic));
         renderer.render(&Scene {
             camera,
             boxes: &boxes,
@@ -726,6 +729,8 @@ pub(crate) fn render_loop(
         frames: renderer.frames(),
         quality: display.quality.name(),
         adapter: renderer.adapter_name(),
+        adapter_info: renderer.adapter_info(),
+        msaa: renderer.msaa_samples(),
         audio: audio.as_ref().map(|a| a.stats()),
         timing: super::summary::RunTiming::default(),
         allocations: frame_meter.allocations(),

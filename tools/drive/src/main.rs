@@ -38,6 +38,8 @@ mod livery;
 mod skin;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod scenario;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod fixtures;
 mod trace;
 mod walls;
 #[cfg(windows)]
@@ -77,6 +79,7 @@ mod app {
     mod audio;
     mod bench;
     mod calibrate;
+    mod fixtures;
     mod front_end;
     mod lap;
     mod playback;
@@ -130,6 +133,7 @@ mod app {
         Tracks,
         Textures(crate::textures::Action),
         Scenario(self::scenario::Action),
+        Fixtures(crate::fixtures::Action),
         DashBeacon,
         Run(Mode, Box<Options>),
     }
@@ -193,6 +197,7 @@ mod app {
             Some("tracks") => return nothing_after("tracks").map(|()| Cli::Tracks),
             Some("textures") => return crate::textures::parse(&args[1..]).map(Cli::Textures),
             Some("scenario") => return self::scenario::parse(&args[1..]).map(Cli::Scenario),
+            Some("fixtures") => return crate::fixtures::parse_args(&args[1..]).map(Cli::Fixtures),
             Some("dash-beacon") => return nothing_after("dash-beacon").map(|()| Cli::DashBeacon),
             Some("drive") => {
                 return Err("unknown command \"drive\": the program is drive already, so the menu is `drive menu` \
@@ -445,6 +450,7 @@ mod app {
             Cli::Tracks => return list_tracks(Path::new("data")),
             Cli::Textures(action) => return Ok(crate::textures::command(&action)?),
             Cli::Scenario(action) => return self::scenario::command(&action),
+            Cli::Fixtures(action) => return self::fixtures::command(&action),
             Cli::DashBeacon => {
                 dash::beacon();
                 return Ok(());

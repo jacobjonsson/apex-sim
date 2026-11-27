@@ -46,6 +46,7 @@ pub(crate) struct Shot {
     pub(crate) min_steer: f64,
     pub(crate) until: f64,
     pub(crate) wheel_left: bool,
+    pub(crate) diagnostic: apex_render::Diagnostic,
 }
 
 impl Shot {

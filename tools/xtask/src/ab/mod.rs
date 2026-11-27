@@ -41,6 +41,14 @@ RUN (default: lap preview):
                       powertrain. The first step that differs at all, the
                       first beyond a channel's tolerance, every channel's
                       delta there, and per channel where it first moved
+  fixtures[:NAMES]    drive fixtures NAMES (all) --twice: the visual
+                      regression scenes, every buffer (beauty, depth,
+                      normals, albedo, material, shadow, occlusion,
+                      object) compared by shots fixtures against the
+                      base's own second run as the noise floor; each
+                      image that moved as base | now | heat map with a
+                      mask, its PSNR and SSIM, and per scene the
+                      suspected render pass
 
 Options:
   --repeats N         timed runs (preview, bench, perf) N times on each side,
@@ -149,6 +157,7 @@ enum Kind {
     TireRig,
     Parking,
     Trajectory,
+    Fixtures,
 }
 
 impl Kind {
@@ -203,11 +212,18 @@ impl RunSpec {
             "chassis-rig" => none(Kind::ChassisRig),
             "tire-rig" => none(Kind::TireRig),
             "trajectory" => Ok(Self { kind: Kind::Trajectory, param: number("1", true)? }),
+            "fixtures" => {
+                let p = param.clone().unwrap_or_else(|| "all".into());
+                if p.is_empty() || p.starts_with('-') || p == "list" {
+                    return Err(format!("{s}: fixtures:NAME[,NAME] or fixtures:all"));
+                }
+                Ok(Self { kind: Kind::Fixtures, param: p })
+            }
             "parking" | "ffb-replay" => match param.as_deref() {
                 None | Some("parking") => Ok(Self { kind: Kind::Parking, param: String::new() }),
                 Some(_) => Err(format!("{s}: only ffb-replay's parking sweep runs here")),
             },
-            other => Err(format!("unknown run {other:?} (lap, preview, bench, perf, scenario, chassis-rig, tire-rig, parking, trajectory)")),
+            other => Err(format!("unknown run {other:?} (lap, preview, bench, perf, scenario, chassis-rig, tire-rig, parking, trajectory, fixtures)")),
         }
     }
 
@@ -222,6 +238,7 @@ impl RunSpec {
             Kind::TireRig => "tire-rig",
             Kind::Parking => "parking",
             Kind::Trajectory => "trajectory",
+            Kind::Fixtures => "fixtures",
         };
         if self.param.is_empty() { base.into() } else { format!("{base}:{}", self.param) }
     }
@@ -248,6 +265,7 @@ impl RunSpec {
             Kind::ChassisRig | Kind::TireRig => Vec::new(),
             Kind::Parking => vec![s("parking")],
             Kind::Trajectory => vec![s("lap"), self.param.clone(), s("--record"), p(&files.tape)],
+            Kind::Fixtures => vec![s("fixtures"), self.param.clone(), s("--out"), p(&files.shots), s("--twice")],
         };
         if summary && self.kind.summary() {
             a.extend([s("--summary"), p(&files.summary)]);
@@ -337,7 +355,7 @@ fn attempt(spec: &RunSpec, s: &SideSetup, dir: &Path, rep: usize, extra: &[Strin
     } else {
         refusal(&log).map(|l| format!("{} refused it: {}", s.side.name(), l.trim()))
     };
-    let shots = (spec.kind == Kind::Preview && files.shots.is_dir()).then_some(files.shots);
+    let shots = (matches!(spec.kind, Kind::Preview | Kind::Fixtures) && files.shots.is_dir()).then_some(files.shots);
     Attempt { ok, log: files.log, doc, jsonl, no_summary, error, shots, seconds: t0.elapsed().as_secs_f64() }
 }
 
@@ -350,12 +368,73 @@ struct ShotDiff {
     noise_pct: Option<f64>,
     image: PathBuf,
     error: Option<String>,
+    judged: Option<bool>,
 }
 
 impl ShotDiff {
     fn beyond_noise(&self) -> bool {
-        self.error.is_some() || self.changed_pct > self.noise_pct.map_or(0.0, |n| 2.0 * n + 0.01)
+        self.error.is_some() || self.judged.unwrap_or_else(|| self.changed_pct > self.noise_pct.map_or(0.0, |n| 2.0 * n + 0.01))
     }
+}
+
+fn compare_fixtures(shots_exe: &Path, base: &Path, now: &Path, out: &Path) -> (Vec<ShotDiff>, Vec<String>) {
+    let _ = fs::remove_dir_all(out);
+    let noise = base.join("twice");
+    let mut cmd = Command::new(shots_exe);
+    cmd.arg("fixtures").arg(base).arg(now).arg(out);
+    if noise.join("manifest.json").is_file() {
+        cmd.arg("--noise").arg(&noise);
+    }
+    let ran = cmd.stdin(Stdio::null()).output();
+    let report = fs::read_to_string(out.join("report.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let Some(r) = report else {
+        let why = match ran {
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+            Err(e) => e.to_string(),
+        };
+        return (Vec::new(), vec![format!("fixtures: no comparison: {why}")]);
+    };
+    let images = r["images"].as_array().cloned().unwrap_or_default();
+    let identical = images.iter().filter(|i| i["verdict"] == "identical").count();
+    let mut notes = vec![format!(
+        "fixtures: {} images, {identical} identical bit for bit, {} within the base's own run-to-run noise, {} changed (shots fixtures: {})",
+        images.len(),
+        images.iter().filter(|i| i["verdict"] == "within noise").count(),
+        r["changed"].as_u64().unwrap_or(0),
+        out.join("report.md").display()
+    )];
+    notes.extend(r["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(|n| format!("fixtures: {n}")));
+    for s in r["scenes"].as_array().into_iter().flatten().filter(|s| s["changed"].as_array().is_some_and(|c| !c.is_empty())) {
+        let changed: Vec<&str> = s["changed"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        notes.push(format!(
+            "fixtures: {} changed {}; suspected pass: {}: {}",
+            s["scene"].as_str().unwrap_or_default(),
+            changed.join(", "),
+            s["suspect"]["buffer"].as_str().unwrap_or("?"),
+            s["suspect"]["pass"].as_str().unwrap_or("?")
+        ));
+    }
+    let unpaired: Vec<&str> = r["unpaired"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !unpaired.is_empty() {
+        notes.push(format!("fixtures: unpaired: {}", unpaired.join(", ")));
+    }
+    let pct = |v: &Value| v.as_f64().map(|x| 100.0 * x);
+    let mut diffs: Vec<ShotDiff> = images
+        .iter()
+        .filter(|i| i["verdict"] != "identical")
+        .map(|i| ShotDiff {
+            name: format!("{}/{}", i["scene"].as_str().unwrap_or_default(), i["buffer"].as_str().unwrap_or_default()),
+            mean: i["metrics"]["mean"].as_f64().unwrap_or(f64::NAN),
+            max: i["metrics"]["max"].as_f64().unwrap_or(f64::NAN),
+            changed_pct: pct(&i["metrics"]["changed_share"]).unwrap_or(f64::NAN),
+            noise_pct: pct(&i["noise"]["changed_share"]),
+            image: out.join(i["image"].as_str().unwrap_or_default()),
+            error: None,
+            judged: Some(i["verdict"] == "changed"),
+        })
+        .collect();
+    diffs.sort_by(|a, b| b.beyond_noise().cmp(&a.beyond_noise()).then(b.changed_pct.total_cmp(&a.changed_pct)));
+    (diffs, notes)
 }
 
 fn diff_shots(shots_exe: &Path, base: &Path, now: &Path, out: &Path) -> (Vec<ShotDiff>, Vec<String>) {
@@ -374,7 +453,7 @@ fn diff_shots(shots_exe: &Path, base: &Path, now: &Path, out: &Path) -> (Vec<Sho
         .map(|name| {
             let image = out.join(name);
             let res = Command::new(shots_exe).arg("diff").arg(base.join(name)).arg(now.join(name)).arg(&image).arg("--side").stdin(Stdio::null()).output();
-            let mut d = ShotDiff { name: name.clone(), mean: f64::NAN, max: f64::NAN, changed_pct: f64::NAN, noise_pct: None, image, error: None };
+            let mut d = ShotDiff { name: name.clone(), mean: f64::NAN, max: f64::NAN, changed_pct: f64::NAN, noise_pct: None, image, error: None, judged: None };
             match res {
                 Ok(o) if o.status.success() => {
                     let text = String::from_utf8_lossy(&o.stdout).to_string();
@@ -494,7 +573,9 @@ fn run_one(spec: &RunSpec, o: &Options, sides: &[SideSetup; 2], dir: &Path, shot
     }
     let structured = base.iter().chain(&now).all(|a| a.doc.is_some() || a.jsonl.is_some());
     let mut sheet = Sheet::default();
-    if structured {
+    if spec.kind == Kind::Fixtures {
+        out.mode = "fixtures";
+    } else if structured {
         for (side, tries) in [(Side::Base, &base), (Side::Now, &now)] {
             for a in tries.iter() {
                 let entries = match (spec.kind, &a.doc, &a.jsonl) {
@@ -528,7 +609,11 @@ fn run_one(spec: &RunSpec, o: &Options, sides: &[SideSetup; 2], dir: &Path, shot
         }
     }
     out.rows = sheet.rows();
-    if let (Some(exe), Some(b), Some(n)) = (shots_exe, base.first().and_then(|a| a.shots.as_ref()), now.first().and_then(|a| a.shots.as_ref())) {
+    if let (Kind::Fixtures, Some(exe), Some(b), Some(n)) = (spec.kind, shots_exe, base.first().and_then(|a| a.shots.as_ref()), now.first().and_then(|a| a.shots.as_ref())) {
+        let (diffs, notes) = compare_fixtures(exe, b, n, &dir.join("fixtures"));
+        out.shots = diffs;
+        out.notes.extend(notes);
+    } else if let (Some(exe), Some(b), Some(n)) = (shots_exe, base.first().and_then(|a| a.shots.as_ref()), now.first().and_then(|a| a.shots.as_ref())) {
         let (mut diffs, lonely) = diff_shots(exe, b, n, &dir.join("shots"));
         if let Some(b2) = base.get(1).and_then(|a| a.shots.as_ref()) {
             let (noise, _) = diff_shots(exe, b, b2, &dir.join("shots").join("base-vs-base"));
@@ -692,7 +777,7 @@ fn ab(o: &Options, root: &Path, cache: &Path) -> Result<ExitCode, String> {
 
     let t1 = Instant::now();
     let mut now_bins = bins.clone();
-    let wants_shots = o.runs.iter().any(|r| r.kind == Kind::Preview);
+    let wants_shots = o.runs.iter().any(|r| matches!(r.kind, Kind::Preview | Kind::Fixtures));
     if wants_shots {
         now_bins.push(("apex-shots", "shots"));
     }
@@ -831,13 +916,14 @@ fn markdown(h: &Header, outcomes: &[Outcome], rel: &dyn Fn(&Path) -> String) -> 
             let measured = r.shots.iter().any(|d| d.noise_pct.is_some());
             let beyond = r.shots.iter().filter(|d| d.beyond_noise()).count();
             s += &format!(
-                "\nShots: {} compared, {} unchanged (no pixel off by more than 8 of 255), {} changed{} (each image: base | now | heat map).\n",
+                "\nShots: {} compared, {} unchanged ({}), {} changed{} (each image: base | now | heat map).\n",
                 r.shots.len(),
                 r.shots.iter().filter(|d| d.error.is_none() && d.changed_pct == 0.0).count(),
+                if r.spec.kind == Kind::Fixtures { "images identical bit for bit are not listed; past 2 of 255" } else { "no pixel off by more than 8 of 255" },
                 changed.len(),
                 if measured { format!(", {beyond} beyond the base's own run-to-run change") } else { String::new() },
             );
-            if !measured && !changed.is_empty() {
+            if !measured && !changed.is_empty() && r.spec.kind == Kind::Preview {
                 s += "The preview runs in real time, so a moving car's shot lands up to a frame apart and its road texture shifts with no change at all (mirror, sparks and cockpit shots: up to 60 % of pixels); `--repeats 2` diffs two base runs to measure that.\n";
             }
             if !changed.is_empty() {
@@ -945,6 +1031,11 @@ mod tests {
         assert_eq!(&bench.args(&b, false, &[])[..4], ["bench", "4", "--skies", "june"]);
         assert_eq!(bench.args(&b, false, &["--skies".into(), "all".into()]), ["bench", "4", "--skies", "all"]);
         assert_eq!(RunSpec::parse("perf").unwrap().args(&b, false, &[]), ["preview", "12", "--volume", "0"]);
+        let fixtures = RunSpec::parse("fixtures:ff1600_side,zandvoort_tarzan").unwrap();
+        let a = fixtures.args(&b, true, &[]);
+        assert_eq!((a[0].as_str(), a[1].as_str(), a[2].as_str(), a[4].as_str(), a.len()), ("fixtures", "ff1600_side,zandvoort_tarzan", "--out", "--twice", 5));
+        assert_eq!(RunSpec::parse("fixtures").unwrap().name(), "fixtures:all");
+        assert!(RunSpec::parse("fixtures:list").is_err() && !Kind::Fixtures.timed() && !Kind::Fixtures.summary());
         assert_eq!(RunSpec::parse("scenario:a,b").unwrap().dir_name(), "scenario-a-b");
         let t = RunSpec::parse("trajectory:2").unwrap();
         assert_eq!(t.args(&b, true, &extra), ["lap".to_string(), "2".into(), "--record".into(), dir.join("inputs.replay").display().to_string(), "--track".into(), "t".into()]);

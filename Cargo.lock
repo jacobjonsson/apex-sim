@@ -111,6 +111,7 @@ name = "apex-shots"
 version = "0.1.0"
 dependencies = [
  "apex-render",
+ "serde_json",
 ]
 
 [[package]]
