@@ -7,6 +7,7 @@ const HALF_LENGTHS: [f64; 3] = [120.0, 60.0, 30.0];
 const AMPLITUDES: [f64; 3] = [1.0, 0.5, 0.25];
 const GAIN: f64 = 1e-4;
 const SAME: f64 = 1e-9;
+const STEERING_SHARE: f64 = 0.99;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Refinement {
@@ -37,7 +38,7 @@ impl RacingLine {
                             for _ in 0..4 {
                                 tried += 1;
                                 match work.try_bump(centre, l, sign * amplitude) {
-                                    Some(gain) if gain < -GAIN => {
+                                    Some(gain) if gain < -GAIN && work.steerable() => {
                                         work.accept();
                                         kept += 1;
                                     }
@@ -85,6 +86,9 @@ struct Work<'a, P, D> {
     drag: &'a D,
     geometry: Vec<(usize, Geometry)>,
     passes: Vec<usize>,
+    steering_limit: f64,
+    steering_kept: Vec<f64>,
+    window: (isize, isize),
 }
 
 #[derive(Clone, Copy)]
@@ -143,7 +147,35 @@ impl<'a, P: Fn(f64) -> f64, D: Fn(f64) -> f64> Work<'a, P, D> {
             drag,
             geometry: Vec::new(),
             passes: Vec::new(),
+            steering_limit: 0.0,
+            steering_kept: Vec::new(),
+            window: (0, -1),
         }
+        .with_steering_limit()
+    }
+
+    fn with_steering_limit(mut self) -> Self {
+        self.steering_kept = (0..self.n()).map(|k| self.steering(k)).collect();
+        let mut all = self.steering_kept.clone();
+        all.sort_by(f64::total_cmp);
+        self.steering_limit = all[((all.len() - 1) as f64 * STEERING_SHARE) as usize];
+        self
+    }
+
+    fn steering(&self, k: usize) -> f64 {
+        let n = self.n();
+        let (before, after) = ((k + n - 1) % n, (k + 1) % n);
+        let turn = (self.line.curvature[after] - self.line.curvature[before]) / (self.seg[before] + self.seg[k]).max(1e-9);
+        self.speed[k] * self.speed[k] * turn.abs()
+    }
+
+    fn touched(&self) -> impl Iterator<Item = usize> + '_ {
+        let (from, to) = self.window;
+        (from..=to).map(|i| self.idx(i)).chain(self.passes.iter().copied())
+    }
+
+    fn steerable(&self) -> bool {
+        self.touched().all(|k| self.steering(k) <= self.steering_limit.max(self.steering_kept[k]))
     }
 
     fn n(&self) -> usize {
@@ -240,10 +272,20 @@ impl<'a, P: Fn(f64) -> f64, D: Fn(f64) -> f64> Work<'a, P, D> {
             }
             i += 1;
         }
+        self.window = (g0 - 1, g1 + 1);
         Some(gain)
     }
 
     fn accept(&mut self) {
+        let (from, to) = self.window;
+        for i in from..=to {
+            let k = self.idx(i);
+            self.steering_kept[k] = self.steering(k);
+        }
+        for j in 0..self.passes.len() {
+            let k = self.passes[j];
+            self.steering_kept[k] = self.steering(k);
+        }
         for &(k, _) in &self.geometry {
             self.seg_kept[k] = self.seg[k];
         }
@@ -310,6 +352,27 @@ mod tests {
         }
         assert_eq!(work.line.offsets, line.offsets);
         assert_eq!(work.speed, work.speed_kept);
+    }
+
+    #[test]
+    fn a_bump_the_car_cannot_steer_is_refused_and_the_refined_line_steers_no_harder() {
+        let track = track("zandvoort");
+        let line = RacingLine::minimum_curvature(&track, 1.2);
+        let (grip, power, drag) = car();
+        let mut work = Work::new(&line, &track, 1.2, &[], &grip, &power, &drag);
+        let limit = work.steering_limit;
+        assert!(limit > 0.0 && limit.is_finite());
+        work.try_bump(2000, 4, 1.0).expect("moved");
+        assert!(!work.steerable(), "a kink 8 m long");
+        work.reject();
+        let (refined, report) = line.minimum_time(&track, 1.2, &grip, &power, &drag);
+        assert!(report.kept > 0 && report.after < report.before, "{report:?}");
+        let start = Work::new(&line, &track, 1.2, &[], &grip, &power, &drag);
+        let check = Work::new(&refined, &track, 1.2, &[], &grip, &power, &drag);
+        let speed = refined.speed_profile(&grip, &power, &drag).speed;
+        let check = Work { speed, ..check };
+        let harder = (0..check.n()).filter(|&k| check.steering(k) > limit.max(start.steering(k)) * (1.0 + 1e-6) + 1e-9).count();
+        assert_eq!(harder, 0, "stations where the refined line asks more steering than {limit:.3} and than the minimum-curvature line there");
     }
 
     #[test]
