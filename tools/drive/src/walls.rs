@@ -90,7 +90,7 @@ impl Barriers {
         if let Some(w) = &self.walls {
             w.forces(&self.shape, &state, &self.params, &mut self.ids, &mut self.contacts);
             if crate::trace::on() {
-                crate::trace::walls(0, &self.contacts, w, state.velocity.length());
+                crate::trace::walls(0, &self.contacts, w, state.velocity);
             }
         }
         contact::apply(car, &self.shape, &self.contacts, 1e-3);

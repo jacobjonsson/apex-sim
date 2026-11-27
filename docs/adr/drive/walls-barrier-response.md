@@ -1,8 +1,8 @@
 # Barriers are hard, damped walls per material: concrete stays crushed, rails, tyres and fences spring back
 
 - Status: accepted
-- Code: `tools/drive/src/walls.rs` (`answer`, `*_UNLOAD`, `of_scenery`, `Barriers::before_step`, `Barriers::kingpin_kick`, `MAX_KICK`)
-- Issues: APE-29, APE-30, APE-191, APE-277, APE-357
+- Code: `tools/drive/src/walls.rs` (`answer`, `*_UNLOAD`, `of_scenery`, `Barriers::before_step`, `Barriers::kingpin_kick`, `MAX_KICK`), `tools/drive/src/scenario/list.rs` (`BARRIER_HIT_25`)
+- Issues: APE-29, APE-30, APE-191, APE-277, APE-357, APE-480
 
 ## Context
 
@@ -52,3 +52,12 @@ fence         0.05      1.5e5    5.0e3      0.5   0.2
 
 The trace names a wall's kind from these numbers (`kind_of`), so two kinds
 must not share all five.
+
+A hit's rebound is its speed back off the wall across it (the trace's
+`away`, the body's velocity along the deepest contact's normal at the
+hit's last step) over its closing speed into it; `barrier_hit_25`'s
+`max_out` (0.35) bounds that, and the speed out must not exceed the speed
+in (APE-480). Its total speed out against in would count what a glancing
+hit keeps sliding along the wall: at 52 degrees into Zandvoort's tyres
+(s 3460) the car comes back at 0.16 of its closing speed but keeps 0.36
+of its speed.

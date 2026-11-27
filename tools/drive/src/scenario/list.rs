@@ -29,7 +29,7 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
         Param { key: "speed", default: 25.0, about: "speed at the start [m/s]" },
         Param { key: "run_up", default: 20.0, about: "start this far before the bend's tightest point [m]" },
         Param { key: "max_contact", default: 0.5, about: "longest the first hit may hold the car [s]" },
-        Param { key: "max_out", default: 0.35, about: "leaves the barrier at most this share of its speed into it" },
+        Param { key: "max_out", default: 0.35, about: "comes back off the barrier, across it, at most this share of its closing speed into it" },
     ],
     setup: |site, p, seed| {
         let mut s = Setup::new(site, true, p);
@@ -65,11 +65,16 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
         } },
         Check { name: "the barrier takes its speed", test: |r| {
             let max = r.params.get("max_out");
-            let into = r.events.iter().find_map(|e| match e.what { What::Barrier { speed, .. } => Some(speed), _ => None });
-            let out = r.events.iter().find_map(|e| match e.what { What::BarrierEnd { speed, .. } => Some(speed), _ => None });
+            let into = r.events.iter().find_map(|e| match e.what { What::Barrier { speed, closing, .. } => Some((speed, closing)), _ => None });
+            let out = r.events.iter().find_map(|e| match e.what { What::BarrierEnd { speed, away, .. } => Some((speed, away)), _ => None });
             match (into, out) {
-                (Some(i), Some(o)) if o <= max * i => Ok(format!("in at {i:.1} m/s, out at {o:.1} m/s ({:.2})", o / i)),
-                (Some(i), Some(o)) => Err(format!("in at {i:.1} m/s, out at {o:.1} m/s ({:.2}, over {max})", o / i)),
+                (Some((_, closing)), Some((_, away))) if away > max * closing => {
+                    Err(format!("into it at {closing:.1} m/s, back off it at {away:.1} m/s ({:.2}, over {max})", away / closing))
+                }
+                (Some((speed, _)), Some((out, _))) if out > speed => Err(format!("in at {speed:.1} m/s, out faster at {out:.1} m/s")),
+                (Some((speed, closing)), Some((out, away))) => {
+                    Ok(format!("into it at {closing:.1} m/s, back off it at {away:.1} m/s ({:.2}); in at {speed:.1} m/s, out at {out:.1} m/s", away / closing))
+                }
                 _ => Err("no hit".into()),
             }
         } },
@@ -80,9 +85,9 @@ pub const BARRIER_HIT_25: Scenario = Scenario {
     ],
     numbers: |r| match r.events.iter().find_map(|e| match e.what { What::Barrier { kind, speed, closing, angle, .. } => Some((kind, speed, closing, angle)), _ => None }) {
         Some((kind, speed, closing, angle)) => {
-            let end = r.events.iter().find_map(|e| match e.what { What::BarrierEnd { dur, peak, speed, .. } => Some((dur, peak, speed)), _ => None });
-            let (dur, peak, out) = end.unwrap_or((0.0, 0.0, 0.0));
-            format!("{kind} at {speed:.1} m/s ({closing:.1} closing, {angle:.0} deg); held {dur:.3} s, peak {:.0} kN, out at {out:.1} m/s", peak / 1e3)
+            let end = r.events.iter().find_map(|e| match e.what { What::BarrierEnd { dur, peak, speed, away, .. } => Some((dur, peak, speed, away)), _ => None });
+            let (dur, peak, out, away) = end.unwrap_or((0.0, 0.0, 0.0, 0.0));
+            format!("{kind} at {speed:.1} m/s ({closing:.1} closing, {angle:.0} deg); held {dur:.3} s, peak {:.0} kN, out at {out:.1} m/s ({away:.1} away)", peak / 1e3)
         }
         None => "no hit".into(),
     },

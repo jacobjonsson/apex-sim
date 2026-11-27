@@ -1,3 +1,4 @@
+use apex_core::math::Vec3;
 use apex_vehicle::contact::{Contact, Part, WallMap};
 use apex_vehicle::invariants::Inject;
 use std::cell::{Cell, RefCell};
@@ -70,12 +71,12 @@ pub fn key(text: &str) -> u64 {
     text.bytes().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3))
 }
 
-pub fn walls(car: usize, contacts: &[Contact], walls: &WallMap, speed: f64) {
+pub fn walls(car: usize, contacts: &[Contact], walls: &WallMap, velocity: Vec3) {
     if on() && !contacts.is_empty() {
         let deepest = contacts.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)).expect("not empty");
         SINK.with_borrow_mut(|s| {
             let kind = wall_kind(walls, deepest, &mut s.ids);
-            s.touch(car, kind, contacts, speed);
+            s.touch(car, kind, contacts, velocity);
         });
     }
 }
@@ -119,7 +120,7 @@ pub enum What {
     MarshalWait { why: &'static str },
     MarshalReset { s: f64, waited: f64 },
     Barrier { kind: &'static str, part: Part, speed: f64, closing: f64, angle: f64 },
-    BarrierEnd { kind: &'static str, dur: f64, impulse: f64, peak: f64, deepest: f64, speed: f64 },
+    BarrierEnd { kind: &'static str, dur: f64, impulse: f64, peak: f64, deepest: f64, speed: f64, away: f64 },
     Lap { n: u32, time: f64, valid: bool },
     LapInvalid { s: f64, why: &'static str },
     Off { left: bool, beyond: f64 },
@@ -202,8 +203,8 @@ impl fmt::Display for Event {
             What::MarshalWait { why } => write!(f, "why=\"{why}\""),
             What::MarshalReset { s, waited } => write!(f, "s={s:.0} waited={waited:.2}"),
             What::Barrier { kind, part, speed, closing, angle } => write!(f, "kind={kind} part={} speed={speed:.1} closing={closing:.1} angle={angle:.0}", part_name(*part)),
-            What::BarrierEnd { kind, dur, impulse, peak, deepest, speed } => {
-                write!(f, "kind={kind} dur={dur:.3} impulse={impulse:.0} peak_kN={:.1} deepest_mm={:.0} speed={speed:.1}", peak / 1e3, deepest * 1e3)
+            What::BarrierEnd { kind, dur, impulse, peak, deepest, speed, away } => {
+                write!(f, "kind={kind} dur={dur:.3} impulse={impulse:.0} peak_kN={:.1} deepest_mm={:.0} speed={speed:.1} away={away:.1}", peak / 1e3, deepest * 1e3)
             }
             What::Lap { n, time, valid } => write!(f, "n={n} time={time:.3} valid={valid}"),
             What::LapInvalid { s, why } => write!(f, "s={s:.0} why={why}"),
@@ -234,6 +235,7 @@ struct Episode {
     deepest: f64,
     part: Part,
     speed: f64,
+    away: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -324,8 +326,9 @@ impl Sink {
         }
     }
 
-    fn touch(&mut self, car: usize, kind: &'static str, contacts: &[Contact], speed: f64) {
+    fn touch(&mut self, car: usize, kind: &'static str, contacts: &[Contact], velocity: Vec3) {
         let car = car as u32;
+        let speed = velocity.length();
         let push: f64 = contacts.iter().map(|c| c.force_on_a.dot(c.normal).max(0.0)).sum();
         let deepest = contacts.iter().max_by(|a, b| a.depth.total_cmp(&b.depth)).expect("not empty");
         let (t, step, dt) = (self.t, self.step, self.dt);
@@ -339,10 +342,11 @@ impl Sink {
             }
             e.deepest = e.deepest.max(deepest.depth);
             e.speed = speed;
+            e.away = velocity.dot(deepest.normal);
             return;
         }
         let closing = contacts.iter().map(|c| c.closing_speed).fold(f64::NEG_INFINITY, f64::max);
-        self.episodes.push(Episode { car, kind, since: t, last: step, last_t: t, impulse: push * dt, peak: push, deepest: deepest.depth, part: deepest.part_a, speed });
+        self.episodes.push(Episode { car, kind, since: t, last: step, last_t: t, impulse: push * dt, peak: push, deepest: deepest.depth, part: deepest.part_a, speed, away: velocity.dot(deepest.normal) });
         let angle = if speed > 0.1 { (closing / speed).clamp(-1.0, 1.0).acos().to_degrees() } else { 90.0 };
         self.push(car as usize, What::Barrier { kind, part: deepest.part_a, speed, closing, angle });
     }
@@ -350,7 +354,7 @@ impl Sink {
     fn end_episode(&mut self, e: Episode) {
         let end = e.last_t + self.dt;
         let dur = end - e.since;
-        let what = What::BarrierEnd { kind: e.kind, dur, impulse: e.impulse, peak: e.peak, deepest: e.deepest, speed: e.speed };
+        let what = What::BarrierEnd { kind: e.kind, dur, impulse: e.impulse, peak: e.peak, deepest: e.deepest, speed: e.speed, away: e.away };
         self.events.push(Event { t: end, car: e.car, what });
     }
 
@@ -377,7 +381,6 @@ const SLOTS: [Slot; Slot::ALL] = [Slot::RecoverBlocked];
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apex_core::math::Vec3;
 
     fn contact(force: f64) -> Contact {
         Contact { point: Vec3::ZERO, normal: Vec3::X, depth: 0.01, force_on_a: Vec3::X * force, part_a: Part::Wheel(1), part_b: Part::Tub, closing_speed: 2.0 }
@@ -394,7 +397,7 @@ mod tests {
             let blocked = (100..500).contains(&k) && k != 300;
             level(0, Slot::RecoverBlocked, blocked.then_some((2, What::RecoverBlocked { why: "the edge", heading: 170.0 })));
             if (1000..1010).contains(&k) {
-                SINK.with_borrow_mut(|s| s.touch(0, "guard rail", &[contact(1000.0)], 10.0));
+                SINK.with_borrow_mut(|s| s.touch(0, "guard rail", &[contact(1000.0)], Vec3::X * 10.0));
             }
         }
         let events = finish();
