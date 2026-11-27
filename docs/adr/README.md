@@ -234,6 +234,7 @@ decision, change its record in the same commit.
 
 ### track
 
+- [A cross-section stops short of where it would meet a neighbouring one, so tight bends keep their width and inside run-off without folding](track/bends-fold-limits.md)
 - [The ground casts shadows through a coarse caster that never rises above the ground drawn](track/caster-ground-shadow-caster.md)
 - [Measured far land is a drawn-only grid file on its source's datum, shared by a venue's layouts](track/far-measured-far-land-format.md)
 - [The land beyond a track's ground is measured where a far file exists and made up from noise elsewhere](track/horizon-far-land-model.md)

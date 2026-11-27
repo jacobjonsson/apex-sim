@@ -1,3 +1,4 @@
+mod bends;
 pub mod caster;
 pub mod far;
 mod library;
@@ -344,7 +345,6 @@ const ROUGH_GRASS_COLOR: [f32; 3] = [0.066, 0.09, 0.026];
 const TERRAIN_COLOR: [f32; 3] = ROUGH_GRASS_COLOR;
 const WORN_COLOR: [f32; 3] = [0.10, 0.092, 0.058];
 const STRIPE: f64 = 1.0;
-const INNER_LIMIT: f64 = 0.8;
 pub(crate) const PIT_SKIRT: f64 = 1.0;
 const PIT_WALL_ROOM: f64 = PIT_SKIRT;
 const PIT_MIN_STRIP: f64 = 0.5;
@@ -547,6 +547,7 @@ pub struct Track {
     pit_base: usize,
     pit_near: Vec<[f64; 2]>,
     pit_clipped: Vec<[bool; 2]>,
+    inner_limit: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -733,37 +734,23 @@ impl Track {
 
         let widest = stations.iter().map(|st| st.half_width).fold(0.0, f64::max);
         let outer = widest + widest_strip + deepest + verge_slope;
-        let span = (outer / ds).ceil() as isize;
-        let reach = |i: usize, side: usize| widest + widest_strip + runoff[i][side].map_or(VERGE_FLAT, |r| r.depth.max(VERGE_FLAT)) + verge_slope;
-        let mut inner_limit = vec![[f64::INFINITY; 2]; n];
-        for i in 0..n as isize {
-            let own = [0, 1].map(|side| (reach(i as usize, side) / ds).ceil() as isize);
-            for k in -span..=span {
-                let c = stations[(i + k).rem_euclid(n as isize) as usize].curvature;
-                if c.abs() > 1e-6 {
-                    let side = usize::from(c > 0.0);
-                    if k.abs() > own[side] {
-                        continue;
-                    }
-                    let lim = &mut inner_limit[i as usize][side];
-                    *lim = lim.min(INNER_LIMIT / c.abs());
-                }
-            }
-        }
 
+        let verge_reach = widest + widest_strip + VERGE_FLAT + verge_slope;
+        let own_reach: Vec<[f64; 2]> = (0..n)
+            .map(|i| std::array::from_fn(|side| stations[i].half_width + kerb_strip[i][side] + runoff[i][side].map_or(VERGE_FLAT, |r| r.depth.max(VERGE_FLAT)) + verge_slope))
+            .collect();
+        let inner_limit = bends::fold_limits(&stations, &own_reach, (4.0 * verge_reach.min(outer) / ds).ceil() as usize);
         for (i, lim) in inner_limit.iter().enumerate() {
             let tight = lim[0].min(lim[1]);
             if tight < stations[i].half_width + kerb_strip[i][0].max(kerb_strip[i][1]) {
                 return invalid(format!(
-                    "bend at s = {:.0} m is too tight: radius ~{:.1} m for a {:.1} m wide track",
+                    "bend at s = {:.0} m is too tight: its cross-sections cross {:.1} m out for a {:.1} m wide track",
                     stations[i].s,
-                    tight / INNER_LIMIT,
+                    tight / bends::FOLD_SHARE,
                     2.0 * stations[i].half_width
                 ));
             }
         }
-
-        let verge_reach = widest + widest_strip + VERGE_FLAT + verge_slope;
         let mut neighbour_limit = neighbour_limits(&stations, ds, &kerb_strip, outer, verge_reach);
         let mut pit_clipped = vec![[false; 2]; n];
         for i in 0..n {
@@ -828,7 +815,8 @@ impl Track {
                 let height = zone.map_or(0.0, |r| r.height);
                 let flat_drop = GRASS_DROP + (own_flat - GRASS_DROP) * height;
                 let strip_drop = GRASS_DROP + (own_strip - GRASS_DROP) * height;
-                let offsets = [half - LINE_WIDTH, half, half + KERB_RAMP, kerb_end, kerb_end + flat, kerb_end + flat + verge_slope];
+                let (flat, slope) = bends::fit_verge(flat, verge_slope, inner_limit[i % n][side] - kerb_end);
+                let offsets = [half - LINE_WIDTH, half, half + KERB_RAMP, kerb_end, kerb_end + flat, kerb_end + flat + slope];
                 let floor = if pit_clipped[i % n][side] { half + PIT_MIN_STRIP } else { kerb_end + 0.1 };
                 let near = neighbour_limit[i % n][side].max(floor);
                 let strip_end = kerb_end.min(near - 0.1);
@@ -840,14 +828,14 @@ impl Track {
                     }
                 };
                 let mut kerb_edge = (0.0, 0.0);
-                for (j, &d0) in offsets.iter().enumerate() {
-                    let d0 = match j {
-                        3 => d0.min(strip_end),
-                        4 => d0.min((near - 0.5).max(strip_end)),
-                        5 => d0.min(near),
-                        _ => d0,
-                    };
-                    let d = d0.min(inner_limit[i % n][side]);
+                for (j, &d) in offsets.iter().enumerate() {
+                    let d = match j {
+                        3 => d.min(strip_end),
+                        4 => d.min((near - 0.5).max(strip_end)),
+                        5 => d.min(near),
+                        _ => d,
+                    }
+                    .min(inner_limit[i % n][side]);
                     let mut p = st.centre + banked_left_of(&st) * (sign * d);
                     if profiled && j < 4 {
                         p.z += rise(d);
@@ -1025,6 +1013,7 @@ impl Track {
             pit_base,
             pit_near,
             pit_clipped,
+            inner_limit,
         };
         track.sink_lane_under_the_lap();
         Ok(track)
@@ -1150,11 +1139,7 @@ impl Track {
         let flat = |side: usize| self.runoff[i][side].map_or(VERGE_FLAT, |r| r.depth);
         let full = |side: usize| st.half_width + self.kerb_strip[i][side] + flat(side) + self.definition.verge_width - VERGE_FLAT;
         let outer = self.verge_outer(i);
-        std::array::from_fn(|side| {
-            let inside = (st.curvature > 0.0) == (side == 1) && st.curvature.abs() > 1e-6;
-            let bend = if inside { INNER_LIMIT / st.curvature.abs() } else { f64::INFINITY };
-            outer[side] < full(side) - 0.01 && outer[side] < bend - 0.01 && !self.pit_clipped[i][side]
-        })
+        std::array::from_fn(|side| outer[side] < full(side) - 0.01 && outer[side] < self.inner_limit[i][side] - 0.01 && !self.pit_clipped[i][side])
     }
 
     pub fn pit_lane(&self) -> Option<&PitLane> {
@@ -3017,6 +3002,6 @@ mod height_tests {
                 digest.bytes(&v.to_bits().to_le_bytes());
             }
         }
-        assert_eq!((paved, digest.finish()), (103_312, 8_412_897_940_318_176_278), "the asphalt, kerbs and pit lane must feel as they did before APE-475");
+        assert_eq!((paved, digest.finish()), (103_312, 8_804_686_416_382_448_073), "the asphalt, kerbs and pit lane must feel as they did before APE-475, but for the kerbs' outer normals at Hans Ernst, s 3050-3150, by up to 0.014 where its deeper verge meets them (APE-423)");
     }
 }

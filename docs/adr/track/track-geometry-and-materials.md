@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/track/src/lib.rs` (`Track::build`, `TrackDefinition`, `RunoffDefinition`, `KerbDefinition`, `curvature_kerbs`, `neighbour_limits`, `pit_lane`, `Triangle::rank`, `Track::data_digest`, `track_render_mesh`, `Grid`, `Footprint`, `GRASS_COLOR`, `STRIPE`, `FLAT_KERB_BLOCK`, `KERB_END_RAMP`, `RUNOFF_END_RAMP`)
-- Issues: APE-100, APE-193, APE-347, APE-354, APE-356, APE-358, APE-471, APE-476
+- Issues: APE-100, APE-193, APE-347, APE-354, APE-356, APE-358, APE-423, APE-471, APE-476
 
 ## Context
 
@@ -69,11 +69,10 @@ out would climb or fall metres) on blended terrain, which then meets it;
 on measured ground it reaches that instead over `RUNOFF_GROUND_BLEND`,
 which a real trap's bed is part of.
 
-**Inner limit.** A cross-section may use only 0.8 of a bend's radius on
-its inside, the tightest curvature within its reach along the track.
-Each side looks as far along as it reaches across (APE-356): one window
-for all, widened by the deepest zone, moved the limit's steps past tight
-bends round the lap and folded the verge at Hans Ernst. Where the limit
+**Inner limit.** A cross-section reaches on each side at most 0.9 of the
+way to where it would meet a neighbouring one's (APE-423,
+`bends-fold-limits.md`); the verge gives its slope, then its gravel, to
+fit. Where the limit
 leaves the verge's slope to the ground narrower than
 `VERGE_SLOPE_MIN_WIDTH` = 0.5 m, its outer edge goes only that share of
 the way to the ground (APE-476): at s 3056 the flat's end and the ground
