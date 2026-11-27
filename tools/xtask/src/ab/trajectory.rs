@@ -61,12 +61,14 @@ pub(crate) fn flagged(d: &Divergence) -> usize {
     d.channels.iter().filter(|c| c.first_beyond.is_some()).count() + usize::from(d.rows.0 != d.rows.1)
 }
 
+const VERDICTS: [&str; 4] = ["ends bit-identical", "replay DIVERGED", "stopped after", "the file has no end marker"];
+
 pub(crate) fn replay_verdict(log: &str) -> String {
     let text = fs::read_to_string(log).unwrap_or_default();
     text.lines()
         .rev()
-        .find(|l| l.contains("bit-identical") || l.contains("DIVERGED") || l.contains("stopped after") || l.contains("no end marker"))
-        .map_or_else(|| "no verdict printed".into(), |l| l.trim().trim_start_matches("Error: ").to_string())
+        .find_map(|l| VERDICTS.iter().find_map(|v| l.find(v)).map(|at| l[at..].trim().to_string()))
+        .unwrap_or_else(|| "no verdict printed".into())
 }
 
 pub(crate) fn json(d: &Divergence) -> Value {
@@ -105,4 +107,21 @@ pub(crate) fn json(d: &Divergence) -> Value {
 
 fn finite(x: f64) -> Value {
     if x.is_finite() { json!(x) } else { json!(x.to_string()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_replay_verdict_is_read_from_its_log() {
+        let dir = std::env::temp_dir().join(format!("apex-xtask-verdict-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("now-replay.log");
+        fs::write(&log, "replay x\n126 s played\ndrive: replay DIVERGED: state digest 1 after 2 steps\n").unwrap();
+        assert_eq!(replay_verdict(&log.to_string_lossy()), "replay DIVERGED: state digest 1 after 2 steps");
+        fs::write(&log, "nothing\n").unwrap();
+        assert_eq!(replay_verdict(&log.to_string_lossy()), "no verdict printed");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

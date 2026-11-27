@@ -800,7 +800,8 @@ fn markdown(h: &Header, outcomes: &[Outcome], rel: &dyn Fn(&Path) -> String) -> 
             continue;
         }
         let reps = if r.repeats > 1 { format!(", {} runs each side (median, spread in brackets)", r.repeats) } else { String::new() };
-        s += &format!("Base: {}. Now: {}. {} of {} flagged{reps}.\n", r.status.0, r.status.1, r.flagged(), r.rows.len());
+        let of = r.trajectory.as_ref().map_or(r.rows.len(), |d| d.channels.len());
+        s += &format!("Base: {}. Now: {}. {} of {of} flagged{reps}.\n", r.status.0, r.status.1, r.flagged());
         for n in &r.notes {
             s += &format!("Note: {n}.\n");
         }
