@@ -6,6 +6,7 @@ mod perf;
 mod refs;
 mod run_tests;
 mod sensitivity;
+mod validation;
 
 use apex_evidence::{Artifact, Assertion, Check, Metric, Provenance, Report, Source, SourceKind, Status, Threshold, shell_join};
 use serde_json::{Value, json};
@@ -64,6 +65,11 @@ Exit 0 pass, 1 fail, 3 needs review.
   ranks the FF1600's parameters by how much each moves its lap time and
   validation targets (`cargo xtask sensitivity --help`).
 
+       cargo xtask validation [--envelope] [--reference] [--no-lap]
+  the FF1600's model-validation and uncertainty report: every envelope
+  number with its band's basis, confidence and sources, and the gaps
+  (`cargo xtask validation --help`).
+
        cargo xtask comments count|check|ratchet|list|strip|same-code
   the comment ban and its ratchet (data/verify/comment_budget.toml), and
   the tools to sweep comments out (`cargo xtask comments --help`).
@@ -87,6 +93,7 @@ fn main() -> ExitCode {
         Some("trajectory") => ab::trajectory::main(&args[1..]),
         Some("envelope") => envelope::main(&args[1..]),
         Some("sensitivity") => sensitivity::main(&args[1..]),
+        Some("validation") => validation::main(&args[1..]),
         Some("dxc") => dxc::main(&args[1..]),
         Some("comments") => comments::main(&args[1..]),
         Some("report") => report(&args[1..]),

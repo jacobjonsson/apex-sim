@@ -1,0 +1,128 @@
+# What the FF1600's validation report judges (APE-338; `cargo xtask
+# validation`, tools/xtask/src/validation.rs).
+#
+# [[trace]]: the sources of bands whose own files cannot cite the source
+# registry (data/provenance/ff1600_placeholder.toml, [[source]]). `refs`
+# are registry ids (S1 ...) or a file and heading (docs/X.md#anchor).
+# A band's source text that names S-ids is traced without an entry here.
+# `cargo test -p xtask validation` fails on a reg or pub band with no
+# source that resolves, and on a pattern that matches no metric.
+#
+# [[behaviour]]: what the model does, and which of the envelope's metrics
+# speak for it (`*` matches anything). A behaviour is as validated as its
+# best band; one with no banded metric is a gap, and `gap` says what data
+# would close it. Every banded metric must belong to a behaviour.
+
+car = "cars/ff1600_placeholder.toml"
+
+[[trace]]
+metrics = ["chassis.validation.mass"]
+refs = ["S1", "S2"]
+
+[[trace]]
+metrics = ["chassis.validation.peak_power"]
+refs = ["S3", "S4", "S5", "S6"]
+
+[[trace]]
+metrics = ["chassis.validation.zero_to_100", "manoeuvres.acceleration.zero_to_100", "scenarios.ff1600_launch.0_100_km_h"]
+refs = ["S5", "S6"]
+
+[[trace]]
+metrics = ["lap_grip.best"]
+refs = ["docs/VALIDATION.md#lap-time-at-zandvoort-ape-351"]
+
+[[behaviour]]
+name = "Mass and its distribution"
+about = "the car's weight, CG height, weight split and inertias"
+metrics = ["chassis.validation.mass"]
+gap = "only the minimum weight is regulated: corner weights on scales and a CG height from a tilt test, inertias from a swing"
+
+[[behaviour]]
+name = "Engine and acceleration"
+about = "power, driveline and the standing start"
+metrics = ["chassis.validation.peak_power", "chassis.validation.zero_to_100*", "chassis.acceleration.*", "chassis.driveline.*", "manoeuvres.acceleration.*", "manoeuvres.transfer.traction_vs_theory", "scenarios.ff1600_launch.*", "tire_*.launch.*"]
+gap = "the 0-100 km/h band rests on secondary listings (low confidence): a logged standing start (GPS + IMU) of a real car"
+
+[[behaviour]]
+name = "Steady cornering: grip and balance"
+about = "the car's lateral limit, understeer, roll and sideslip in a steady turn"
+metrics = ["chassis.validation.max_lateral", "chassis.validation.understeer_*", "chassis.skidpad.*", "manoeuvres.steady.*", "scenarios.ff1600_skidpad.*"]
+gap = "no published FF1600 skidpad, understeer or roll figure: a logger's steady-state cornering (ISO 4138) and a ride-height or roll sensor"
+
+[[behaviour]]
+name = "Load transfer"
+about = "how the axles' loads move in a turn, under braking and under power"
+metrics = ["manoeuvres.transfer.lateral_*", "manoeuvres.transfer.braking_vs_theory"]
+gap = "the identities check the solver against Newton, not the car's CG height and roll stiffness split: wheel-load or damper-travel logging"
+
+[[behaviour]]
+name = "Transient yaw response"
+about = "the step steer and the frequency response"
+metrics = ["chassis.validation.step_steer_*", "manoeuvres.step.*", "manoeuvres.sweep.*"]
+gap = "no published step-steer or frequency-response test of a real FF1600: an ISO 7401 run with a yaw-rate gyro"
+
+[[behaviour]]
+name = "Braking"
+about = "stopping distance, deceleration, balance and lock-up"
+metrics = ["chassis.validation.threshold_*", "chassis.validation.braking_*", "chassis.validation.mean_braking_decel", "chassis.braking_30.*", "chassis.brakes.*", "manoeuvres.braking.*", "scenarios.ff1600_braking.*", "tire_*.lockup.*"]
+gap = "the stopping bands are v^2 / (2 mu g) with an estimated mu: a logged 100-0 stop and line pressures"
+
+[[behaviour]]
+name = "Tyre forces"
+about = "the tyres' lateral, longitudinal and aligning curves and their relaxation"
+metrics = ["tire_*.lateral.*", "tire_*.longitudinal.*", "tire_*.aligning.*", "tire_*.transient.*", "manoeuvres.tire.*"]
+gap = "no force-and-moment data for the Avon ACB10 is public (docs/VALIDATION.md, Tire data): a flat-track or trailer test"
+
+[[behaviour]]
+name = "Tyre and brake temperatures"
+about = "tyre surface, carcass and pressure, thermal grip and disc temperatures over a lap"
+metrics = ["tire_*.thermal.*", "lap*.lap_*.tire_*", "lap*.lap_*.thermal_grip_*", "lap*.lap_*.lowest_thermal_grip_*", "lap*.lap_*.disc_*"]
+elsewhere = "against the makers' operating windows in docs/VALIDATION.md, Tire temperatures against published windows (APE-374)"
+gap = "pyrometer or infrared readings and disc paint or sensors from a real car's run"
+
+[[behaviour]]
+name = "Suspension kinematics"
+about = "camber, toe and travel through bump and roll"
+metrics = ["chassis.kinematics.*", "chassis.travel.*"]
+gap = "the hardpoints are estimated from builders' set-up sheets: a measured hardpoint set or a kinematics rig"
+
+[[behaviour]]
+name = "Steering torque and force feedback"
+about = "the torque at the rim over a lap, at standstill and hands off"
+metrics = ["lap.lap_*.steering_all.*", "chassis.validation.ramp_torque_*", "chassis.validation.step_steer_torque", "hands_off.*", "parking.*"]
+gap = "no measured FF1600 steering torque: a strain-gauged column or a torque sensor on a real car's wheel"
+
+[[behaviour]]
+name = "Kerbs"
+about = "riding the kerbs: the steering kicks and staying on the road"
+metrics = ["lap_kerbs.lap_*.steering_*", "scenarios.ff1600_kerb.*"]
+gap = "kerb profiles are imported from survey data, their effect on the car not measured: logged damper travel over Zandvoort's kerbs"
+
+[[behaviour]]
+name = "Lap time"
+about = "the robot's laps of Zandvoort, and at the car's full grip against the published lap-time band"
+metrics = ["lap.best", "lap.valid_laps", "lap.lap_*.time", "lap.lap_*.sector_*", "lap.lap_*.valid", "lap_kerbs.best", "lap_kerbs.valid_laps", "lap_kerbs.lap_*.time", "lap_kerbs.lap_*.sector_*", "lap_kerbs.lap_*.valid", "lap_grip.best"]
+gap = "the band is a driver's pace, the robot's is its own: a real car's logged lap at Zandvoort with speed and line"
+
+[[behaviour]]
+name = "Aerodynamic drag and top speed"
+about = "drag, and the speed it sets on a straight"
+gap = "the drag area is an estimate: a coast-down test or a top speed at known gearing"
+
+[[behaviour]]
+name = "Fuel load and slosh"
+about = "the fuel's mass moving the CG, its slosh and the pickup starving"
+elsewhere = "cargo test -p apex-vehicle fuel (behaviour only)"
+gap = "no FF1600 tank published: the tank's size and place from a builder"
+
+[[behaviour]]
+name = "Wet grip"
+about = "the tyres and the car on a damp or wet track"
+elsewhere = "drive scenario long_wet_dry_laps (behaviour only)"
+gap = "no wet-tyre data: a wet skidpad or wet laps with a logger"
+
+[[behaviour]]
+name = "Contact: barriers and rolling over"
+about = "hitting the barriers, and a car on its roof resting on its roll hoop"
+elsewhere = "drive scenario barrier_hit_25, ff1600_rollover (behaviour checks)"
+gap = "crash pulses are not something to validate against here; the barriers' stiffness is estimated"

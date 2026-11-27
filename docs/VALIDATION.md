@@ -38,6 +38,58 @@ The targets live in `crates/vehicle/src/validation.rs` (`FF1600_TARGETS`).
 `cargo run --release -p apex-chassis-rig` prints the table and exits non-zero
 on a FAIL.
 
+## The validation report (APE-338)
+
+```bash
+cargo xtask validation [--envelope] [--reference] [--no-lap]
+```
+
+It judges every number the FF1600's reference envelope measures (the
+last `cargo xtask envelope` run, `out/envelope/run-1`; `--envelope` runs
+it first, `--reference` takes the approved reference's numbers) and a
+robot lap at the car's full grip (`drive lap 3 --pace grip:1`) against
+the published lap-time band. It writes `out/validation/report.md` and
+`report.json` and fails when a band fails or a cited source does not
+resolve. Each metric gets:
+
+- a **status**: *failing*; *validated* (inside a reg, pub, inf or
+  measured band whose sources resolve and are not of low confidence);
+  *weakly sourced* (a pub or reg band citing nothing that resolves, or
+  only low-confidence sources: the 0-100 km/h listings); *plausible
+  only* (inside an est band: plausible for the class, **not
+  validated**); *set for feel*; *behaviour check* (a policy band: the
+  scenario happened, upright); *unvalidated* (measured, no band);
+- its **band** (the allowed tolerance), basis and where the band comes
+  from, its **margin** (how far inside the band, as a share of its width
+  from the nearer edge), and its **confidence**: high for regulations and
+  manufacturers', datasheets' and standards' figures, medium for
+  builders' and secondary listings and physics identities, low for
+  estimates, untraced bands and sources that say so;
+- its **sources**, traced to the registry (S1 ... with title and link)
+  or to a file and heading: the S-ids its band's text names, or the
+  `[[trace]]` entries in `data/validation/ff1600.toml` for bands whose
+  files cannot cite the registry.
+
+`data/validation/ff1600.toml` also lists the model's **behaviours** (mass,
+engine, steady cornering, load transfer, yaw response, braking, tyre
+forces, temperatures, kinematics, steering torque, kerbs, lap time,
+drag, fuel, wet grip, contact) with the metrics that speak for each and
+what data would close its gap. A behaviour is *validated* only when every
+number it has is; one validated number among estimates makes it *partly
+validated*; a behaviour with no band is listed as a gap. `cargo test -p
+xtask validation` fails on a reg or pub band with no source that
+resolves, a banded metric in no behaviour, or a pattern that matches
+nothing.
+
+At APE-338 (2026-11-27): of 550 metrics, 0 failing, 6 validated (mass,
+peak power, the lap at full grip, 1:55.378 in 1:51.5-1:57.5, and the
+three load-transfer identities), 3 weakly sourced (0-100 km/h), 26
+plausible only, 13 behaviour checks, 502 unvalidated; of 16 behaviours one validated (mass), three
+partly (engine, load transfer, lap time), four plausible only (cornering,
+yaw response, braking, tyre forces), one checked by behaviour rules only
+(kerbs) and seven with no band (temperatures, kinematics, steering
+torque, drag, fuel, wet grip, contact).
+
 ## Sources
 
 | # | Source | Used for |

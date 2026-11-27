@@ -361,6 +361,23 @@ directions; the rest are listed as noise or not monotone.
 A full run is ~25 min. Use it to decide which estimates are worth
 better data, and before tuning one.
 
+### What is validated
+
+```bash
+cargo xtask validation
+```
+
+The FF1600's model-validation and uncertainty report (APE-338,
+docs/VALIDATION.md): every number of the last `cargo xtask envelope` run
+(`--envelope` runs it first, `--reference` takes the approved one) and a
+lap at full grip against the published lap band, each as failing,
+validated, weakly sourced, plausible only (inside an estimate's band:
+not validated), behaviour check or unvalidated, with band, confidence,
+margin and its sources traced to the registry; and the model's
+behaviours (`data/validation/ff1600.toml`) with the gaps and what would
+close them. `out/validation/report.md`. Quote its status words: don't
+call a car inside an `est` band validated.
+
 ### Before -> after numbers
 
 ```bash
