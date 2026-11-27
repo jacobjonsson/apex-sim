@@ -152,12 +152,21 @@ pub enum RectSpec {
 
 impl RectSpec {
     pub fn parse(s: &str) -> Result<RectSpec, String> {
-        let parts: Vec<&str> = s.split(',').map(str::trim).collect();
-        let bad = || format!("--rect wants x,y,w,h (pixels, or fractions like 0.4,0.3,0.2,0.2), got {s:?}");
+        let bad = || format!("--rect wants x,y,w,h (pixels, or fractions like 0.4,0.3,0.2,0.2; a px suffix forces pixels), got {s:?}");
+        let (body, forced_pixels) = match s.trim().strip_suffix("px") {
+            Some(body) => (body, true),
+            None => (s, false),
+        };
+        let parts: Vec<&str> = body.split(',').map(str::trim).collect();
         if parts.len() != 4 {
             return Err(bad());
         }
-        if parts.iter().any(|p| p.contains('.')) {
+        let decimal = parts.iter().any(|p| p.contains('.'));
+        if forced_pixels && decimal {
+            return Err(bad());
+        }
+        let only_zeros_and_ones = parts.iter().all(|p| matches!(*p, "0" | "1"));
+        if decimal || (only_zeros_and_ones && !forced_pixels) {
             let mut v = [0.0; 4];
             for (o, p) in v.iter_mut().zip(&parts) {
                 *o = p.parse().map_err(|_| bad())?;
@@ -365,6 +374,17 @@ mod tests {
         assert!(RectSpec::parse("40,0,5,5").unwrap().resolve(40, 20).is_err());
         assert!(RectSpec::parse("1,2,3").is_err());
         assert!(RectSpec::parse("0.5,0.5,1.5,0.1").is_err());
+    }
+
+    #[test]
+    fn a_rect_of_zeros_and_ones_is_fractions_unless_marked_pixels() {
+        assert_eq!(RectSpec::parse("0,0,1,1").unwrap().resolve(40, 20).unwrap(), Rect { x: 0, y: 0, w: 40, h: 20 });
+        assert_eq!(RectSpec::parse("0,0,1,1").unwrap(), RectSpec::Fraction([0.0, 0.0, 1.0, 1.0]));
+        assert_eq!(RectSpec::parse("0,0,1,1px").unwrap(), RectSpec::Pixels([0, 0, 1, 1]));
+        assert_eq!(RectSpec::parse("10,5,8,4px").unwrap(), RectSpec::Pixels([10, 5, 8, 4]));
+        assert_eq!(RectSpec::parse("1,0,1,2").unwrap(), RectSpec::Pixels([1, 0, 1, 2]));
+        assert!(RectSpec::parse("0,0,1,1").unwrap().resolve(1, 1).is_ok());
+        assert!(RectSpec::parse("0.1,0,1,1px").is_err());
     }
 
     #[test]

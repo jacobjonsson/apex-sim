@@ -46,7 +46,9 @@ and any numbers.
       N columns (default 4), each thumbnail W px wide (default: what fits)
 
 R is x,y,w,h in pixels, or fractions of the image's size when any value
-has a decimal point (`--rect 0.4,0.3,0.2,0.2`). Output's longest side is
+has a decimal point (`--rect 0.4,0.3,0.2,0.2`) or every value is 0 or 1
+(`--rect 0,0,1,1` is the whole image); a px suffix forces pixels
+(`--rect 0,0,1,1px`). Output's longest side is
 held to 2,000 px, what an agent sees unshrunk (`--max N` changes it,
 `--max 0` lifts it); a zoom that would pass it is reduced, and the zoom
 used is printed.";

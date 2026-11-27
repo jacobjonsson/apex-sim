@@ -131,7 +131,8 @@ We track the project in Linear, team **APE**
     2,000 px). `crop IN OUT --rect x,y,w,h [--zoom N]`; `side OUT IN1 IN2
     [--rect R] [--labels a,b]` (before / after of one detail); `diff A B
     OUT [--side]` (heat map; mean / max difference, share changed, bbox);
-    `sheet DIR OUT`. Rects in pixels or fractions (`0.4,0.3,0.2,0.2`)
+    `sheet DIR OUT`. Rects in pixels or fractions (`0.4,0.3,0.2,0.2`,
+    `0,0,1,1`; `px` forces pixels)
   - `cargo run --release -p apex-props -- run all [--cases N]`: property
     and metamorphic tests of the car's physics (docs/PROPERTIES.md):
     seeded random cases on the flat proving ground, the invariants every
