@@ -42,7 +42,7 @@ const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--only CASE
 Results: out/envelope/result.json, out/envelope/envelope.md, logs under
 out/envelope/run-N/, an evidence bundle. Exit 0 pass, 1 fail, 3 needs review.";
 
-const CASES: [&str; 9] = ["chassis", "manoeuvres", "tire_front", "tire_rear", "hands_off", "parking", "lap", "lap_kerbs", "scenarios"];
+pub(crate) const CASES: [&str; 9] = ["chassis", "manoeuvres", "tire_front", "tire_rear", "hands_off", "parking", "lap", "lap_kerbs", "scenarios"];
 
 #[derive(Debug, Default)]
 struct Options {

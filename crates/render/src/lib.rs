@@ -3,7 +3,7 @@
 #[cfg(windows)]
 mod d3d12;
 #[cfg(windows)]
-pub use d3d12::{DrawStats, MAX_DECALS, PackedGroundMap, PackedTrackMap, PreparedSky, PresentTiming, RenderOptions, Renderer, Resources, Screenshot};
+pub use d3d12::{DrawStats, FrameWaits, MAX_DECALS, PackedGroundMap, PackedTrackMap, PreparedSky, PresentTiming, RenderOptions, Renderer, Resources, Screenshot};
 #[cfg(windows)]
 pub use upload::{MeshPacker, PackedMeshes, PackedStatics, STAGING_BYTES, UploadedMeshTextures};
 pub mod effects;

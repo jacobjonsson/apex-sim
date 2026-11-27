@@ -334,6 +334,7 @@ decision, change its record in the same commit.
 - [Suspension kinematics are a linear instant-centre model, refined by a front-view four-bar or a 3D linkage that agrees with it at ride height](vehicle/suspension-kinematics.md)
 - [The validation manoeuvres stand in for driver, ABS and standard tests the sim cannot run as published](vehicle/validation-manoeuvre-methods.md)
 - [The wheel couples spin to the tire through a carcass-deflection transient, integrated exactly, with Coulomb clamps for brake and rolling resistance](vehicle/wheel-transient-slip-and-spin.md)
+- [A car turned over rests on its roll hoop, front roll bar, nose and gearbox, as points pushed out of the ground](vehicle/rollover-structure.md)
 
 ### workspace
 

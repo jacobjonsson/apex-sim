@@ -167,6 +167,10 @@ pub struct Start {
     #[serde(default)]
     pub pace_g: Option<f64>,
     #[serde(default)]
+    pub roll_deg: f64,
+    #[serde(default)]
+    pub lift: f64,
+    #[serde(default)]
     pub jitter: Jitter,
 }
 
@@ -276,7 +280,7 @@ pub struct Loaded {
     pub sha256: String,
 }
 
-pub const CHANNELS: [(&str, &str, &str); 34] = [
+pub const CHANNELS: [(&str, &str, &str); 39] = [
     ("t", "s", "simulated time"),
     ("speed", "m/s", "speed"),
     ("speed_kmh", "km/h", "speed"),
@@ -300,6 +304,10 @@ pub const CHANNELS: [(&str, &str, &str); 34] = [
     ("steer_deg", "deg", "steering-wheel angle applied"),
     ("fz_min", "N", "smallest wheel load"),
     ("fz_max", "N", "largest wheel load"),
+    ("fz_fl", "N", "front left wheel load"),
+    ("fz_fr", "N", "front right wheel load"),
+    ("fz_rl", "N", "rear left wheel load"),
+    ("fz_rr", "N", "rear right wheel load"),
     ("airborne", "count", "wheels with under 10 N on them"),
     ("on_kerb", "count", "wheels on a kerb"),
     ("off_track", "count", "wheels on grass or gravel"),
@@ -307,6 +315,7 @@ pub const CHANNELS: [(&str, &str, &str); 34] = [
     ("pitch_deg", "deg", "nose up from level"),
     ("roll_deg", "deg", "left side up from level"),
     ("upright", "", "1 roof up, else 0"),
+    ("rollover_force", "N", "the ground's push on the roll hoop, nose and gearbox (a car turned over)"),
     ("wetness", "", "water on the track, 0..1"),
     ("rim_torque", "N m", "steering torque at the rim, left positive"),
     ("slip_max", "", "largest wheel slip ratio, either sign"),
@@ -417,7 +426,7 @@ impl Spec {
         if places > 1 {
             return Err("start: give one of s, straight, corner, kerb".into());
         }
-        for (what, v) in [("start.into", st.into), ("start.across", st.across), ("start.yaw_deg", st.yaw_deg), ("start.speed_share", st.speed_share)] {
+        for (what, v) in [("start.into", st.into), ("start.across", st.across), ("start.yaw_deg", st.yaw_deg), ("start.speed_share", st.speed_share), ("start.roll_deg", st.roll_deg), ("start.lift", st.lift)] {
             fin(what, v)?;
         }
         if let Speed::At(v) = st.speed
@@ -902,6 +911,9 @@ fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(
         + st.jitter.speed * jitter(seed, 4);
     if !st.grid {
         s.place(at, offset, yaw, speed.max(0.0));
+        if st.roll_deg != 0.0 || st.lift != 0.0 {
+            s.turn_over(st.roll_deg.to_radians(), st.lift);
+        }
     }
     let place = match (st.straight, st.corner, st.kerb) {
         _ if st.grid => "grid slot 1".into(),
@@ -910,7 +922,8 @@ fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(
         (_, _, Some(i)) => format!("{} + {:.1} m", kerb_line(i, &kerbs[i]), st.into),
         _ => "s".into(),
     };
-    let where_ = format!("start: {place}: s={at:.1} m, {offset:.2} m across, turned {:.1} deg, {:.2} m/s; wetness {}, air {} degC", yaw.to_degrees(), speed.max(0.0), spec.conditions.wetness, spec.conditions.air_c);
+    let over = if st.roll_deg == 0.0 { String::new() } else { format!(", rolled {:.0} deg and lifted {:.2} m", st.roll_deg, st.lift) };
+    let where_ = format!("start: {place}: s={at:.1} m, {offset:.2} m across, turned {:.1} deg, {:.2} m/s{over}; wetness {}, air {} degC", yaw.to_degrees(), speed.max(0.0), spec.conditions.wetness, spec.conditions.air_c);
     let air = apex_tire::Ambient::from_celsius(spec.conditions.air_c, spec.conditions.road_c);
     let surface = site.track_at(spec.conditions.wetness).map_err(|e| e.to_string())?;
     let car = &mut s.focus;
@@ -963,6 +976,10 @@ fn sample(w: &World, distance: f64, wetness: f64, track: &Track) -> [f64; N] {
         ctl.steering_wheel_angle.to_degrees(),
         fz.iter().copied().fold(f64::INFINITY, f64::min),
         fz.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        fz[0],
+        fz[1],
+        fz[2],
+        fz[3],
         fz.iter().filter(|f| **f < 10.0).count() as f64,
         materials.iter().filter(|m| **m == Material::Kerb).count() as f64,
         materials.iter().filter(|m| matches!(m, Material::Grass | Material::Gravel)).count() as f64,
@@ -970,6 +987,7 @@ fn sample(w: &World, distance: f64, wetness: f64, track: &Track) -> [f64; N] {
         level(fwd),
         level(left),
         if w.upright() { 1.0 } else { 0.0 },
+        out.rollover_force,
         wetness,
         out.steering_torque,
         out.corners.iter().map(|c| c.wheel.slip_ratio.abs()).fold(0.0, f64::max),

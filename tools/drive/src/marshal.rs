@@ -9,6 +9,7 @@ pub const OFF_BY: f64 = 3.0;
 pub const OFF_SPEED: f64 = 6.0;
 pub const OFF_TIME: f64 = 3.0;
 pub const WRONG_TIME: f64 = 3.0;
+pub const OVER_TIME: f64 = 2.0;
 pub const SETTLE: f64 = 10.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -17,6 +18,7 @@ pub struct Marshal {
     stuck: f64,
     off: f64,
     wrong: f64,
+    over: f64,
     pub waiting: Option<f64>,
     pub rescues: u32,
 }
@@ -33,10 +35,14 @@ impl Marshal {
         grow(&mut self.stuck, speed < STUCK_SPEED);
         grow(&mut self.off, beyond > OFF_BY && speed < OFF_SPEED);
         grow(&mut self.wrong, heading < -0.5);
-        if self.waiting.is_none() && self.clock > SETTLE && (self.stuck > STUCK_TIME || self.off > OFF_TIME || self.wrong > WRONG_TIME) {
+        self.over = if !car.upright() && speed < OFF_SPEED { self.over + dt } else { 0.0 };
+        let turned_over = self.over > OVER_TIME;
+        if self.waiting.is_none() && (turned_over || self.clock > SETTLE && (self.stuck > STUCK_TIME || self.off > OFF_TIME || self.wrong > WRONG_TIME)) {
             self.waiting = Some(self.clock);
             if trace::on() {
-                let why = if self.stuck > STUCK_TIME {
+                let why = if turned_over {
+                    "turned over"
+                } else if self.stuck > STUCK_TIME {
                     "stuck"
                 } else if self.off > OFF_TIME {
                     "off the track and slow"
@@ -56,6 +62,7 @@ impl Marshal {
         self.stuck = 0.0;
         self.off = 0.0;
         self.wrong = 0.0;
+        self.over = 0.0;
         self.rescues += 1;
         Some(pose)
     }
@@ -99,6 +106,20 @@ mod tests {
         assert!((loc.s - st.s).abs() < 1.0);
         assert!((yaw - track.stations()[loc.index].tangent.y.atan2(track.stations()[loc.index].tangent.x)).abs() < 1e-9);
         assert!(m.rescues >= 1);
+    }
+
+    #[test]
+    fn a_car_on_its_roof_is_put_back_at_once_even_while_the_robot_tries() {
+        let (track, mut car) = setup();
+        let st = track.stations()[200];
+        car.place(st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x));
+        car.state.orientation = car.state.orientation * apex_core::math::Quat::from_axis_angle(Vec3::X, std::f64::consts::PI);
+        let me = OnTrack { s: st.s, offset: 0.0, speed: 0.0 };
+        let mut m = Marshal::default();
+        let steps = (1000.0 * (OVER_TIME + 0.1)) as usize;
+        let placed = (0..steps).find_map(|_| m.step(&track, &car, &me, true, 1e-3));
+        assert!(placed.is_some(), "rejoined within {OVER_TIME} s of turning over, before the {SETTLE} s settle");
+        assert_eq!(m.rescues, 1);
     }
 
     #[test]

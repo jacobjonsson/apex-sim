@@ -526,6 +526,24 @@ key = "aero"
 kind = "est"
 note = "drag area: no FF1600 coast-down or wind-tunnel figure found; no downforce, aerofoils prohibited by S1 appendix B"
 
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "rollover"
+kind = "est"
+note = "where the roll hoop, front roll bar, nose and gearbox meet the ground when the car turns over (APE-484): taken from the drawn car (tools/drive/src/car_model.rs, hoop top 1.02 m), not measured; sliding friction of steel and carbon on asphalt"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "rollover.stiffness"
+kind = "model"
+note = "contact spring per point: ~5 mm in under the car's weight on its roof, stiff enough to rest on, soft enough for the 1 ms step"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
+key = "rollover.damping"
+kind = "model"
+note = "contact damping per point, ~0.35 of critical for a quarter of the car on one point"
+
 # ---------------------------------------------------------------- tires
 
 [[param]]

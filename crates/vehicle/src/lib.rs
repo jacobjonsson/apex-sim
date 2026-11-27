@@ -13,6 +13,7 @@ pub mod model;
 pub mod params;
 pub mod provenance;
 pub mod quarter_car;
+pub mod rollover;
 pub mod steering;
 pub mod suspension;
 pub mod validation;

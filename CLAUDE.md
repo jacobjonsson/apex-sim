@@ -297,7 +297,11 @@ long-run suite and `envelope --twice`, which CI does not.
   pass, fps, audio underruns). A timing over its tolerance while other
   processes used over 15 % of the CPU (another session's cargo build)
   needs review, not a fail: rerun `--only bench,perf --perf` with
-  nothing else running. `--save-baseline` writes this machine's
+  nothing else running. So does one whose render thread was preempted
+  (off the CPU over 0.15 ms at p99) or whose CPU ran over 3 % slower
+  than when the baseline was saved (`cpu_probe_ms`); each run's summary
+  splits the render thread's time (GPU wait, Present, on and off the
+  CPU) to say which. `--save-baseline` writes this machine's
   baseline into the working tree: only when a change is meant to cost
   time (or there is none yet), in a commit of its own that says so.
 - Baselines and thresholds are governed (`data/verify/references.toml`):
@@ -360,6 +364,23 @@ directions; the rest are listed as noise or not monotone.
 `--only TEXT` (file path or short name, `tire.f:lateral`), `--jobs N`.
 A full run is ~25 min. Use it to decide which estimates are worth
 better data, and before tuning one.
+
+### What is validated
+
+```bash
+cargo xtask validation
+```
+
+The FF1600's model-validation and uncertainty report (APE-338,
+docs/VALIDATION.md): every number of the last `cargo xtask envelope` run
+(`--envelope` runs it first, `--reference` takes the approved one) and a
+lap at full grip against the published lap band, each as failing,
+validated, weakly sourced, plausible only (inside an estimate's band:
+not validated), behaviour check or unvalidated, with band, confidence,
+margin and its sources traced to the registry; and the model's
+behaviours (`data/validation/ff1600.toml`) with the gaps and what would
+close them. `out/validation/report.md`. Quote its status words: don't
+call a car inside an `est` band validated.
 
 ### Before -> after numbers
 

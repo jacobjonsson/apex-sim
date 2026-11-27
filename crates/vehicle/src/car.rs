@@ -8,6 +8,7 @@ use crate::drivetrain::{DriveLayout, Drivetrain, DrivetrainOutput};
 use apex_core::phase::{self, Phase};
 use crate::fuel::FuelInTank;
 use crate::params::{CarDefinition, MassProperties};
+use crate::rollover::GroundSpring;
 use crate::steering::{HalfShaft, KingpinAxis, Rack, ShaftLever, SteeredWheel};
 use crate::suspension::{BumpStop, CornerKinematics, CornerPose};
 use crate::model::{CarModel, ModelRef};
@@ -20,6 +21,7 @@ use apex_core::telemetry::Channel;
 use apex_tire::{Ambient, HeatInput, ThermalState};
 
 const AIR_DENSITY: f64 = 1.225;
+pub const UPRIGHT_COS: f64 = 0.5;
 
 pub const FL: usize = 0;
 pub const FR: usize = 1;
@@ -67,6 +69,17 @@ pub struct CarOutput {
     pub fuel_flow: f64,
     pub fuel_tank: FuelTankOutput,
     pub aids: AidsOutput,
+    pub rollover_force: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GroundPush {
+    force: Vec3,
+    torque: Vec3,
+    push: f64,
+    friction: Vec3,
+    slide: Vec3,
+    ground: Vec3,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -773,6 +786,10 @@ impl Car {
         self.state.aids.reset();
     }
 
+    pub fn upright(&self) -> bool {
+        self.state.orientation.rotate(Vec3::Z).z > UPRIGHT_COS
+    }
+
     pub fn body_velocity(&self) -> Vec3 {
         self.state.orientation.inverse_rotate(self.state.velocity)
     }
@@ -856,41 +873,47 @@ impl Car {
         (attitude, axle_line)
     }
 
-    fn plank_force(&self, out: &mut AeroOutput) -> (Vec3, Vec3, [f64; PlankParams::MAX_SKIDS]) {
+    fn ground_push(&self, omega: Vec3, r: Vec3, spring: GroundSpring) -> Option<GroundPush> {
         const CREEP: f64 = 0.05;
+        let point = self.state.position + r;
+        let g = self.ground_under(point);
+        let n = g.normal;
+        let depth = (g.point - point).dot(n);
+        if depth <= 0.0 {
+            return None;
+        }
+        let v = self.state.velocity + omega.cross(r);
+        let vn = v.dot(n);
+        let push = (spring.stiffness * depth - spring.damping * vn).max(0.0);
+        let slide = v - n * vn;
+        let friction = slide * (-spring.friction * push / (slide.length_squared() + CREEP * CREEP).sqrt());
+        let force = n * push + friction;
+        Some(GroundPush { force, torque: (r + n * depth).cross(force), push, friction, slide, ground: g.point })
+    }
+
+    fn plank_force(&self, out: &mut AeroOutput) -> (Vec3, Vec3, [f64; PlankParams::MAX_SKIDS]) {
         let mut work = [0.0; PlankParams::MAX_SKIDS];
         let Some(plank) = &self.model.def.params.plank else { return (Vec3::ZERO, Vec3::ZERO, work) };
+        let spring = GroundSpring { stiffness: plank.stiffness, damping: plank.damping, friction: plank.friction };
         let rot = self.state.orientation.to_mat3();
         let omega = rot.mul_vec(self.state.angular_velocity);
         let (mut force, mut torque) = (Vec3::ZERO, Vec3::ZERO);
         let (mut centre, mut slid) = (Vec3::ZERO, Vec3::ZERO);
         for (k, &[x, y, height]) in plank.skids.iter().enumerate() {
             let r = self.floor_point(&rot, x, y, height + self.state.plank_wear[k]);
-            let point = self.state.position + r;
-            let g = self.ground_under(point);
-            let n = g.normal;
-            let depth = (g.point - point).dot(n);
-            if depth <= 0.0 {
-                continue;
-            }
-            let v = self.state.velocity + omega.cross(r);
-            let vn = v.dot(n);
-            let push = (plank.stiffness * depth - plank.damping * vn).max(0.0);
-            let slide = v - n * vn;
-            let friction = slide * (-plank.friction * push / (slide.length_squared() + CREEP * CREEP).sqrt());
-            let f = n * push + friction;
-            force += f;
-            torque += (r + n * depth).cross(f);
-            out.plank_force += push;
-            out.plank_friction += friction.length();
+            let Some(c) = self.ground_push(omega, r, spring) else { continue };
+            force += c.force;
+            torque += c.torque;
+            out.plank_force += c.push;
+            out.plank_friction += c.friction.length();
             out.plank_skids += 1;
-            let speed = slide.length();
-            let power = friction.length() * speed;
+            let speed = c.slide.length();
+            let power = c.friction.length() * speed;
             out.plank_power += power;
-            let weight = power + 1e-3 * push + 1e-9;
-            centre += (g.point - self.state.position) * weight;
-            slid += slide * weight;
-            work[k] = push * speed;
+            let weight = power + 1e-3 * c.push + 1e-9;
+            centre += (c.ground - self.state.position) * weight;
+            slid += c.slide * weight;
+            work[k] = c.push * speed;
         }
         if out.plank_skids > 0 {
             let total = out.plank_power + 1e-3 * out.plank_force + 1e-9 * f64::from(out.plank_skids);
@@ -898,6 +921,22 @@ impl Car {
             out.plank_slide = slid * (1.0 / total);
         }
         (force, torque, work)
+    }
+
+    fn rollover_force(&self) -> (Vec3, Vec3, f64) {
+        let Some(rollover) = &self.model.def.params.rollover else { return (Vec3::ZERO, Vec3::ZERO, 0.0) };
+        let rot = self.state.orientation.to_mat3();
+        let omega = rot.mul_vec(self.state.angular_velocity);
+        let (mut force, mut torque, mut push) = (Vec3::ZERO, Vec3::ZERO, 0.0);
+        for &[x, y, height] in &rollover.points {
+            let r = self.floor_point(&rot, x, y, height);
+            if let Some(c) = self.ground_push(omega, r, rollover.spring()) {
+                force += c.force;
+                torque += c.torque;
+                push += c.push;
+            }
+        }
+        (force, torque, push)
     }
 
     pub fn set_kingpin_kick(&mut self, moments: [f64; 2], max_rim: f64) {
@@ -1062,6 +1101,11 @@ impl Car {
             }
         }
         out.aero.plank_wear = self.plank_wear().iter().copied().fold(0.0, f64::max);
+
+        let (structure, moment, push) = self.rollover_force();
+        force += structure;
+        torque += moment;
+        out.rollover_force = push;
 
         let (outside, moment) = std::mem::replace(&mut self.state.external, (Vec3::ZERO, Vec3::ZERO));
         force += outside;
