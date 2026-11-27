@@ -1,6 +1,6 @@
 pub const GRID: usize = 64;
 pub const BASE_EXPOSURE: f64 = 1.8;
-pub const REFERENCE_KEY: f64 = -3.8;
+pub const REFERENCE_KEY: f64 = -3.6;
 pub const COMPENSATION: f64 = 0.75;
 pub const MIN_EXPOSURE: f64 = BASE_EXPOSURE / 2.0;
 pub const MAX_EXPOSURE: f64 = BASE_EXPOSURE * 16.0;
