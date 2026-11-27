@@ -7,6 +7,8 @@ pub mod audio;
 #[cfg(windows)]
 pub mod console;
 #[cfg(windows)]
+pub mod cpu_load;
+#[cfg(windows)]
 pub mod dinput;
 #[cfg(windows)]
 pub mod ffb;

@@ -41,9 +41,9 @@ about = "per-machine timing baselines for `verify --perf` (FFB, physics, GPU, fp
 id = "perf_tolerances"
 path = "tools/xtask/src/perf.rs"
 format = "rust_items"
-items = ["pub(crate) fn spec"]
+items = ["pub(crate) fn spec", "pub(crate) const BUSY_SHARE"]
 kind = "policy"
-about = "how far each perf metric may drift from its baseline"
+about = "how far each perf metric may drift from its baseline, and how busy the machine may be before a timing over it needs review instead of failing"
 
 [[reference]]
 id = "robot_lap_windows"
