@@ -468,10 +468,13 @@ pub fn runoff_zones(list: &mut Vec<runoff::Zone>, edits: &[RunoffEdit], track: &
             length: (to - from).rem_euclid(length),
             surface: surface(e),
             depth,
+            profile: Vec::new(),
+            band: Vec::new(),
             measured: depth,
             depth_range: (depth, depth),
             gravel_area: 0.0,
             paved_area: 0.0,
+            outline: (0.0, 0.0),
             ends: [0.0; 3],
             coverage: 1.0,
             name: format!("{} {}", kerbs::HAND, e.id),
@@ -483,7 +486,7 @@ pub fn runoff_definitions(zones: &[RunoffDefinition], edits: &[RunoffEdit], trac
     let mut list = split_both(zones);
     stretches(&mut list, &runoff_stretches(edits), "runoff", track, origin, out, |side, from, to, k| {
         let e = &edits[k];
-        RunoffDefinition { surface: surface(e), side: if side == 1 { RunoffSide::Left } else { RunoffSide::Right }, from, to, depth: e.depth.unwrap_or(1.0) }
+        RunoffDefinition { surface: surface(e), side: if side == 1 { RunoffSide::Left } else { RunoffSide::Right }, from, to, depth: e.depth.unwrap_or(1.0).into(), paved: None }
     });
     list
 }
@@ -616,7 +619,7 @@ mod tests {
                 assert!(on <= 1, "side {side} at {s}: {on} kerbs");
             }
         }
-        let both = RunoffDefinition { surface: RunoffSurface::Gravel, side: RunoffSide::Both, from: 400.0, to: 500.0, depth: 10.0 };
+        let both = RunoffDefinition { surface: RunoffSurface::Gravel, side: RunoffSide::Both, from: 400.0, to: 500.0, depth: 10.0.into(), paved: None };
         let mut zones = split_both(&[both]);
         assert_eq!(cut(&mut zones, 0, (450.0, 600.0), len, Replace::Overlapping), 1);
         assert_eq!(zones.iter().map(|z| (z.side, z.from, z.to)).collect::<Vec<_>>(), [(RunoffSide::Right, 400.0, 449.0), (RunoffSide::Left, 400.0, 500.0)]);

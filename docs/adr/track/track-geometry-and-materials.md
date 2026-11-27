@@ -1,8 +1,8 @@
 # A track is built from a closed centreline into cross-sections every metre, with rules for kerbs, run-off, the pit lane and overlapping parts
 
 - Status: accepted
-- Code: `crates/track/src/lib.rs` (`Track::build`, `TrackDefinition`, `RunoffDefinition`, `KerbDefinition`, `curvature_kerbs`, `neighbour_limits`, `pit_lane`, `Triangle::rank`, `Track::data_digest`, `track_render_mesh`, `Grid`, `Footprint`, `GRASS_COLOR`, `STRIPE`, `FLAT_KERB_BLOCK`, `KERB_END_RAMP`, `RUNOFF_END_RAMP`)
-- Issues: APE-100, APE-193, APE-347, APE-354, APE-356, APE-358, APE-423, APE-471, APE-476
+- Code: `crates/track/src/lib.rs` (`Track::build`, `TrackDefinition`, `RunoffDefinition`, `runoff.rs` (`RunoffProfile`, `runoff_stations`), `Track::along_the_ground`, `GROUND_EDGE_LIFT`, `ACROSS_ABEAM`, `KerbDefinition`, `curvature_kerbs`, `neighbour_limits`, `pit_lane`, `Triangle::rank`, `Track::data_digest`, `track_render_mesh`, `Grid`, `Footprint`, `GRASS_COLOR`, `STRIPE`, `FLAT_KERB_BLOCK`, `KERB_END_RAMP`, `RUNOFF_END_RAMP`)
+- Issues: APE-100, APE-193, APE-347, APE-354, APE-356, APE-358, APE-363, APE-423, APE-471, APE-476
 
 ## Context
 
@@ -62,12 +62,26 @@ zone's surface goes from the grass verge's height to its own (paved
 `RUNOFF_END_RAMP` = 4 m: a step within one cross-section was a load
 spike in a wheel riding the edge.
 
-**Run-off.** A zone deeper than the verge's flat 3 m widens to its depth
-at 45 degrees from each end; zones on one side may not overlap. Deeper
-than the flat, it continues level (a banked plane carried tens of metres
-out would climb or fall metres) on blended terrain, which then meets it;
-on measured ground it reaches that instead over `RUNOFF_GROUND_BLEND`,
-which a real trap's bed is part of.
+**Run-off.** A zone's depth is one number or a profile along it,
+`[[s, depth], ...]` at absolute lap distances (APE-363: a trap 17-44 m
+deep along its length is not one depth; absolute positions survive a
+zone being cut by an edit). Zones on one side may not overlap; zones
+that meet (a station's gap between them closed) are one run-off area,
+and the area, not each zone, widens from the verge's flat 3 m at 45
+degrees from its ends: a paved strip and the gravel trap behind it no
+longer each narrow to 3 m where they meet. Along an area the depth
+changes by at most a metre a metre: a sharper step turns the slope's
+triangles over and the felt surface, smoothed along the lap, rises off
+the drawn one. Each zone keeps its own surface ramp (`RUNOFF_END_RAMP`)
+so the kerbs' ends feel as they did. A gravel zone may have a paved band
+in front of it (`paved`, a number or a profile): with any band in the
+file, each cross-section gets one more node a side between the kerb
+strip and the flat, at the band's width (at the strip where there is no
+band), the band is paved and flush, the strip beside it paved too. Deeper
+than the flat, a zone continues level (a banked plane carried tens of
+metres out would climb or fall metres) on blended terrain, which then
+meets it; on measured ground it reaches that instead over
+`RUNOFF_GROUND_BLEND`, which a real trap's bed is part of.
 
 **Inner limit.** A cross-section reaches on each side at most 0.9 of the
 way to where it would meet a neighbouring one's (APE-423,
@@ -86,6 +100,21 @@ leg the same stretch), the verge on that side stops halfway across the
 grass between the two parts' kerbs. Otherwise one part's verge lies over
 the other's asphalt, and where it is a little higher the surface lookup
 reads grass on the other part's racing line.
+A part that passes at an angle (its station more than 30 degrees off
+abeam, `ACROSS_ABEAM`) stops the verge at 0.9 of the way to the
+bisector of the two centres (APE-363: Hans Ernst's deeper run-off
+reached nearer s 3178's centreline than its own s 3064); a parallel
+part never binds there before its halfway line.
+
+**The outermost strip in pieces.** The tire feels the outermost verge
+strip lifted to the ground along its outer edge (APE-475); the edge is
+drawn straight between stations. Where the ground at the middle of that
+edge is more than `GROUND_EDGE_LIFT` = 3 cm off it, the strip is drawn
+in pieces every `GROUND_EDGE_STEP` = 0.5 m along the lap (at most 8),
+their outer corners on the ground, when that brings the drawn strip
+nearer the felt one (at the pit entry's cutting the felt strip's crease
+does not follow the pieces): a run-off area 50 m out on Tarzan's dune
+was drawn 0.22 m off; 452 triangles.
 
 **Pit lane** (APE-100). Its first and last cross-sections lie on the
 lap's asphalt, so a car leaves the lap onto the lane without crossing

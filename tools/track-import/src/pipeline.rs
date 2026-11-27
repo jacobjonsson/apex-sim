@@ -893,7 +893,10 @@ fn runoff_toml(zones: &[apex_track::RunoffDefinition]) -> String {
         let _ = writeln!(t, "side = {:?}", z.side.name());
         let _ = writeln!(t, "from = {:.1}", z.from);
         let _ = writeln!(t, "to = {:.1}", z.to);
-        let _ = writeln!(t, "depth = {:.1}", z.depth);
+        let _ = writeln!(t, "depth = {}", z.depth.toml());
+        if let Some(paved) = &z.paved {
+            let _ = writeln!(t, "paved = {}", paved.toml());
+        }
     }
     t
 }

@@ -1,7 +1,7 @@
 use crate::geotiff::Photo;
 use crate::kerbs::{corner_name, green, luma, median, name_ranges, runs};
 use crate::photo::asphaltness;
-use apex_track::{RunoffDefinition, RunoffSide, RunoffSurface, Track};
+use apex_track::{RunoffDefinition, RunoffProfile, RunoffSide, RunoffSurface, Track};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -23,6 +23,12 @@ const NEAR_SAND: f64 = 30.0;
 const BARRIER_BRIDGE: f64 = 60.0;
 const BARRIER_STEP: f64 = 2.0;
 const OWNER_STEP: f64 = 1.0;
+const PROFILE_STEP: f64 = 4.0;
+const PROFILE_SPREAD: f64 = 2.0;
+const PROFILE_EVEN: f64 = 2.0;
+const BAND_MIN: f64 = 1.0;
+const BAND_FILL: f64 = 0.6;
+const OFF_SMALLEST: f64 = 50.0;
 const BARRIERS: [&str; 8] = ["fence", "wire_fence", "chain_link", "guard_rail", "wall", "jersey_barrier", "concrete_barrier", "tyres"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +98,7 @@ pub struct Run {
     pub end: f64,
     pub gravel: f64,
     pub paved: f64,
+    pub band: f64,
     pub why: End,
 }
 
@@ -109,10 +116,13 @@ pub struct Zone {
     pub length: f64,
     pub surface: RunoffSurface,
     pub depth: f64,
+    pub profile: Vec<[f64; 2]>,
+    pub band: Vec<[f64; 2]>,
     pub measured: f64,
     pub depth_range: (f64, f64),
     pub gravel_area: f64,
     pub paved_area: f64,
+    pub outline: (f64, f64),
     pub ends: [f64; 3],
     pub coverage: f64,
     pub name: String,
@@ -121,12 +131,18 @@ pub struct Zone {
 impl Zone {
     pub fn definition(&self) -> RunoffDefinition {
         let side = if self.side == 1 { RunoffSide::Left } else { RunoffSide::Right };
-        RunoffDefinition { surface: self.surface, side, from: round1(self.from), to: round1(self.to), depth: self.depth }
+        let depth = if self.profile.is_empty() { RunoffProfile::Even(self.depth) } else { RunoffProfile::Along(self.profile.clone()) };
+        let paved = (!self.band.is_empty()).then(|| RunoffProfile::Along(self.band.clone()));
+        RunoffDefinition { surface: self.surface, side, from: round1(self.from), to: round1(self.to), depth, paved }
     }
 }
 
 fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
+}
+
+fn half_metre(x: f64) -> f64 {
+    (x * 2.0).round() / 2.0
 }
 
 #[derive(Debug)]
@@ -363,7 +379,12 @@ pub fn measure(i: &Inputs) -> Measured {
             if count(Class::Gravel) + count(Class::Paved) < RUN_FILL * (end - start) {
                 continue;
             }
-            runs_out[k][side] = Some(Run { start, end, gravel: count(Class::Gravel), paved: count(Class::Paved), why });
+            let band = (first..=last).find(|&c| row[c] == Some(Class::Gravel)).filter(|&g| g > first && row[first] == Some(Class::Paved)).map_or(0.0, |g| {
+                let paved = (first..g).filter(|&c| row[c] == Some(Class::Paved)).count();
+                let width = offset(g) - 0.5 * STEP - strip;
+                if width >= BAND_MIN && paved as f64 >= BAND_FILL * (g - first) as f64 { width } else { 0.0 }
+            });
+            runs_out[k][side] = Some(Run { start, end, gravel: count(Class::Gravel), paved: count(Class::Paved), band, why });
         }
         if !i.sand.is_empty() {
             for k in 0..n {
@@ -480,6 +501,7 @@ fn zone(track: &Track, runs_out: &[[Option<Run>; 2]], side: usize, (a, b): (isiz
     let wrap = |k: isize| k.rem_euclid(n as isize) as usize;
     let mut depths = Vec::new();
     let (mut gravel_area, mut paved_area, mut ends, mut counted) = (0.0, 0.0, [0.0; 3], 0.0_f64);
+    let mut outline = (0.0, 0.0);
     for k in a..=b {
         let k = wrap(k);
         let strip = track.kerb_strip(k)[side];
@@ -487,6 +509,13 @@ fn zone(track: &Track, runs_out: &[[Option<Run>; 2]], side: usize, (a, b): (isiz
             depths.push(r.end - strip);
             gravel_area += r.gravel * ds;
             paved_area += r.paved * ds;
+            let (reach, band) = ((r.end - strip).max(0.0), if surface == RunoffSurface::Gravel { r.band.min(r.end - strip).max(0.0) } else { 0.0 });
+            if surface == RunoffSurface::Gravel {
+                outline.0 += (reach - band) * ds;
+                outline.1 += band * ds;
+            } else {
+                outline.1 += reach * ds;
+            }
             counted += 1.0;
             match r.why {
                 End::Barrier => ends[0] += 1.0,
@@ -497,7 +526,23 @@ fn zone(track: &Track, runs_out: &[[Option<Run>; 2]], side: usize, (a, b): (isiz
         }
     }
     let measured = median(depths.clone());
-    let depth = ((measured * 2.0).round() / 2.0).clamp(VERGE_FLAT, 200.0);
+    let depth = half_metre(measured).clamp(VERGE_FLAT, 200.0);
+    let along = |value: &dyn Fn(usize, &Run) -> Option<f64>| -> Vec<[f64; 2]> {
+        let samples = (((b - a) as f64 * ds / PROFILE_STEP).round() as isize).max(1);
+        let spread = (PROFILE_SPREAD / ds).round() as isize;
+        (0..=samples)
+            .filter_map(|q| {
+                let k = a + (q * (b - a) + samples / 2) / samples;
+                let near: Vec<f64> = (k - spread..=k + spread).filter(|&j| (a..=b).contains(&j)).filter_map(|j| runs_out[wrap(j)][side].and_then(|r| value(wrap(j), &r))).collect();
+                (!near.is_empty()).then(|| [round1(st[wrap(k)].s), half_metre(median(near))])
+            })
+            .collect()
+    };
+    let profile = along(&|k, r| Some((r.end - track.kerb_strip(k)[side]).clamp(VERGE_FLAT, 200.0)));
+    let varies = |p: &[[f64; 2]]| p.iter().map(|q| q[1]).fold(f64::INFINITY, f64::min) + PROFILE_EVEN < p.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max);
+    let profile = if varies(&profile) { profile } else { Vec::new() };
+    let band = if surface == RunoffSurface::Gravel { along(&|_, r| Some(r.band)) } else { Vec::new() };
+    let band = if band.iter().any(|q| q[1] >= BAND_MIN) { band } else { Vec::new() };
     let mut sorted = depths;
     sorted.sort_by(f64::total_cmp);
     let q = |f: f64| sorted.get(((sorted.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(0.0);
@@ -508,10 +553,13 @@ fn zone(track: &Track, runs_out: &[[Option<Run>; 2]], side: usize, (a, b): (isiz
         length: (b - a + 1) as f64 * ds,
         surface,
         depth,
+        profile,
+        band,
         measured,
         depth_range: (q(0.1), q(0.9)),
         gravel_area,
         paved_area,
+        outline,
         ends: ends.map(|e| e / counted.max(1.0)),
         coverage: counted / (b - a + 1) as f64,
         name: corner_name(ranges, st[wrap((a + b) / 2)].s, track.length()),
@@ -533,27 +581,35 @@ pub fn toml(zones: &[Zone]) -> String {
         let _ = writeln!(t, "side = {:?}", d.side.name());
         let _ = writeln!(t, "from = {:.1}", d.from);
         let _ = writeln!(t, "to = {:.1}", d.to);
-        let _ = writeln!(t, "depth = {:.1}", d.depth);
+        let _ = writeln!(t, "depth = {}", d.depth.toml());
+        if let Some(paved) = &d.paved {
+            let _ = writeln!(t, "paved = {}", paved.toml());
+        }
     }
     t
 }
 
-pub fn modelled_area(track: &Track, z: &Zone) -> f64 {
+pub fn modelled_area(track: &Track, z: &Zone) -> (f64, f64) {
     let st = track.stations();
     let n = st.len();
     let ds = track.length() / n as f64;
     let (a, len) = (track.station_index(z.from), ((z.to - z.from).rem_euclid(track.length()) / ds).round() as usize);
-    let mut area = 0.0;
+    let (mut gravel, mut paved) = (0.0, 0.0);
     for j in 0..=len {
         let k = (a + j) % n;
         let Some(r) = track.runoff_at(k)[z.side] else { continue };
         let strip = track.kerb_strip(k)[z.side];
         let reach = track.verge_outer(k)[z.side] - st[k].half_width - strip - 0.5;
         let flat = r.depth.min(reach).max(0.0);
-        let paved_strip = if r.material == apex_track::Material::RunoffAsphalt && track.kerb_kinds()[k][z.side].is_none() { strip } else { 0.0 };
-        area += (flat + paved_strip) * ds;
+        let band = r.paved.min(flat);
+        if r.material == apex_track::Material::Gravel {
+            gravel += (flat - band) * ds;
+            paved += band * ds;
+        } else {
+            paved += flat * ds;
+        }
     }
-    area
+    (gravel, paved)
 }
 
 pub fn reach(track: &Track, z: &Zone) -> f64 {
@@ -577,12 +633,13 @@ pub fn text(m: &Measured, track: &Track) -> String {
     for l in &m.report {
         let _ = writeln!(t, "{l}");
     }
-    let _ = writeln!(t, "\nZones (depth beyond the kerb strip, and the track's median flat there; areas in m^2: in the photo, gravel and paved; in the track; ends: share at a barrier / a neighbour / a change of surface):");
-    let _ = writeln!(t, "  side   from     to  length  surface  depth  (10-90 %)  track's   gravel   paved   track   ends            corner");
+    let _ = writeln!(t, "\nZones (depth beyond the kerb strip, and the track's median flat there; areas in m^2: in the photo, gravel and paved; in the track, gravel and paved; ends: share at a barrier / a neighbour / a change of surface; profile: depths along it; band: the widest paving in front of the gravel):");
+    let _ = writeln!(t, "  side   from     to  length  surface  depth  (10-90 %)  track's   gravel   paved   gravel   paved   ends            profile  band  corner");
     for z in &m.zones {
+        let modelled = modelled_area(track, z);
         let _ = writeln!(
             t,
-            "  {:<5} {:6.0} {:6.0} {:6.0}  {:<7}  {:5.1}  ({:4.1}-{:4.1})  {:6.1}  {:7.0} {:7.0} {:7.0}   {:3.0}/{:3.0}/{:3.0} %   {}",
+            "  {:<5} {:6.0} {:6.0} {:6.0}  {:<7}  {:5.1}  ({:4.1}-{:4.1})  {:6.1}  {:7.0} {:7.0}  {:7.0} {:7.0}   {:3.0}/{:3.0}/{:3.0} %   {:>7}  {:>4}  {}",
             if z.side == 1 { "left" } else { "right" },
             z.from,
             z.to,
@@ -594,40 +651,44 @@ pub fn text(m: &Measured, track: &Track) -> String {
             reach(track, z),
             z.gravel_area,
             z.paved_area,
-            modelled_area(track, z),
+            modelled.0,
+            modelled.1,
             100.0 * z.ends[0],
             100.0 * z.ends[1],
             100.0 * z.ends[2],
+            if z.profile.is_empty() { "-".to_string() } else { z.profile.len().to_string() },
+            if z.band.is_empty() { "-".to_string() } else { format!("{:.1}", z.band.iter().map(|q| q[1]).fold(0.0, f64::max)) },
             z.name
         );
     }
-    let _ = writeln!(t, "\nBy corner (m^2): in the photo gravel, paved; in the track gravel, paved:");
-    let mut corners: Vec<(String, [f64; 4], f64)> = Vec::new();
+    let _ = writeln!(t, "\nBy corner (m^2): in the photo gravel and paved (classed pixels), and within the run-off's outline (to each run's far end, paving in front of the gravel as paved); in the track gravel and paved; the track against the outline, gravel and paved:");
+    let mut corners: Vec<(String, [f64; 6], f64)> = Vec::new();
     for z in &m.zones {
         let corner = z.name.trim_start_matches("after ").trim_start_matches("before ").to_string();
         let modelled = modelled_area(track, z);
         let idx = match corners.iter().position(|c| c.0 == corner) {
             Some(k) => k,
             None => {
-                corners.push((corner, [0.0; 4], z.from));
+                corners.push((corner, [0.0; 6], z.from));
                 corners.len() - 1
             }
         };
         let c = &mut corners[idx].1;
         c[0] += z.gravel_area;
         c[1] += z.paved_area;
-        if z.surface == RunoffSurface::Gravel {
-            c[2] += modelled;
-        } else {
-            c[3] += modelled;
-        }
+        c[2] += z.outline.0;
+        c[3] += z.outline.1;
+        c[4] += modelled.0;
+        c[5] += modelled.1;
     }
     corners.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let off = |photo: f64, track: f64| if photo >= OFF_SMALLEST { format!("{:+5.0} %", 100.0 * (track - photo) / photo) } else { "      -".to_string() };
+    let row = |name: &str, c: [f64; 6]| format!("  {name:<28} {:7.0} {:7.0}   {:7.0} {:7.0}   {:7.0} {:7.0}   {} {}", c[0], c[1], c[2], c[3], c[4], c[5], off(c[2], c[4]), off(c[3], c[5]));
     for (name, c, _) in &corners {
-        let _ = writeln!(t, "  {name:<28} {:7.0} {:7.0}   {:7.0} {:7.0}", c[0], c[1], c[2], c[3]);
+        let _ = writeln!(t, "{}", row(name, *c));
     }
-    let sum = |k: usize| corners.iter().map(|c| c.1[k]).sum::<f64>();
-    let _ = writeln!(t, "  {:<28} {:7.0} {:7.0}   {:7.0} {:7.0}", "total", sum(0), sum(1), sum(2), sum(3));
+    let total: [f64; 6] = std::array::from_fn(|k| corners.iter().map(|c| c.1[k]).sum::<f64>());
+    let _ = writeln!(t, "{}", row("total", total));
     let _ = writeln!(t, "\nOpenStreetMap natural=sand areas the gravel meets (area m^2, share of it in the gravel found):");
     for (area, share) in &m.sand_hits {
         let _ = writeln!(t, "  {area:7.0}  {:3.0} %", 100.0 * share);
@@ -785,15 +846,19 @@ mod tests {
             length: 0.0,
             surface,
             depth,
+            profile: Vec::new(),
+            band: Vec::new(),
             measured: depth,
             depth_range: (depth, depth),
             gravel_area: 0.0,
             paved_area: 0.0,
+            outline: (0.0, 0.0),
             ends: [0.0; 3],
             coverage: 1.0,
-                name: "Scheivlak".into(),
+            name: "Scheivlak".into(),
         };
-        let zones = [z(1, 1530.04, 1800.0, RunoffSurface::Gravel, 40.5), z(0, 4200.0, 30.0, RunoffSurface::Asphalt, 6.0)];
+        let traced = Zone { profile: vec![[3057.0, 18.5], [3065.0, 26.0], [3150.0, 29.5]], band: vec![[3057.0, 4.0], [3150.0, 0.0]], ..z(1, 3057.0, 3150.0, RunoffSurface::Gravel, 26.0) };
+        let zones = [z(1, 1530.04, 1800.0, RunoffSurface::Gravel, 40.5), z(0, 4200.0, 30.0, RunoffSurface::Asphalt, 6.0), traced];
         let back: Zones = toml::from_str(&toml(&zones)).unwrap();
         assert_eq!(back.runoff, zones.iter().map(Zone::definition).collect::<Vec<_>>());
         assert_eq!(toml(&[]), "");

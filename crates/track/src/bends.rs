@@ -38,7 +38,7 @@ pub(crate) fn fold_limits(stations: &[Station], reach: &[[f64; 2]], window: usiz
                     .filter(|&k| k != 0)
                     .filter_map(|k| {
                         let j = (i as isize + k).rem_euclid(n as isize) as usize;
-                        bisector(a, &stations[j], sign).filter(|&d| d < reach[i][side])
+                        bisector(a, &stations[j], sign).filter(|&d| FOLD_SHARE * d < reach[i][side])
                     })
                     .fold(f64::INFINITY, f64::min)
                     * FOLD_SHARE
