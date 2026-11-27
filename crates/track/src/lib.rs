@@ -349,6 +349,7 @@ const PIT_WALL_ROOM: f64 = PIT_SKIRT;
 const PIT_MIN_STRIP: f64 = 0.5;
 const PIT_VERGE_TAPER: f64 = 0.5;
 const VERGE_DROP_MIN_WIDTH: f64 = 0.1;
+const VERGE_SLOPE_MIN_WIDTH: f64 = 0.5;
 const PIT_KERB_CLEAR: f64 = 1.0;
 const PIT_BLEND: f64 = 4.0;
 const PIT_END_TOLERANCE: f64 = 0.3;
@@ -356,6 +357,7 @@ const PIT_JUMP_NEARER: f64 = 10.0;
 const PIT_STRIPS: usize = 12;
 const PIT_RING: usize = PIT_STRIPS + 3;
 const PIT_RENDER_SINK: f64 = 0.05;
+const PIT_RENDER_SINK_REACH: f64 = 0.1;
 const PIT_RENDER_OFFSET: f64 = 1.0e4;
 
 #[derive(Debug)]
@@ -910,25 +912,29 @@ impl Track {
         } else {
             Terrain::flat()
         };
+        let mut slope_short = vec![[false; 2]; n + 1];
         for i in 0..=n {
             let st = &stations[i % n];
             for (side, (flat_end, outer)) in verge_nodes(ring_len).into_iter().enumerate() {
-                let edge = nodes[i * ring_len + flat_end].position.z;
+                let edge_node = nodes[i * ring_len + flat_end].position;
+                let edge = edge_node.z;
                 let k = i * ring_len + outer;
                 let p = nodes[k].position;
+                let reach = if pit_shaped[i % n][side] { 1.0 } else { ((p.x - edge_node.x).hypot(p.y - edge_node.y) / VERGE_SLOPE_MIN_WIDTH).min(1.0) };
+                slope_short[i][side] = reach < 1.0;
                 let ground = terrain.height(p.x, p.y);
                 nodes[k].position.z = if pit_shaped[i % n][side] {
                     let beyond = (p - st.centre).dot(st.left).abs() - st.half_width;
                     let t = (beyond / PIT_BLEND).clamp(0.0, 1.0);
                     edge + (ground - edge) * t * t * (3.0 - 2.0 * t)
                 } else {
-                    ground
+                    edge + (ground - edge) * reach
                 };
                 let outer_z = nodes[k].position.z;
                 for m in 1..=GROUND_NODES {
                     let k = i * ring_len + if side == 0 { outer + m } else { outer - m };
                     let p = nodes[k].position;
-                    let target = if pit_shaped[i % n][side] { outer_z } else { terrain.height(p.x, p.y) };
+                    let target = if pit_shaped[i % n][side] { outer_z } else { edge + (terrain.height(p.x, p.y) - edge) * reach };
                     let x = 1.0 - m as f64 / GROUND_STRIPS as f64;
                     nodes[k].position.z = edge + (target - edge) * x;
                 }
@@ -957,12 +963,13 @@ impl Track {
                 let strip = plane_strip(j, inside);
                 let material = strip_material(strip, kerb, runoff[i], i == 0);
                 let rank = if matches!(material, Material::Asphalt | Material::Line) { 2 } else { 0 };
-                let on_ground = |side: usize| !pit_shaped[i][side] && !pit_shaped[(i + 1) % n][side];
+                let faceted = |side: usize| !pit_shaped[i][side] && !pit_shaped[(i + 1) % n][side];
+                let on_ground = |side: usize| faceted(side) && !slope_short[i][side] && !slope_short[i + 1][side];
                 let felt = match (j, strip) {
                     (0, _) if on_ground(0) => Felt::GroundEdge,
                     (j, _) if j == ring_len - 2 && on_ground(1) => Felt::GroundEdge,
-                    (_, 0) if on_ground(0) => Felt::Facet,
-                    (_, strip) if strip == PLANE_STRIPS - 1 && on_ground(1) => Felt::Facet,
+                    (_, 0) if faceted(0) => Felt::Facet,
+                    (_, strip) if strip == PLANE_STRIPS - 1 && faceted(1) => Felt::Facet,
                     _ => Felt::Smooth,
                 };
                 quad((i * ring_len + j) as u32, ring_len, material, false, felt, rank, &nodes);
@@ -996,7 +1003,7 @@ impl Track {
         let centres = nearest::StationCentres::build(stations.iter().map(|st| (st.centre.x, st.centre.y)), length / stations.len() as f64);
         let materials = material_table(&def.surface);
         let data_digest = debug_digest(&def);
-        Ok(Self {
+        let mut track = Self {
             definition: def,
             stations,
             centres,
@@ -1017,6 +1024,39 @@ impl Track {
             pit_base,
             pit_near,
             pit_clipped,
+        };
+        track.sink_lane_under_the_lap();
+        Ok(track)
+    }
+
+    fn sink_lane_under_the_lap(&mut self) {
+        let mut hint = None;
+        for node in self.pit_base..self.nodes.len() {
+            let p = self.nodes[node].position;
+            let at = self.locate(p, hint);
+            hint = Some(at.index);
+            let beyond = if self.lap_paved_at(p) { 0.0 } else { (at.offset.abs() - self.stations[at.index].half_width).max(0.0) };
+            let x = (1.0 - beyond / PIT_RENDER_SINK_REACH).clamp(0.0, 1.0);
+            self.nodes[node].render_drop = self.nodes[node].render_drop.max(PIT_RENDER_SINK * x * x * (3.0 - 2.0 * x));
+        }
+    }
+
+    fn under_the_lane(&self, i: usize, quad: [usize; 4]) -> bool {
+        let n = self.stations.len();
+        (self.pit_clipped[i][0] || self.pit_clipped[i][1] || self.pit_clipped[(i + 1) % n][0] || self.pit_clipped[(i + 1) % n][1])
+            && quad.iter().any(|&k| self.paved_at(self.nodes[k].position, true))
+    }
+
+    fn lap_paved_at(&self, p: Vec3) -> bool {
+        self.paved_at(p, false)
+    }
+
+    fn paved_at(&self, p: Vec3, on_the_lane: bool) -> bool {
+        self.grid.cell(p.x, p.y).is_some_and(|cell| {
+            cell.iter().any(|&t| {
+                let tri = &self.triangles[t as usize];
+                tri.pit == on_the_lane && matches!(tri.material, Material::Asphalt | Material::Line) && self.grid.footprints[t as usize].weights(p).is_some()
+            })
         })
     }
 
@@ -1340,6 +1380,9 @@ impl Track {
                 let strip = plane_strip(j, inside);
                 let material = strip_material(strip, self.kerbs[i], self.runoff[i], i == 0);
                 let k = [i * ring + j, i * ring + j + 1, (i + 1) * ring + j + 1, (i + 1) * ring + j];
+                if material != Material::Asphalt && material != Material::Line && self.under_the_lane(i, k) {
+                    continue;
+                }
                 let q = k.map(|k| self.nodes[k].position);
                 let raw = (q[2] - q[0]).cross(q[3] - q[1]).try_normalize().unwrap_or(Vec3::Z);
                 let (normal, order) = if raw.z < 0.0 { (-raw, [0, 2, 1, 0, 3, 2]) } else { (raw, [0, 1, 2, 0, 2, 3]) };

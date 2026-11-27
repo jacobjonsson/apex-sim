@@ -101,6 +101,19 @@ fn a_seam_with_a_step_is_a_crack_unless_covered() {
 }
 
 #[test]
+fn a_boundary_of_short_edges_is_not_a_crack_along_itself() {
+    assert_eq!(check(&sheet((0.0, 0.0, 1.0), (30, 4), 0.03, Material::Grass)), vec![]);
+}
+
+#[test]
+fn edges_that_end_over_another_surface_are_no_crack() {
+    let overlapping = join(sheet((0.0, 0.0, 0.0), (10, 10), 1.0, Material::Grass), sheet((9.97, 0.0, 0.0), (10, 10), 1.0, Material::Grass));
+    assert!(check(&overlapping).iter().all(|f| f.kind != Kind::Crack), "{:?}", check(&overlapping));
+    let apart = join(sheet((0.0, 0.0, 0.0), (10, 10), 1.0, Material::Grass), sheet((10.03, 0.0, 0.0), (10, 10), 1.0, Material::Grass));
+    assert_eq!(kinds(&check(&apart)), vec![(Kind::Crack, Severity::Fail)]);
+}
+
+#[test]
 fn two_surfaces_at_one_height_overlap() {
     let lower = sheet((0.0, 0.0, 0.0), (10, 10), 1.0, Material::Asphalt);
     let grass = join(lower.clone(), sheet((4.3, 4.3, 0.004), (2, 2), 1.0, Material::Grass));
@@ -196,4 +209,7 @@ fn zandvoort_validates_the_same_twice_with_every_finding_placed() {
     assert!(r.of(Kind::Crack).filter(|f| f.severity == Severity::Info).count() > 10, "the seams under the pit wall are found and called covered");
     let worst_verge = r.of(Kind::SurfaceMismatch).filter(|f| f.mesh == "track").map(|f| f.value).fold(0.0, f64::max);
     assert!(worst_verge < 0.15, "the drawn track sits off the ground the tires feel by {worst_verge} m: {}", r.text());
+    for kind in [Kind::Overlap, Kind::Crack, Kind::Sliver] {
+        assert!(r.of(kind).all(|f| f.severity == Severity::Info), "no fold, gap or step where the pit lane meets the lap: {}", r.text());
+    }
 }

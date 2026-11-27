@@ -442,6 +442,51 @@ fn plan_distance_to_segment(p: Vec3, a: Vec3, b: Vec3) -> (f64, f64) {
     ((p.x - qx).hypot(p.y - qy), p.z - qz)
 }
 
+fn nearest_in_plan(p: Vec3, a: Vec3, b: Vec3) -> (f64, f64) {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len2 = dx * dx + dy * dy;
+    let u = if len2 > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (a.x + u * dx, a.y + u * dy)
+}
+
+struct Footprints {
+    cell: f64,
+    bins: HashMap<(i64, i64), Vec<u32>>,
+}
+
+impl Footprints {
+    fn new(m: &Mesh, cell: f64) -> Self {
+        let mut bins: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
+        for t in 0..m.triangles.len() {
+            let p = m.corners(t);
+            let lo = ((p.iter().map(|q| q.x).fold(f64::MAX, f64::min) / cell).floor() as i64, (p.iter().map(|q| q.y).fold(f64::MAX, f64::min) / cell).floor() as i64);
+            let hi = ((p.iter().map(|q| q.x).fold(f64::MIN, f64::max) / cell).floor() as i64, (p.iter().map(|q| q.y).fold(f64::MIN, f64::max) / cell).floor() as i64);
+            for x in lo.0..=hi.0 {
+                for y in lo.1..=hi.1 {
+                    bins.entry((x, y)).or_default().push(t as u32);
+                }
+            }
+        }
+        Self { cell, bins }
+    }
+
+    fn drawn_at(&self, m: &Mesh, x: f64, y: f64) -> bool {
+        let key = ((x / self.cell).floor() as i64, (y / self.cell).floor() as i64);
+        self.bins.get(&key).is_some_and(|list| {
+            list.iter().any(|&t| {
+                let [a, b, c] = m.corners(t as usize);
+                let det = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
+                if det.abs() < 1e-12 {
+                    return false;
+                }
+                let w0 = ((b.y - c.y) * (x - c.x) + (c.x - b.x) * (y - c.y)) / det;
+                let w1 = ((c.y - a.y) * (x - c.x) + (a.x - c.x) * (y - c.y)) / det;
+                w0 >= -1e-9 && w1 >= -1e-9 && 1.0 - w0 - w1 >= -1e-9
+            })
+        })
+    }
+}
+
 fn cracks(m: &Mesh, edges: &HashMap<Edge, Uses>, limits: &Limits, covered: &impl Fn(Vec3) -> bool, out: &mut Vec<Raw>) {
     let open: Vec<(Edge, usize)> = sorted_edges(edges).into_iter().filter(|(_, u)| u.triangles.len() == 1).map(|(e, u)| (*e, u.triangles[0] as usize)).collect();
     if open.is_empty() {
@@ -463,6 +508,12 @@ fn cracks(m: &Mesh, edges: &HashMap<Edge, Uses>, limits: &Limits, covered: &impl
             }
         }
     }
+    let mut along: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (e, _) in &open {
+        along.entry(e.0).or_default().push(e.1);
+        along.entry(e.1).or_default().push(e.0);
+    }
+    let drawn = Footprints::new(m, 1.0);
     let mut vertices: Vec<(u32, usize)> = open.iter().flat_map(|(e, t)| [(e.0, *t), (e.1, *t)]).collect();
     vertices.sort_unstable();
     vertices.dedup_by_key(|(v, _)| *v);
@@ -472,11 +523,12 @@ fn cracks(m: &Mesh, edges: &HashMap<Edge, Uses>, limits: &Limits, covered: &impl
         let mut best: Option<f64> = None;
         for &i in near {
             let (e, _) = open[i];
-            if e.0 == v || e.1 == v {
+            if e.0 == v || e.1 == v || along[&v].iter().any(|&w| w == e.0 || w == e.1) {
                 continue;
             }
             let (plan, dz) = plan_distance_to_segment(p, position[&e.0], position[&e.1]);
-            if plan < limits.crack_gap {
+            let (qx, qy) = nearest_in_plan(p, position[&e.0], position[&e.1]);
+            if plan < limits.crack_gap && (plan <= limits.weld || !drawn.drawn_at(m, 0.5 * (p.x + qx), 0.5 * (p.y + qy))) {
                 let gap = plan.hypot(dz);
                 if gap > limits.weld && best.is_none_or(|b| gap > b) {
                     best = Some(gap);
