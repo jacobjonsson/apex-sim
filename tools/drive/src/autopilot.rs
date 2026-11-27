@@ -710,8 +710,10 @@ impl Autopilot {
                 if gear == want_gear {
                     steer = if r.straight { 0.0 } else { -psi.signum() * r.dir * lock };
                     let err = RECOVER_CRAWL - r.dir * v;
-                    throttle = (0.12 + 0.15 * err).clamp(0.0, 0.35);
-                    brake = if err < -1.0 { 0.3 } else { 0.0 };
+                    let hill = RECOVER_HILL * (r.dir * forward.z).max(0.0);
+                    let rolling_back = r.dir * v < -RECOVER_ROLLBACK && !room(-r.dir);
+                    throttle = if rolling_back { 0.0 } else { (0.12 + 0.15 * err + hill).clamp(0.0, RECOVER_THROTTLE + hill) };
+                    brake = if rolling_back { 1.0 } else if err < -1.0 { 0.3 } else { 0.0 };
                     r.moved += v.abs() * dt;
                     r.still = if v.abs() < 0.2 { r.still + dt } else { 0.0 };
                 }
@@ -750,6 +752,9 @@ const STUCK_TIME: f64 = 3.0;
 const RECOVER_DONE: f64 = 35.0 * std::f64::consts::PI / 180.0;
 const RECOVER_REDO: f64 = 50.0 * std::f64::consts::PI / 180.0;
 const RECOVER_CRAWL: f64 = 2.0;
+const RECOVER_THROTTLE: f64 = 0.35;
+const RECOVER_HILL: f64 = 2.0;
+const RECOVER_ROLLBACK: f64 = 0.3;
 const RECOVER_MOVE: f64 = 8.0;
 const RECOVER_STILL: f64 = 1.5;
 const RECOVER_REACH: f64 = 3.0;
@@ -1493,10 +1498,6 @@ mod racing_tests {
         let n = track.stations().len();
         for k in 0..12 {
             let st = track.stations()[(k * n / 12 + 37) % n];
-            if st.bank.abs() > 8f64.to_radians() {
-                println!("{id} start {k} (s = {:.0} m): skipped, banked {:.1} deg", st.s, st.bank.to_degrees());
-                continue;
-            }
             let along = st.tangent.y.atan2(st.tangent.x);
             let (yaw, offset) = if k % 2 == 0 { (along + std::f64::consts::PI, 0.0) } else { (along + std::f64::consts::FRAC_PI_2 * 1.2, st.half_width - 2.5) };
             let mut car = Car::new(def.clone());
