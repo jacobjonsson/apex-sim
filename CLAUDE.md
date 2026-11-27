@@ -91,6 +91,12 @@ We track the project in Linear, team **APE**
     lock) and the car's rack torque, in closed loop through the FFB
     thread's policy, and says for each hand, speed and loop delay
     whether it holds still or chatters (and at what frequency)
+  - `cargo run --release -p apex-drive -- fixtures NAME|all|list
+    [--twice] [--out DIR]`: the visual regression fixtures
+    (`data/visual/fixtures.toml`): the FF1600 and Zandvoort scenes at a
+    fixed camera, clock, weather, settings and size, the car parked,
+    to `out/fixtures/<name>/` with `manifest.json` (settings, GPU and
+    driver, SHA-256 per file); `--twice` checks two runs agree
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `cargo run --release -p apex-drive -- scenario NAME|all|list

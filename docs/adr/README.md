@@ -98,6 +98,7 @@ decision, change its record in the same commit.
 - [The front end is laid out on a 1920 x 1080 grid in one restrained style](drive/draw-front-end-style.md)
 - [The drive binary checks its whole command line before it opens any device](drive/drive-process.md)
 - [What the wheels throw is emitted from the car's state on the simulation's clock, within a budget, and the plank's sparks follow its wear](drive/effects-particle-budget-and-sparks.md)
+- [Visual fixtures are named scenes rendered with the car parked and the physics in lockstep, so two runs on one machine agree bit for bit](drive/fixtures-visual-regression.md)
 - [The front end opens every game controller shared, never for force feedback, and drops the devices before DirectInput](drive/front_end-shared-devices.md)
 - [The front end builds each backdrop on a worker thread and the render thread only swaps it in](drive/frontend-backdrop-worker.md)
 - [The driver's head is a stiff, well-damped mass on a spring, pushed by the specific force, on the display only](drive/head-neck-model.md)

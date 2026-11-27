@@ -49,6 +49,19 @@ pub struct Camera {
     pub vertical_fov: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver: Option<String>,
+}
+
+pub fn driver_version(umd: i64) -> String {
+    let v = umd as u64;
+    format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Grade {
     pub contrast: f32,
@@ -547,6 +560,13 @@ fn views(scene: &Scene, width: u32, height: u32, out: &mut Vec<(u32, u32, Mat4)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_driver_version_reads_as_four_words() {
+        let umd = (32i64 << 48) | (1i64 << 32) | (15i64 << 16) | 6094;
+        assert_eq!(driver_version(umd), "32.1.15.6094");
+        assert_eq!(driver_version(-1), "65535.65535.65535.65535");
+    }
 
     fn front_facing(vp: &Mat4, tri: [[f64; 3]; 3]) -> bool {
         let ndc = tri.map(|p| {

@@ -18,6 +18,9 @@ pub(crate) const USAGE: &str = "usage: drive [COMMAND] [OPTIONS]
   scenario NAME|all|list     headless scenarios, checked, traced [--seeds N]
                              [--jobs N] [--trace PATH] [--set K=V]
   textures [standin [DIR] | fetch [--dry-run] [--force] [--optional] [SET...]]
+  fixtures NAME|all|list     visual regression fixtures: named scenes at a fixed
+                             camera, clock, weather and size, the car parked
+                             (data/visual/fixtures.toml) [--out DIR] [--twice]
 
 The command comes first, then the options (--track ID, --car FILE,
 --triple, --quality low|medium|high, ...): docs/DRIVE.md has all

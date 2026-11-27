@@ -1,0 +1,72 @@
+# Visual regression fixtures (APE-339): named scenes rendered at a fixed
+# camera, clock, weather, settings and resolution, the car parked.
+# `drive fixtures list`, `drive fixtures NAME|all [--out DIR] [--twice]`.
+#
+# at:      where the car stands: lap distance s (m), offset (m, + left of
+#          the centreline), steer_deg (the steering wheel, + left).
+# camera:  kind = "orbit"   round the car: bearing_deg from its nose
+#                           (+ to the left), distance and height (m),
+#                           target (m, the car's axes from its CG)
+#          kind = "cockpit" the driver's eye
+#          kind = "track"   a camera on the track's ground: at s, offset,
+#                           height above the surface, looking at look_s,
+#                           look_offset, look_height; fov_deg vertical
+# clock:   date (MM-DD) and local time (HH:MM) at the track
+# weather: clouds 0..1, visibility_km, rain 0..1 (falling), wetness 0..1
+#          (the track's water)
+# settings: quality low|medium|high, textures (none: the procedural
+#          surfaces, the same on every machine), auto_exposure
+# size:    width, height in pixels; settle: seconds of physics before the
+#          shot (the car sinks onto its springs)
+
+[[scene]]
+name = "ff1600_front34"
+about = "the FF1600 from the front left on the main straight: body, livery, wheels, suspension"
+at = { s = 4200 }
+camera = { kind = "orbit", bearing_deg = 37, distance = 4.6, height = 0.55, target = [0.2, 0.0, -0.1] }
+
+[[scene]]
+name = "ff1600_side"
+about = "the FF1600 side on, low: ride height, the tires on the road, the sidepod roundel"
+at = { s = 4200 }
+camera = { kind = "orbit", bearing_deg = 90, distance = 5.2, height = 0.15, target = [0.0, 0.0, -0.05] }
+
+[[scene]]
+name = "ff1600_rear34"
+about = "the FF1600 from behind on the right: rear suspension, gearbox, rain light, the pit wall beyond"
+at = { s = 4200 }
+camera = { kind = "orbit", bearing_deg = 214, distance = 4.4, height = 0.6, target = [-0.3, 0.0, -0.1] }
+
+[[scene]]
+name = "ff1600_cockpit"
+about = "the driver's view down the main straight: dash, mirrors, wheel, the start gantry"
+at = { s = 4150 }
+camera = { kind = "cockpit" }
+
+[[scene]]
+name = "zandvoort_tarzan"
+about = "Tarzan (T1) from above its outside: banked hairpin, kerbs, run-off, grandstands, the dunes"
+at = { s = 265 }
+camera = { kind = "track", s = 305, offset = 24, height = 5, look_s = 258, look_height = 0.0, fov_deg = 50 }
+
+[[scene]]
+name = "zandvoort_hugenholtz"
+about = "the Hugenholtzbocht's banking (T5) from outside: its progressive bank, kerbs, the car on it"
+at = { s = 735 }
+camera = { kind = "track", s = 705, offset = -13, height = 3.5, look_s = 737, look_height = 0.3, fov_deg = 45 }
+
+[[scene]]
+name = "zandvoort_wet_straight"
+about = "the main straight in the rain: wet asphalt, puddles, reflections, rain streaks, grey sky"
+at = { s = 4180 }
+camera = { kind = "track", s = 4150, offset = 8, height = 1.6, look_s = 4185, look_height = 0.5, fov_deg = 40 }
+weather = { clouds = 0.9, visibility_km = 8, rain = 0.6, wetness = 0.8 }
+
+[[scene]]
+name = "zandvoort_evening"
+about = "Scheivlak (T7) in low evening sun from the west: long shadows, aerial perspective, sky"
+at = { s = 1210 }
+camera = { kind = "track", s = 1170, offset = 9, height = 2.5, look_s = 1212, look_height = 0.5, fov_deg = 45 }
+clock = { date = "08-20", time = "19:45" }
+weather = { clouds = 0.3 }
+settings = { auto_exposure = true }

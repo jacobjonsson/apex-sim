@@ -1,5 +1,6 @@
 use crate::effects::{Effects, MAX_MIRRORS, MAX_RAIN_DROPS, MAX_VISOR_CELLS, MIRROR_SIZE, RAIN_BOX, rain_offset, visor_drops};
 use crate::exposure::{AutoExposure, BASE_EXPOSURE, GRID};
+use crate::{AdapterInfo, driver_version};
 use crate::gpu_stats::{FrameStats, GpuTimes, SCENE_GROUPS, SPANS, SceneProfile, SceneStats};
 use crate::particles::MAX_PARTICLES;
 use crate::shadow::{CASCADES, Cascade, GROUND_BELOW, GROUND_CASCADES, SHADOW_MAP_SIZE, SHARP_LEAVES};
@@ -2216,6 +2217,20 @@ impl Renderer {
         // SAFETY: a plain query on an adapter we hold, into a local.
         let desc = unsafe { adapter.GetDesc1() }.ok()?;
         Some(String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').trim().to_string())
+    }
+
+    pub fn adapter_info(&self) -> Option<AdapterInfo> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain query on an adapter we hold, into a local.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        // SAFETY: asks the adapter for its user-mode driver version; IDXGIDevice's IID is a static.
+        let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok();
+        Some(AdapterInfo {
+            name: String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').trim().to_string(),
+            vendor_id: desc.VendorId,
+            device_id: desc.DeviceId,
+            driver: umd.map(driver_version),
+        })
     }
 
     pub fn frames(&self) -> u64 {
