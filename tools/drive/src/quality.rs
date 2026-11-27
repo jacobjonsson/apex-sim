@@ -151,7 +151,7 @@ mod tests {
         assert!((b.frame_ms - 2.0833).abs() < 1e-3);
         let shares: f64 = PASS_SHARES.iter().map(|p| p.1).sum();
         assert!((shares - 1.0).abs() < 1e-12);
-        let checks = b.check(1.30, [0.124, 0.073, 0.604, 0.017, 0.035, 0.1, 0.0, 0.108]);
+        let checks = b.check(1.368, [0.108, 0.075, 0.645, 0.027, 0.039, 0.093, 0.0, 0.208]);
         assert!(checks.iter().all(Check::pass), "{checks:?}");
         let checks = b.check(1.9, [0.1, 0.07, 1.0, 0.02, 0.03, 0.1, 0.05, 0.1]);
         let failed: Vec<_> = checks.iter().filter(|c| !c.pass()).map(|c| c.name).collect();

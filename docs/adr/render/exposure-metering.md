@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/render/src/exposure.rs` (`AutoExposure`, `scene_key_in`, `target_exposure`, `COMPENSATION`, `TAU_OPEN`, `TAU_CLOSE`, `TRIM_DARK`), `crates/render/src/d3d12.rs` (`Renderer::set_fixed_frame_time`), `crates/render/src/shaders.hlsl` (`ps_luminance`)
-- Issues: APE-148, APE-326
+- Issues: APE-148, APE-326, APE-453
 
 ## Context
 
@@ -35,5 +35,10 @@ every shadow, and a repeatable preview needs the same pixels from the same frame
 
 ## Consequences
 
-`REFERENCE_KEY` (-3.8) was measured with `drive preview --clouds 0` on tracks since
-removed; a re-measure at Zandvoort would pin it to the current library.
+`REFERENCE_KEY` is -3.6, the mean scene key over the robot's whole first lap of
+Zandvoort in the default weather (14:00 on 20 June, sun 61 deg up, 25 % cloud):
+`drive preview 130 --repeatable` gives -3.59; with `--clouds 0` it gives -3.68
+(APE-453). It was -3.8, measured with `--clouds 0` on Brands Hatch GP and Apex
+Park, both removed; against that, Zandvoort's midday was drawn 0.16 stops under
+`BASE_EXPOSURE` (1.64 at the end of the lap, not 1.8). A change of track, sky
+or the metering's weights moves the key: re-measure it the same way.
