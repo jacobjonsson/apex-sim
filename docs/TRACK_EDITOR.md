@@ -802,7 +802,17 @@ track-editor preview TRACK [--no-edits] [--log]
 track-editor lap TRACK [--build current|preview] [--laps N]
 track-editor geometry TRACK [--build current|preview]
 track-editor findings TRACK [--build current|preview] [--json]
+track-editor validate TRACK [--build current|preview] [--out FILE.json]
 ```
+
+- `validate`: the mesh and surface checks of `apex_track::validate`
+  (APE-342; docs/adr/track/validate-geometry-and-surface-checks.md) on a
+  build: nonmanifold edges, flipped neighbours, islands, cracks, inverted
+  or downward triangles, folds (two surfaces at one height), slivers,
+  width, bank and grade jumps, and the drawn height against the height
+  the tires feel, each with its severity, lap distance and grid E,N.
+  Every import writes the same report to `diagnostics/geometry.txt`,
+  with a line in the checklist.
 
 - `new`: a new circuit without a browser, the wizard's steps and its
   server's code (the same caches, checks and recipe text). `search` lists

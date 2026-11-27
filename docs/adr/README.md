@@ -244,6 +244,7 @@ decision, change its record in the same commit.
 - [The surface a tire feels is smoothed across facet edges, picked by rank, and queried bit for bit the same way](track/track-contact-surface-smoothing.md)
 - [A track is built from a closed centreline into cross-sections every metre, with rules for kerbs, run-off, the pit lane and overlapping parts](track/track-geometry-and-materials.md)
 - [Surface grip is a dry value per material scaled towards a wet ratio by a quadratic wetness blend](track/track-surface-grip.md)
+- [A track's meshes and surfaces are checked by welding the render mesh, judging each defect against a band, and comparing the drawn height with the felt height](track/validate-geometry-and-surface-checks.md)
 
 ### track-editor
 
@@ -270,8 +271,8 @@ decision, change its record in the same commit.
 - [Dips and spikes in the lap's heights are bridged where they stand off a running median](track-import/build-despike.md)
 - [An asphalt edge is the half-way crossing of the step from dark asphalt to its brighter border](track-import/build-intensity-edges.md)
 - [A track is built from a smoothed OpenStreetMap outline, measured asphalt edges and a plane fitted to the LiDAR](track-import/build-pipeline.md)
-- [The road surface is fitted robustly, and its cross-section as a piecewise-linear profile](track-import/build-surface-fit.md)
 - [On a long straight the asphalt edges are straight lines fitted to the photo's edge hits](track-import/build-straight-edges.md)
+- [The road surface is fitted robustly, and its cross-section as a piecewise-linear profile](track-import/build-surface-fit.md)
 - [The width is capped where a bend would fold the track's inside](track-import/build-tight-bends.md)
 - [A Copernicus file that S3 answers 403 for is open sea, as one it answers 404 for](track-import/copernicus-s3-missing-tiles.md)
 - [The ground's cover is sorted from the aerial photo's colours, and beyond it from the far land's land use](track-import/cover-classification.md)

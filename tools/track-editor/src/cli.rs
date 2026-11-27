@@ -48,9 +48,13 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
   sheet TRACK [--every 100] [--size 90] [--from S --to S] [--build current|preview] [--compare]
       [--layers ...] [--overlays ...]          a crop every N m along the lap, 3 x 3 contact sheets, index.txt
   findings TRACK [--build current|preview] [--json]   suspicious places to look at (APE-412)
+  validate TRACK [--build current|preview] [--out FILE.json]   the mesh and surface checks (apex_track::validate):
+                                              nonmanifold, inverted, folds, cracks, islands, slivers,
+                                              width / bank / grade jumps, render against collision heights,
+                                              each with its severity, s and grid E,N (APE-342)
   help                                        this text";
 
-pub const COMMANDS: [&str; 13] = ["geometry", "render", "notes", "note", "edits", "preview", "lap", "at", "where", "kerbs", "section", "trace", "profile"];
+pub const COMMANDS: [&str; 14] = ["validate", "geometry", "render", "notes", "note", "edits", "preview", "lap", "at", "where", "kerbs", "section", "trace", "profile"];
 
 pub struct Args {
     flags: Vec<(String, Option<String>)>,
@@ -161,6 +165,7 @@ pub fn run(server: Server, all: &[String]) -> Result<(), String> {
             outln!("{}", geometry::geometry(&server.ws, &e.info, Build::parse(a.get("--build"))?)?);
             Ok(())
         }
+        "validate" => validate_cmd(&server, &e, &a),
         "render" => render_cmd(&server, &e, &a),
         "notes" => notes_cmd(&server, &e, &a),
         "note" => note_cmd(&server, &e, &a),
@@ -739,6 +744,40 @@ pub fn kerb_sources(track_file: &str) -> Vec<String> {
 
 fn within(s: f64, from: f64, to: f64, len: f64) -> bool {
     (s - from).rem_euclid(len) <= (to - from).rem_euclid(len)
+}
+
+fn validate_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
+    use apex_track::validate::Limits;
+    a.only(&["--build", "--out"])?;
+    let b = Built::load(&server.ws, &e.info, Build::parse(a.get("--build"))?)?;
+    let report = b.track.validate(&Limits::default());
+    let [ox, oy] = b.origin();
+    outln!("{} {} build: {}", e.info.id, b.build.name(), report.summary());
+    for f in &report.findings {
+        outln!("  {}  grid {:.1},{:.1}", f.describe(), f.at.x + ox, f.at.y + oy);
+    }
+    if let Some(path) = a.get("--out") {
+        let list: Vec<Value> = report
+            .findings
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "kind": f.kind.name(), "severity": f.severity.name(), "mesh": f.mesh, "s": f.s,
+                    "at": [f.at.x, f.at.y, f.at.z], "grid": [f.at.x + ox, f.at.y + oy],
+                    "value": f.value, "unit": f.kind.unit(), "limit": f.limit, "count": f.count, "what": f.kind.what(),
+                })
+            })
+            .collect();
+        let c = &report.checked;
+        let doc = serde_json::json!({
+            "track": e.info.id, "build": b.build.name(), "summary": report.summary(),
+            "checked": {"track_triangles": c.track_triangles, "terrain_triangles": c.terrain_triangles, "track_pieces": c.track_pieces, "stations": c.stations, "surface_samples": c.surface_samples},
+            "findings": list,
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&doc).unwrap_or_default()).map_err(|err| format!("{path}: {err}"))?;
+        outln!("wrote {path}");
+    }
+    Ok(())
 }
 
 fn kerbs_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {

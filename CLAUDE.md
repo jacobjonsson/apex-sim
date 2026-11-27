@@ -169,11 +169,12 @@ We track the project in Linear, team **APE**
     help`): find it, its laps, the terrain sources, then write
     `data/tracks/import/<id>.toml` (the far land too); then `fetch`,
     `build`, `build --apply` and `drive lap 3`
-  - `cargo run --release -p apex-track-editor -- render|sheet|notes|note|findings|at|where|kerbs|edits|preview|lap|geometry TRACK ...`:
+  - `cargo run --release -p apex-track-editor -- render|sheet|notes|note|findings|validate|at|where|kerbs|edits|preview|lap|geometry TRACK ...`:
     the track editor's command line (docs/TRACK_EDITOR.md; the
     `track-editor` skill has the loop for Jacob's notes): `render` a
     picture of the map (Read it), `sheet` crops all along the lap,
-    `findings` suspicious places, `at S` / `where E,N` lap distance and
+    `findings` suspicious places, `validate` the mesh and surface
+    checks (folds, cracks, drawn against felt heights), `at S` / `where E,N` lap distance and
     grid point, `kerbs` the kerb list and straightened strip, `notes` his
     notes with a picture each, `note TRACK reply NID "..." --edits e3`,
     `preview` a build of the edits into `out/` with before/after

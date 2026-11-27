@@ -17,6 +17,7 @@ pub struct TrackFacts {
     pub centre_off_mesh: usize,
     pub z_min: f64,
     pub pit: Option<(f64, usize)>,
+    pub geometry: apex_track::validate::Report,
 }
 
 #[derive(Debug)]
@@ -66,6 +67,12 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
             } else {
                 add(Fail, format!("track mesh: {} stations with no asphalt under the centreline", t.centre_off_mesh));
             }
+            let g = &t.geometry;
+            let status = match g.worst() {
+                Some(apex_track::validate::Severity::Fail | apex_track::validate::Severity::Warn) => Warn,
+                _ => Ok,
+            };
+            add(status, format!("{} (geometry.txt)", g.summary()));
             if t.z_min >= 0.0 {
                 add(Ok, format!("heights: track at or above the z = 0 ground plane (lowest {:.2} m)", t.z_min));
             } else {
@@ -182,6 +189,9 @@ pub fn write(dir: &Path, i: &Inputs, build_report: &[String]) -> Result<Vec<(Sta
         let _ = writeln!(t, "intensity.png: the same lines on the LiDAR intensity (dark asphalt, bright grass, paint and kerbs).");
     }
     save("report.txt", t.as_bytes())?;
+    if let Result::Ok(facts) = i.track {
+        save("geometry.txt", facts.geometry.text().as_bytes())?;
+    }
     Ok(checks)
 }
 
@@ -619,7 +629,7 @@ mod tests {
         let (inner, outer) = (ring(45.0), ring(55.0));
         let edges: Vec<(P, P)> = [&inner, &outer].iter().flat_map(|r| (1..r.len()).map(|k| (r[k - 1], r[k])).collect::<Vec<_>>()).collect();
         let outline: Vec<P> = built.stations.iter().map(|s| (s[0], s[1])).collect();
-        let facts = Result::Ok(TrackFacts { length: 400.0, stations: 400, width: (10.0, 10.0), asphalt_overlaps: Vec::new(), kerb_overlaps: Vec::new(), centre_off_mesh: 0, z_min: 10.0, pit: None });
+        let facts = Result::Ok(TrackFacts { length: 400.0, stations: 400, width: (10.0, 10.0), asphalt_overlaps: Vec::new(), kerb_overlaps: Vec::new(), centre_off_mesh: 0, z_min: 10.0, pit: None, geometry: Default::default() });
         let grass = vec![inner.clone()];
         let mut i = Inputs { name: "square", dtm: &dtm, datum: "Ordnance Datum",
             intensity: &EdgeSource::NONE, photo: None, outline: &outline, edges: &edges, grass: &grass, built: &built, lap: &[], outside_bbox: 0, track: &facts, pit: None, pit_wanted: false, kerbs: &[] };
