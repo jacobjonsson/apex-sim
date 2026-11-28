@@ -85,8 +85,8 @@ pub fn checklist(i: &Inputs) -> Vec<(Status, String)> {
         (Some(p), Result::Ok(TrackFacts { pit: Some((length, off)), .. })) => {
             let gap = p.min_gap.map_or(String::new(), |g| format!("; {g:.1} m or more from the lap's asphalt beside it"));
             add(if *off == 0 { Ok } else { Fail }, format!("pit lane: {length:.0} m, {:.1} m wide, asphalt along its centreline {}{gap}", p.width, if *off == 0 { "all the way".to_string() } else { format!("except at {off} stations") }));
-            if p.min_gap.is_some_and(|g| g < crate::pit::WALL_ROOM - 0.05) {
-                add(Warn, format!("pit lane: runs within {:.1} m of the lap's asphalt (no room for a pit wall)", crate::pit::WALL_ROOM));
+            if p.short.is_some_and(|g| g < -0.05) {
+                add(Warn, format!("pit lane: runs within {:.1} m of the lap's asphalt, or inside a mapped wall's face (no room for a pit wall)", crate::pit::WALL_ROOM));
             }
         }
         (None, _) if i.pit_wanted => add(Warn, "pit lane: none found in OpenStreetMap".into()),

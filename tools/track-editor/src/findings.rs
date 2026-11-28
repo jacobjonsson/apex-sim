@@ -25,6 +25,7 @@ const BANK_SPIKE_FLOOR: f64 = 1.5;
 const FIT_LIMIT: f64 = 0.15;
 const FIT_FAIL: f64 = 0.3;
 const PIT_CLOSE: f64 = 1.0;
+const PIT_WALL_REACH: f64 = 0.3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -507,6 +508,18 @@ pub fn fit_and_despike(lap: &Lap, m: &[Option<Measured>]) -> Vec<Finding> {
     out
 }
 
+fn pit_wall_between(barriers: &[apex_track::scenery::BarrierDef], mid: apex_core::math::Vec3, reach: f64) -> bool {
+    barriers.iter().filter(|w| w.kind == apex_track::scenery::BarrierKind::PitWall).any(|w| {
+        w.points.windows(2).any(|seg| {
+            let (a, b) = (seg[0], seg[1]);
+            let ab = (b[0] - a[0], b[1] - a[1]);
+            let len2 = (ab.0 * ab.0 + ab.1 * ab.1).max(1e-12);
+            let t = (((mid.x - a[0]) * ab.0 + (mid.y - a[1]) * ab.1) / len2).clamp(0.0, 1.0);
+            (mid.x - a[0] - ab.0 * t).hypot(mid.y - a[1] - ab.1 * t) <= reach
+        })
+    })
+}
+
 pub fn pit_close(lap: &Lap, pit: &[(usize, f64)]) -> Vec<Finding> {
     let k = pit.len();
     if k == 0 {
@@ -665,7 +678,10 @@ pub fn findings(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Value, St
                 .enumerate()
                 .map(|(k, ps)| {
                     let q = &b.track.stations()[ps.lap_index];
-                    (ps.lap_index, p.near_edge(k) - q.half_width * q.bank.cos())
+                    let edge = q.half_width * q.bank.cos();
+                    let near = p.near_edge(k);
+                    let walled = pit_wall_between(&b.scenery.barrier, q.centre + q.left * (p.side() * 0.5 * (edge + near)), 0.5 * (near - edge) + PIT_WALL_REACH);
+                    (ps.lap_index, if walled { f64::INFINITY } else { near - edge })
                 })
                 .collect()
         })
@@ -871,6 +887,17 @@ mod tests {
         let f = pit_close(&lap, &pit);
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!((f[0].s_from, f[0].s_to, f[0].value), (140.0, 154.0, 0.6));
+    }
+
+    #[test]
+    fn a_pit_wall_between_lap_and_lane_is_found_only_within_reach() {
+        use apex_track::scenery::{BarrierDef, BarrierKind};
+        let wall = |kind| BarrierDef { kind, points: vec![[0.0, -6.6], [50.0, -6.6]], solid: true };
+        let mid = apex_core::math::Vec3::new(20.0, -6.5, 0.0);
+        assert!(pit_wall_between(&[wall(BarrierKind::PitWall)], mid, 0.3));
+        assert!(!pit_wall_between(&[wall(BarrierKind::GuardRail)], mid, 0.3), "only a pit wall");
+        assert!(!pit_wall_between(&[wall(BarrierKind::PitWall)], apex_core::math::Vec3::new(20.0, -5.0, 0.0), 0.3), "a wall beyond the gap");
+        assert!(!pit_wall_between(&[wall(BarrierKind::PitWall)], apex_core::math::Vec3::new(60.0, -6.5, 0.0), 0.3), "past the wall's end");
     }
 
     #[test]
