@@ -925,6 +925,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "its digest holds the MSVC C library's rounding of sin, exp and powf (APE-487)")]
     fn procedural_far_land_is_unchanged() {
         let (file, want) = ("tracks/zandvoort.toml", 0x2bb2_f3e3_3d7f_5fe8u64);
         let (track, scenery) = load_procedural(file);

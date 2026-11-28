@@ -642,6 +642,7 @@ min_speed_kmh = 20.0
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "its digest holds the MSVC C library's rounding of sin, exp and powf (APE-487)")]
     fn aided_state_digest_is_unchanged() {
         assert_eq!(Car::new(crate::car::tests::as_digested(aided())).state_digest(), 0x455f_698b_1281_91de, "new");
         let (mut car, acted) = drive(DriverAids::default());

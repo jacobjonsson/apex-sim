@@ -1683,6 +1683,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "its digest holds the MSVC C library's rounding of sin, exp and powf (APE-487)")]
     fn state_digest_is_the_same_as_before_the_split() {
         let mut car = Car::new(as_digested(new_car().definition().clone()));
         assert_eq!(car.state_digest(), 0xfabb_042f_f263_15af, "new");

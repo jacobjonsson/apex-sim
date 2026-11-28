@@ -28,7 +28,7 @@ const SCENARIO_TRACKS: [&str; 1] = ["data/scenarios/tracks/skidpad.toml"];
 
 const REL_TOL: f64 = 1e-9;
 
-const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--only CASE[,CASE]]
+const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--bands-only] [--only CASE[,CASE]]
 
   Runs the FF1600's frozen validation cases headless and checks their
   numbers against the reference envelope data/reference/ff1600_v1.toml
@@ -36,7 +36,12 @@ const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--only CASE
   cases: chassis, manoeuvres, tire_front, tire_rear, hands_off, parking, lap,
          lap_kerbs, scenarios
   --twice   run every case twice; fail unless both runs agree exactly
-  --save    write this run as the working tree's reference (needs review)
+  --save    write this run as the working tree's reference (needs review);
+            Windows only: the reference is the Windows build's numbers
+  --bands-only  judge the bands, the frozen inputs and the missing metrics,
+            and list the values that moved without asking for review: off
+            Windows the C library rounds sin, exp and powf differently, so
+            the numbers move in their last digits (APE-387)
   --only    just these cases (the rest of the reference is not judged)
 
 Results: out/envelope/result.json, out/envelope/envelope.md, logs under
@@ -49,6 +54,7 @@ struct Options {
     args: Vec<String>,
     twice: bool,
     save: bool,
+    bands_only: bool,
     only: Option<Vec<String>>,
 }
 
@@ -60,6 +66,7 @@ impl Options {
             match a.as_str() {
                 "--twice" => o.twice = true,
                 "--save" => o.save = true,
+                "--bands-only" => o.bands_only = true,
                 "--only" => {
                     let cases: Vec<String> = it.next().ok_or("--only needs a list of cases")?.split(',').map(|s| s.trim().to_string()).collect();
                     if let Some(bad) = cases.iter().find(|c| !CASES.contains(&c.as_str())) {
@@ -69,6 +76,12 @@ impl Options {
                 }
                 other => return Err(format!("unknown option {other:?}")),
             }
+        }
+        if o.save && !cfg!(windows) {
+            return Err("--save needs Windows: the reference holds the Windows build's numbers (off Windows, --bands-only)".into());
+        }
+        if o.save && o.bands_only {
+            return Err("--save or --bands-only, not both".into());
         }
         if o.save && o.only.is_some() {
             return Err("--save writes the whole reference: not with --only".into());
@@ -309,7 +322,7 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
     }
 
     for case in CASES.iter().filter(|c| o.wants(c)) {
-        checks.push(judge_case(case, now, reference.as_ref(), &approved));
+        checks.push(judge_case(case, now, reference.as_ref(), &approved, o.bands_only));
     }
 
     if o.save {
@@ -328,7 +341,7 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
 
     let md = markdown(now, reference.as_ref());
     let _ = fs::write(format!("{OUT}/envelope.md"), &md);
-    let config = json!({ "twice": o.twice, "save": o.save, "only": o.only, "reference": REFERENCE, "version": VERSION, "conditions": conditions() });
+    let config = json!({ "twice": o.twice, "save": o.save, "bands_only": o.bands_only, "only": o.only, "reference": REFERENCE, "version": VERSION, "conditions": conditions() });
     let command = shell_join(&["cargo", "xtask", "envelope"].into_iter().map(String::from).chain(o.args.iter().cloned()).collect::<Vec<_>>());
     let mut report = Report::new("xtask envelope", command, started_utc, round(started.elapsed().as_secs_f64(), 1), config, provenance, checks);
     let bundle = apex_evidence::bundle::write(&mut report, Path::new("."), Path::new(EVIDENCE), "envelope", apex_evidence::bundle::keep());
@@ -608,7 +621,7 @@ pub(crate) fn slug(s: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
-fn judge_case(case: &str, now: &Run, reference: Option<&Reference>, approved: &Approved) -> Check {
+fn judge_case(case: &str, now: &Run, reference: Option<&Reference>, approved: &Approved, bands_only: bool) -> Check {
     let mut c = Check::new(format!("envelope.{case}"));
     let run = now.cases.get(case);
     c.seconds = run.map(|r| round(r.seconds, 1));
@@ -647,15 +660,18 @@ fn judge_case(case: &str, now: &Run, reference: Option<&Reference>, approved: &A
         let msg = format!("{} reference metrics not measured: {list}{more}", missing.len());
         c.failure = Some(c.failure.take().map_or(msg.clone(), |f| format!("{f}\n{msg}")));
     }
-    c.review.extend(moved.iter().map(|m| format!("moved from the reference: {m}")));
+    if !bands_only {
+        c.review.extend(moved.iter().map(|m| format!("moved from the reference: {m}")));
+    }
     c.review.extend(added.iter().map(|n| format!("not in the reference: {n}")));
-    c.details = json!({ "metrics": mine.len(), "moved": moved.len(), "added": added.len(), "missing": missing.len(), "out_of_band": out_of_band });
+    c.details = json!({ "metrics": mine.len(), "moved": moved.len(), "added": added.len(), "missing": missing.len(), "out_of_band": out_of_band, "bands_only": bands_only, "moved_values": if bands_only { moved.clone() } else { Vec::new() } });
     c.summary = format!(
-        "{} metrics, {} banded ({} out of band), {} moved, {} new, {} missing",
+        "{} metrics, {} banded ({} out of band), {} moved{}, {} new, {} missing",
         mine.len(),
         c.metrics.len(),
         out_of_band,
         moved.len(),
+        if bands_only { " (not judged, --bands-only)" } else { "" },
         added.len(),
         missing.len()
     );
@@ -887,23 +903,26 @@ mod tests {
         };
         let run_of = |metrics: BTreeMap<String, Entry>| Run { metrics, cases: BTreeMap::from([("chassis".into(), CaseRun { ok: true, ..CaseRun::default() })]) };
         let approved = Approved::default();
-        let same = judge_case("chassis", &run_of(then.clone()), Some(&reference), &approved);
+        let same = judge_case("chassis", &run_of(then.clone()), Some(&reference), &approved, false);
         assert_eq!(same.status, Status::Pass, "{:?}", same.review);
 
         let mut moved = then.clone();
         moved.get_mut("chassis.skidpad.lateral").unwrap().value = Some(0.51);
         moved.insert("chassis.new.metric".into(), Entry { value: Some(1.0), unit: "-".into(), case: "chassis".into(), min: None, max: None, basis: None, source: None });
-        let c = judge_case("chassis", &run_of(moved), Some(&reference), &approved);
+        let c = judge_case("chassis", &run_of(moved.clone()), Some(&reference), &approved, false);
         assert_eq!(c.status, Status::NeedsReview);
         assert_eq!(c.review.len(), 2, "{:?}", c.review);
+        let loose = judge_case("chassis", &run_of(moved), Some(&reference), &approved, true);
+        assert_eq!(loose.review.len(), 1, "only the new metric asks for review: {:?}", loose.review);
+        assert_eq!(loose.details["moved_values"].as_array().map(Vec::len), Some(1));
 
         let mut heavy = then.clone();
         heavy.get_mut("chassis.validation.mass").unwrap().value = Some(520.0);
-        assert_eq!(judge_case("chassis", &run_of(heavy), Some(&reference), &approved).status, Status::Fail);
+        assert_eq!(judge_case("chassis", &run_of(heavy), Some(&reference), &approved, false).status, Status::Fail);
 
         let mut short = then;
         short.remove("chassis.skidpad.lateral");
-        let c = judge_case("chassis", &run_of(short), Some(&reference), &approved);
+        let c = judge_case("chassis", &run_of(short), Some(&reference), &approved, false);
         assert_eq!(c.status, Status::Fail);
         assert!(c.failure.unwrap().contains("chassis.skidpad.lateral"));
     }

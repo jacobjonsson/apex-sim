@@ -116,3 +116,50 @@ jobs:
             out/scenario
             out/props
             out/evidence
+
+  linux:
+    name: Linux headless tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo xtask verify --only clippy,test,lap
+        shell: bash
+        run: bash .github/scripts/check.sh "Linux clippy, tests, drive lap 3" out/verify/summary.json -- cargo xtask verify --only clippy,test,lap
+
+      - name: drive scenario all --seeds 4
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash .github/scripts/check.sh "Linux scenarios" out/scenario/result.json -- cargo run --release -p apex-drive -- scenario all --seeds 4
+
+      - name: cargo xtask envelope --bands-only
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          DETAILS_MD: out/envelope/envelope.md
+        run: bash .github/scripts/check.sh "Linux FF1600 envelope" out/envelope/result.json -- cargo xtask envelope --bands-only
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: linux
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            out/verify
+            out/envelope/*.md
+            out/envelope/*.json
+            out/envelope/*.log
+            out/envelope/run-*/*.log
+            out/scenario
+            out/evidence

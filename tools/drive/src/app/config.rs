@@ -1,8 +1,11 @@
+#[cfg(windows)]
 use apex_platform::dinput::{Device, InputState};
 use crate::quality::{Preset, Quality};
 use crate::menu::input::MenuButtons;
 use apex_track::TrackLibrary;
-use apex_render::{Grade, RenderOptions, TripleScreen};
+use apex_render::{Grade, TripleScreen};
+#[cfg(windows)]
+use apex_render::RenderOptions;
 use apex_render::sky::SkySettings;
 use apex_render::sun::{DateTime, TimeZone, sun_position};
 use apex_vehicle::{DriverAids, PedalSensor};
@@ -12,6 +15,7 @@ use std::path::Path;
 use super::AnyResult;
 
 pub(crate) const CONFIG_PATH: &str = "config/controls.toml";
+#[cfg(windows)]
 const PIPELINE_CACHE: &str = "out/pipeline-cache";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,6 +26,7 @@ pub(crate) struct PedalAxis {
 }
 
 impl PedalAxis {
+    #[cfg(windows)]
     pub(crate) fn read(&self, s: &InputState) -> f64 {
         self.read_axes(&s.axes)
     }
@@ -53,6 +58,7 @@ impl ShifterMap {
     }
 }
 
+#[cfg(windows)]
 pub(crate) enum ShifterInput {
     Pedals,
     Wheel,
@@ -189,6 +195,7 @@ impl DisplayConfig {
         p
     }
 
+    #[cfg(windows)]
     pub(crate) fn render_options(&self) -> RenderOptions {
         let p = self.preset();
         RenderOptions {

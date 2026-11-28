@@ -54,7 +54,7 @@ impl Default for FfbConfig {
             device: DeviceSelector::FirstForceFeedback,
             max_output: 1.0,
             stale_timeout: Duration::from_millis(50),
-            ramp_in: Duration::from_millis(500),
+            ramp_in: crate::ffb_policy::RAMP_IN,
             rate_hz: 1000,
             soft_lock: None,
             column: None,

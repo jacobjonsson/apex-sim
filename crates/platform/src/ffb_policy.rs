@@ -3,6 +3,7 @@ use std::time::Duration;
 pub const VELOCITY_FILTER_TAU: f64 = 0.003;
 pub const SOFT_LOCK_RAMP_DEG: f64 = 12.0;
 pub const FORCE_STEPS: i32 = 10_000;
+pub const RAMP_IN: Duration = Duration::from_millis(500);
 
 pub fn quantize_force(fraction: f64) -> i32 {
     if !fraction.is_finite() {

@@ -112,7 +112,7 @@ impl Rig {
         let policy = OutputPolicy {
             max_output,
             stale_timeout: Duration::from_millis(50),
-            ramp_in: Duration::from_millis(500),
+            ramp_in: apex_platform::ffb_policy::RAMP_IN,
             soft_lock: Some(SoftLock::at_car_lock(steering.lock(), scale.half_rotation)),
             column: Some(ColumnFeel::at_rim(column.friction, column.damping, column.friction_speed, scale)),
         };

@@ -36,7 +36,7 @@ pub(crate) struct DisplayArgs {
     pub(crate) lap: bool,
     pub(crate) textures: Option<String>,
     pub(crate) repeatable: bool,
-    pub(crate) record: super::video::Record,
+    pub(crate) record: super::record::Record,
 }
 
 pub(crate) struct Shot {

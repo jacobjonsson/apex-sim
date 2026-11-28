@@ -10,7 +10,7 @@ publish.workspace = true
 name = "ffb-spike"
 path = "src/main.rs"
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 apex-core.workspace = true
 apex-platform.workspace = true
 

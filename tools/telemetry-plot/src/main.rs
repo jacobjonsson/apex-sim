@@ -1,4 +1,6 @@
+#[cfg_attr(not(windows), allow(dead_code))]
 mod plot;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod store;
 
 use apex_core::telemetry::stream::{self, Receiver};

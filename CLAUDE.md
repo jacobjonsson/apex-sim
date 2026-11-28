@@ -231,7 +231,10 @@ package or test.)
 cargo clippy --workspace --all-targets
 ```
 
-The project targets Windows (DirectInput, Direct3D 12).
+The project targets Windows (DirectInput, Direct3D 12). The physics,
+the robot, the rigs and `cargo xtask verify` (without the preview and
+`--perf`) also run on Linux and macOS: README.md, "Working without the
+PC".
 
 `apex-render`'s build compiles the shaders to DXIL with a pinned DXC
 (`crates/render/dxc.toml`; nothing is compiled at startup, there is no
@@ -333,7 +336,8 @@ minutes, and checks every named metric (~550) against
 fails, a value that moved or a changed frozen input (car, tire, wheel,
 track, spec files by SHA-256) needs review. `--twice` also checks the
 two runs agree bit for bit; `--save` rewrites the reference. Agents may
-re-save it themselves when a change is meant to move the car (early in
+re-save it themselves (on Windows: the reference holds the Windows
+build's numbers; off Windows run it with `--bands-only`, APE-387) when a change is meant to move the car (early in
 development, Jacob's call): nothing out of band, and every move listed,
 before -> after, in the issue's closing comment, in a commit
 of its own that says so; `--only CASE`. `cargo xtask
@@ -350,7 +354,7 @@ cargo xtask sensitivity
 
 Scales each numeric FF1600 car, tire and wheel parameter by -/+10 %
 (`--step`), one at a time, reruns `chassis-rig --validation-only` (~2 s)
-and, on Windows, `drive lap 3 --pace grip` at Zandvoort, and ranks the
+and `drive lap 3 --pace grip` at Zandvoort, and ranks the
 parameters by the elasticity of the lap time and the validation targets,
 each with its provenance kind (APE-436). The robot plans that lap at
 0.832 of the car's own ramp-steer limit (1.1 g as the FF1600 is), so a

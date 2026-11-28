@@ -1,5 +1,7 @@
 use apex_audio::{AudioFrame, Ground, Synth};
+#[cfg(windows)]
 use apex_core::latest::LatestReader;
+#[cfg(windows)]
 use apex_platform::audio::AudioOutput;
 use apex_track::{Material, Track};
 use apex_vehicle::{Car, CarOutput, Controls};
@@ -104,6 +106,7 @@ impl Default for SoundArgs {
     }
 }
 
+#[cfg(windows)]
 pub fn start_output(mut frames: LatestReader<AudioFrame>, args: SoundArgs) -> Option<AudioOutput> {
     if !args.enabled {
         return None;
@@ -122,6 +125,7 @@ pub fn start_output(mut frames: LatestReader<AudioFrame>, args: SoundArgs) -> Op
     }
 }
 
+#[cfg(windows)]
 pub fn print_stats(out: Option<&AudioOutput>) {
     if let Some(o) = out {
         let s = o.stats();

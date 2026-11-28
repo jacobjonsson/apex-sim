@@ -11,7 +11,7 @@ use std::time::Instant;
 use super::AnyResult;
 use super::shared::PHYSICS_HZ;
 use super::steer_stats::{SteeringLap, SteeringWatch};
-use apex_platform::ffb::FfbConfig;
+use apex_platform::ffb_policy;
 use super::step_meter::StepMeter;
 use super::summary::{LapSession, ThermalLap};
 use super::targets::{BAND_PACE_SHARE, CarTargets};
@@ -105,7 +105,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
     let mut marshal = crate::marshal::Marshal::default();
     let mut worst_line: f64 = 0.0;
     let mut tires = TireLapStats::new(&car);
-    let mut steering = SteeringWatch::new(1.0 / f64::from(PHYSICS_HZ), FfbConfig::default().ramp_in.as_secs_f64());
+    let mut steering = SteeringWatch::new(1.0 / f64::from(PHYSICS_HZ), ffb_policy::RAMP_IN.as_secs_f64());
     let mut steering_laps: Vec<SteeringLap> = Vec::new();
     let mut thermal_laps: Vec<ThermalLap> = Vec::new();
     let mut timer = LapTimer::new();

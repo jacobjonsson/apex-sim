@@ -1,30 +1,39 @@
 use apex_core::math::Vec3;
 use apex_core::telemetry::stream;
+#[cfg(windows)]
 use apex_core::telemetry::Recorder;
-use apex_platform::dinput::InputState;
 use crate::autopilot::Autopilot;
 use crate::laps::{self, wheel_contacts};
 use crate::replay::{self, Command, Tape, TapeWriter, Taped};
 use crate::quality::Quality;
 use crate::scene::Snapshot;
 use apex_track::{LapTimer, Track, TrackLibrary};
+#[cfg(windows)]
 use apex_vehicle::car::{FL, RL, RR};
+#[cfg(windows)]
 use apex_vehicle::steering::ColumnParams;
 use apex_tire::Ambient;
 use apex_tire::thermal::ZERO_CELSIUS;
-use apex_vehicle::{AeroOutput, Car, CarDefinition, CarOutput, Controls, DriverAids, PedalSensor, TireModel};
+#[cfg(windows)]
+use apex_vehicle::AeroOutput;
+use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, DriverAids, PedalSensor, TireModel};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use super::calibrate::BUTTON_PROMPTS;
-use super::config::{ButtonMap, ControlsConfig, DisplayConfig, Place, ShifterMap, SkyConfig, TripleScreenConfig, gear_label};
+#[cfg(windows)]
+use super::config::ButtonMap;
+use super::config::{ControlsConfig, DisplayConfig, Place, ShifterMap, SkyConfig, TripleScreenConfig, gear_label};
 use super::display::{DisplayArgs, ShotView, frame_screens};
 use super::{Cli, DEFAULT_AIR_C, DEFAULT_CAR, FuelArg, Mode, Options, ROAD_ABOVE_AIR_C, parse};
 use super::playback::Playback;
+#[cfg(windows)]
 use super::session::{StarterButton, column_feel};
 use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, REPEATABLE_FRAME_STEPS, Shared, handoffs, lockstep_steps, repeatable_steps};
+#[cfg(windows)]
 use super::telemetry::{FfbRow, telemetry_channels, telemetry_row};
 use super::targets::{BAND_PACE_SHARE, CarTargets};
 use super::venue::{PadsArg, Pace, Robot, TireStart, Venue, format_lap, recover, track_mismatch};
@@ -174,6 +183,7 @@ fn every_library_track_has_a_valid_robot_lap() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[cfg(windows)]
 #[test]
 fn calibrate_buttons_asks_for_the_starter_and_pause() {
     let found = [Some(12), Some(13), Some(19), Some(7), Some(8)];
@@ -195,6 +205,7 @@ fn calibrate_buttons_asks_for_the_starter_and_pause() {
     assert_eq!((buttons.reset, buttons.starter, buttons.pause), (None, Some(7), Some(8)));
 }
 
+#[cfg(windows)]
 #[test]
 fn starter_press_cranks_until_the_engine_runs() {
     let v = Venue { auto_start: false, ..venue(TireStart::default()) };
@@ -234,6 +245,7 @@ fn starter_press_cranks_until_the_engine_runs() {
     assert!(!starter.update(&car, true, true, t));
 }
 
+#[cfg(windows)]
 #[test]
 fn tires_start_at_ambient_and_survive_a_reset() {
     let ambient = Ambient::from_celsius(12.0, 18.0);
@@ -310,6 +322,7 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     assert_eq!(at("clutch_lining"), car.clutch_lining().unwrap() * 1e3);
 }
 
+#[cfg(windows)]
 #[test]
 fn aero_channels_reach_the_session_log() {
     let channels = telemetry_channels();
@@ -510,8 +523,7 @@ fn configs_without_clutch_or_shifter_still_load() {
             "#;
     let cfg: ControlsConfig = toml::from_str(minimal).unwrap();
     assert!(cfg.clutch.is_none() && cfg.shifter.is_none());
-    let state = InputState::default();
-    assert_eq!(cfg.brake.read(&state), 0.0);
+    assert_eq!(cfg.brake.read_axes(&[0.0; 8]), 0.0);
     assert!(!toml::to_string(&cfg).unwrap().contains("shifter"));
 
     let with_shifter = format!("{minimal}\n[shifter]\ndevice = \"H\"\ngears = [0, 1, 2, 3]\n");
@@ -543,8 +555,11 @@ msaa_samples = 4
     assert_eq!(d.quality, Quality::Low);
     let p = d.preset();
     assert!(p.msaa_samples == 4 && !p.ambient_occlusion && p.shadow_map_size == 1024);
-    let o = d.render_options();
-    assert!(o.msaa_samples == 4 && o.anisotropy == 4 && o.detail_distance == 0.5 && o.shadow_map_size == 1024);
+    #[cfg(windows)]
+    {
+        let o = d.render_options();
+        assert!(o.msaa_samples == 4 && o.anisotropy == 4 && o.detail_distance == 0.5 && o.shadow_map_size == 1024);
+    }
     assert!(toml::from_str::<ControlsConfig>(&format!("{minimal}\n[display]\nquality = \"ultra\"\n")).is_err());
     let written = toml::to_string(&cfg).unwrap();
     assert!(written.contains("quality = \"high\"") && !written.contains("msaa_samples"), "{written}");
@@ -919,6 +934,7 @@ fn fluid_age_and_pads_set_the_driver_s_brakes() {
     assert_eq!(new.new_car().state_digest(), venue(TireStart::default()).new_car().state_digest());
 }
 
+#[cfg(windows)]
 #[test]
 fn column_feel_is_the_car_column_through_the_gain() {
     let column = ColumnParams { inertia: 0.025, friction: 0.3, damping: 0.2, friction_speed: 0.3 };
@@ -931,6 +947,7 @@ fn column_feel_is_the_car_column_through_the_gain() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn a_steady_robot_step_allocates_nothing() {
     use apex_core::phase::{self, Phase, PhaseTimes};
