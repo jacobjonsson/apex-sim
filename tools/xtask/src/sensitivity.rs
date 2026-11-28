@@ -1,4 +1,5 @@
 use apex_vehicle::provenance::{self, Kind, Provenance};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -18,13 +19,18 @@ const LAP_FIXED_TIME: &str = "lap_fixed.best";
 const LAP_PACE: &str = "lap.pace_g";
 const TARGET_PREFIX: &str = "chassis.validation.";
 const LAP_NOISE_S: f64 = 0.05;
+const ZERO_STEPS: &str = "sensitivity/ff1600_zero_steps.toml";
+const ZERO_UNSTEPPED: &str = "zero, with no step in data/sensitivity/ff1600_zero_steps.toml";
 
 const USAGE: &str = "usage: cargo xtask sensitivity [--step F] [--cases CASE[,CASE]] [--kinds KIND[,KIND]|all]
                                [--only TEXT[,TEXT]] [--lap-noise S] [--jobs N] [--top N]
 
 Scales each numeric FF1600 car, tire and wheel parameter by 1 -/+ step, one
 at a time, reruns the headless cases and ranks the parameters by the
-elasticity of the lap time and the validation targets (APE-436).
+elasticity of the lap time and the validation targets (APE-436). Parameters
+set to zero are moved by the absolute step given for them in
+data/sensitivity/ff1600_zero_steps.toml and ranked apart, per step in each
+metric's units (APE-437); the other zeros are listed as skipped.
 
   --step F       relative step (default 0.1: -/+10 %)
   --cases LIST   chassis (chassis-rig validation table, ~2 s a run), lap
@@ -134,6 +140,82 @@ struct Param {
     scale: Scale,
     kind: Kind,
     value: String,
+    offset: Option<ZeroStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZeroStep {
+    name: String,
+    step: f64,
+    #[serde(default)]
+    plus_only: bool,
+    why: String,
+}
+
+impl ZeroStep {
+    fn matches(&self, name: &str) -> bool {
+        let short = short_name(name);
+        self.name == short || self.name == both_axles(&short)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZeroStepFile {
+    step: Vec<ZeroStep>,
+}
+
+fn parse_zero_steps(text: &str) -> Result<Vec<ZeroStep>, String> {
+    let file: ZeroStepFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    if let Some(s) = file.step.iter().find(|s| !(s.step.is_finite() && s.step > 0.0)) {
+        return Err(format!("{}: step {} must be a positive number", s.name, s.step));
+    }
+    Ok(file.step)
+}
+
+fn load_zero_steps(data: &Path) -> Result<Vec<ZeroStep>, String> {
+    let path = data.join(ZERO_STEPS);
+    let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    parse_zero_steps(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Change {
+    Factor(f64),
+    Add(f64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Side {
+    Base,
+    Minus,
+    Plus,
+}
+
+impl Side {
+    fn change(self, p: &Param, step: f64) -> Change {
+        let sign = if self == Self::Minus { -1.0 } else { 1.0 };
+        match (&p.offset, self) {
+            (_, Self::Base) => Change::Factor(1.0),
+            (Some(z), _) => Change::Add(sign * z.step),
+            (None, _) => Change::Factor(1.0 + sign * step),
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Base => "",
+            Self::Minus => "-",
+            Self::Plus => "+",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Sorted {
+    params: Vec<Param>,
+    skipped: Vec<Skipped>,
 }
 
 impl Param {
@@ -156,6 +238,13 @@ fn short_name(name: &str) -> String {
     name.split_once(':').map_or_else(|| name.to_string(), |(f, p)| format!("{}:{p}", short_file(f)))
 }
 
+fn both_axles(short: &str) -> String {
+    short.split_once(':').map_or_else(
+        || short.to_string(),
+        |(f, p)| format!("{}:{p}", f.strip_suffix(".f").or_else(|| f.strip_suffix(".r")).unwrap_or(f)),
+    )
+}
+
 fn short_file(file: &str) -> String {
     let (dir, stem) = file.split_once('/').unwrap_or(("", file));
     let mut s = dir.strip_suffix('s').unwrap_or(dir).to_string();
@@ -175,33 +264,43 @@ struct Skipped {
     why: &'static str,
 }
 
-fn classify(file: &str, path: &str, kind: Kind, v: &toml::Value, params: &mut Vec<Param>, skipped: &mut Vec<Skipped>) {
-    let mut skip = |name: String, value: String, why| skipped.push(Skipped { name, kind, value, why });
+fn classify(file: &str, path: &str, kind: Kind, v: &toml::Value, steps: &[ZeroStep], out: &mut Sorted) {
     let base = format!("{file}:{path}");
-    let param = |scale, value: String| Param { file: file.into(), path: path.into(), scale, kind, value };
+    let param = |scale, value: String, offset| Param { file: file.into(), path: path.into(), scale, kind, value, offset };
+    let skip = |name: String, value: String, why| Skipped { name, kind, value, why };
+    let zero = |name: String, scale, value: String| match steps.iter().find(|s| s.matches(&name)) {
+        Some(s) => Ok(param(scale, value, Some(s.clone()))),
+        None => Err(skip(name, value, ZERO_UNSTEPPED)),
+    };
     let float = |v: &toml::Value| v.as_float().filter(|x| *x != 0.0);
-    match v {
-        toml::Value::Float(0.0) => skip(base, v.to_string(), "zero"),
-        toml::Value::Float(_) => params.push(param(Scale::Scalar, v.to_string())),
-        toml::Value::Integer(_) => skip(base, v.to_string(), "integer"),
-        toml::Value::Boolean(_) => skip(base, v.to_string(), "boolean"),
-        toml::Value::Array(a) if a.iter().any(toml::Value::is_table) => skip(base, "[...]".into(), "array of tables"),
+    let found: Vec<Result<Param, Skipped>> = match v {
+        toml::Value::Float(0.0) => vec![zero(base, Scale::Scalar, v.to_string())],
+        toml::Value::Float(_) => vec![Ok(param(Scale::Scalar, v.to_string(), None))],
+        toml::Value::Integer(_) => vec![Err(skip(base, v.to_string(), "integer"))],
+        toml::Value::Boolean(_) => vec![Err(skip(base, v.to_string(), "boolean"))],
+        toml::Value::Array(a) if a.iter().any(toml::Value::is_table) => vec![Err(skip(base, "[...]".into(), "array of tables"))],
         toml::Value::Array(a) if !a.is_empty() && a.iter().all(|r| r.as_array().is_some_and(|r| r.last().is_some_and(|x| float(x).is_some()))) => {
-            params.push(param(Scale::LastColumn, format!("{} rows", a.len())));
+            vec![Ok(param(Scale::LastColumn, format!("{} rows", a.len()), None))]
         }
-        toml::Value::Array(a) if a.len() <= 4 && a.iter().all(|x| x.is_float() || x.is_integer()) => {
-            for (i, x) in a.iter().enumerate() {
-                match x {
-                    toml::Value::Float(f) if *f != 0.0 => params.push(param(Scale::Element(i), x.to_string())),
-                    toml::Value::Float(_) => skip(format!("{base}[{i}]"), x.to_string(), "zero"),
-                    _ => skip(format!("{base}[{i}]"), x.to_string(), "integer"),
-                }
-            }
-        }
+        toml::Value::Array(a) if a.len() <= 4 && a.iter().all(|x| x.is_float() || x.is_integer()) => a
+            .iter()
+            .enumerate()
+            .map(|(i, x)| match x {
+                toml::Value::Float(f) if *f != 0.0 => Ok(param(Scale::Element(i), x.to_string(), None)),
+                toml::Value::Float(_) => zero(format!("{base}[{i}]"), Scale::Element(i), x.to_string()),
+                _ => Err(skip(format!("{base}[{i}]"), x.to_string(), "integer")),
+            })
+            .collect(),
         toml::Value::Array(a) if a.iter().any(|x| float(x).is_some()) && a.iter().all(|x| x.is_float() || x.is_integer()) => {
-            params.push(param(Scale::Every, format!("{} values", a.len())));
+            vec![Ok(param(Scale::Every, format!("{} values", a.len()), None))]
         }
-        _ => skip(base, compact(v), "no non-zero float to scale"),
+        _ => vec![Err(skip(base, compact(v), "no non-zero float to scale"))],
+    };
+    for f in found {
+        match f {
+            Ok(p) => out.params.push(p),
+            Err(k) => out.skipped.push(k),
+        }
     }
 }
 
@@ -210,7 +309,7 @@ fn compact(v: &toml::Value) -> String {
     if s.len() > 40 { format!("{}...", &s[..s.floor_char_boundary(37)]) } else { s }
 }
 
-fn scale(table: &mut toml::Table, p: &Param, factor: f64) -> Result<(), String> {
+fn scale(table: &mut toml::Table, p: &Param, change: Change) -> Result<(), String> {
     let mut keys = p.path.split('.');
     let first = keys.next().unwrap_or_default();
     let mut v = table.get_mut(first).ok_or_else(|| format!("{}: no {first}", p.name()))?;
@@ -219,7 +318,10 @@ fn scale(table: &mut toml::Table, p: &Param, factor: f64) -> Result<(), String> 
     }
     let mul = |x: &mut toml::Value| {
         if let toml::Value::Float(f) = x {
-            *f *= factor;
+            match change {
+                Change::Factor(k) => *f *= k,
+                Change::Add(d) => *f += d,
+            }
         }
     };
     match (p.scale, v) {
@@ -253,14 +355,14 @@ impl Files {
         Ok(Self { car: prov.car.clone(), texts })
     }
 
-    fn write(&self, dir: &Path, change: Option<(&Param, f64)>) -> Result<(), String> {
+    fn write(&self, dir: &Path, change: Option<(&Param, Change)>) -> Result<(), String> {
         let data = dir.join("data");
         for (file, text) in &self.texts {
             let mut table: toml::Table = text.parse().map_err(|e| format!("{file}: {e}"))?;
-            if let Some((p, factor)) = change
+            if let Some((p, c)) = change
                 && &p.file == file
             {
-                scale(&mut table, p, factor)?;
+                scale(&mut table, p, c)?;
             }
             if *file == self.car {
                 for axle in ["front", "rear"] {
@@ -322,7 +424,24 @@ fn build(cases: &[String], log: &str) -> Result<Exes, String> {
 #[derive(Debug, Clone, Copy)]
 struct Job {
     param: Option<usize>,
-    factor: f64,
+    side: Side,
+}
+
+impl Job {
+    fn id(&self) -> String {
+        self.param.map_or_else(|| "base".to_string(), |i| format!("{i:04}{}", self.side.tag()))
+    }
+}
+
+fn jobs_for(params: &[Param]) -> Vec<Job> {
+    let mut jobs = vec![Job { param: None, side: Side::Base }];
+    for (i, p) in params.iter().enumerate() {
+        if !p.offset.as_ref().is_some_and(|z| z.plus_only) {
+            jobs.push(Job { param: Some(i), side: Side::Minus });
+        }
+        jobs.push(Job { param: Some(i), side: Side::Plus });
+    }
+    jobs
 }
 
 #[derive(Debug, Default)]
@@ -332,12 +451,13 @@ struct RunResult {
     seconds: f64,
 }
 
-fn run_job(job: Job, id: &str, files: &Files, params: &[Param], exes: &Exes, cases: &[String]) -> RunResult {
+fn run_job(job: Job, step: f64, files: &Files, params: &[Param], exes: &Exes, cases: &[String]) -> RunResult {
+    let id = job.id();
     let t = Instant::now();
     let mut r = RunResult::default();
-    let dir = root().join(OUT).join("work").join(id);
+    let dir = root().join(OUT).join("work").join(&id);
     let _ = fs::remove_dir_all(&dir);
-    if let Err(e) = files.write(&dir, job.param.map(|i| (&params[i], job.factor))) {
+    if let Err(e) = files.write(&dir, job.param.map(|i| (&params[i], job.side.change(&params[i], step)))) {
         r.failures.push(format!("files: {e}"));
         return r;
     }
@@ -451,12 +571,30 @@ fn response(minus: Option<f64>, plus: Option<f64>, noise: f64) -> Option<Respons
     })
 }
 
+fn per_step(base: f64, minus: Option<f64>, plus: Option<f64>) -> Option<f64> {
+    let d = match (minus, plus) {
+        (Some(m), Some(p)) => (p - m) / 2.0,
+        (None, Some(p)) => p - base,
+        (Some(m), None) => base - m,
+        (None, None) => return None,
+    };
+    d.is_finite().then_some(d)
+}
+
+fn zero_response(minus: Option<f64>, plus: Option<f64>, noise: f64, plus_only: bool) -> Option<Response> {
+    if !plus_only {
+        return response(minus, plus, noise);
+    }
+    plus.map(|p| if p.abs() < noise { Response::Noise } else { Response::Monotone })
+}
+
 #[derive(Debug)]
 struct Swept {
     param: Param,
     minus: RunResult,
     plus: RunResult,
     elasticities: BTreeMap<String, f64>,
+    per_step: BTreeMap<String, f64>,
     lap_response: Option<Response>,
 }
 
@@ -479,6 +617,18 @@ impl Swept {
 
     fn score(&self) -> f64 {
         self.lap().map_or(0.0, f64::abs).max(self.target().map_or(0.0, |t| t.1.abs()))
+    }
+
+    fn lap_per_step(&self) -> Option<f64> {
+        self.per_step.get(LAP_TIME).copied().filter(|_| self.lap_response == Some(Response::Monotone))
+    }
+
+    fn target_change(&self, base: &RunResult) -> Option<(&str, f64, f64)> {
+        self.per_step
+            .iter()
+            .filter(|(k, _)| k.starts_with(TARGET_PREFIX))
+            .filter_map(|(k, d)| base.metrics.get(k).filter(|b| **b != 0.0).map(|b| (k.as_str(), *d, d / b.abs())))
+            .max_by(|a, b| a.2.abs().total_cmp(&b.2.abs()))
     }
 }
 
@@ -514,8 +664,8 @@ fn run(o: &Options) -> Result<ExitCode, String> {
     let prov = Provenance::for_car(&data, envelope::CAR).ok_or_else(|| format!("{} has no provenance file", envelope::CAR))??;
     let files = Files::load(&data, &prov)?;
     let audit = provenance::audit(&data, prov)?;
-    let mut params = Vec::new();
-    let mut skipped = Vec::new();
+    let steps = load_zero_steps(&data)?;
+    let mut sorted = Sorted::default();
     let mut by_kind = 0;
     for r in &audit.resolved {
         let kind = audit.kind_of(r);
@@ -530,13 +680,16 @@ fn run(o: &Options) -> Result<ExitCode, String> {
         for k in r.leaf.path.split('.') {
             v = v.get(k).ok_or_else(|| format!("{name}: not found"))?;
         }
-        classify(&r.leaf.file, &r.leaf.path, kind, v, &mut params, &mut skipped);
+        classify(&r.leaf.file, &r.leaf.path, kind, v, &steps, &mut sorted);
     }
+    let Sorted { params, skipped } = sorted;
+    let jobs = jobs_for(&params);
+    let zeros = params.iter().filter(|p| p.offset.is_some()).count();
     println!(
-        "xtask sensitivity: {} parameters to sweep at -/+{}% ({} runs of {}), {} skipped, {} filtered out",
-        params.len(),
+        "xtask sensitivity: {} parameters to sweep at -/+{}% and {zeros} zeros by their own step ({} runs of {}), {} skipped, {} filtered out",
+        params.len() - zeros,
         o.step * 100.0,
-        2 * params.len() + 1,
+        jobs.len(),
         o.cases.join(" + "),
         skipped.len(),
         by_kind
@@ -548,15 +701,6 @@ fn run(o: &Options) -> Result<ExitCode, String> {
     let log = out.join("build.log").to_string_lossy().to_string();
     let exes = build(&o.cases, &log)?;
 
-    let mut jobs = vec![Job { param: None, factor: 1.0 }];
-    for i in 0..params.len() {
-        jobs.push(Job { param: Some(i), factor: 1.0 - o.step });
-        jobs.push(Job { param: Some(i), factor: 1.0 + o.step });
-    }
-    let id = |j: &Job| match j.param {
-        None => "base".to_string(),
-        Some(i) => format!("{i:04}{}", if j.factor < 1.0 { "-" } else { "+" }),
-    };
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<RunResult>>> = Mutex::new((0..jobs.len()).map(|_| None).collect());
@@ -566,9 +710,15 @@ fn run(o: &Options) -> Result<ExitCode, String> {
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = jobs.get(k) else { break };
-                    let r = run_job(*job, &id(job), &files, &params, &exes, &o.cases);
+                    let r = run_job(*job, o.step, &files, &params, &exes, &o.cases);
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    let what = job.param.map_or_else(|| "base".to_string(), |i| format!("{} x{}", params[i].name(), job.factor));
+                    let what = job.param.map_or_else(
+                        || "base".to_string(),
+                        |i| match job.side.change(&params[i], o.step) {
+                            Change::Factor(k) => format!("{} x{k}", params[i].name()),
+                            Change::Add(d) => format!("{} {d:+}", params[i].name()),
+                        },
+                    );
                     let status = if r.failures.is_empty() { "ok".to_string() } else { format!("FAILED: {}", r.failures.join("; ")) };
                     println!("  [{n}/{}] {what}: {status} ({:.1} s)", jobs.len(), r.seconds);
                     if let Ok(mut v) = results.lock() {
@@ -580,34 +730,46 @@ fn run(o: &Options) -> Result<ExitCode, String> {
     });
     let mut results: Vec<RunResult> = results.into_inner().map_err(|_| "a worker panicked")?.into_iter().map(Option::unwrap_or_default).collect();
     let base = std::mem::take(&mut results[0]);
+    let results = results.into_iter();
     if !base.failures.is_empty() {
         eprintln!("xtask sensitivity: the unperturbed run failed: {}", base.failures.join("; "));
         return Ok(ExitCode::FAILURE);
     }
 
+    let mut sides: Vec<[RunResult; 2]> = params.iter().map(|_| Default::default()).collect();
+    for (job, r) in jobs.iter().zip(results).skip(1) {
+        if let Some(i) = job.param {
+            sides[i][usize::from(job.side == Side::Plus)] = r;
+        }
+    }
     let mut swept = Vec::new();
-    let mut rest = results.into_iter().skip(1);
-    for param in params {
-        let (minus, plus) = (rest.next().unwrap_or_default(), rest.next().unwrap_or_default());
-        let elasticities = base
-            .metrics
-            .iter()
-            .filter_map(|(k, b)| elasticity(*b, minus.metrics.get(k).copied(), plus.metrics.get(k).copied(), o.step).map(|e| (k.clone(), e)))
-            .collect();
-        let lap_response = base.metrics.get(LAP_TIME).and_then(|b| {
-            let delta = |r: &RunResult| r.metrics.get(LAP_TIME).map(|t| t - b);
-            response(delta(&minus), delta(&plus), o.lap_noise)
-        });
-        swept.push(Swept { param, minus, plus, elasticities, lap_response });
+    let mut zero_swept = Vec::new();
+    for (param, [minus, plus]) in params.into_iter().zip(sides) {
+        let at = |r: &RunResult, k: &str| r.metrics.get(k).copied();
+        let lap_delta = |r: &RunResult| base.metrics.get(LAP_TIME).and_then(|b| at(r, LAP_TIME).map(|t| t - b));
+        if let Some(z) = &param.offset {
+            let per_step = base.metrics.iter().filter_map(|(k, b)| per_step(*b, at(&minus, k), at(&plus, k)).map(|d| (k.clone(), d))).collect();
+            let lap_response = base.metrics.get(LAP_TIME).and_then(|_| zero_response(lap_delta(&minus), lap_delta(&plus), o.lap_noise, z.plus_only));
+            zero_swept.push(Swept { param, minus, plus, elasticities: BTreeMap::new(), per_step, lap_response });
+            continue;
+        }
+        let elasticities = base.metrics.iter().filter_map(|(k, b)| elasticity(*b, at(&minus, k), at(&plus, k), o.step).map(|e| (k.clone(), e))).collect();
+        let lap_response = base.metrics.get(LAP_TIME).and_then(|_| response(lap_delta(&minus), lap_delta(&plus), o.lap_noise));
+        swept.push(Swept { param, minus, plus, elasticities, per_step: BTreeMap::new(), lap_response });
     }
 
-    let md = markdown(o, &base, &swept, &skipped, t0.elapsed().as_secs_f64());
-    let json = report_json(o, &base, &swept, &skipped);
+    let md = markdown(o, &base, &swept, &zero_swept, &skipped, t0.elapsed().as_secs_f64());
+    let json = report_json(o, &base, &swept, &zero_swept, &skipped);
     let (md_path, json_path) = (out.join("sensitivity.md"), out.join("sensitivity.json"));
     fs::write(&md_path, &md).map_err(|e| format!("writing {}: {e}", md_path.display()))?;
     fs::write(&json_path, serde_json::to_string_pretty(&json).unwrap_or_default()).map_err(|e| format!("writing {}: {e}", json_path.display()))?;
-    let failed = swept.iter().filter(|s| !s.minus.failures.is_empty() || !s.plus.failures.is_empty()).count();
-    println!("xtask sensitivity: {} parameters in {:.0} s, {failed} with a failed run", swept.len(), t0.elapsed().as_secs_f64());
+    let failed = swept.iter().chain(&zero_swept).filter(|s| !s.minus.failures.is_empty() || !s.plus.failures.is_empty()).count();
+    println!(
+        "xtask sensitivity: {} parameters and {} zeros in {:.0} s, {failed} with a failed run",
+        swept.len(),
+        zero_swept.len(),
+        t0.elapsed().as_secs_f64()
+    );
     println!("  {}\n  {}", md_path.display(), json_path.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -616,19 +778,20 @@ fn fmt_e(e: Option<f64>) -> String {
     e.map_or_else(|| "-".into(), |e| format!("{e:+.3}"))
 }
 
-fn markdown(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skipped], seconds: f64) -> String {
+fn markdown(o: &Options, base: &RunResult, swept: &[Swept], zeros: &[Swept], skipped: &[Skipped], seconds: f64) -> String {
     let mut s = String::new();
     let kinds: Vec<_> = o.kinds.iter().map(|k| k.label()).collect();
     let _ = writeln!(s, "# FF1600 parameter sensitivity (APE-436)\n");
     let _ = writeln!(
         s,
         "{} parameters ({}) scaled by -/+{}% one at a time; cases: {}{}. Elasticity: the metric's relative change over the parameter's \
-         (1 = a 10 % change moves the metric 10 %). {} leaves skipped. {:.0} s.\n",
+         (1 = a 10 % change moves the metric 10 %). {} zeros moved by a step of their own (below), {} leaves skipped. {:.0} s.\n",
         swept.len(),
         kinds.join(", "),
         o.step * 100.0,
         o.cases.join(", "),
         if o.only.is_empty() { String::new() } else { format!("; only {}", o.only.join(", ")) },
+        zeros.len(),
         skipped.len(),
         seconds
     );
@@ -638,7 +801,7 @@ fn markdown(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skipped],
     }
     let _ = writeln!(s, "Files: `car` {}, `tire.f`/`tire.r` and `wheel.f`/`wheel.r` the front and rear tire and wheel files it names.\n", envelope::CAR);
     let _ = writeln!(s, "Swept by kind: {}.\n", counts.iter().map(|(k, n)| format!("{} {n}", k.label())).collect::<Vec<_>>().join(", "));
-    let failed: Vec<_> = swept.iter().filter(|p| !p.minus.failures.is_empty() || !p.plus.failures.is_empty()).collect();
+    let failed: Vec<_> = swept.iter().chain(zeros).filter(|p| !p.minus.failures.is_empty() || !p.plus.failures.is_empty()).collect();
     if !failed.is_empty() {
         let _ = writeln!(s, "**{} parameters with a failed run** (elasticity one-sided or missing):\n", failed.len());
         for p in &failed {
@@ -648,7 +811,7 @@ fn markdown(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skipped],
     }
 
     let row = |p: &Swept, cells: String| format!("| `{}` | {} | {} | {cells} |", p.param.short(), p.param.kind.label(), p.param.value);
-    if let Some(lap) = base.metrics.get(LAP_TIME) {
+    if let Some(lap) = base.metrics.get(LAP_TIME).filter(|_| !swept.is_empty()) {
         let delta = |key: &str, r: &RunResult, digits: usize| match (base.metrics.get(key), r.metrics.get(key)) {
             (Some(b), Some(t)) => format!("{:+.digits$}", t - b),
             _ => "-".into(),
@@ -743,6 +906,8 @@ fn markdown(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skipped],
         let _ = writeln!(s);
     }
 
+    s.push_str(&zero_markdown(o, base, zeros));
+
     let mut why: BTreeMap<&str, Vec<&Skipped>> = BTreeMap::new();
     for k in skipped {
         why.entry(k.why).or_default().push(k);
@@ -754,7 +919,87 @@ fn markdown(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skipped],
     s
 }
 
-fn report_json(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skipped]) -> Value {
+fn zero_markdown(o: &Options, base: &RunResult, zeros: &[Swept]) -> String {
+    let mut s = String::new();
+    if zeros.is_empty() {
+        return s;
+    }
+    let _ = writeln!(
+        s,
+        "## Zero-valued parameters (APE-437)\n\nSet to zero, so a relative step can't move them: each is moved by the absolute step in \
+         `data/{ZERO_STEPS}` (both ways, or + only where it can't go below zero), and its effect is given per step in the metric's \
+         own units (central difference, or one-sided for + only). Not comparable with the elasticities above.\n"
+    );
+    let step = |p: &Swept| p.param.offset.as_ref().map_or_else(String::new, |z| if z.plus_only { format!("+{}", z.step) } else { format!("±{}", z.step) });
+    let lap_at = |r: &RunResult| match (base.metrics.get(LAP_TIME), r.metrics.get(LAP_TIME)) {
+        (Some(b), Some(t)) => format!("{:+.3}", t - b),
+        _ => "-".into(),
+    };
+    if base.metrics.contains_key(LAP_TIME) {
+        let mut v: Vec<_> = zeros.iter().filter(|p| p.lap_per_step().is_some()).collect();
+        v.sort_by(|a, b| b.lap_per_step().map_or(0.0, f64::abs).total_cmp(&a.lap_per_step().map_or(0.0, f64::abs)));
+        let noise = zeros.iter().filter(|p| p.lap_response == Some(Response::Noise)).count();
+        let odd: Vec<_> = zeros.iter().filter(|p| p.lap_response == Some(Response::NotMonotone)).map(|p| format!("`{}`", p.param.short())).collect();
+        let _ = writeln!(
+            s,
+            "### By lap time\n\n{} of {} move the lap past the {:.3} s noise floor (monotone, or + only); {noise} within it{}.\n",
+            v.len(),
+            zeros.len(),
+            o.lap_noise,
+            if odd.is_empty() { String::new() } else { format!("; not monotone: {}", odd.join(", ")) }
+        );
+        if !v.is_empty() {
+            let _ = writeln!(s, "| # | Parameter | Kind | Step | Lap time per step (s) | Lap time at - / + (s) |\n|---|---|---|---|---|---|");
+            for (i, p) in v.iter().take(o.top).enumerate() {
+                let minus = if p.param.offset.as_ref().is_some_and(|z| z.plus_only) { "-".into() } else { lap_at(&p.minus) };
+                let _ = writeln!(
+                    s,
+                    "| {} | `{}` | {} | {} | {:+.3} | {minus} / {} |",
+                    i + 1,
+                    p.param.short(),
+                    p.param.kind.label(),
+                    step(p),
+                    p.lap_per_step().unwrap_or(0.0),
+                    lap_at(&p.plus)
+                );
+            }
+            let _ = writeln!(s);
+        }
+    }
+    let mut v: Vec<_> = zeros.iter().filter_map(|p| p.target_change(base).filter(|t| t.1 != 0.0).map(|t| (p, t))).collect();
+    v.sort_by(|a, b| (b.1).2.abs().total_cmp(&(a.1).2.abs()));
+    if !v.is_empty() {
+        let _ = writeln!(
+            s,
+            "### By the validation targets\n\nEach parameter's largest change of a chassis-rig validation metric per step, in the \
+             metric's units and as a share of its base value.\n"
+        );
+        let _ = writeln!(s, "| # | Parameter | Kind | Step | Of | Base | Change per step | Share |\n|---|---|---|---|---|---|---|---|");
+        for (i, (p, (m, d, rel))) in v.iter().enumerate().take(o.top) {
+            let _ = writeln!(
+                s,
+                "| {} | `{}` | {} | {} | {} | {} | {:+} | {:+.2}% |",
+                i + 1,
+                p.param.short(),
+                p.param.kind.label(),
+                step(p),
+                m.trim_start_matches(TARGET_PREFIX),
+                round(base.metrics[*m], 4),
+                round(*d, 6),
+                rel * 100.0
+            );
+        }
+        let _ = writeln!(s);
+    }
+    let still: Vec<_> = zeros.iter().filter(|p| p.target_change(base).is_none_or(|t| t.1 == 0.0) && p.lap_per_step().is_none()).map(|p| format!("`{}`", p.param.short())).collect();
+    if !still.is_empty() {
+        let _ = writeln!(s, "No measured response: {}.
+", still.join(", "));
+    }
+    s
+}
+
+fn report_json(o: &Options, base: &RunResult, swept: &[Swept], zeros: &[Swept], skipped: &[Skipped]) -> Value {
     let params: Vec<Value> = swept
         .iter()
         .map(|p| {
@@ -784,7 +1029,7 @@ fn report_json(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skippe
         })
         .collect();
     json!({
-        "issue": "APE-436",
+        "issue": "APE-436, APE-437",
         "lap_pace": "grip: 0.832 of the car's ramp-steer limit (APE-438)",
         "car": envelope::CAR,
         "step": o.step,
@@ -794,6 +1039,25 @@ fn report_json(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skippe
         "lap_noise_s": o.lap_noise,
         "base": base.metrics,
         "parameters": params,
+        "zero_steps_file": format!("data/{ZERO_STEPS}"),
+        "zero_steps": zeros
+            .iter()
+            .map(|p| {
+                let z = p.param.offset.as_ref();
+                json!({
+                    "name": p.param.name(),
+                    "kind": p.param.kind.label(),
+                    "step": z.map(|z| z.step),
+                    "plus_only": z.is_some_and(|z| z.plus_only),
+                    "why": z.map(|z| z.why.as_str()),
+                    "lap_per_step_s": p.per_step.get(LAP_TIME),
+                    "lap_response": p.lap_response.map(Response::label),
+                    "target": p.target_change(base).map(|(m, d, r)| json!({ "metric": m, "per_step": d, "share": r })),
+                    "failures": p.minus.failures.iter().chain(&p.plus.failures).collect::<Vec<_>>(),
+                    "per_step": p.per_step,
+                })
+            })
+            .collect::<Vec<_>>(),
         "skipped": skipped.iter().map(|k| json!({ "name": k.name, "kind": k.kind.label(), "value": k.value, "why": k.why })).collect::<Vec<_>>(),
     })
 }
@@ -802,17 +1066,25 @@ fn report_json(o: &Options, base: &RunResult, swept: &[Swept], skipped: &[Skippe
 mod tests {
     use super::*;
 
-    fn sweep(text: &str) -> (Vec<Param>, Vec<Skipped>) {
+    fn sweep_with(text: &str, steps: &[ZeroStep]) -> (Vec<Param>, Vec<Skipped>) {
         let table: toml::Table = text.parse().unwrap();
-        let (mut params, mut skipped) = (Vec::new(), Vec::new());
+        let mut sorted = Sorted::default();
         for leaf in provenance::leaves("f.toml", text).unwrap() {
             let mut v = &toml::Value::Table(table.clone());
             for k in leaf.path.split('.') {
                 v = v.get(k).unwrap();
             }
-            classify("f.toml", &leaf.path, Kind::Est, v, &mut params, &mut skipped);
+            classify("f.toml", &leaf.path, Kind::Est, v, steps, &mut sorted);
         }
-        (params, skipped)
+        (sorted.params, sorted.skipped)
+    }
+
+    fn sweep(text: &str) -> (Vec<Param>, Vec<Skipped>) {
+        sweep_with(text, &[])
+    }
+
+    fn step(name: &str, step: f64, plus_only: bool) -> ZeroStep {
+        ZeroStep { name: name.into(), step, plus_only, why: String::new() }
     }
 
     const TEXT: &str = "mass = 500.0\nzero = 0.0\nn = 4\nflag = true\nname = \"x\"\n[a]\nv = [1.0, 0.0, 2]\nlong = [1.0, 2.0, 3.0, 4.0, 5.0]\ncurve = [[1000.0, 100.0], [2000.0, 120.0]]\nt = [{ load = 1.0, source = \"s\" }]\n";
@@ -827,11 +1099,11 @@ mod tests {
             why,
             [
                 ("f.toml:a.t", "array of tables"),
-                ("f.toml:a.v[1]", "zero"),
+                ("f.toml:a.v[1]", ZERO_UNSTEPPED),
                 ("f.toml:a.v[2]", "integer"),
                 ("f.toml:flag", "boolean"),
                 ("f.toml:n", "integer"),
-                ("f.toml:zero", "zero")
+                ("f.toml:zero", ZERO_UNSTEPPED)
             ]
         );
     }
@@ -841,7 +1113,7 @@ mod tests {
         let (params, _) = sweep(TEXT);
         let mut t: toml::Table = TEXT.parse().unwrap();
         for p in &params {
-            scale(&mut t, p, 1.1).unwrap();
+            scale(&mut t, p, Change::Factor(1.1)).unwrap();
         }
         let f = |v: &toml::Value| v.as_float().unwrap();
         assert!((f(&t["mass"]) - 550.0).abs() < 1e-9);
@@ -851,6 +1123,93 @@ mod tests {
         assert!((f(&a["long"][4]) - 5.5).abs() < 1e-12);
         assert_eq!(f(&a["curve"][1][0]), 2000.0);
         assert!((f(&a["curve"][1][1]) - 132.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_zero_with_a_step_is_swept_by_adding_it() {
+        let steps = [step("f.toml:zero", 0.5, false), step("f.toml:a.v[1]", 2.0, true)];
+        let (params, skipped) = sweep_with(TEXT, &steps);
+        let zeros: Vec<_> = params.iter().filter_map(|p| p.offset.as_ref().map(|z| (p.name(), z.step))).collect();
+        assert_eq!(zeros, [("f.toml:a.v[1]".to_string(), 2.0), ("f.toml:zero".to_string(), 0.5)]);
+        assert!(skipped.iter().all(|k| k.why != ZERO_UNSTEPPED), "{skipped:?}");
+        let mut t: toml::Table = TEXT.parse().unwrap();
+        let p = params.iter().find(|p| p.name() == "f.toml:zero").unwrap();
+        scale(&mut t, p, Side::Minus.change(p, 0.1)).unwrap();
+        assert_eq!(t["zero"].as_float(), Some(-0.5));
+        let v1 = params.iter().find(|p| p.name() == "f.toml:a.v[1]").unwrap();
+        scale(&mut t, v1, Side::Plus.change(v1, 0.1)).unwrap();
+        assert_eq!(t["a"]["v"][1].as_float(), Some(2.0));
+        assert_eq!(t["a"]["v"][0].as_float(), Some(1.0));
+        let mass = params.iter().find(|p| p.name() == "f.toml:mass").unwrap();
+        assert_eq!(Side::Minus.change(mass, 0.1), Change::Factor(0.9));
+        assert_eq!(Side::Base.change(p, 0.1), Change::Factor(1.0));
+    }
+
+    #[test]
+    fn a_plus_only_step_runs_one_side() {
+        let steps = [step("f.toml:zero", 0.5, false), step("f.toml:a.v[1]", 2.0, true)];
+        let (params, _) = sweep_with(TEXT, &steps);
+        let ids: Vec<_> = jobs_for(&params).iter().map(Job::id).collect();
+        let n = params.len();
+        assert_eq!(ids.len(), 1 + 2 * n - 1);
+        let v1 = params.iter().position(|p| p.name() == "f.toml:a.v[1]").unwrap();
+        assert!(!ids.contains(&format!("{v1:04}-")) && ids.contains(&format!("{v1:04}+")), "{ids:?}");
+    }
+
+    #[test]
+    fn steps_name_a_parameter_on_one_axle_or_both() {
+        let tire = "tires/ff1600_front_placeholder.toml:lateral.phy1";
+        assert!(step("tire:lateral.phy1", 0.003, false).matches(tire));
+        assert!(step("tire.f:lateral.phy1", 0.003, false).matches(tire));
+        assert!(!step("tire.r:lateral.phy1", 0.003, false).matches(tire));
+        assert!(!step("tire:lateral.phy2", 0.003, false).matches(tire));
+        assert!(step("car:front.bump_steer_deg_per_m", 2.0, false).matches("cars/ff1600_placeholder.toml:front.bump_steer_deg_per_m"));
+        assert!(parse_zero_steps("[[step]]
+name = \"car:x\"
+step = 0.0
+why = \"\"
+").is_err());
+        assert!(parse_zero_steps("[[step]]
+name = \"car:x\"
+step = 1.0
+why = \"\"
+sign = 1
+").is_err());
+    }
+
+    #[test]
+    fn every_zero_step_names_a_zero_parameter_of_the_ff1600() {
+        let data = root().join("data");
+        let steps = load_zero_steps(&data).unwrap();
+        let prov = Provenance::for_car(&data, envelope::CAR).unwrap().unwrap();
+        let files = Files::load(&data, &prov).unwrap();
+        let audit = provenance::audit(&data, prov).unwrap();
+        let mut sorted = Sorted::default();
+        for r in &audit.resolved {
+            let table: toml::Table = files.texts[&r.leaf.file].parse().unwrap();
+            let mut v = &toml::Value::Table(table);
+            for k in r.leaf.path.split('.') {
+                v = v.get(k).unwrap();
+            }
+            classify(&r.leaf.file, &r.leaf.path, audit.kind_of(r), v, &steps, &mut sorted);
+        }
+        for s in &steps {
+            assert!(sorted.params.iter().any(|p| p.offset.as_ref() == Some(s)), "{} names no zero parameter", s.name);
+        }
+        let swept = sorted.params.iter().filter(|p| p.offset.is_some()).count();
+        assert!(swept >= steps.len(), "{swept} zeros for {} steps", steps.len());
+    }
+
+    #[test]
+    fn per_step_central_then_one_sided() {
+        assert_eq!(per_step(10.0, Some(9.0), Some(12.0)), Some(1.5));
+        assert_eq!(per_step(10.0, None, Some(12.0)), Some(2.0));
+        assert_eq!(per_step(10.0, Some(9.0), None), Some(1.0));
+        assert_eq!(per_step(10.0, None, None), None);
+        assert_eq!(zero_response(None, Some(0.1), 0.05, true), Some(Response::Monotone));
+        assert_eq!(zero_response(None, Some(0.01), 0.05, true), Some(Response::Noise));
+        assert_eq!(zero_response(Some(-0.1), Some(0.1), 0.05, false), Some(Response::Monotone));
+        assert_eq!(zero_response(None, Some(0.1), 0.05, false), None);
     }
 
     #[test]

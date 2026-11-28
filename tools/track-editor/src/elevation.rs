@@ -209,9 +209,101 @@ pub fn preview_lines(edits: &Edits, current: &Built, preview: &Built) -> Vec<Str
     out
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeightLift {
+    pub id: String,
+    pub offset: f64,
+    pub verge: f64,
+}
+
+pub fn edit_offset(x: &ElevationEdit, at: &[f64], length: f64, s: f64, ground: &[Option<f64>]) -> Option<f64> {
+    use apex_track_import::elevation::{offset_at, slopes};
+    let first = *at.first()?;
+    let u: Vec<f64> = at.iter().map(|a| (a - first).rem_euclid(length)).collect();
+    let d: Vec<f64> = x
+        .points
+        .iter()
+        .zip(ground)
+        .map(|(p, g)| match x.mode {
+            ElevationMode::Shift => Some(p[2]),
+            ElevationMode::Set => g.map(|z| p[2] - z),
+        })
+        .collect::<Option<_>>()?;
+    let span = u[u.len() - 1];
+    let mut t = (s - first).rem_euclid(length);
+    if t > span + x.blend {
+        t -= length;
+        if t < -x.blend {
+            return None;
+        }
+    }
+    let off = offset_at(&u, &d, &slopes(&u, &d), x.blend, t);
+    (off != 0.0).then_some(off)
+}
+
+pub fn height_lifts(b: &Built, edits: &Edits, s: f64, ground: impl Fn([f64; 2]) -> Option<f64>) -> Vec<HeightLift> {
+    let length = b.track.length();
+    edits
+        .elevations
+        .iter()
+        .filter(|x| x.enabled && x.what == ElevationWhat::Height && !x.points.is_empty())
+        .filter_map(|x| {
+            let at: Vec<f64> = x.points.iter().map(|p| at_grid(b, [p[0], p[1]]).s).collect();
+            let under: Vec<Option<f64>> = x.points.iter().map(|p| ground([p[0], p[1]])).collect();
+            let offset = edit_offset(x, &at, length, s, &under)?;
+            Some(HeightLift { id: x.id.clone(), offset, verge: x.verge.unwrap_or(apex_track_import::elevation::DEFAULT_VERGE) })
+        })
+        .collect()
+}
+
+pub fn lift_across(lifts: &[HeightLift], half_width: f64, d: f64) -> f64 {
+    use apex_track_import::elevation::{FULL_BEYOND, fade};
+    let full = half_width + FULL_BEYOND;
+    lifts.iter().map(|l| l.offset * if d.abs() <= full { 1.0 } else { fade((d.abs() - full) / l.verge.max(1e-9)) }).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edit(mode: ElevationMode, points: Vec<[f64; 3]>) -> ElevationEdit {
+        let text = format!(
+            "[[elevation]]\nid = \"z1\"\nwhat = \"height\"\nmode = \"{}\"\nblend = 20.0\npoints = [{}]\n",
+            if mode == ElevationMode::Set { "set" } else { "shift" },
+            points.iter().map(|p| format!("[{:.1}, {:.1}, {:.2}]", p[0], p[1], p[2])).collect::<Vec<_>>().join(", ")
+        );
+        Edits::parse(&text).unwrap().elevations.remove(0)
+    }
+
+    #[test]
+    fn a_height_edit_lifts_its_stretch_and_blends_out() {
+        let x = edit(ElevationMode::Shift, vec![[0.0, 0.0, 0.5], [0.0, 0.0, 0.5]]);
+        let (at, len, ground) = ([100.0, 200.0], 1000.0, [None, None]);
+        assert_eq!(edit_offset(&x, &at, len, 150.0, &ground), Some(0.5));
+        assert_eq!(edit_offset(&x, &at, len, 100.0, &ground), Some(0.5));
+        let half = edit_offset(&x, &at, len, 90.0, &ground).unwrap();
+        assert!(half > 0.0 && half < 0.5, "{half}");
+        assert_eq!(edit_offset(&x, &at, len, 70.0, &ground), None, "past the 20 m blend");
+        assert_eq!(edit_offset(&x, &at, len, 500.0, &ground), None);
+        let set = edit(ElevationMode::Set, vec![[0.0, 0.0, 12.0], [0.0, 0.0, 12.0]]);
+        assert!((edit_offset(&set, &at, len, 150.0, &[Some(11.0), Some(11.5)]).unwrap() - 0.75).abs() < 1e-12);
+        assert_eq!(edit_offset(&set, &at, len, 100.0, &[Some(11.0), Some(11.5)]), Some(1.0));
+        assert_eq!(edit_offset(&set, &at, len, 200.0, &[Some(11.0), Some(11.5)]), Some(0.5));
+        assert_eq!(edit_offset(&set, &at, len, 150.0, &[Some(11.0), None]), None, "a set height needs the ground under its points");
+        let wrap = edit(ElevationMode::Shift, vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]);
+        assert_eq!(edit_offset(&wrap, &[980.0, 30.0], len, 5.0, &ground), Some(1.0), "across the line");
+    }
+
+    #[test]
+    fn the_lift_is_whole_on_the_road_and_fades_over_the_verge() {
+        let lifts = [HeightLift { id: "z1".into(), offset: 0.4, verge: 10.0 }];
+        assert_eq!(lift_across(&lifts, 5.0, 0.0), 0.4);
+        assert_eq!(lift_across(&lifts, 5.0, -7.0), 0.4);
+        let mid = lift_across(&lifts, 5.0, 12.0);
+        assert!(mid > 0.0 && mid < 0.4, "{mid}");
+        assert_eq!(lift_across(&lifts, 5.0, 17.0), 0.0);
+        assert_eq!(lift_across(&[], 5.0, 0.0), 0.0);
+    }
 
     #[test]
     fn stats_of_differences() {

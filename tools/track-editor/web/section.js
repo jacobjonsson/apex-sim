@@ -112,6 +112,7 @@ export class Section {
         h('span', { class: 'label' }, 'Section '), h('span', { class: 'mono muted' }, info)),
       h('span', { class: 'mono legend', style: { color: '#f0a35a' }, title: 'LiDAR ground model (DTM)' }, '— DTM'),
       h('span', { class: 'mono legend', style: { color: '#7fb7e6' }, title: 'LiDAR surface model (DSM: walls, trees, cars)' }, '‒ ‒ DSM'),
+      d && d.dtm_edited ? h('span', { class: 'mono legend', style: { color: '#f0a35a' }, title: `The DTM with the edits file's height edits here (${(d.height_edits || []).map((x) => `${x.id} ${signed(x.offset, 2)} m`).join(', ')}): where an edited build's ground goes` }, '‒ ‒ DTM + edit') : null,
       followBox, halfSel,
       h('button', { class: 'small', title: 'Back 1 m (←, with the chart focused; Shift: 10 m)', onclick: () => this.step(-1) }, '◀'),
       h('button', { class: 'small', title: 'On 1 m (→)', onclick: () => this.step(1) }, '▶'));
@@ -197,6 +198,7 @@ export class Section {
     };
     series(sec.dsm, '#7fb7e6', [4, 3], 1.2);
     series(sec.dtm, '#f0a35a', [], 1.6);
+    series(sec.dtm_edited, '#f0a35a', [5, 3], 1.4);
     for (const b of sec.barriers || []) {
       const x = this.X(b.offset), z = surfaceAt(sec, b.offset) ?? lo;
       ctx.strokeStyle = C.barrier[b.kind] || '#ddd';
@@ -251,6 +253,7 @@ export class Section {
       const parts = [`${d >= 0 ? 'L' : 'R'} ${num(Math.abs(d), 2)} m`, `${sec.material[i]} ${num(sec.surface[i], 2)}`];
       if (sec.dtm && sec.dtm[i] != null) parts.push(`DTM ${num(sec.dtm[i], 2)}`);
       if (sec.dsm && sec.dsm[i] != null) parts.push(`DSM ${num(sec.dsm[i], 2)}`);
+      if (sec.dtm_edited && sec.dtm_edited[i] != null) parts.push(`DTM + edit ${num(sec.dtm_edited[i], 2)}`);
       if (sec.dtm && sec.dtm[i] != null) parts.push(`Δ ${signed(sec.surface[i] - sec.dtm[i], 2)}`);
       ctx.fillStyle = fg; ctx.textAlign = 'left';
       ctx.fillText(parts.join('  '), PAD_L + 4, PAD_T);

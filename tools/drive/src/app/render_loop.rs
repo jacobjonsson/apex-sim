@@ -403,7 +403,7 @@ pub(crate) fn render_loop(
     };
     let car_started = Instant::now();
     let model = CarModel::new(&venue.def);
-    let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]], display.quality);
+    let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]], display.quality, cfg.vertical_fov_deg.to_radians());
     let mut car = CarMeshes::new(&mut renderer, model, 1)?;
     let shape = CarShape::new(&venue.def).with_view(car.eye(), car.mirror_face());
     car.set_rain_light(wetness > 0.0 || display.sky.rain > 0.0);
@@ -627,7 +627,7 @@ pub(crate) fn render_loop(
                 cockpit.instances(&posed, &mut meshes);
             }
         }
-        wheel_effects.update(venue.track.as_deref(), wetness, &snap, camera.position, camera.orientation.rotate(Vec3::X));
+        wheel_effects.update(venue.track.as_deref(), wetness, &snap, &camera);
 
         let view = pending_shot.map(|s| s.view);
         let visor = view.map_or(!chase, |v| v.visor() || (matches!(v, ShotView::Live) && !chase));

@@ -288,7 +288,7 @@ fn render_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     let main = Built::load(&server.ws, &e.info, build)?;
     let current = if compare { Some(Built::load(&server.ws, &e.info, Build::Current)?) } else { None };
     let view = picture(server, e, &main, current.as_ref(), &pic, &out)?;
-    outln!("{}", out.display());
+    outln!("{}", server.ws.rel(&out));
     outln!("{}", grid_of_pixels(&view));
     Ok(())
 }
@@ -302,7 +302,7 @@ fn notes_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     let path = server.ws.notes_path(&e.info).ok_or("the track has no recipe, so no notes")?;
     let notes = Notes::load(&path)?;
     let shown: Vec<_> = notes.notes.iter().filter(|n| a.has("--all") || n.status != Status::Resolved).collect();
-    outln!("{}: {} notes, {} shown{}", path.display(), notes.notes.len(), shown.len(), if a.has("--all") { "" } else { " (not resolved; --all for every one)" });
+    outln!("{}: {} notes, {} shown{}", server.ws.rel(&path), notes.notes.len(), shown.len(), if a.has("--all") { "" } else { " (not resolved; --all for every one)" });
     if shown.is_empty() {
         return Ok(());
     }
@@ -324,7 +324,7 @@ fn notes_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         if let Some(b) = &main {
             let out = dir.join(format!("{}.png", n.id));
             match picture(server, e, b, None, &note_pic(n.at), &out) {
-                Ok(v) => outln!("  picture: {}\n    {}", out.display(), grid_of_pixels(&v)),
+                Ok(v) => outln!("  picture: {}\n    {}", server.ws.rel(&out), grid_of_pixels(&v)),
                 Err(err) => outln!("  picture: {err}"),
             }
         }
@@ -418,7 +418,7 @@ fn edits_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     a.only(&[])?;
     let path = server.ws.edits_path(&e.info).ok_or("the track has no recipe, so no edits file")?;
     let edits = Edits::load(&path)?;
-    outln!("{}{}", path.display(), if path.is_file() { "" } else { " (not there yet: no edits)" });
+    outln!("{}{}", server.ws.rel(&path), if path.is_file() { "" } else { " (not there yet: no edits)" });
     let main = Built::load(&server.ws, &e.info, Build::Current).ok();
     let s_of = |p: &GridPoint| {
         let b = main.as_ref()?;
@@ -481,7 +481,7 @@ pub fn matters(line: &str) -> bool {
 fn preview_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     a.only(&["--no-edits", "--log"])?;
     let spec = server.build_spec(&e.info, Target::Preview, !a.has("--no-edits"))?;
-    outln!("preview build: {} {}", spec.program.display(), spec.args.join(" "));
+    outln!("preview build: {} {}", apex_track_import::slashed(&spec.program), spec.args.join(" "));
     let whole = a.has("--log");
     if !whole {
         outln!("(the lines that matter: warnings, failures, capped widths, edits, edge coverage; --log for every line)");
@@ -494,7 +494,7 @@ fn preview_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     print_summary(s, current.as_ref());
     let report = server.ws.diagnostics_dir(&e.info, Build::Preview).join("report.txt");
     if report.is_file() {
-        outln!("report and checklist: {}", report.display());
+        outln!("report and checklist: {}", server.ws.rel(&report));
     }
     if job.status != JobStatus::Ok {
         return Err("the preview build failed".into());
@@ -551,7 +551,7 @@ fn preview_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         };
         let out = dir.join(format!("{}.png", it.id));
         picture(server, e, &preview, Some(&current), &pic, &out)?;
-        outln!("{} ({}): {}", it.id, it.kind, out.display());
+        outln!("{} ({}): {}", it.id, it.kind, server.ws.rel(&out));
         if let Ok(c) = std::fs::read(&out).map_err(|e| e.to_string()).and_then(|b| strip::read_png(&b)) {
             tiles.push((format!("{} {} {:.0} m", it.id, it.kind, size), c));
         }
@@ -559,7 +559,7 @@ fn preview_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     if !tiles.is_empty() {
         let all = dir.join("all.png");
         strip::write_png(&all, &strip::contact_sheet(&tiles, MAX_PX))?;
-        outln!("all {} edits on one sheet (the preview's edges solid, the current build's dashed): {}", tiles.len(), all.display());
+        outln!("all {} edits on one sheet (the preview's edges solid, the current build's dashed): {}", tiles.len(), server.ws.rel(&all));
     }
     Ok(())
 }
@@ -622,7 +622,7 @@ fn lap_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         }
         spec = server.lap_spec(&e.info, build, laps)?;
     }
-    outln!("running: {} {}", spec.program.display(), spec.args.join(" "));
+    outln!("running: {} {}", apex_track_import::slashed(&spec.program), spec.args.join(" "));
     let job = server.jobs.start(spec, &server.hub)?;
     let job = follow(server, &job.id, |_| true)?;
     let r = &job.result;
@@ -830,7 +830,7 @@ fn kerbs_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
             continue;
         }
         any = true;
-        outln!("\n{}: the lap straightened, rows of {:.0} m, {} m a pixel along (row = floor(s / 500), x = (s - 500 * row) / {}); each row the left side above (outside at the top), the right below, ticks every 50 m", path.display(), strip::ROW_M, strip::PX_ALONG, strip::PX_ALONG);
+        outln!("\n{}: the lap straightened, rows of {:.0} m, {} m a pixel along (row = floor(s / 500), x = (s - 500 * row) / {}); each row the left side above (outside at the top), the right below, ticks every 50 m", server.ws.rel(&path), strip::ROW_M, strip::PX_ALONG, strip::PX_ALONG);
         let stale = std::fs::metadata(&path).and_then(|m| m.modified()).ok().zip(track_time).and_then(|(p, t)| t.duration_since(p).ok()).filter(|d| d.as_secs() > 600);
         if let Some(d) = stale {
             outln!("  (made {} min before the build's track file: it may be from an older build)", d.as_secs() / 60);
@@ -844,14 +844,14 @@ fn kerbs_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
                 Ok(c) => {
                     let out = server.ws.editor_dir(&e.info.id).join("kerbs").join(format!("{}_{}_{f:04.0}-{t:04.0}.png", build.name(), name.trim_end_matches(".png")));
                     strip::write_png(&out, &c)?;
-                    outln!("  s {f:.0} .. {t:.0} cropped ({} x {} px): {}", c.w, c.h, out.display());
+                    outln!("  s {f:.0} .. {t:.0} cropped ({} x {} px): {}", c.w, c.h, server.ws.rel(&out));
                 }
                 Err(err) => outln!("  not cropped: {err}"),
             }
         }
     }
     if !any {
-        outln!("\nno kerbs.png or runoff.png in {} (the importer writes them where the recipe measures kerbs or run-off in the photo; {})", diag.display(), if build == Build::Current { "a current build's from the last track-editor build --apply" } else { "track-editor preview makes them" });
+        outln!("\nno kerbs.png or runoff.png in {} (the importer writes them where the recipe measures kerbs or run-off in the photo; {})", server.ws.rel(&diag), if build == Build::Current { "a current build's from the last track-editor build --apply" } else { "track-editor preview makes them" });
     }
     Ok(())
 }

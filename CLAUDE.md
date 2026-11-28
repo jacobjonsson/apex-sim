@@ -359,6 +359,10 @@ envelope's fixed 1.1 g lap beside it for comparison. The robot moves the
 lap in discrete steps of up to ~0.045 s, so a lap response is ranked
 only when both sides pass `--lap-noise` (0.05 s) in opposite
 directions; the rest are listed as noise or not monotone.
+Parameters set to zero are moved by the absolute step given for them in
+`data/sensitivity/ff1600_zero_steps.toml` and ranked in a table of their
+own, per step in each metric's units (APE-437); zeros not listed there
+stay skipped.
 `out/sensitivity/sensitivity.md` and `.json`;
 `--cases chassis,lap,lap-fixed`, `--kinds est,...|all` (default all but `model`),
 `--only TEXT` (file path or short name, `tire.f:lateral`), `--jobs N`.

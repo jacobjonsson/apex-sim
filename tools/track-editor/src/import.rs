@@ -45,6 +45,8 @@ fn enter_root(ws: &Workspace) -> Result<(), String> {
 
 pub const BUILD_USAGE: &str = "usage: track-editor build TRACK [--apply] [--out DIR] [--no-edits | --edits FILE] [--summary FILE]
   a preview build into out/track-editor/<id>/preview/ (or --out DIR): data/ and the library are left alone,
+  its summary in out/track-editor/<id>/preview-summary.json (apply-summary.json with --apply), where the
+  editor's Last build panel reads it, unless --out or --summary FILE says otherwise;
   the far land is copied from data/. --apply builds into data/ as the sim loads it (the far land too) and
   writes the library entry: only with Jacob's OK (Zandvoort's files are the FF1600 envelope's frozen inputs).
   TRACK: a track's id or a recipe's path.";
@@ -67,7 +69,12 @@ pub fn build(ws: &Workspace, args: &[String]) -> Result<(), String> {
     let root = ws.root();
     let path = |k: &str| a.get(k).map(|p| root_relative(&root, p).map(PathBuf::from)).transpose();
     let out = if a.has("--apply") { None } else { Some(path("--out")?.unwrap_or_else(|| ws.preview_dir(&id))) };
-    let (edits, summary_path) = (path("--edits")?, path("--summary")?);
+    let edits = path("--edits")?;
+    let summary_path = match path("--summary")? {
+        Some(p) => Some(p),
+        None if a.get("--out").is_none() => Some(editor_summary(ws, &id, a.has("--apply"))),
+        None => None,
+    };
     enter_root(ws)?;
     let opts = pipeline::BuildOptions { out, edits, no_edits: a.has("--no-edits"), ..pipeline::BuildOptions::new("data", recipe) };
     let summary = pipeline::build(&opts);
@@ -78,6 +85,10 @@ pub fn build(ws: &Workspace, args: &[String]) -> Result<(), String> {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+fn editor_summary(ws: &Workspace, id: &str, apply: bool) -> PathBuf {
+    PathBuf::from(ws.rel(&ws.editor_dir(id))).join(if apply { "apply-summary.json" } else { "preview-summary.json" })
 }
 
 pub const FETCH_USAGE: &str = "usage: track-editor fetch TRACK [--dry-run] [--force] [--far] [--yes]

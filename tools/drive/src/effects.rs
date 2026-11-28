@@ -1,6 +1,7 @@
 use crate::quality::Quality;
 use crate::scene::Snapshot;
 use apex_core::math::Vec3;
+use apex_render::Camera;
 use apex_render::particles::{Emission, Particle, ParticleKind, ParticleSystem};
 use apex_track::{Material as Surface, Track};
 
@@ -271,11 +272,16 @@ impl CarEmitter {
     }
 }
 
+fn half_height(vertical_fov: f64) -> f64 {
+    (0.5 * vertical_fov).tan()
+}
+
 #[derive(Debug, Clone)]
 pub struct WheelEffects {
     particles: ParticleSystem,
     car: CarEmitter,
     mist_only: f64,
+    lens: f64,
     last: Option<f64>,
     drawn: Vec<Particle>,
     peak: usize,
@@ -283,11 +289,12 @@ pub struct WheelEffects {
 }
 
 impl WheelEffects {
-    pub fn new(radius: [f64; 4], q: Quality) -> Self {
+    pub fn new(radius: [f64; 4], q: Quality, driving_fov: f64) -> Self {
         Self {
             particles: ParticleSystem::new(),
             car: CarEmitter::new(radius),
             mist_only: MIST_ONLY * q.preset().car_detail,
+            lens: half_height(driving_fov),
             last: None,
             drawn: Vec::new(),
             peak: 0,
@@ -295,7 +302,7 @@ impl WheelEffects {
         }
     }
 
-    pub fn update(&mut self, track: Option<&Track>, water: f64, s: &Snapshot, eye: Vec3, forward: Vec3) {
+    pub fn update(&mut self, track: Option<&Track>, water: f64, s: &Snapshot, camera: &Camera) {
         let time = s.time;
         let dt = time - self.last.unwrap_or(time);
         self.last = Some(time);
@@ -305,9 +312,9 @@ impl WheelEffects {
             }
             return;
         }
-        let to = s.position - eye;
-        let mut distance = to.length();
-        if to.dot(forward) < -BEHIND_SLACK {
+        let to = s.position - camera.position;
+        let mut distance = to.length() * half_height(camera.vertical_fov) / self.lens;
+        if to.dot(camera.orientation.rotate(Vec3::X)) < -BEHIND_SLACK {
             distance *= BEHIND;
         }
         let demand = self.car.plan(track, water, s, distance > self.mist_only);
@@ -391,6 +398,12 @@ mod tests {
         assert!(bigger(1.0) == 1.0 && (bigger(1.0 / 16.0) - 2.0f64.min(MAX_BIGGER)).abs() < 1e-12 && bigger(0.001) == MAX_BIGGER);
     }
 
+    const DRIVING_FOV: f64 = 0.87;
+
+    fn chase(s: &Snapshot, back: f64) -> Camera {
+        Camera { position: s.position - s.orientation.rotate(Vec3::X) * back + Vec3::Z * 1.5, orientation: s.orientation, vertical_fov: DRIVING_FOV }
+    }
+
     fn data() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")
     }
@@ -418,12 +431,11 @@ mod tests {
     fn spray_trails_a_car_on_a_wet_track() {
         let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
         let run = |water: f64| {
-            let mut fx = WheelEffects::new([0.27; 4], Quality::High);
+            let mut fx = WheelEffects::new([0.27; 4], Quality::High, DRIVING_FOV);
             let mut s = car_at(&track, 0.0);
             for k in 0..240 {
                 s = car_at(&track, f64::from(k) / 240.0);
-                let fwd = s.orientation.rotate(Vec3::X);
-                fx.update(Some(&track), water, &s, s.position - fwd * 5.0 + Vec3::Z * 1.5, fwd);
+                fx.update(Some(&track), water, &s, &chase(&s, 5.0));
             }
             (fx, s)
         };
@@ -442,7 +454,7 @@ mod tests {
         assert!(wet.peak() >= ps.len());
         let mut back = s;
         back.time = 1.0;
-        wet.update(Some(&track), 1.0, &back, back.position, fwd);
+        wet.update(Some(&track), 1.0, &back, &Camera { position: back.position, ..chase(&back, 0.0) });
         assert!(wet.particles().is_empty());
     }
 
@@ -450,14 +462,14 @@ mod tests {
     fn a_scraping_plank_throws_sparks_by_what_it_loses() {
         let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
         let run = |rate: f64, slide: f64, back: f64| {
-            let mut fx = WheelEffects::new([0.27; 4], Quality::High);
+            let mut fx = WheelEffects::new([0.27; 4], Quality::High, DRIVING_FOV);
             let mut s = car_at(&track, 0.0);
             let mut most = 0;
             for k in 0..48 {
                 s = car_at(&track, f64::from(k) / 240.0);
                 let fwd = s.orientation.rotate(Vec3::X);
                 s.plank = crate::scene::PlankScrape { lost: rate * f64::from(k) / 240.0, point: s.position - Vec3::Z * 0.3, slide: fwd * slide };
-                fx.update(Some(&track), 0.0, &s, s.position - fwd * back + Vec3::Z * 1.5, fwd);
+                fx.update(Some(&track), 0.0, &s, &chase(&s, back));
 
                 most = most.max(fx.particles().iter().filter(|p| p.kind == ParticleKind::Spark).count());
             }
@@ -476,5 +488,27 @@ mod tests {
         assert_eq!(run(0.0, 40.0, 5.0).2, 0, "nothing lost, no sparks");
         assert_eq!(run(rate, 1.0, 5.0).2, 0, "too slow to light");
         assert_eq!(run(rate, 40.0, 100.0).2, 0, "far off");
+    }
+
+    fn spray_seen_by(track: &Track, camera: impl Fn(&Snapshot) -> Camera) -> (usize, usize) {
+        let mut fx = WheelEffects::new([0.27; 4], Quality::High, DRIVING_FOV);
+        for k in 0..120 {
+            let s = car_at(track, f64::from(k) / 240.0);
+            fx.update(Some(track), 1.0, &s, &camera(&s));
+        }
+        let ps = fx.particles();
+        (ps.iter().filter(|p| p.kind == ParticleKind::Spray).count(), ps.len())
+    }
+
+    #[test]
+    fn a_zoomed_tv_camera_sees_spray_where_the_driving_view_sees_mist() {
+        let track = Track::load(&data(), "tracks/zandvoort.toml").unwrap();
+        let post = |s: &Snapshot| s.position + s.orientation.rotate(Vec3::Y) * 80.0 + Vec3::Z * crate::tv::HEIGHT;
+        let tv = |s: &Snapshot| crate::tv::look_at(post(s), s.position);
+        let (tv_spray, tv_all) = spray_seen_by(&track, tv);
+        let (wide_spray, wide_all) = spray_seen_by(&track, |s| Camera { vertical_fov: DRIVING_FOV, ..tv(s) });
+        assert!(tv_spray > 100, "the zoomed TV camera 80 m off: {tv_spray} spray of {tv_all}");
+        assert!(wide_spray == 0 && wide_all > 0, "the driving lens 80 m off: {wide_spray} spray of {wide_all}");
+        assert!(spray_seen_by(&track, |s| chase(s, 5.0)).0 > 100, "the chase view close behind");
     }
 }

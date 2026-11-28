@@ -51,6 +51,8 @@ test('section helpers: material runs, heights, sampling, stepping', () => {
   const [lo, hi] = heightRange(sec);
   assert.ok(lo < 0.9 && lo > 0.6 && hi > 2.9 && hi < 3.5, `${lo} ${hi}`);
   assert.deepEqual(heightRange({ surface: [], dtm: [] }, { minSpan: 2 }), [0, 2]);
+  const lifted = heightRange({ ...sec, dtm_edited: sec.dtm.map((z) => (z == null ? null : z + 5)) });
+  assert.ok(lifted[1] > hi + 4, `the edited DTM is in the range: ${lifted}`);
   assert.equal(stepS(4256.5, 1, 4257), 0.5);
   assert.equal(stepS(0.5, -1, 4257), 4256.5);
 });

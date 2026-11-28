@@ -1,4 +1,4 @@
-use crate::json::Json;
+use serde_json::Value;
 
 #[derive(Debug, Clone)]
 pub struct Way {
@@ -15,21 +15,21 @@ impl Way {
 }
 
 pub fn parse(text: &str) -> Result<Vec<Way>, String> {
-    let root = Json::parse(text)?;
-    let elements = root.get("elements").and_then(Json::as_array).ok_or("Overpass JSON: no elements (is this an error page?)")?;
+    let root = serde_json::from_str::<Value>(text).map_err(|e| format!("Overpass JSON: {e}"))?;
+    let elements = root.get("elements").and_then(Value::as_array).ok_or("Overpass JSON: no elements (is this an error page?)")?;
     let mut ways = Vec::new();
     for e in elements {
-        if e.get("type").and_then(Json::as_str) != Some("way") {
+        if e.get("type").and_then(Value::as_str) != Some("way") {
             continue;
         }
-        let id = e.get("id").and_then(Json::as_f64).ok_or("way without an id")? as u64;
-        let geometry = e.get("geometry").and_then(Json::as_array).ok_or(format!("way {id}: no geometry (query with `out geom;`)"))?;
+        let id = e.get("id").and_then(Value::as_f64).ok_or("way without an id")? as u64;
+        let geometry = e.get("geometry").and_then(Value::as_array).ok_or(format!("way {id}: no geometry (query with `out geom;`)"))?;
         let points = geometry
             .iter()
             .map(|p| Some((p.get("lat")?.as_f64()?, p.get("lon")?.as_f64()?)))
             .collect::<Option<Vec<_>>>()
             .ok_or(format!("way {id}: bad geometry"))?;
-        let nodes = match e.get("nodes").and_then(Json::as_array) {
+        let nodes = match e.get("nodes").and_then(Value::as_array) {
             Some(n) => n.iter().map(|v| v.as_f64().map(|x| x as u64)).collect::<Option<Vec<_>>>().ok_or(format!("way {id}: bad nodes"))?,
             None => Vec::new(),
         };
@@ -38,9 +38,9 @@ pub fn parse(text: &str) -> Result<Vec<Way>, String> {
     Ok(ways)
 }
 
-fn tags_of(e: &Json) -> Vec<(String, String)> {
+fn tags_of(e: &Value) -> Vec<(String, String)> {
     match e.get("tags") {
-        Some(Json::Obj(m)) => m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect(),
+        Some(Value::Object(m)) => m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect(),
         _ => Vec::new(),
     }
 }
@@ -59,20 +59,20 @@ impl Relation {
 }
 
 pub fn parse_relations(text: &str) -> Result<Vec<Relation>, String> {
-    let root = Json::parse(text)?;
-    let elements = root.get("elements").and_then(Json::as_array).ok_or("Overpass JSON: no elements (is this an error page?)")?;
+    let root = serde_json::from_str::<Value>(text).map_err(|e| format!("Overpass JSON: {e}"))?;
+    let elements = root.get("elements").and_then(Value::as_array).ok_or("Overpass JSON: no elements (is this an error page?)")?;
     let mut out = Vec::new();
     for e in elements {
-        if e.get("type").and_then(Json::as_str) != Some("relation") {
+        if e.get("type").and_then(Value::as_str) != Some("relation") {
             continue;
         }
-        let id = e.get("id").and_then(Json::as_f64).ok_or("relation without an id")? as u64;
+        let id = e.get("id").and_then(Value::as_f64).ok_or("relation without an id")? as u64;
         let mut members = Vec::new();
-        for m in e.get("members").and_then(Json::as_array).unwrap_or(&[]) {
-            if m.get("type").and_then(Json::as_str) != Some("way") {
+        for m in e.get("members").and_then(Value::as_array).map_or(&[][..], Vec::as_slice) {
+            if m.get("type").and_then(Value::as_str) != Some("way") {
                 continue;
             }
-            let Some(g) = m.get("geometry").and_then(Json::as_array) else { continue };
+            let Some(g) = m.get("geometry").and_then(Value::as_array) else { continue };
             let pts: Vec<(f64, f64)> = g.iter().filter_map(|p| Some((p.get("lat")?.as_f64()?, p.get("lon")?.as_f64()?))).collect();
             if pts.len() >= 2 {
                 members.push(pts);

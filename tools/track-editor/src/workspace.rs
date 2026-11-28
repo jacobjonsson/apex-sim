@@ -68,6 +68,10 @@ impl Workspace {
         Self { data: root.join("data"), out: root.join("out") }
     }
 
+    pub fn rel(&self, p: &Path) -> String {
+        apex_track_import::slashed(p.strip_prefix(self.root()).unwrap_or(p))
+    }
+
     pub fn root(&self) -> PathBuf {
         self.data.parent().unwrap_or(Path::new(".")).to_path_buf()
     }

@@ -54,7 +54,7 @@ impl Summary {
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
         std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
-        println!("summary: {}", path.display());
+        println!("summary: {}", crate::slashed(path));
         Ok(())
     }
 }
@@ -139,8 +139,8 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
         None => Edits::default(),
     };
     if !edits.is_empty() {
-        sum.edits_file = edits_path.as_ref().map(|p| p.display().to_string().replace('\\', "/"));
-        println!("edits: {}", edits_path.as_ref().map_or(String::new(), |p| p.display().to_string()));
+        sum.edits_file = edits_path.as_deref().map(crate::slashed);
+        println!("edits: {}", edits_path.as_deref().map_or(String::new(), crate::slashed));
     }
     let source = match &sum.edits_file {
         Some(file) => format!("{recipe_path}{EDITS_JOIN}{}", file.replace('\\', "/")),
@@ -291,16 +291,16 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
         None => (recipe_out.clone(), data.to_path_buf(), Path::new("out").join("track-import").join(&stem)),
     };
     let out_dir = out.parent().unwrap_or(Path::new(".")).to_path_buf();
-    sum.output_dir = out_dir.display().to_string().replace('\\', "/");
+    sum.output_dir = crate::slashed(&out_dir);
     let height_name = format!("{stem}.height");
     let toml_path = out.with_extension("toml");
     std::fs::create_dir_all(&out_dir)?;
-    sum.track_file = Some(toml_path.display().to_string().replace('\\', "/"));
+    sum.track_file = Some(crate::slashed(&toml_path));
     std::fs::write(out.with_extension("height"), built.heightmap.bytes())?;
     let pit_pair = found_pit.as_ref().zip(pit_lane.as_ref());
     let mut hand_runoff = runoff_toml(&recipe.runoff);
     std::fs::write(&toml_path, track_file(&recipe, &source, &built, &height_name, pit_pair, &[], &hand_runoff))?;
-    println!("wrote {} ({} points) and {height_name}", toml_path.display(), built.knots.len());
+    println!("wrote {} ({} points) and {height_name}", crate::slashed(&toml_path), built.knots.len());
 
     let rel = toml_path.strip_prefix(&load_root)?.to_string_lossy().replace('\\', "/");
     let mut loaded = Track::load(&load_root, &rel).map_err(|e| e.to_string());
@@ -329,7 +329,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
         std::fs::write(diag_dir.join("kerbs.png"), diagnostics::png(w, h, &rgb))?;
         std::fs::write(diag_dir.join("kerbs.txt"), kerbs::text(&measured, &rule, track.length() / rule.len() as f64))?;
         std::fs::write(&toml_path, track_file(&recipe, &source, &built, &height_name, pit_pair, &measured.kerbs, &hand_runoff))?;
-        println!("wrote {} again with {} kerbs (kerbs.png and kerbs.txt in {})", toml_path.display(), measured.kerbs.len(), diag_dir.display());
+        println!("wrote {} again with {} kerbs (kerbs.png and kerbs.txt in {})", crate::slashed(&toml_path), measured.kerbs.len(), crate::slashed(&diag_dir));
         loaded = Track::load(&load_root, &rel).map_err(|e| e.to_string());
         kerb_list = measured.kerbs;
     } else if kerb_edits {
@@ -337,7 +337,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
         let mut list = apply::curvature_kerbs(track.kerbs(), track.length());
         apply::kerbs(&mut list, &edits.kerbs, track, origin, &mut sum.edits);
         std::fs::write(&toml_path, track_file(&recipe, &source, &built, &height_name, pit_pair, &list, &hand_runoff))?;
-        println!("wrote {} again with {} kerbs (the curvature rule's, edited by hand)", toml_path.display(), list.len());
+        println!("wrote {} again with {} kerbs (the curvature rule's, edited by hand)", crate::slashed(&toml_path), list.len());
         loaded = Track::load(&load_root, &rel).map_err(|e| e.to_string());
         kerb_list = list;
     } else {
@@ -349,7 +349,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
         let zones = apply::runoff_definitions(&recipe.runoff, &edits.runoff, track, origin, &mut sum.edits);
         hand_runoff = runoff_toml(&zones);
         std::fs::write(&toml_path, track_file(&recipe, &source, &built, &height_name, pit_pair, &kerb_list, &hand_runoff))?;
-        println!("wrote {} again with {} run-off zones (the recipe's, edited by hand)", toml_path.display(), zones.len());
+        println!("wrote {} again with {} run-off zones (the recipe's, edited by hand)", crate::slashed(&toml_path), zones.len());
         loaded = Track::load(&load_root, &rel).map_err(|e| e.to_string());
     } else if recipe.runoff_zones == RunoffSource::Recipe {
         sum.edits.extend(edits.runoff.iter().map(|e| Outcome::new(&e.id, "runoff", apply::Status::Skipped, "disabled (enabled = false)")));
@@ -383,7 +383,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
         let (w, h, rgb) = runoff::straightened(track, p, origin, &measured);
         std::fs::write(diag_dir.join("runoff.png"), diagnostics::png(w, h, &rgb))?;
         std::fs::write(diag_dir.join("runoff.txt"), runoff::text(&measured, track))?;
-        println!("wrote {} again with {} run-off zones (runoff.png and runoff.txt in {})", toml_path.display(), measured.zones.len(), diag_dir.display());
+        println!("wrote {} again with {} run-off zones (runoff.png and runoff.txt in {})", crate::slashed(&toml_path), measured.zones.len(), crate::slashed(&diag_dir));
     }
     if let Ok(track) = &loaded {
         let corners = build::banked_corners(track, &dtm, (built.origin.0, built.origin.1), &names, &built.stations);
@@ -439,9 +439,9 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                 }
             }
             if copied {
-                println!("far land: not built for a preview; {far_name} copied from {}", far_data.parent().unwrap_or(data).display());
+                println!("far land: not built for a preview; {far_name} copied from {}", crate::slashed(far_data.parent().unwrap_or(data)));
             } else {
-                println!("far land: not built for a preview, and none in {} to copy", far_data.parent().unwrap_or(data).display());
+                println!("far land: not built for a preview, and none in {} to copy", crate::slashed(far_data.parent().unwrap_or(data)));
             }
             copied.then(|| format!("{far_name}.toml"))
         }
@@ -509,7 +509,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                     let (w, hh, rgb) = &fb.image;
                     std::fs::write(dir.join("far.png"), diagnostics::png(*w, *hh, rgb))?;
                     std::fs::write(dir.join("far.txt"), fb.report.join("\n") + "\n")?;
-                    println!("wrote {far_name}.toml and {far_name} (far.png and far.txt in {})", dir.display());
+                    println!("wrote {far_name}.toml and {far_name} (far.png and far.txt in {})", crate::slashed(&dir));
                 }
                 _ => println!("far land: not built, its inputs are missing (fetch with: track-editor fetch --far {recipe_path})"),
             }
@@ -650,7 +650,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
                 placed.buildings.len(),
                 placed.grandstands.len(),
                 placed.barriers.len(),
-                dir.display()
+                crate::slashed(&dir)
             );
         }
         (Ok(_), _, _) if recipe.terrain.dsm([0.0; 4]).is_none() => {
@@ -697,7 +697,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
     let checks = diagnostics::write(&dir, &inputs, &built.report)?;
     std::fs::write(dir.join(provenance::FILE), provenance::csv(&built))?;
     sum.report.clone_from(&built.report);
-    println!("checks (diagnostics in {}):", dir.display());
+    println!("checks (diagnostics in {}):", crate::slashed(&dir));
     for (status, line) in &checks {
         println!("  {} {line}", diagnostics::tag(*status));
         let status = match status {
@@ -709,7 +709,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
     }
     let failed = checks.iter().filter(|(s, _)| *s == diagnostics::Status::Fail).count();
     if failed > 0 {
-        return Err(format!("{failed} check(s) failed; see {}", dir.join("report.txt").display()).into());
+        return Err(format!("{failed} check(s) failed; see {}", crate::slashed(&dir.join("report.txt"))).into());
     }
 
     match (&recipe.library, &facts) {

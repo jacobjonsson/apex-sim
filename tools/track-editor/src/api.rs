@@ -53,10 +53,6 @@ fn not_found(msg: impl std::fmt::Display) -> Response {
     Response::error(404, &msg.to_string())
 }
 
-fn rel(ws: &Workspace, p: &Path) -> String {
-    p.strip_prefix(ws.root()).unwrap_or(p).to_string_lossy().replace('\\', "/")
-}
-
 impl Server {
     pub fn new(ws: Workspace, web: PathBuf) -> Self {
         Self {
@@ -185,7 +181,7 @@ impl Server {
         let t = &e.info;
         let build = || Build::parse(r.param("build")).map_err(bad);
         match (r.method.as_str(), rest) {
-            (_, ["geometry"]) if get => geometry::geometry(&self.ws, t, build()?).map(|v| Response::json(&v)).map_err(not_found),
+            (_, ["geometry"]) if get => self.geometry(t, build()?),
             (_, ["layers"]) if get => Ok(Response::json(&self.layers(&e))),
             (_, ["tile", layer, z, x, y]) if get => self.tile(&e, layer, z, x, y, build()?),
             (_, ["edits"]) if get => Ok(Response::json(&self.edits_state(t)?)),
@@ -283,7 +279,7 @@ impl Server {
     pub fn notes_state(&self, t: &TrackInfo) -> Result<Value, Response> {
         let path = self.ws.notes_path(t).ok_or_else(|| not_found(format!("{} has no recipe, so no notes file", t.id)))?;
         let notes = Notes::load(&path).map_err(|e| Response::error(500, &e))?;
-        Ok(json!({ "path": rel(&self.ws, &path), "mtime": mtime_ms(&path), "notes": notes.notes }))
+        Ok(json!({ "path": self.ws.rel(&path), "mtime": mtime_ms(&path), "notes": notes.notes }))
     }
 
     fn change_notes(&self, t: &TrackInfo, f: impl FnOnce(&mut Notes) -> Result<Option<String>, String>) -> Answer {
@@ -378,15 +374,26 @@ impl Server {
         self.jobs.start(spec, &self.hub).map(|j| Response::json(&j)).map_err(|e| Response::error(409, &e))
     }
 
+    fn geometry(&self, t: &TrackInfo, build: Build) -> Answer {
+        let (dir, file) = self.ws.build_files(t, build);
+        if build == Build::Preview && !dir.join(file).is_file() {
+            return Ok(Response::no_content());
+        }
+        geometry::geometry(&self.ws, t, build).map(|v| Response::json(&v)).map_err(not_found)
+    }
+
     fn summary(&self, t: &TrackInfo, r: &Request) -> Answer {
         let target = r.param("target").unwrap_or("preview");
         if !["preview", "apply", "lap"].contains(&target) {
             return Err(bad(format!("target {target:?} is preview, apply or lap")));
         }
         let path = self.ws.editor_dir(&t.id).join(format!("{target}-summary.json"));
+        if !path.is_file() {
+            return Ok(Response::no_content());
+        }
         let text = std::fs::read_to_string(&path).map_err(|_| not_found(format!("no {target} summary yet")))?;
         let v: Value = serde_json::from_str(&text).map_err(|e| Response::error(500, &format!("{}: {e}", path.display())))?;
-        Ok(Response::json(&json!({ "path": rel(&self.ws, &path), "mtime": mtime_ms(&path), "summary": v })))
+        Ok(Response::json(&json!({ "path": self.ws.rel(&path), "mtime": mtime_ms(&path), "summary": v })))
     }
 
     pub fn diagnostics(&self, t: &TrackInfo, build: Build) -> Value {
@@ -400,7 +407,7 @@ impl Server {
             })
             .unwrap_or_default();
         files.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        json!({ "build": build.name(), "dir": rel(&self.ws, &dir), "files": files })
+        json!({ "build": build.name(), "dir": self.ws.rel(&dir), "files": files })
     }
 
     fn diagnostic_file(&self, t: &TrackInfo, build: Build, file: &str) -> Answer {
@@ -408,7 +415,7 @@ impl Server {
             return Err(bad("a file name in the diagnostics folder"));
         }
         let path = self.ws.diagnostics_dir(t, build).join(file);
-        std::fs::read(&path).map(|b| Response::bytes(200, http::content_type(file), b)).map_err(|_| not_found(format!("no {}", rel(&self.ws, &path))))
+        std::fs::read(&path).map(|b| Response::bytes(200, http::content_type(file), b)).map_err(|_| not_found(format!("no {}", self.ws.rel(&path))))
     }
 }
 
@@ -422,7 +429,7 @@ pub fn edits_state(ws: &Workspace, path: &Path) -> Value {
         Ok(e) => (serde_json::to_value(&e).unwrap_or_default(), None),
         Err(e) => (Value::Null, Some(e)),
     };
-    json!({ "path": rel(ws, path), "mtime": mtime_ms(path), "text": text, "edits": edits, "error": error })
+    json!({ "path": ws.rel(path), "mtime": mtime_ms(path), "text": text, "edits": edits, "error": error })
 }
 
 pub fn place_note(ws: &Workspace, t: &TrackInfo, at: Option<[f64; 2]>, s: Option<f64>) -> Result<([f64; 2], Option<f64>), String> {
@@ -532,6 +539,13 @@ mod tests {
         assert_eq!(st, 400);
         assert!(v["error"].as_str().unwrap().contains("envelope"));
         assert_eq!(call(&addr, "GET", "/api/track/nowhere/edits", "").0, 404);
+        assert_eq!(call(&addr, "GET", "/api/track/zandvoort/geometry?build=preview", ""), (204, Value::Null), "no preview built yet");
+        assert_eq!(call(&addr, "GET", "/api/track/zandvoort/summary?target=preview", ""), (204, Value::Null), "no build summary yet");
+        let summary = root.join("out").join("track-editor").join("zandvoort").join("preview-summary.json");
+        std::fs::create_dir_all(summary.parent().unwrap()).unwrap();
+        std::fs::write(&summary, r#"{"lap_m": 4256.0}"#).unwrap();
+        let (st, v) = call(&addr, "GET", "/api/track/zandvoort/summary?target=preview", "");
+        assert_eq!((st, &v["summary"]["lap_m"]), (200, &Value::from(4256.0)));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
