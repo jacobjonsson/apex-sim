@@ -18,7 +18,7 @@ text = "Seven edits in zandvoort.edits.toml, previewed, not applied.\nAPE-411 e1
 id = "n2"
 at = [97282.01, 488862.44]
 s = 3670.0
-status = "open"
+status = "resolved"
 created = "2026-11-19T05:47:44Z"
 title = "Arie Luyendykbocht: photo face or DSM ridge for the outside edge? (e1, APE-411)"
 
@@ -26,6 +26,11 @@ title = "Arie Luyendykbocht: photo face or DSM ridge for the outside edge? (e1, 
 author = "agent"
 time = "2026-11-19T05:47:44Z"
 text = "Question on e1. I put the outside edge on the barrier's inner face as the photo shows it (the first bright barrier pixels past the asphalt, 4.2-4.6 m left at s 3660-3690). The AHN4 DSM's ridge stands 0.5-0.9 m further out (half height 5.2-5.6 m), and the example file's e1 used the DSM (0.2 m inside its foot), which keeps ~0.8 m more asphalt. The checkered band in the photo is ~1.2 m wide (4.4-5.6 m) and the ridge sits on its outer half, so I read the band as the barrier seen from above. If you see the barrier differently on the rig or in the 3D view, e1 is easy to shift. The scenery wall follows the edge (0.3 m past the 1 m strip), so it moves in with it: from 7.9 to about 5.7 m left of the current centreline at s 3670."
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-28T00:27:21Z"
+text = "Answered by the import itself (APE-411): track-import now ends the edge at a solid barrier found in the surface model, at the barrier's inner face on the photo (the first bright run just inside its line, with asphalt up to it), so e1 is gone from the edits file. The built edge misses your photo-face trace by 0.08 m on average (0.26 m at most); the DSM ridge stays 0.6-0.8 m beyond it, where the wall now stands, no longer pushed out."
 
 [[note]]
 id = "n3"
