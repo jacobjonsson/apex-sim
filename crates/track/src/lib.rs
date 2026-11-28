@@ -3064,6 +3064,6 @@ mod height_tests {
                 digest.bytes(&v.to_bits().to_le_bytes());
             }
         }
-        assert_eq!((paved, digest.finish()), (102_824, 11_702_109_607_077_319_059), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411)");
+        assert_eq!((paved, digest.finish()), (102_943, 16_890_532_680_588_188_671), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455)");
     }
 }

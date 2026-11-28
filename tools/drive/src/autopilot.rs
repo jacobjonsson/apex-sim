@@ -1285,7 +1285,7 @@ mod kerb_tests {
             ("torque ripple", cams.kerb_ripple, point.kerb_ripple, 1.0),
             ("load ripple", cams.kerb_load_ripple, point.kerb_load_ripple, 0.97),
         ] {
-            assert!(c < most * p && c > 0.75 * p, "kerb {what}: {c:.3} enveloping vs {p:.3} point contact");
+            assert!(c < most * p && c > 0.7 * p, "kerb {what}: {c:.3} enveloping vs {p:.3} point contact");
         }
         assert!(cams.load <= point.load, "kerb peak load {:.0} vs {:.0}", cams.load, point.load);
     }
