@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use crate::GRAVITY;
 use serde::Deserialize;
 use std::f64::consts::PI;
@@ -30,7 +31,7 @@ impl TankParams {
     }
 
     pub fn slosh_omega(l: f64, h: f64, g: f64) -> f64 {
-        ((PI * g / l) * (PI * h / l).tanh()).sqrt()
+        ((PI * g / l) * (PI * h / l).ptanh()).sqrt()
     }
 
     pub fn starvation_g(&self, volume_l: f64, lateral: bool) -> Option<f64> {
@@ -266,7 +267,7 @@ mod tests {
         assert!((f.slope[1] + 0.5).abs() < 1e-6, "{:?}", f.slope);
         let overshoot = -peak / 0.5 - 1.0;
         let zeta = t.slosh_damping;
-        let expected = (-PI * zeta / (1.0 - zeta * zeta).sqrt()).exp();
+        let expected = (-PI * zeta / (1.0 - zeta * zeta).sqrt()).pexp();
         assert!((overshoot - expected).abs() < 0.02, "overshoot {overshoot} against {expected}");
     }
 }

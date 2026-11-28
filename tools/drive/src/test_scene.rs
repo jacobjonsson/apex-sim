@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::{Quat, Transform, Vec3};
 use apex_render::mesh::{LoftSection, TireShape, cuboid, lathe, loft, sphere, superellipse, tube};
 use apex_render::{Camera, Material, Mesh, MeshId, MeshInstance, Renderer};
@@ -111,7 +112,7 @@ pub fn anchor(track: Option<&Track>) -> Transform {
             let st = t.stations()[0];
             let p = st.centre + st.left * (st.half_width + 7.0);
             let ground = t.terrain().height(p.x, p.y).max(st.centre.z);
-            let yaw = st.tangent.y.atan2(st.tangent.x);
+            let yaw = st.tangent.y.patan2(st.tangent.x);
             Transform::new(Vec3::new(p.x, p.y, ground + PLINTH_HEIGHT), Quat::from_axis_angle(Vec3::Z, yaw))
         }
         None => Transform::new(Vec3::new(0.0, 15.0, PLINTH_HEIGHT), Quat::IDENTITY),
@@ -188,7 +189,7 @@ impl TestScene {
         put(ids.frame, Vec3::new(-2.0, 0.2, 0.0), Quat::from_axis_angle(Vec3::Z, 1.25), CHROME);
         let r = TIRE.outer_radius;
         let spin = Quat::from_axis_angle(Vec3::Y, 2.0 * time);
-        let steer = Quat::from_axis_angle(Vec3::Z, 0.35 * (0.8 * time).sin());
+        let steer = Quat::from_axis_angle(Vec3::Z, 0.35 * (0.8 * time).psin());
         let flat = Quat::from_axis_angle(Vec3::X, FRAC_PI_2);
         let wheels = [
             (Vec3::new(-1.15, -0.4, r), Quat::IDENTITY),
@@ -250,7 +251,7 @@ mod tests {
             assert_eq!(m.degenerate_triangles(), 0, "{name}");
             assert_eq!(m.open_edges(), 0, "{name} not closed");
         }
-        let rim_r = p.rim.vertices.iter().map(|v| f64::from(v.position[0]).hypot(f64::from(v.position[2]))).fold(0.0, f64::max);
+        let rim_r = p.rim.vertices.iter().map(|v| f64::from(v.position[0]).phypot(f64::from(v.position[2]))).fold(0.0, f64::max);
         assert!(rim_r < TIRE.rim_radius);
     }
 

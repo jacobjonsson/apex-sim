@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_methods)]
 #[global_allocator]
 static ALLOC: apex_platform::alloc_count::CountingAlloc = apex_platform::alloc_count::CountingAlloc;
 

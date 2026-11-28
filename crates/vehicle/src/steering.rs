@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use crate::suspension::CornerPose;
 use apex_core::math::{Quat, Vec3};
 use serde::Deserialize;
@@ -16,16 +17,16 @@ impl KingpinGeometry {
     pub fn moved(&self, left: bool, camber: f64, radius: f64, pose: &CornerPose) -> Self {
         let side = if left { 1.0 } else { -1.0 };
         let q = Quat::from_axis_angle(Vec3::Y, pose.pitch) * Quat::from_axis_angle(Vec3::X, -pose.camber);
-        let e = q.rotate(Vec3::new(-self.caster.tan(), -side * self.kpi.tan(), 1.0));
+        let e = q.rotate(Vec3::new(-self.caster.ptan(), -side * self.kpi.ptan(), 1.0));
         let p = pose.contact + q.rotate(Vec3::new(self.trail, -side * self.scrub, 0.0));
-        let (sg, cg) = camber.sin_cos();
+        let (sg, cg) = camber.psin_cos();
         let centre = pose.contact + q.rotate(Vec3::new(0.0, sg, cg) * radius);
         let g = camber + pose.camber;
-        let lowest = centre - Vec3::new(0.0, g.sin(), g.cos()) * radius;
+        let lowest = centre - Vec3::new(0.0, g.psin(), g.pcos()) * radius;
         let ground = p + e * ((lowest.z - p.z) / e.z);
         Self {
-            caster: (-e.x).atan2(e.z),
-            kpi: (-side * e.y).atan2(e.z),
+            caster: (-e.x).patan2(e.z),
+            kpi: (-side * e.y).patan2(e.z),
             trail: ground.x - lowest.x,
             scrub: -side * (ground.y - lowest.y),
         }
@@ -69,15 +70,15 @@ fn heading_change(a: Vec3, da: Vec3) -> f64 {
 }
 
 fn rotate(v: Vec3, e: Vec3, angle: f64) -> Vec3 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.psin_cos();
     v * c + e.cross(v) * s + e * (e.dot(v) * (1.0 - c))
 }
 
 impl KingpinAxis {
     pub fn new(g: &KingpinGeometry, left: bool, camber: f64, radius: f64) -> Self {
         let side = if left { 1.0 } else { -1.0 };
-        let e = Vec3::new(-g.caster.tan(), -side * g.kpi.tan(), 1.0).try_normalize().unwrap_or(Vec3::Z);
-        let (sg, cg) = camber.sin_cos();
+        let e = Vec3::new(-g.caster.ptan(), -side * g.kpi.ptan(), 1.0).try_normalize().unwrap_or(Vec3::Z);
+        let (sg, cg) = camber.psin_cos();
         Self {
             e,
             p: Vec3::new(g.trail, -side * g.scrub, 0.0),
@@ -101,8 +102,8 @@ impl KingpinAxis {
         let down = -(Vec3::Z - spin * spin.z).try_normalize().unwrap_or(Vec3::Z);
         SteeredWheel {
             delta,
-            heading: (-spin.x).atan2(spin.y),
-            camber: (-spin.z).clamp(-1.0, 1.0).asin(),
+            heading: (-spin.x).patan2(spin.y),
+            camber: (-spin.z).clamp(-1.0, 1.0).pasin(),
             contact: centre + down * self.radius,
             spin,
             centre,
@@ -144,14 +145,14 @@ impl KingpinAxis {
         let force = (diff - hub).cross(u) / length;
         ShaftLever {
             lever: self.e.dot(hub + (outer - self.p).cross(force)),
-            inner_angle: a.dot(d).clamp(-1.0, 1.0).acos(),
-            outer_angle: a.dot(h).clamp(-1.0, 1.0).acos(),
+            inner_angle: a.dot(d).clamp(-1.0, 1.0).pacos(),
+            outer_angle: a.dot(h).clamp(-1.0, 1.0).pacos(),
             length,
         }
     }
 
     pub fn moment(&self, w: &SteeredWheel, fx: f64, fy: f64, fz: f64, mz: f64) -> f64 {
-        let (s, c) = w.heading.sin_cos();
+        let (s, c) = w.heading.psin_cos();
         let force = Vec3::new(c, s, 0.0) * fx + Vec3::new(-s, c, 0.0) * fy + Vec3::Z * fz;
         self.moment_of(w, force, Vec3::Z, mz)
     }
@@ -186,7 +187,7 @@ pub struct ColumnParams {
 
 impl ColumnParams {
     pub fn torque(&self, omega: f64) -> f64 {
-        -(self.friction * (omega / self.friction_speed).tanh() + self.damping * omega)
+        -(self.friction * (omega / self.friction_speed).ptanh() + self.damping * omega)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -327,7 +328,7 @@ impl AssistParams {
         let (target, gain) = self.solve(rack, speed);
         let a = match *state {
             None => target,
-            Some(a) => target + (a - target) * (-dt * std::f64::consts::TAU * self.bandwidth_hz * (1.0 + gain)).exp(),
+            Some(a) => target + (a - target) * (-dt * std::f64::consts::TAU * self.bandwidth_hz * (1.0 + gain)).pexp(),
         };
         let a = if rack >= 0.0 { a.clamp(0.0, rack) } else { a.clamp(rack, 0.0) };
         *state = Some(a);
@@ -423,7 +424,7 @@ impl ProgressiveRack {
 }
 
 pub fn ackermann_fraction(inner: f64, outer: f64, wheelbase: f64, track: f64) -> f64 {
-    wheelbase * (1.0 / outer.tan() - 1.0 / inner.tan()) / track
+    wheelbase * (1.0 / outer.ptan() - 1.0 / inner.ptan()) / track
 }
 
 #[cfg(test)]
@@ -469,7 +470,7 @@ pub(crate) mod tests {
                 let w = axis.steer(delta);
                 let (fx, r) = (1200.0, axis.radius);
                 let centre = axis.p + rotate(axis.centre - axis.p, axis.e, delta);
-                let (s, c) = w.heading.sin_cos();
+                let (s, c) = w.heading.psin_cos();
                 let at_centre = axis.e.dot((centre - axis.p).cross(Vec3::new(c, s, 0.0) * fx));
                 let total = axis.moment(&w, fx, 0.0, 0.0, 0.0) + fx * r * axis.drive_lever(&w);
                 assert!((total - at_centre).abs() < 1e-9, "left {left} steer {steer}: {total} vs {at_centre}");
@@ -528,7 +529,7 @@ pub(crate) mod tests {
                     assert!((q - h0).length() < 1e-9, "the hub's spin axis must follow the steer: {q:?} vs {h0:?}");
                     let v = h0.cross(Vec3::X).try_normalize().unwrap();
                     let w = apply(v);
-                    h0.dot(v.cross(w)).atan2(v.dot(w))
+                    h0.dot(v.cross(w)).patan2(v.dot(w))
                 };
                 for delta in [0.0, 0.25, -0.35] {
                     let h = 1e-5;
@@ -641,7 +642,7 @@ pub(crate) mod tests {
         let g = KingpinGeometry { caster: 0.0, trail: 0.0, ..geometry() };
         let (l, r) = (KingpinAxis::new(&g, true, 0.0, R), KingpinAxis::new(&g, false, 0.0, R));
         let m = l.moment(&l.steer(0.1), 0.0, 0.0, 1100.0, 0.0) + r.moment(&r.steer(0.1), 0.0, 0.0, 1100.0, 0.0);
-        let estimate = -2.0 * 1100.0 * (g.scrub + R * g.kpi.tan()) * g.kpi.sin() * 0.1f64.sin();
+        let estimate = -2.0 * 1100.0 * (g.scrub + R * g.kpi.ptan()) * g.kpi.psin() * 0.1f64.psin();
         assert!((m / estimate - 1.0).abs() < 0.05, "{m} vs {estimate}");
         assert!(small < 0.0 && small > m, "{small} vs KPI alone {m}");
         let g = KingpinGeometry { kpi: 0.0, scrub: 0.0, ..geometry() };
@@ -667,7 +668,7 @@ pub(crate) mod tests {
                 let h = 1e-6;
                 let dc = (k.steer(delta + h).contact - k.steer(delta - h).contact) / (2.0 * h);
                 let v = k.patch_velocity(&w);
-                let (s, c) = w.heading.sin_cos();
+                let (s, c) = w.heading.psin_cos();
                 let across = Vec3::new(-s, c, 0.0);
                 assert!((v.z - dc.z).abs() < 1e-8 && (v.dot(across) - dc.dot(across)).abs() < 1e-8, "{v:?} vs {dc:?}");
             }
@@ -679,16 +680,16 @@ pub(crate) mod tests {
         let (kpi, caster, s, t) = (9f64.to_radians(), 7f64.to_radians(), 0.025, 0.02);
         for left in [true, false] {
             let k = KingpinAxis::new(&KingpinGeometry { kpi, scrub: s, ..vertical_through_patch() }, left, 0.0, R);
-            let a = R * kpi.cos() - s * kpi.sin();
+            let a = R * kpi.pcos() - s * kpi.psin();
             let c = KingpinAxis::new(&KingpinGeometry { caster, trail: t, ..vertical_through_patch() }, left, 0.0, R);
-            let b = R * caster.cos() + t * caster.sin();
+            let b = R * caster.pcos() + t * caster.psin();
             for delta in [-0.8, -0.44, -0.2, 0.1, 0.44, 0.8] {
-                let lean = kpi.sin() * kpi.cos() * (1.0 - f64::cos(delta));
-                let z = a * kpi.cos() + (R - a * kpi.cos()) * delta.cos() - R * (1.0 - lean * lean).sqrt();
+                let lean = kpi.psin() * kpi.pcos() * (1.0 - delta.pcos());
+                let z = a * kpi.pcos() + (R - a * kpi.pcos()) * delta.pcos() - R * (1.0 - lean * lean).sqrt();
                 assert!((k.steer(delta).contact.z - z).abs() < 1e-12, "KPI, delta {delta}");
                 assert!(z < 0.0);
-                let lean = caster.sin() * delta.sin();
-                let z = b * caster.cos() + (R - b * caster.cos()) * delta.cos() - R * (1.0 - lean * lean).sqrt();
+                let lean = caster.psin() * delta.psin();
+                let z = b * caster.pcos() + (R - b * caster.pcos()) * delta.pcos() - R * (1.0 - lean * lean).sqrt();
                 assert!((c.steer(delta).contact.z - z).abs() < 1e-12, "caster, delta {delta}");
             }
         }
@@ -708,7 +709,7 @@ pub(crate) mod tests {
             let k = KingpinAxis::new(&g, left, 0.0, R);
             let (delta, _) = k.solve(0.3);
             let gamma = k.steer(delta).camber;
-            let estimate = g.caster.sin() * 0.3f64.sin();
+            let estimate = g.caster.psin() * 0.3f64.psin();
             assert!(gamma > 0.0 && (gamma / estimate - 1.0).abs() < 0.05, "{gamma} vs {estimate}");
         }
     }

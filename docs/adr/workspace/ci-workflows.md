@@ -46,13 +46,11 @@ billed.
 - No preview shots, bench or perf gate in CI: they need a GPU and a fixed
   machine. `cargo xtask verify` on the PC runs them.
 - A third job runs the headless tools on Linux (APE-387): clippy, the
-  tests, `drive lap 3`, `scenario all --seeds 4` and the envelope judged
-  by its bands (`--bands-only`). Linux doesn't reproduce the Windows
-  numbers bit for bit (glibc and the MSVC runtime round `sin`, `exp`,
-  `powf` differently; measured 2026-11-28: rigs within 6e-14 relative,
-  lap steering slew within 1e-8, nothing out of band), so the exact
-  "moved" check stays with the Windows job, which the reference was
-  saved on; APE-487 is to make the numbers the same everywhere. It
+  tests, `drive lap 3`, `scenario all --seeds 4` and the full envelope.
+  Linux reproduces the Windows numbers bit for bit since the simulation
+  takes its transcendental functions from `libm`, not the C library
+  (APE-487, core/fmath-portable-transcendentals.md), so the job judges
+  the same reference with the same "moved" check as the Windows job. It
   keeps the build off Windows from rotting, so cloud agents and a Mac
   can check physics work; Linux minutes bill at a third of the Windows
   rate. It needs no DXC: `apex-render`'s build skips the shaders off

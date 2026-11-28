@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use crate::{Car, CarDefinition};
 use apex_core::math::{Quat, Vec3};
 
@@ -53,7 +54,7 @@ impl ContactShape {
             let half = (radius - r).max(0.0);
             let hub = Vec3::new(x, y, z(radius));
             for (k, deg) in [0.0f64, 45.0, 90.0, 135.0].into_iter().enumerate() {
-                let (s, c) = deg.to_radians().sin_cos();
+                let (s, c) = deg.to_radians().psin_cos();
                 let d = Vec3::new(c, 0.0, s) * half;
                 let spoke = Capsule { a: hub - d, b: hub + d, r, part: Part::Wheel(i) };
                 if k == 0 { capsules.push(spoke) } else { discs.push(spoke) }
@@ -207,7 +208,7 @@ fn closest_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> ([f64; 2], f64) {
 
 fn nearest_on_wall(p: Vec3, q: Vec3, w: &Wall, cg: Vec3) -> (f64, Vec3, [f64; 2], Vec3) {
     let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
-    let len = dx.hypot(dy);
+    let len = dx.phypot(dy);
     let rel = |v: Vec3| (v.x - w.a[0], v.y - w.a[1]);
     let u = if len > 1e-9 { (dx / len, dy / len) } else { (1.0, 0.0) };
     let (cx, cy) = rel(cg);
@@ -449,7 +450,7 @@ mod tests {
         for _ in 0..1500 {
             c.step(&Controls::default(), 1e-3);
         }
-        c.state.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * speed;
+        c.state.velocity = Vec3::new(yaw.pcos(), yaw.psin(), 0.0) * speed;
         c
     }
 

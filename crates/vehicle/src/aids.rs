@@ -551,6 +551,7 @@ fn abs_sample(c: &mut WheelChannel, a: &AbsParams, demand: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
     use crate::car::{Car, Controls};
     use crate::ground::Ground;
     use crate::params::CarDefinition;
@@ -636,22 +637,21 @@ min_speed_kmh = 20.0
         car.set_speed(30.0);
         for k in 0..2000 {
             let t = k as f64 * 1e-3;
-            count(&car.step(&Controls { steering_wheel_angle: 1.2 * (std::f64::consts::TAU * 0.7 * t).sin(), throttle: 0.4, ..Default::default() }, 1e-3).aids);
+            count(&car.step(&Controls { steering_wheel_angle: 1.2 * (std::f64::consts::TAU * 0.7 * t).psin(), throttle: 0.4, ..Default::default() }, 1e-3).aids);
         }
         (car, acted)
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "its digest holds the MSVC C library's rounding of sin, exp and powf (APE-487)")]
     fn aided_state_digest_is_unchanged() {
-        assert_eq!(Car::new(crate::car::tests::as_digested(aided())).state_digest(), 0x455f_698b_1281_91de, "new");
+        assert_eq!(Car::new(crate::car::tests::as_digested(aided())).state_digest(), 0x9abf_57fd_71c9_3dea, "new");
         let (mut car, acted) = drive(DriverAids::default());
         assert_eq!(acted, [2100, 2570, 1940], "steps each aid acted in");
-        assert_eq!(car.state_digest(), 0x0a23_ca9f_7009_b4a9, "driven");
+        assert_eq!(car.state_digest(), 0x9617_551f_2733_3f2f, "driven");
         let (partly, _) = drive(DriverAids { tc: false, ..DriverAids::default() });
-        assert_eq!(partly.state_digest(), 0x6259_2111_5596_8358, "traction control off");
+        assert_eq!(partly.state_digest(), 0xc0a4_ca93_da69_3978, "traction control off");
         car.place(3.0, -2.0, 0.4);
-        assert_eq!(car.state_digest(), 0xe366_b497_47e6_943d, "placed");
+        assert_eq!(car.state_digest(), 0xfe93_2038_1be2_3987, "placed");
     }
 
     #[test]

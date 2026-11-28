@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::{Material, RENDER_TERRAIN_CELL, RenderVertex, Station, Track};
 use apex_core::math::Vec3;
 use std::collections::HashMap;
@@ -439,7 +440,7 @@ fn plan_distance_to_segment(p: Vec3, a: Vec3, b: Vec3) -> (f64, f64) {
     let len2 = dx * dx + dy * dy;
     let u = if len2 > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
     let (qx, qy, qz) = (a.x + u * dx, a.y + u * dy, a.z + u * (b.z - a.z));
-    ((p.x - qx).hypot(p.y - qy), p.z - qz)
+    ((p.x - qx).phypot(p.y - qy), p.z - qz)
 }
 
 fn nearest_in_plan(p: Vec3, a: Vec3, b: Vec3) -> (f64, f64) {
@@ -529,7 +530,7 @@ fn cracks(m: &Mesh, edges: &HashMap<Edge, Uses>, limits: &Limits, covered: &impl
             let (plan, dz) = plan_distance_to_segment(p, position[&e.0], position[&e.1]);
             let (qx, qy) = nearest_in_plan(p, position[&e.0], position[&e.1]);
             if plan < limits.crack_gap && (plan <= limits.weld || !drawn.drawn_at(m, 0.5 * (p.x + qx), 0.5 * (p.y + qy))) {
-                let gap = plan.hypot(dz);
+                let gap = plan.phypot(dz);
                 if gap > limits.weld && best.is_none_or(|b| gap > b) {
                     best = Some(gap);
                 }
@@ -685,7 +686,7 @@ pub fn profile(stations: &[Station], limits: &Limits) -> Vec<Finding> {
     if n < 3 {
         return Vec::new();
     }
-    let plan = |a: &Station, b: &Station| (b.centre.x - a.centre.x).hypot(b.centre.y - a.centre.y).max(1e-6);
+    let plan = |a: &Station, b: &Station| (b.centre.x - a.centre.x).phypot(b.centre.y - a.centre.y).max(1e-6);
     let grade = |i: usize| {
         let (a, b) = (&stations[i % n], &stations[(i + 1) % n]);
         (b.centre.z - a.centre.z) / plan(a, b)
@@ -754,7 +755,7 @@ fn cluster(mesh: &'static str, raw: Vec<Raw>, reach: f64) -> Vec<Finding> {
         let list = open.entry(r.kind).or_default();
         let near = list.iter().copied().find(|&i| {
             let f: &Finding = &out[i];
-            (f.at.x - r.at.x).hypot(f.at.y - r.at.y) <= reach
+            (f.at.x - r.at.x).phypot(f.at.y - r.at.y) <= reach
         });
         match near {
             Some(i) => {

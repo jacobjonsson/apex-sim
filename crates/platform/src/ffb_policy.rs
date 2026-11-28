@@ -1,3 +1,6 @@
+#![deny(clippy::disallowed_methods)]
+
+use apex_core::fmath::PortableMath;
 use std::time::Duration;
 
 pub const VELOCITY_FILTER_TAU: f64 = 0.003;
@@ -67,7 +70,7 @@ impl RimScale {
 
 impl ColumnFeel {
     pub fn force(&self, vel: f64) -> f64 {
-        let friction = if self.friction_speed > 0.0 { self.friction * (vel / self.friction_speed).tanh() } else { 0.0 };
+        let friction = if self.friction_speed > 0.0 { self.friction * (vel / self.friction_speed).ptanh() } else { 0.0 };
         (-(friction + self.damping * vel)).clamp(-1.0, 1.0)
     }
 
@@ -145,7 +148,7 @@ impl WheelSpeed {
         if let Some((t, p)) = self.last {
             let dt = time - t;
             if dt > 0.0 {
-                self.velocity += ((position - p) / dt - self.velocity) * (1.0 - (-dt / VELOCITY_FILTER_TAU).exp());
+                self.velocity += ((position - p) / dt - self.velocity) * (1.0 - (-dt / VELOCITY_FILTER_TAU).pexp());
             }
         }
         self.last = Some((time, position));
@@ -241,7 +244,7 @@ mod tests {
         let mut last_sign = 1.0;
         for ms in 0..2000 {
             let pos = angle / half_rot;
-            filtered += ((pos - last_pos) / 1e-3 - filtered) * (1.0 - (-1e-3 / velocity_tau).exp());
+            filtered += ((pos - last_pos) / 1e-3 - filtered) * (1.0 - (-1e-3 / velocity_tau).pexp());
             last_pos = pos;
             pipeline.push(lock.force(pos, filtered));
             let applied = pipeline[ms] * torque + 2.0;

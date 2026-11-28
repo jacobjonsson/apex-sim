@@ -51,6 +51,7 @@ pub(crate) fn fold_limits(stations: &[Station], reach: &[[f64; 2]], window: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
     use crate::validate::{Kind, Limits, Severity};
     use crate::{Material, Track};
 
@@ -91,7 +92,7 @@ mod tests {
             assert!(report.of(kind).all(|f| f.severity == Severity::Info), "{}", report.text());
         }
         let (vertices, _) = t.track_render_mesh();
-        let plan = |a: apex_core::math::Vec3, b: apex_core::math::Vec3| (a.x - b.x).hypot(a.y - b.y);
+        let plan = |a: apex_core::math::Vec3, b: apex_core::math::Vec3| (a.x - b.x).phypot(a.y - b.y);
         for v in vertices.iter().filter(|v| v.material != Material::RunoffAsphalt) {
             let own = plan(v.position, t.stations()[t.station_index(v.s)].centre);
             let nearest = t.stations().iter().map(|st| plan(v.position, st.centre)).fold(f64::INFINITY, f64::min);

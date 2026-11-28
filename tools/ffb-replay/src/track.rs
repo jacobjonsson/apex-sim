@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::Vec3;
 use apex_track::{Material, Track};
 use apex_vehicle::car::{FL, FR, RL, RR};
@@ -103,7 +104,7 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
         let at = on_track(track, line.s[j], line.offset[j]);
         let q = sample_ahead(j, line.s[j], 2.0);
         let to = on_track(track, line.s[q], line.offset[q]);
-        car.place(at.x, at.y, (to.y - at.y).atan2(to.x - at.x));
+        car.place(at.x, at.y, (to.y - at.y).patan2(to.x - at.x));
         car.set_speed(line.speed[j]);
     };
 
@@ -151,9 +152,9 @@ pub fn replay(track: &Arc<Track>, def: &CarDefinition, line: &Line, max_offset: 
         let q = sample_ahead(k, loc.s, lookahead);
         let target = on_track(track, line.s[q], line.offset[q]);
         let to = car.pose().inverse_transform_point(target);
-        let alpha = to.y.atan2(to.x);
-        let road_wheel = (2.0 * p.geometry.wheelbase * alpha.sin() / to.x.hypot(to.y).max(1.0)).atan();
-        steer += (p.steering.steering_wheel_for(road_wheel) - steer) * (1.0 - (-DT / 0.03f64).exp());
+        let alpha = to.y.patan2(to.x);
+        let road_wheel = (2.0 * p.geometry.wheelbase * alpha.psin() / to.x.phypot(to.y).max(1.0)).patan();
+        steer += (p.steering.steering_wheel_for(road_wheel) - steer) * (1.0 - (-DT / 0.03f64).pexp());
 
         let err = line.speed[sample_ahead(k, loc.s, 0.3 * speed)] - speed;
         let gear = car.drivetrain().gear();

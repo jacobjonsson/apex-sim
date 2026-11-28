@@ -1,3 +1,4 @@
+use crate::fmath::PortableMath;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
@@ -292,7 +293,7 @@ pub fn fmt_num(x: f64) -> String {
     if !(1e-3..1e5).contains(&a) {
         return format!("{x:.3e}");
     }
-    let digits = (4 - a.log10().floor() as i32).clamp(0, 6) as usize;
+    let digits = (4 - a.plog10().floor() as i32).clamp(0, 6) as usize;
     format!("{x:.digits$}")
 }
 

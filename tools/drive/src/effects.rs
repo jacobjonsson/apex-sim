@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::quality::Quality;
 use crate::scene::Snapshot;
 use apex_core::math::Vec3;
@@ -57,12 +58,12 @@ pub fn denser(share: f64) -> f64 {
 }
 
 pub fn bigger(share: f64) -> f64 {
-    (1.0 / share.max(1e-6)).powf(0.25).min(MAX_BIGGER)
+    (1.0 / share.max(1e-6)).ppowf(0.25).min(MAX_BIGGER)
 }
 pub const MAX_BIGGER: f64 = 1.8;
 
 pub fn shorter(share: f64) -> f64 {
-    share.clamp(0.0, 1.0).powf(0.25).max(MIN_LIFE)
+    share.clamp(0.0, 1.0).ppowf(0.25).max(MIN_LIFE)
 }
 pub const MIN_LIFE: f64 = 0.5;
 pub const MAX_DENSER: f64 = 2.0;
@@ -125,7 +126,7 @@ impl CarEmitter {
         let mut alive = 0.0;
         for (i, w) in s.wheels.iter().enumerate() {
             let v = w.velocity;
-            let speed = v.x.hypot(v.y);
+            let speed = v.x.phypot(v.y);
             let rate = if far {
                 let mist = rates(Ground::Hard, water, speed, 0.0, i >= 2)[1] * FAR_MIST_SHARE;
                 [0.0, mist, 0.0, 0.0, 0.0, 0.0]
@@ -273,7 +274,7 @@ impl CarEmitter {
 }
 
 fn half_height(vertical_fov: f64) -> f64 {
-    (0.5 * vertical_fov).tan()
+    (0.5 * vertical_fov).ptan()
 }
 
 #[derive(Debug, Clone)]
@@ -412,7 +413,7 @@ mod tests {
         let st = &track.stations()[60];
         let heading = st.tangent;
         let mut s = Snapshot { time: 10.0 + time, ..Snapshot::default() };
-        s.orientation = apex_core::math::Quat::from_axis_angle(Vec3::Z, heading.y.atan2(heading.x));
+        s.orientation = apex_core::math::Quat::from_axis_angle(Vec3::Z, heading.y.patan2(heading.x));
         let centre = st.centre + heading * (40.0 * time);
         let z = track.render_surface(centre + Vec3::new(0.0, 0.0, 1.0)).unwrap().0;
         s.position = Vec3::new(centre.x, centre.y, z + 0.3);

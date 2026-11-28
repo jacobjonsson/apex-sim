@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::cockpit::{GRIP_RADIUS, RIM_RADIUS, WHEEL_CENTRE, wheel_pose};
 use apex_core::math::{Mat3, Quat, Vec3};
 use apex_render::Mesh;
@@ -48,7 +49,7 @@ fn hand(side: f64, steering_wheel_angle: f64) -> (f64, f64) {
     let h = 0.5 * REGRIP_BLEND;
     let (k, moving) = if d.abs() < h {
         let t = (d + h) / REGRIP_BLEND;
-        (n - 1.0 + t * t * (3.0 - 2.0 * t), (PI * t).sin())
+        (n - 1.0 + t * t * (3.0 - 2.0 * t), (PI * t).psin())
     } else {
         (x.floor(), 0.0)
     };
@@ -63,7 +64,7 @@ pub fn regrips(side: f64, lock: f64) -> Vec<f64> {
 
 fn grip(side: f64, steering_wheel_angle: f64) -> (Vec3, Vec3) {
     let mount = wheel_pose(0.0).rotation;
-    let (s, c) = hand(side, steering_wheel_angle).0.sin_cos();
+    let (s, c) = hand(side, steering_wheel_angle).0.psin_cos();
     let at = WHEEL_CENTRE + mount.rotate(Vec3::new(0.0, RIM_RADIUS * s, RIM_RADIUS * c));
     let along = mount.rotate(Vec3::new(0.0, -c, s) * side);
     (at, along)
@@ -86,7 +87,7 @@ fn arm(side: f64, steering_wheel_angle: f64) -> ArmPose {
     let u = (grip - shoulder) * (1.0 / d);
     let cos_a = ((UPPER_ARM * UPPER_ARM + d * d - FOREARM * FOREARM) / (2.0 * UPPER_ARM * d)).clamp(-1.0, 1.0);
     let elbow_at = |down: f64| {
-        let pole = Vec3::new(0.0, side * down.cos(), -down.sin());
+        let pole = Vec3::new(0.0, side * down.pcos(), -down.psin());
         let v = (pole - u * pole.dot(u)).try_normalize().unwrap_or(Vec3::new(0.0, side, 0.0));
         shoulder + u * (UPPER_ARM * cos_a) + v * (UPPER_ARM * (1.0 - cos_a * cos_a).sqrt())
     };
@@ -138,7 +139,7 @@ fn limb(keys: &[(f64, f64)], detail: Detail) -> Mesh {
     let mut profile = Vec::new();
     for k in 0..=n {
         let a = -FRAC_PI_2 + FRAC_PI_2 * k as f64 / n as f64;
-        profile.push([r0 * a.cos(), z0 + r0 * a.sin()]);
+        profile.push([r0 * a.pcos(), z0 + r0 * a.psin()]);
     }
     let m = detail.along.max(1) + 1;
     for k in 1..m {
@@ -147,7 +148,7 @@ fn limb(keys: &[(f64, f64)], detail: Detail) -> Mesh {
     }
     for k in 0..=n {
         let a = FRAC_PI_2 * k as f64 / n as f64;
-        profile.push([r1 * a.cos(), z1 + r1 * a.sin()]);
+        profile.push([r1 * a.pcos(), z1 + r1 * a.psin()]);
     }
     profile[0][0] = 0.0;
     let last = profile.len() - 1;
@@ -171,9 +172,9 @@ fn finger(x: f64, half_width: f64, end: f64) -> Mesh {
     let n = 8;
     let outline = |scale: f64| superellipse(thick * scale, half_width * scale.sqrt(), 2.6, 8);
     let start = -0.6;
-    let at = |b: f64| Vec3::new(-r * b.cos(), r * b.sin(), x);
+    let at = |b: f64| Vec3::new(-r * b.pcos(), r * b.psin(), x);
     let mut sections: Vec<LoftSection> = (0..=n).map(|k| LoftSection { center: at(start + (end - start) * k as f64 / n as f64), outline: outline(1.0) }).collect();
-    let (s, c) = end.sin_cos();
+    let (s, c) = end.psin_cos();
     let ahead = Vec3::new(s, c, 0.0);
     for (dt, scale) in [(0.003, 0.8), (0.005, 0.45)] {
         sections.push(LoftSection { center: at(end) + ahead * dt, outline: outline(scale) });
@@ -270,7 +271,7 @@ mod tests {
                 assert!(((arm.elbow - arm.shoulder).length() - UPPER_ARM).abs() < 1e-9, "upper arm at {a}");
                 assert!(((arm.grip - arm.elbow).length() - FOREARM).abs() < 1e-9, "forearm at {a}");
                 let local = pose.inverse_transform_point(arm.grip);
-                assert!(local.x.abs() < 1e-9 && (local.y.hypot(local.z) - RIM_RADIUS).abs() < 1e-9, "grip off the rim at {local:?} at {a}");
+                assert!(local.x.abs() < 1e-9 && (local.y.phypot(local.z) - RIM_RADIUS).abs() < 1e-9, "grip off the rim at {local:?} at {a}");
                 let home = Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
                 let moved = arm.shoulder - home;
                 assert!(moved.length() < 0.06 && moved.x >= -1e-12, "shoulder moved {moved:?} at {a}");

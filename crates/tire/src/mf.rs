@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use serde::Deserialize;
 use std::f64::consts::FRAC_2_PI;
 use std::fmt;
@@ -148,7 +149,7 @@ impl std::error::Error for ParamError {}
 #[inline]
 fn magic(b: f64, c: f64, d: f64, e: f64, x: f64) -> f64 {
     let bx = b * x;
-    d * (c * (bx - e * (bx - bx.atan())).atan()).sin()
+    d * (c * (bx - e * (bx - bx.patan())).patan()).psin()
 }
 
 const EPS: f64 = 1e-9;
@@ -200,13 +201,13 @@ impl MagicFormula {
     pub fn cornering_stiffness(&self, fz: f64, camber: f64) -> f64 {
         let p = &self.lateral;
         let fz0 = self.nominal_load;
-        p.pky1 * fz0 * (2.0 * (fz / (p.pky2 * fz0)).atan()).sin() * (1.0 - p.pky3 * camber.abs())
+        p.pky1 * fz0 * (2.0 * (fz / (p.pky2 * fz0)).patan()).psin() * (1.0 - p.pky3 * camber.abs())
     }
 
     pub fn slip_stiffness(&self, fz: f64) -> f64 {
         let p = &self.longitudinal;
         let dfz = self.dfz(fz);
-        fz * (p.pkx1 + p.pkx2 * dfz) * (p.pkx3 * dfz).exp()
+        fz * (p.pkx1 + p.pkx2 * dfz) * (p.pkx3 * dfz).pexp()
     }
 
     pub fn peak_lateral(&self, fz: f64, gamma: f64) -> f64 {
@@ -283,10 +284,10 @@ impl MagicFormula {
             * (q.qdz1 + q.qdz2 * dfz)
             * (1.0 + q.qdz3 * gamma + q.qdz4 * gamma * gamma);
         let et = ((q.qez1 + q.qez2 * dfz + q.qez3 * dfz * dfz)
-            * (1.0 + (q.qez4 + q.qez5 * gamma) * FRAC_2_PI * (bt * ct * alpha_t).atan()))
+            * (1.0 + (q.qez4 + q.qez5 * gamma) * FRAC_2_PI * (bt * ct * alpha_t).patan()))
         .min(1.0);
         let x = bt * alpha_t;
-        dt * (ct * (x - et * (x - x.atan())).atan()).cos() * cos_alpha
+        dt * (ct * (x - et * (x - x.patan())).patan()).pcos() * cos_alpha
     }
 
     fn residual_at(&self, fz: f64, alpha_r: f64, cos_alpha: f64, gamma: f64, lat: &LateralEval) -> f64 {
@@ -294,7 +295,7 @@ impl MagicFormula {
         let dfz = self.dfz(fz);
         let br = q.qbz9 + q.qbz10 * lat.by * lat.cy;
         let dr = fz * self.unloaded_radius * ((q.qdz6 + q.qdz7 * dfz) + (q.qdz8 + q.qdz9 * dfz) * gamma);
-        dr * (br * alpha_r).atan().cos() * cos_alpha
+        dr * (br * alpha_r).patan().pcos() * cos_alpha
     }
 
     fn residual_alpha(alpha: f64, lat: &LateralEval) -> f64 {
@@ -306,7 +307,7 @@ impl MagicFormula {
             return 0.0;
         }
         let alpha_t = alpha + self.trail_shift(self.dfz(fz), gamma);
-        self.trail_at(fz, alpha_t, alpha.cos(), gamma)
+        self.trail_at(fz, alpha_t, alpha.pcos(), gamma)
     }
 
     pub fn pure_aligning(&self, fz: f64, alpha: f64, gamma: f64) -> f64 {
@@ -314,7 +315,7 @@ impl MagicFormula {
             return 0.0;
         }
         let lat = self.lateral_eval(fz, alpha, gamma, 1.0);
-        let cos_a = alpha.cos();
+        let cos_a = alpha.pcos();
         let alpha_t = alpha + self.trail_shift(self.dfz(fz), gamma);
         -self.trail_at(fz, alpha_t, cos_a, gamma) * lat.fy
             + self.residual_at(fz, Self::residual_alpha(alpha, &lat), cos_a, gamma, &lat)
@@ -329,13 +330,13 @@ impl MagicFormula {
         let r = &self.combined;
         let dfz = self.dfz(fz);
 
-        let bxa = r.rbx1 * (r.rbx2 * kappa).atan().cos();
-        let gxa = (r.rcx1 * (bxa * (alpha + r.rhx1)).atan()).cos()
-            / (r.rcx1 * (bxa * r.rhx1).atan()).cos();
+        let bxa = r.rbx1 * (r.rbx2 * kappa).patan().pcos();
+        let gxa = (r.rcx1 * (bxa * (alpha + r.rhx1)).patan()).pcos()
+            / (r.rcx1 * (bxa * r.rhx1).patan()).pcos();
 
-        let byk = r.rby1 * (r.rby2 * (alpha - r.rby3)).atan().cos();
-        let gyk = (r.rcy1 * (byk * (kappa + r.rhy1)).atan()).cos()
-            / (r.rcy1 * (byk * r.rhy1).atan()).cos();
+        let byk = r.rby1 * (r.rby2 * (alpha - r.rby3)).patan().pcos();
+        let gyk = (r.rcy1 * (byk * (kappa + r.rhy1)).patan()).pcos()
+            / (r.rcy1 * (byk * r.rhy1).patan()).pcos();
 
         let lat = self.lateral_eval(fz, alpha, gamma, grip);
         let fx = gxa * self.longitudinal_eval(fz, kappa, gamma, grip);
@@ -347,7 +348,7 @@ impl MagicFormula {
         let alpha_t_eq = (alpha_t * alpha_t + k2).sqrt() * alpha_t.signum();
         let alpha_r_eq = (alpha_r * alpha_r + k2).sqrt() * alpha_r.signum();
 
-        let cos_a = alpha.cos();
+        let cos_a = alpha.pcos();
         let s = self.unloaded_radius
             * (r.ssz1 + r.ssz2 * (fy / self.nominal_load) + (r.ssz3 + r.ssz4 * dfz) * gamma);
         let mz = -self.trail_at(fz, alpha_t_eq, cos_a, gamma) * fy
@@ -388,8 +389,8 @@ impl MagicFormula {
                 let kappa = u * u.abs();
                 let f = self.forces(&TireInput { fz, slip_angle: alpha, slip_ratio: kappa, ..Default::default() });
                 let (nx, ny) = (f.fx / dx, f.fy / dy);
-                let r = nx.hypot(ny);
-                let phi = ny.max(0.0).atan2(nx);
+                let r = nx.phypot(ny);
+                let phi = ny.max(0.0).patan2(nx);
                 let k = ((phi / std::f64::consts::PI * rays as f64) as usize).min(rays - 1);
                 let ray = &mut out.rays[k];
                 if r > ray.ratio {

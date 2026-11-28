@@ -138,6 +138,7 @@ impl Track {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
     use crate::Material;
     use apex_core::math::Vec3;
     use apex_core::surface::Surface;
@@ -251,21 +252,21 @@ mod tests {
             assert!(t.robot_lap.is_some(), "{}: add robot_lap = [fastest, slowest] to library.toml", t.id);
             let slots: Vec<_> = (0..60).map(|k| track.grid_slot(k)).collect();
             for (k, &(x, y, yaw)) in slots.iter().enumerate() {
-                let side = Vec3::new(-yaw.sin(), yaw.cos(), 0.0) * 1.0;
+                let side = Vec3::new(-yaw.psin(), yaw.pcos(), 0.0) * 1.0;
                 for p in [Vec3::new(x, y, 0.0) + side, Vec3::new(x, y, 0.0) - side] {
                     let z = track.stations()[track.locate(p, None).index].centre.z;
                     let c = track.contact(Vec3::new(p.x, p.y, z + 0.3));
                     assert!(paint.contains(&c.properties), "{}: grid slot {k} off the asphalt", t.id);
                 }
                 for (j, &(x2, y2, _)) in slots[..k].iter().enumerate() {
-                    assert!((x - x2).hypot(y - y2) > 4.0, "{}: grid slots {j} and {k} overlap", t.id);
+                    assert!((x - x2).phypot(y - y2) > 4.0, "{}: grid slots {j} and {k} overlap", t.id);
                 }
             }
             match (track.pit_lane(), track.pit_start()) {
                 (None, None) => {}
                 (Some(pit), Some((x, y, yaw))) => {
-                    let (along, side) = (Vec3::new(yaw.cos(), yaw.sin(), 0.0), Vec3::new(-yaw.sin(), yaw.cos(), 0.0));
-                    let near = pit.stations().iter().min_by(|a, b| (a.centre.x - x).hypot(a.centre.y - y).total_cmp(&(b.centre.x - x).hypot(b.centre.y - y))).expect("a lane");
+                    let (along, side) = (Vec3::new(yaw.pcos(), yaw.psin(), 0.0), Vec3::new(-yaw.psin(), yaw.pcos(), 0.0));
+                    let near = pit.stations().iter().min_by(|a, b| (a.centre.x - x).phypot(a.centre.y - y).total_cmp(&(b.centre.x - x).phypot(b.centre.y - y))).expect("a lane");
                     assert!(along.dot(near.tangent) > 0.95, "{}: the pit box faces off down the lane", t.id);
                     for (a, s) in [(2.0, 1.0), (2.0, -1.0), (-2.0, 1.0), (-2.0, -1.0)] {
                         let p = Vec3::new(x, y, 0.0) + along * a + side * s;

@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::{Quat, Vec3};
 use apex_render::Camera;
 use apex_track::Track;
@@ -52,13 +53,13 @@ impl TvCameras {
 
 pub fn look_at(position: Vec3, target: Vec3) -> Camera {
     let look = target - position;
-    let heading = look.y.atan2(look.x);
-    let pitch = -look.z.atan2(look.x.hypot(look.y));
+    let heading = look.y.patan2(look.x);
+    let pitch = -look.z.patan2(look.x.phypot(look.y));
     let distance = look.length().max(1.0);
     Camera {
         position,
         orientation: Quat::from_axis_angle(Vec3::Z, heading) * Quat::from_axis_angle(Vec3::Y, pitch),
-        vertical_fov: (2.0 * (0.5 * FRAME / distance).atan()).clamp(FOV[0], FOV[1]),
+        vertical_fov: (2.0 * (0.5 * FRAME / distance).patan()).clamp(FOV[0], FOV[1]),
     }
 }
 

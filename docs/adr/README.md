@@ -72,6 +72,7 @@ decision, change its record in the same commit.
 
 - [The fixed-step clock counts integer nanoseconds and drops time it cannot catch up](core/clock-fixed-step.md)
 - [Run digests are FNV-1a 64 over a value's Debug rendering](core/digest-fnv1a.md)
+- [The simulation takes sin, exp, powf and the other transcendental functions from libm, not the C library](core/fmath-portable-transcendentals.md)
 - [Latency is measured as two stamped chains against fixed budgets](core/latency-chains-and-targets.md)
 - [Orientations are unit quaternions integrated by the exponential map](core/math-rotations.md)
 - [Physics step phases are timed exclusively, in every build, off by default](core/phase-step-timing.md)
@@ -339,7 +340,7 @@ decision, change its record in the same commit.
 ### workspace
 
 - [Dev builds optimise dependencies fully, and release keeps line tables for profilers](workspace/cargo-build-profiles.md)
-- [Tracy is pinned to the 0.19 client, and triple_buffer is taken under MPL-2.0](workspace/cargo-dependencies.md)
+- [Tracy is pinned to the 0.19 client, triple_buffer is taken under MPL-2.0, and libm's results are part of the reference](workspace/cargo-dependencies.md)
 - [CI checks the sim on every pull request, on two Windows runners, and leaves the slow suites to the PC](workspace/ci-workflows.md)
 
 ### xtask

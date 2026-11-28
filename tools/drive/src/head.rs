@@ -77,6 +77,7 @@ impl Head {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
 
     fn at(time: f64, a: Vec3) -> Snapshot {
         Snapshot { time, acceleration: a, ..Snapshot::default() }
@@ -97,7 +98,7 @@ mod tests {
     #[test]
     fn off_never_moves_the_eye() {
         let mut head = Head::new(false);
-        for p in run(&mut head, 240.0, 0.0, 3.0, |t| Vec3::new(-20.0 * (t * 7.0).sin(), 15.0, 30.0)) {
+        for p in run(&mut head, 240.0, 0.0, 3.0, |t| Vec3::new(-20.0 * (t * 7.0).psin(), 15.0, 30.0)) {
             assert_eq!(p, HeadPose::default());
         }
     }
@@ -119,7 +120,7 @@ mod tests {
         let last = poses.last().unwrap();
         assert!((last.offset.x - 0.030).abs() < 1e-4 && last.offset.y.abs() < 1e-9, "{:?}", last.offset);
         let fwd = last.tilt.rotate(Vec3::X);
-        assert!(fwd.z < 0.0 && (1.0..2.0).contains(&(-fwd.z).asin().to_degrees()), "pitch {fwd:?}");
+        assert!(fwd.z < 0.0 && (1.0..2.0).contains(&(-fwd.z).pasin().to_degrees()), "pitch {fwd:?}");
         let peak = poses.iter().map(|p| p.offset.x).fold(0.0, f64::max);
         assert!(peak < 1.06 * last.offset.x, "overshoot to {peak}");
         let settled = poses.iter().position(|p| (p.offset.x - last.offset.x).abs() < 0.05 * last.offset.x).unwrap();
@@ -134,19 +135,19 @@ mod tests {
     #[test]
     fn the_head_stays_within_its_bounds() {
         let mut head = Head::new(true);
-        let violent = |t: f64| Vec3::new(60.0 * (t * 3.0).sin().signum(), -50.0 * (t * 2.3).cos().signum(), G + 80.0 * (t * 5.0).sin());
+        let violent = |t: f64| Vec3::new(60.0 * (t * 3.0).psin().signum(), -50.0 * (t * 2.3).pcos().signum(), G + 80.0 * (t * 5.0).psin());
         for p in run(&mut head, 240.0, 0.0, 5.0, violent) {
             for c in [p.offset.x, p.offset.y, p.offset.z] {
                 assert!(c.abs() <= MAX_OFFSET + 1e-12);
             }
-            assert!(p.tilt.angle() <= 2.0f64.hypot(2.0).to_radians() + 1e-9);
+            assert!(p.tilt.angle() <= 2.0f64.phypot(2.0).to_radians() + 1e-9);
         }
     }
 
     #[test]
     fn vibration_does_not_shake_the_view() {
         let mut head = Head::new(true);
-        let buzz = |t: f64| REST + Vec3::new(G, G, G) * (TAU * 25.0 * t).sin();
+        let buzz = |t: f64| REST + Vec3::new(G, G, G) * (TAU * 25.0 * t).psin();
         let poses = run(&mut head, 240.0, 0.0, 4.0, buzz);
         let worst = poses[240..].iter().map(|p| p.offset.length()).fold(0.0, f64::max);
         assert!(worst < 5e-4, "moves {worst} m");
@@ -154,7 +155,7 @@ mod tests {
 
     #[test]
     fn frame_rate_does_not_change_the_motion() {
-        let a = |t: f64| Vec3::new(-15.0 * (t * 2.0).sin(), 12.0 * (t * 1.3).cos(), G);
+        let a = |t: f64| Vec3::new(-15.0 * (t * 2.0).psin(), 12.0 * (t * 1.3).pcos(), G);
         let (mut fast, mut slow) = (Head::new(true), Head::new(true));
         let f = *run(&mut fast, 240.0, 0.0, 3.0, a).last().unwrap();
         let s = *run(&mut slow, 60.0, 0.0, 3.0, a).last().unwrap();

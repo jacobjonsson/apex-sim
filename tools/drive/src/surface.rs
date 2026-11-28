@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::scene::WheelState;
 use apex_core::math::Vec3;
 use apex_render::{Decal, GroundMap, TrackMap};
@@ -22,7 +23,7 @@ pub fn rubber_map(track: &Track, line: &RacingLine, speeds: &SpeedProfile, grip:
         .map(|i| {
             let v = speeds.speed[i];
             let lateral = v * v * line.curvature[i];
-            (lateral.hypot(speeds.accel[i]) / grip.max(1e-3)).min(1.0)
+            (lateral.phypot(speeds.accel[i]) / grip.max(1e-3)).min(1.0)
         })
         .collect();
     let station_at = |s: f64| {
@@ -49,7 +50,7 @@ pub fn rubber_map(track: &Track, line: &RacingLine, speeds: &SpeedProfile, grip:
     for (c, (&(offset, _), &a)) in raw.iter().zip(&amount).enumerate() {
         for r in 2..rows - 2 {
             let y = -half_width + (r as f64 + 0.5) * 2.0 * half_width / rows as f64;
-            let gauss = |centre: f64, sigma: f64| (-0.5 * ((y - centre) / sigma).powi(2)).exp();
+            let gauss = |centre: f64, sigma: f64| (-0.5 * ((y - centre) / sigma).powi(2)).pexp();
             let wheels = gauss(offset - half_track, WHEEL_TRACK_SPREAD) + gauss(offset + half_track, WHEEL_TRACK_SPREAD);
             let v = a * (0.5 * wheels + 0.55 * gauss(offset, LINE_SPREAD));
             rubber[r * columns + c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -76,8 +77,8 @@ pub fn ground_map(track: &Track, cover: Option<&GroundCover>) -> Option<GroundMa
         steps.push(d);
         d *= 1.4;
     }
-    let dirs: Vec<(f64, f64)> = (0..8).map(|k| (f64::from(k) * std::f64::consts::TAU / 8.0).sin_cos()).map(|(s, c)| (c, s)).collect();
-    let ring: Vec<(f64, f64)> = (0..12).map(|k| (f64::from(k) * std::f64::consts::TAU / 12.0).sin_cos()).map(|(s, c)| (c, s)).collect();
+    let dirs: Vec<(f64, f64)> = (0..8).map(|k| (f64::from(k) * std::f64::consts::TAU / 8.0).psin_cos()).map(|(s, c)| (c, s)).collect();
+    let ring: Vec<(f64, f64)> = (0..12).map(|k| (f64::from(k) * std::f64::consts::TAU / 12.0).psin_cos()).map(|(s, c)| (c, s)).collect();
     let texel = |ix: usize, iy: usize| {
         let (xi, yi) = (ix as isize, iy as isize);
         let gx = (z(xi + 1, yi) - z(xi - 1, yi)) / (2.0 * cell);
@@ -86,7 +87,7 @@ pub fn ground_map(track: &Track, cover: Option<&GroundCover>) -> Option<GroundMa
         let h = z(xi, yi);
         let at = |dx: f64, dy: f64| z(xi + (dx / cell).round() as isize, yi + (dy / cell).round() as isize);
         let mean = ring.iter().map(|&(c, s)| at(c * EXPOSURE_RADIUS, s * EXPOSURE_RADIUS)).sum::<f64>() / ring.len() as f64;
-        let exposure = 0.5 + 0.5 * ((h - mean) / EXPOSURE_SCALE).tanh();
+        let exposure = 0.5 + 0.5 * ((h - mean) / EXPOSURE_SCALE).ptanh();
         let sky = dirs
             .iter()
             .map(|&(c, s)| {

@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::{Quat, Transform, Vec3};
 use apex_render::{BoxInstance, Camera, Detail, Material, MeshVertex, StaticMesh};
 use apex_track::Track;
@@ -56,7 +57,7 @@ impl Snapshot {
         let dt = if (0.0..=0.1).contains(&dt) { dt } else { 0.0 };
         let spin = car.state.orientation.rotate(car.state.angular_velocity);
         let acceleration = if dt > 0.0 && prev.acceleration != Vec3::ZERO {
-            prev.acceleration + (out.acceleration - prev.acceleration) * (1.0 - (-dt / ACCELERATION_SMOOTHING).exp())
+            prev.acceleration + (out.acceleration - prev.acceleration) * (1.0 - (-dt / ACCELERATION_SMOOTHING).pexp())
         } else {
             out.acceleration
         };
@@ -75,7 +76,7 @@ impl Snapshot {
                 omega,
                 contact: c.contact,
                 velocity: v,
-                skid: c.wheel.slip_power / v.x.hypot(v.y).max(1.0),
+                skid: c.wheel.slip_power / v.x.phypot(v.y).max(1.0),
                 disc_glow: match (brakes, if i < 2 { &p.brakes.front } else { &p.brakes.rear }) {
                     (Some(b), Some(a)) => apex_render::blackbody::glow(b[i].disc, a.disc.emissivity),
                     _ => [0.0; 3],
@@ -137,7 +138,7 @@ pub fn proving_ground() -> Vec<BoxInstance> {
     let (cx, cy, r) = (150.0, 60.0, 40.0);
     for i in 0..48 {
         let a = TAU * f64::from(i) / 48.0;
-        b.push(cone(cx + r * a.cos(), cy + r * a.sin()));
+        b.push(cone(cx + r * a.pcos(), cy + r * a.psin()));
     }
     for i in 0..15 {
         b.push(cone(40.0 + 18.0 * f64::from(i), -40.0));
@@ -150,9 +151,9 @@ pub fn towers(centre: Vec3, radius: f64) -> Vec<BoxInstance> {
     (0..24)
         .map(|i| {
             let a = TAU * f64::from(i) / 24.0;
-            let h = 30.0 + 50.0 * (0.5 + 0.5 * (3.0 * a).sin());
+            let h = 30.0 + 50.0 * (0.5 + 0.5 * (3.0 * a).psin());
             BoxInstance {
-                center: centre + Vec3::new(radius * a.cos(), radius * a.sin(), 0.5 * h),
+                center: centre + Vec3::new(radius * a.pcos(), radius * a.psin(), 0.5 * h),
                 orientation: Quat::from_axis_angle(Vec3::Z, a),
                 size: Vec3::new(25.0, 25.0, h),
                 color: TOWER,
@@ -246,8 +247,8 @@ impl CarShape {
 
     pub fn chase_camera(&self, s: &Snapshot, vertical_fov: f64) -> Camera {
         let fwd = s.orientation.rotate(Vec3::X);
-        let yaw = fwd.y.atan2(fwd.x);
-        let heading = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+        let yaw = fwd.y.patan2(fwd.x);
+        let heading = Vec3::new(yaw.pcos(), yaw.psin(), 0.0);
         Camera {
             position: s.position - heading * 6.5 + Vec3::Z * 2.3,
             orientation: Quat::from_axis_angle(Vec3::Z, yaw) * Quat::from_axis_angle(Vec3::Y, 0.18),
@@ -257,11 +258,11 @@ impl CarShape {
 
     pub fn orbit_camera(&self, s: &Snapshot, vertical_fov: f64, bearing: f64, distance: f64, height: f64, target: Vec3) -> Camera {
         let fwd = s.orientation.rotate(Vec3::X);
-        let yaw = fwd.y.atan2(fwd.x) + bearing;
-        let position = s.position + Vec3::new(yaw.cos(), yaw.sin(), 0.0) * distance + Vec3::Z * height;
+        let yaw = fwd.y.patan2(fwd.x) + bearing;
+        let position = s.position + Vec3::new(yaw.pcos(), yaw.psin(), 0.0) * distance + Vec3::Z * height;
         let look = s.pose().transform_point(target) - position;
-        let heading = look.y.atan2(look.x);
-        let pitch = -look.z.atan2(look.x.hypot(look.y));
+        let heading = look.y.patan2(look.x);
+        let pitch = -look.z.patan2(look.x.phypot(look.y));
         Camera {
             position,
             orientation: Quat::from_axis_angle(Vec3::Z, heading) * Quat::from_axis_angle(Vec3::Y, pitch),

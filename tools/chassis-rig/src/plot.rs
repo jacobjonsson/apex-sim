@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use std::fmt::Write as _;
 
 const WIDTH: f64 = 720.0;
@@ -73,7 +74,7 @@ impl Chart {
     }
 
     fn fx(&self, x: f64) -> f64 {
-        if self.log_x { x.log10() } else { x }
+        if self.log_x { x.plog10() } else { x }
     }
 
     pub fn svg(&self) -> String {
@@ -155,7 +156,7 @@ fn padded((lo, hi): (f64, f64), share: f64) -> (f64, f64) {
 
 fn ticks(lo: f64, hi: f64) -> Vec<f64> {
     let raw = (hi - lo) / 6.0;
-    let mag = 10f64.powf(raw.log10().floor());
+    let mag = 10f64.ppowf(raw.plog10().floor());
     let step = [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|s| *s >= raw).unwrap_or(10.0 * mag);
     let first = (lo / step - 1e-9).ceil() as i64;
     let last = (hi / step + 1e-9).floor() as i64;
@@ -167,7 +168,7 @@ fn log_ticks(lo: f64, hi: f64) -> Vec<(f64, f64)> {
     for decade in (lo.floor() as i32)..=(hi.ceil() as i32) {
         for m in [1.0, 2.0, 5.0] {
             let v = m * 10f64.powi(decade);
-            let at = v.log10();
+            let at = v.plog10();
             if (lo..=hi).contains(&at) {
                 out.push((at, v));
             }

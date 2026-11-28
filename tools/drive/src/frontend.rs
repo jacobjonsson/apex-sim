@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::car_model::{CarMeshes, CarModel, PreparedCar};
 use crate::menu::calibrate::{self, DeviceSample};
 use crate::menu::draw::{self, Extras, Region};
@@ -278,18 +279,18 @@ impl Backdrop {
             Screen::Settings | Screen::Controls | Screen::Calibrate => (1.6, 0.25, 6.5, 1.1, 0.75, 0.45),
             Screen::Track => match self.overview {
                 Some(mut c) => {
-                    c.orientation = Quat::from_axis_angle(Vec3::Z, 0.06 * (0.05 * t).sin()) * c.orientation;
+                    c.orientation = Quat::from_axis_angle(Vec3::Z, 0.06 * (0.05 * t).psin()) * c.orientation;
                     c.vertical_fov = fov;
                     return c;
                 }
                 None => (0.4, 0.2, 40.0, 25.0, 0.6, 0.5),
             },
         };
-        let b = bearing + sway * (0.04 * t).sin();
+        let b = bearing + sway * (0.04 * t).psin();
         let mut c = self.shape.orbit_camera(s, fov, b, distance, height, Vec3::new(0.1, 0.0, -0.1));
-        let half = (0.5 * fov).tan();
-        let yaw = ((2.0 * fx - 1.0) * half * aspect).atan();
-        let pitch = ((1.0 - 2.0 * fy) * half).atan();
+        let half = (0.5 * fov).ptan();
+        let yaw = ((2.0 * fx - 1.0) * half * aspect).patan();
+        let pitch = ((1.0 - 2.0 * fy) * half).patan();
         c.orientation = Quat::from_axis_angle(Vec3::Z, yaw) * c.orientation * Quat::from_axis_angle(Vec3::Y, pitch);
         c.vertical_fov = fov;
         c
@@ -321,7 +322,7 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
     let fov = match fe.triple {
         Some(t) => {
             let (w, h) = window.client_size();
-            2.0 * (0.5 * t.screen_width / (f64::from(w) / 3.0 / f64::from(h)) / t.distance).atan()
+            2.0 * (0.5 * t.screen_width / (f64::from(w) / 3.0 / f64::from(h)) / t.distance).patan()
         }
         None => fe.vertical_fov_deg.to_radians(),
     };
@@ -540,7 +541,7 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
         let target = b.camera(menu.screen, t, fov, f64::from(rw) / f64::from(h));
         let c = match camera {
             Some(c) => {
-                let a = 1.0 - (-2.5 * dt).exp();
+                let a = 1.0 - (-2.5 * dt).pexp();
                 Camera { position: c.position + (target.position - c.position) * a, orientation: c.orientation.slerp(target.orientation, a), vertical_fov: target.vertical_fov }
             }
             None => target,

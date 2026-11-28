@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::fixtures::{Action, Batch, Camera, Scene};
 use crate::quality::Quality;
 use crate::scene::Snapshot;
@@ -173,7 +174,7 @@ pub(crate) fn place(track: &Track, s: f64, offset: f64) -> (Vec3, f64) {
     let st = &track.stations()[track.station_index(s)];
     let p = st.centre + st.left * offset;
     let z = track.height(Vec3::new(p.x, p.y, p.z + 2.0));
-    (Vec3::new(p.x, p.y, z), st.tangent.y.atan2(st.tangent.x))
+    (Vec3::new(p.x, p.y, z), st.tangent.y.patan2(st.tangent.x))
 }
 
 pub(crate) fn track_camera(track: &Track, camera: &Camera) -> Option<apex_render::Camera> {
@@ -182,8 +183,8 @@ pub(crate) fn track_camera(track: &Track, camera: &Camera) -> Option<apex_render
     let (look, _) = place(track, look_s, look_offset);
     let (eye, look) = (eye + Vec3::Z * height, look + Vec3::Z * look_height);
     let d = look - eye;
-    let heading = d.y.atan2(d.x);
-    let pitch = -d.z.atan2(d.x.hypot(d.y));
+    let heading = d.y.patan2(d.x);
+    let pitch = -d.z.patan2(d.x.phypot(d.y));
     let orientation = Quat::from_axis_angle(Vec3::Z, heading) * Quat::from_axis_angle(Vec3::Y, pitch);
     Some(apex_render::Camera { position: eye, orientation, vertical_fov: fov_deg.to_radians() })
 }

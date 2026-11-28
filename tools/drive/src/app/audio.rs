@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::laps::{self, wheel_contacts};
 use crate::replay::{Tape, TapeWriter, Taped};
 use crate::sound::{self, SoundTap};
@@ -69,7 +70,7 @@ fn print_plank_scrapes(frames: &[apex_audio::AudioFrame], samples: &[f32], dt: f
     for &(a, b) in &scrapes {
         let e = energy[b - 1] - if a == 0 { 0.0 } else { energy[a - 1] };
         let to = (b + 2).min(energy.len());
-        let louder = 20.0 * (rms(samples, a, to) / rms(&without, a, to).max(1e-9)).log10();
+        let louder = 20.0 * (rms(samples, a, to) / rms(&without, a, to).max(1e-9)).plog10();
         println!("  at {:.2} s for {:.0} ms: {:.0} J, the sound {louder:+.1} dB over the run without the plank", a as f64 * block_time, (b - a) as f64 * block_time * 1e3, e);
     }
 }

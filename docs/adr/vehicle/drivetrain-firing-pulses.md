@@ -22,8 +22,13 @@ default 15 degrees before top dead centre: about the best timing, half the
 charge burnt ~8 degrees after top dead centre) along a Wiebe curve over
 `BURN_ANGLE` = 45 degrees [est: 10-90 % takes ~25 degrees, typical of a
 fast-burning four-valve engine at load], `WIEBE_A` = 5 (99.3 % burnt at the
-end) and `WIEBE_M`, the usual spark-ignition values, normalised to burn it
-all.
+end) and `WIEBE_M` = 2, the usual spark-ignition values, normalised to burn it
+all. `WIEBE_M` is an integer so the curve's powers are `powi`, plain
+multiplications, rather than `pow` (APE-487: the portable `pow` costs
+twice the C library's, and the burn is integrated every step).
+`firing_ripple` integrates the whole burn once per call and reuses it for
+every cylinder past its burn (`burn_work_given`): the same numbers, bit
+for bit, as integrating it per cylinder.
 
 Each bit burnt at volume `v` raises the pressure by `(n - 1) dQ / v` and
 then follows the polytrope `p v^n` until the exhaust opens at bottom dead

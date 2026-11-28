@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::Track;
 use apex_core::math::Vec3;
 
@@ -68,12 +69,12 @@ impl GripLimits {
 
     pub fn lateral_at(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
         let [f, r] = self.loads(line, i, v);
-        let into = (-line.bank[i] * line.curvature[i].signum()).sin();
+        let into = (-line.bank[i] * line.curvature[i].signum()).psin();
         (self.lateral * self.front.grip(f).min(self.rear.grip(r)) + GRAVITY * into).max(MIN_LOAD * self.lateral)
     }
 
     fn demand(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
-        let into = (-line.bank[i] * line.curvature[i].signum()).sin();
+        let into = (-line.bank[i] * line.curvature[i].signum()).psin();
         (v * v * line.curvature[i].abs() - GRAVITY * into).max(0.0)
     }
 
@@ -316,7 +317,7 @@ pub(crate) fn slope_at(points: &[Vec3], i: usize) -> (f64, f64) {
     let (h0, h1) = (run(i - v, i), run(i, i + v));
     let (g0, g1) = ((at(i).z - at(i - v).z) / h0, (at(i + v).z - at(i).z) / h1);
     let g = (at(i + v).z - at(i - v).z) / (h0 + h1);
-    (g, (g1 - g0) / (0.5 * (h0 + h1)) * (1.0 + g * g).powf(-1.5))
+    (g, (g1 - g0) / (0.5 * (h0 + h1)) * (1.0 + g * g).ppowf(-1.5))
 }
 
 fn sample_station(track: &Track, s: f64) -> (Vec3, Vec3, f64) {
@@ -455,7 +456,7 @@ mod tests {
         for i in 0..n {
             let v = prof.speed[i];
             let load = (1.0 + v * v * line.vertical_curvature[i] / GRAVITY).max(MIN_LOAD);
-            let bank = GRAVITY * (-line.bank[i] * line.curvature[i].signum()).sin();
+            let bank = GRAVITY * (-line.bank[i] * line.curvature[i].signum()).psin();
             let limit = g.lateral * load + bank;
             assert!(v * v * line.curvature[i].abs() <= limit * (1.0 + 1e-6) + 1e-9, "station {i}: {v} m/s on k {}", line.curvature[i]);
             let a = prof.accel[i];
@@ -521,7 +522,7 @@ mod tests {
         let into = with(&|l| l.bank.fill(-5f64.to_radians()));
         let away = with(&|l| l.bank.fill(5f64.to_radians()));
         assert!(into > v_flat && away < v_flat, "into {into}, away {away}, flat {v_flat}");
-        assert!((into * into / 50.0 - (g.lateral + GRAVITY * 5f64.to_radians().sin())).abs() < 1e-6);
+        assert!((into * into / 50.0 - (g.lateral + GRAVITY * 5f64.to_radians().psin())).abs() < 1e-6);
     }
 
     #[test]

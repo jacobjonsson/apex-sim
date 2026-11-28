@@ -36,12 +36,9 @@ const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--bands-onl
   cases: chassis, manoeuvres, tire_front, tire_rear, hands_off, parking, lap,
          lap_kerbs, scenarios
   --twice   run every case twice; fail unless both runs agree exactly
-  --save    write this run as the working tree's reference (needs review);
-            Windows only: the reference is the Windows build's numbers
+  --save    write this run as the working tree's reference (needs review)
   --bands-only  judge the bands, the frozen inputs and the missing metrics,
-            and list the values that moved without asking for review: off
-            Windows the C library rounds sin, exp and powf differently, so
-            the numbers move in their last digits (APE-387)
+            and list the values that moved without asking for review
   --only    just these cases (the rest of the reference is not judged)
 
 Results: out/envelope/result.json, out/envelope/envelope.md, logs under
@@ -76,9 +73,6 @@ impl Options {
                 }
                 other => return Err(format!("unknown option {other:?}")),
             }
-        }
-        if o.save && !cfg!(windows) {
-            return Err("--save needs Windows: the reference holds the Windows build's numbers (off Windows, --bands-only)".into());
         }
         if o.save && o.bands_only {
             return Err("--save or --bands-only, not both".into());

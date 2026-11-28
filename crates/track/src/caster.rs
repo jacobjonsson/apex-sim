@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::Track;
 use crate::horizon::Horizon;
 use apex_core::math::Vec3;
@@ -82,7 +83,7 @@ pub fn ground_caster(track: &Track, horizon: &Horizon) -> Vec<CasterTile> {
         let (x, y) = pos(ci * COARSE, cj * COARSE);
         Vec3::new(x, y, g(ci * COARSE, cj * COARSE) - sag[cj * n[0] + ci] - MARGIN)
     };
-    let steep = LEVEL.cos();
+    let steep = LEVEL.pcos();
     let mut out = Vec::new();
     for tj in 0..tiles[1] as usize {
         for ti in 0..tiles[0] as usize {
@@ -268,7 +269,7 @@ mod tests {
                     Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]))
                 });
                 let n = (p[1] - p[0]).cross(p[2] - p[0]).try_normalize().unwrap();
-                assert!(n.z > 0.0 && n.z < LEVEL.cos(), "{n:?}");
+                assert!(n.z > 0.0 && n.z < LEVEL.pcos(), "{n:?}");
             }
         }
     }

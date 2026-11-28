@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use super::list::jitter;
 use super::world::{Ctx, DT, Setup, World};
 use super::{KerbRun, Param, Params, Run, Scenario, Site};
@@ -699,7 +700,7 @@ fn reset(cx: &mut Ctx<'_>) {
     let st = cx.track.stations()[loc.index];
     let (off, _) = cx.site.line_at(loc.s);
     let p = st.centre + st.left * off;
-    let yaw = st.tangent.y.atan2(st.tangent.x) + cx.site.line_yaw(loc.s);
+    let yaw = st.tangent.y.patan2(st.tangent.x) + cx.site.line_yaw(loc.s);
     cx.car.place(p.x, p.y, yaw);
     trace::emit(0, What::Reset { s: loc.s });
 }
@@ -785,7 +786,7 @@ impl Timeline {
                 let dt = self.lane_t.map_or(0.0, |t0| t - t0);
                 self.lane_i = (self.lane_i + (here - loc.offset) * dt).clamp(-LANE_I_MAX / LANE_KI, LANE_I_MAX / LANE_KI);
                 self.lane_t = Some(t);
-                let road_wheel = (2.0 * p.geometry.wheelbase * to.y.atan2(to.x).sin() / LOOK_AHEAD).atan() + LANE_KI * self.lane_i;
+                let road_wheel = (2.0 * p.geometry.wheelbase * to.y.patan2(to.x).psin() / LOOK_AHEAD).patan() + LANE_KI * self.lane_i;
                 p.steering.steering_wheel_for(road_wheel)
             }
             _ => {
@@ -950,8 +951,8 @@ fn sample(w: &World, distance: f64, wetness: f64, track: &Track) -> [f64; N] {
     let materials = out.corners.map(|c| track.material_at(c.contact));
     let fwd = car.state.orientation.rotate(apex_core::math::Vec3::X);
     let left = car.state.orientation.rotate(apex_core::math::Vec3::Y);
-    let level = |d: apex_core::math::Vec3| d.z.atan2(d.x.hypot(d.y)).to_degrees();
-    let slip = if speed > 1.0 { bv.y.atan2(bv.x).to_degrees() } else { 0.0 };
+    let level = |d: apex_core::math::Vec3| d.z.patan2(d.x.phypot(d.y)).to_degrees();
+    let slip = if speed > 1.0 { bv.y.patan2(bv.x).to_degrees() } else { 0.0 };
     [
         w.t,
         speed,

@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use apex_tire::Ambient;
 use apex_tire::thermal::ZERO_CELSIUS;
 use serde::Deserialize;
@@ -374,7 +375,7 @@ impl AxleBrakeParams {
         let (lo, hi) = self.pad.window();
         let t = 0.5 * (lo + hi);
         let caliper = self.caliper.map_or(t, |c| {
-            let (g, h) = (c.to_pad, c.convection[0] + c.convection[1] * WARM_SPEED.powf(0.8));
+            let (g, h) = (c.to_pad, c.convection[0] + c.convection[1] * WARM_SPEED.ppowf(0.8));
             let air = 20.0 + ZERO_CELSIUS;
             if g + h > 0.0 { (g * t + h * air) / (g + h) } else { t }
         });
@@ -382,7 +383,7 @@ impl AxleBrakeParams {
     }
 
     fn convection(&self, speed: f64) -> (f64, f64) {
-        let v = speed.abs().powf(0.8);
+        let v = speed.abs().ppowf(0.8);
         let ([da, db], [pa, pb]) = (self.disc.convection, self.pad.convection);
         (da + db * v, pa + pb * v)
     }
@@ -406,7 +407,7 @@ impl AxleBrakeParams {
                 let g = self.caliper_conductance(pad_left);
                 s.pad = relax(s.pad, pad_capacity, to_pad, &[(self.pad.to_disc, s.disc), (g, s.caliper), (h_pad, air)], dt);
                 let [a, b] = c.convection;
-                s.caliper = relax(s.caliper, c.heat_capacity, 0.0, &[(g, s.pad), (a + b * speed.abs().powf(0.8), air)], dt);
+                s.caliper = relax(s.caliper, c.heat_capacity, 0.0, &[(g, s.pad), (a + b * speed.abs().ppowf(0.8), air)], dt);
             }
             None => {
                 s.pad = relax(s.pad, pad_capacity, to_pad, &[(self.pad.to_disc, s.disc), (h_pad, air)], dt);
@@ -437,7 +438,7 @@ impl AxleBrakeParams {
         let over = state.caliper - fluid.boiling_point();
         let target = (fluid.vapour_cm3_per_kelvin * over).clamp(0.0, c.fluid_cm3) * 1e-6;
         let tau = if target > state.vapour { BOIL_TAU } else { CONDENSE_TAU };
-        let vapour = target + (state.vapour - target) * (-dt / tau).exp();
+        let vapour = target + (state.vapour - target) * (-dt / tau).pexp();
         state.caliper -= (vapour - state.vapour) * VAPOUR_LATENT_HEAT / c.heat_capacity;
         state.vapour = vapour;
     }
@@ -449,7 +450,7 @@ impl AxleBrakeParams {
     pub fn steady_state(&self, power: f64, speed: f64, ambient: &Ambient) -> BrakeTemperatures {
         let air = ambient.air;
         let (h_disc, h_pad) = self.convection(speed);
-        let (g_cal, h_cal) = self.caliper.map_or((0.0, 0.0), |c| (c.to_pad, c.convection[0] + c.convection[1] * speed.abs().powf(0.8)));
+        let (g_cal, h_cal) = self.caliper.map_or((0.0, 0.0), |c| (c.to_pad, c.convection[0] + c.convection[1] * speed.abs().ppowf(0.8)));
         let through_caliper = if g_cal + h_cal > 0.0 { g_cal * h_cal / (g_cal + h_cal) } else { 0.0 };
         let h_pad = h_pad + through_caliper;
         let (g, to_pad) = (self.pad.to_disc, self.pad.heat_share * power.max(0.0));
@@ -520,7 +521,7 @@ pub(crate) fn relax(t: f64, capacity: f64, power: f64, links: &[(f64, f64)], dt:
         return t + power * dt / capacity;
     }
     let target = (power + links.iter().map(|(gj, tj)| gj * tj).sum::<f64>()) / g;
-    target + (t - target) * (-g * dt / capacity).exp()
+    target + (t - target) * (-g * dt / capacity).pexp()
 }
 
 #[cfg(test)]

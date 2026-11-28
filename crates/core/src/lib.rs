@@ -1,5 +1,7 @@
+#![deny(clippy::disallowed_methods)]
 pub mod clock;
 pub mod digest;
+pub mod fmath;
 pub mod latency;
 pub mod latest;
 pub mod math;

@@ -506,6 +506,7 @@ const BANNER_SIZE: f32 = 15.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
     use apex_render::{OverlayQuad, ShapeKind};
 
     fn sample() -> HudData {
@@ -902,6 +903,6 @@ mod tests {
         for _ in 0..10_000 {
             f = m.update(1.2, dt);
         }
-        assert!((f.clip_share - (1.0 - (-1.0f64).exp())).abs() < 1e-3, "{}", f.clip_share);
+        assert!((f.clip_share - (1.0 - (-1.0f64).pexp())).abs() < 1e-3, "{}", f.clip_share);
     }
 }

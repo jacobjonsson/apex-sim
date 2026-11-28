@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 pub mod campaign;
 pub mod list;
 pub mod runner;
@@ -82,7 +83,7 @@ impl Site {
     pub fn line_yaw(&self, s: f64) -> f64 {
         let i = self.track.station_index(s.rem_euclid(self.track.length()));
         let (t, st) = (self.plan.line.tangents[i], self.track.stations()[i]);
-        (st.tangent.x * t.y - st.tangent.y * t.x).atan2(st.tangent.x * t.x + st.tangent.y * t.y)
+        (st.tangent.x * t.y - st.tangent.y * t.x).patan2(st.tangent.x * t.x + st.tangent.y * t.y)
     }
 
     pub fn kerbs(&self) -> Vec<KerbRun> {

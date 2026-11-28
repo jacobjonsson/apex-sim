@@ -19,6 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 triple_buffer = "9.0.1"
+libm = { version = "0.2.16", default-features = false }
 apex-platform = { path = "crates/platform" }
 apex-render = { path = "crates/render" }
 apex-track = { path = "crates/track" }
@@ -32,6 +33,7 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 disallowed_types = "allow"
+disallowed_methods = "allow"
 
 [profile.dev]
 opt-level = 1

@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_methods)]
 use apex_evidence::{Artifact, Assertion, Check, Metric, Provenance, Report, Source, SourceKind, Threshold, shell_join};
 use apex_props::{CaseFile, Failure, Inject, Lab, PROPERTIES, Property, check, find, generate, kept, shrink};
 use std::path::{Path, PathBuf};

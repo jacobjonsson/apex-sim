@@ -1,3 +1,5 @@
+#![deny(clippy::disallowed_methods)]
+use apex_core::fmath::PortableMath;
 mod end_stop;
 mod signal;
 mod suite;
@@ -158,7 +160,7 @@ fn sources(car: &Car, out: &CarOutput) -> Sources {
         let Some(axis) = car.kingpin(i) else { continue };
         let n = c.normal;
         let steered = axis.steer(axis.solve(c.steer_angle).0).on_ground(c.surface_normal);
-        let ((ss, cs), (sc, cc)) = (c.steer_angle.sin_cos(), steered.camber.sin_cos());
+        let ((ss, cs), (sc, cc)) = (c.steer_angle.psin_cos(), steered.camber.psin_cos());
         let hx = Vec3::new(-ss * cc, cs * cc, -sc).cross(n).try_normalize().unwrap_or(Vec3::X);
         let hy = n.cross(hx);
         let m = |fx: f64, fy: f64, fz: f64, mz: f64| axis.moment_of(&steered, hx * fx + hy * fy + n * fz, n, mz) * c.kingpin_gear;
@@ -231,7 +233,7 @@ fn replay(inputs: &Inputs, def: &CarDefinition, losses: Losses, name: &str, out_
         };
         let raw = prev_sw.map_or(0.0, |p| (c.steering_wheel_angle - p) / DT);
         prev_sw = Some(c.steering_wheel_angle);
-        omega += (raw - omega) * (1.0 - (-DT / losses.velocity_tau).exp());
+        omega += (raw - omega) * (1.0 - (-DT / losses.velocity_tau).pexp());
         let column = losses.column.torque(omega);
 
         let out = car.step(&c, DT);
@@ -403,7 +405,7 @@ fn hands_off(def: &CarDefinition, rig: HandsOff, placement: Placement) -> Releas
             Placement::Physics(l) | Placement::Ffb(l) => Some(l),
         };
         if let Some(l) = losses {
-            omega += ((angle - prev) / DT - omega) * (1.0 - (-DT / l.velocity_tau).exp());
+            omega += ((angle - prev) / DT - omega) * (1.0 - (-DT / l.velocity_tau).pexp());
             loss.push(l.column.torque(omega));
         } else {
             loss.push(0.0);
@@ -448,7 +450,7 @@ fn spin_down(rig: HandsOff, placement: Placement) -> usize {
     let mut reversals = 0;
     let mut last_sign = 1.0;
     for k in 0..3000 {
-        omega += ((angle - prev) / DT - omega) * (1.0 - (-DT / losses.velocity_tau).exp());
+        omega += ((angle - prev) / DT - omega) * (1.0 - (-DT / losses.velocity_tau).pexp());
         prev = angle;
         pipeline.push(rig.gain * losses.column.torque(omega));
         for _ in 0..10 {
@@ -557,7 +559,7 @@ fn parking_sweep(def: &CarDefinition, rate: f64, brake: f64) -> (Sweep, Sweep, C
             s: sources(&car, &out),
             assist: out.assist_torque,
             front_rise: (z - z0) * 1e3,
-            roll: side.z.asin().to_degrees(),
+            roll: side.z.pasin().to_degrees(),
         };
         let u = t - settle;
         if (0.0..ramp).contains(&u) {

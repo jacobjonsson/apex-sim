@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_render::font;
 use apex_render::Mesh;
 
@@ -230,7 +231,7 @@ pub fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len2 = dx * dx + dy * dy;
     let t = if len2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
-    (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+    (p[0] - a[0] - t * dx).phypot(p[1] - a[1] - t * dy)
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::learn::{Learning, Sight};
 use crate::replay::CarInputs;
 use crate::trace::{self, Slot, What};
@@ -130,7 +131,7 @@ fn understeer_gradient(def: &CarDefinition, validated: f64) -> f64 {
     ramp_steer(def, 0.4, |sw, out| {
         let ay = out.acceleration.y;
         if ay >= 0.1 * GRAVITY {
-            let excess = p.steering.road_wheel(sw) - (p.geometry.wheelbase * ay / (FEEL_SPEED * FEEL_SPEED)).atan();
+            let excess = p.steering.road_wheel(sw) - (p.geometry.wheelbase * ay / (FEEL_SPEED * FEEL_SPEED)).patan();
             first.get_or_insert((ay, excess));
             last = Some((ay, excess));
         }
@@ -481,10 +482,10 @@ impl Autopilot {
         let (a, b) = (stations[i as usize % n], stations[(i as usize + 1) % n]);
         let target = a.centre + (b.centre - a.centre) * frac + (a.left + (b.left - a.left) * frac) * self.offset;
         let to = car.pose().inverse_transform_point(target);
-        let alpha = to.y.atan2(to.x);
+        let alpha = to.y.patan2(to.x);
         let p = &car.definition().params;
-        let road_wheel = (2.0 * p.geometry.wheelbase * alpha.sin() / lookahead).atan();
-        self.steer += (p.steering.steering_wheel_for(road_wheel) - self.steer) * (1.0 - (-dt / 0.06).exp());
+        let road_wheel = (2.0 * p.geometry.wheelbase * alpha.psin() / lookahead).patan();
+        self.steer += (p.steering.steering_wheel_for(road_wheel) - self.steer) * (1.0 - (-dt / 0.06).pexp());
         let steering_wheel_angle = self.steer;
 
         let decel = 0.8 * GRAVITY;
@@ -536,7 +537,7 @@ impl Autopilot {
         } else {
             car.pose().transform_vector(Vec3::new(1.0, 0.0, 0.0))
         };
-        let heading = (t.x * course.y - t.y * course.x).atan2(t.x * course.x + t.y * course.y);
+        let heading = (t.x * course.y - t.y * course.x).patan2(t.x * course.x + t.y * course.y);
 
         let p = &car.definition().params;
         let k_ff = interp(&line.curvature, u + LEAD * speed / ds);
@@ -548,8 +549,8 @@ impl Autopilot {
         let e = e + self.integral;
         let yaw_excess = (car.state.angular_velocity.z - speed * k_ff) / speed.max(5.0);
         let k_cmd = k_ff - e / (preview * preview) - HEADING_GAIN * heading / preview - YAW_DAMPING * yaw_excess;
-        let road_wheel = (p.geometry.wheelbase * k_cmd).atan() + plan.feel.understeer * speed * speed * k_cmd;
-        self.steer += (p.steering.steering_wheel_for(road_wheel) - self.steer) * (1.0 - (-dt / HAND).exp());
+        let road_wheel = (p.geometry.wheelbase * k_cmd).patan() + plan.feel.understeer * speed * speed * k_cmd;
+        self.steer += (p.steering.steering_wheel_for(road_wheel) - self.steer) * (1.0 - (-dt / HAND).pexp());
         let steering_wheel_angle = self.steer;
 
         let (v_plan, _) = plan.speed_at(u + SPEED_LEAD * speed / ds, car.fuel());
@@ -575,7 +576,7 @@ impl Autopilot {
         if self.last_brake > BRAKE_FEEL_PEDAL && speed > 10.0 && self.ease < 0.01 {
             let felt = (-last.acceleration.x - resistance_of(car.definition(), speed, car.mass_properties().mass)) / self.last_brake;
             let felt = felt.clamp(BRAKE_FEEL_RANGE[0] * plan.brake_full, BRAKE_FEEL_RANGE[1] * plan.brake_full);
-            *feel += (felt - *feel) * (1.0 - (-dt / BRAKE_FEEL_TIME).exp());
+            *feel += (felt - *feel) * (1.0 - (-dt / BRAKE_FEEL_TIME).pexp());
         }
         let brake_full = *feel;
         let (mut throttle, mut brake) = if braking {
@@ -637,7 +638,7 @@ impl Autopilot {
         self.over = false;
         let forward = car.pose().transform_vector(Vec3::new(1.0, 0.0, 0.0));
         let st = track.stations()[loc.index];
-        let psi = (st.tangent.x * forward.y - st.tangent.y * forward.x).atan2(st.tangent.x * forward.x + st.tangent.y * forward.y);
+        let psi = (st.tangent.x * forward.y - st.tangent.y * forward.x).patan2(st.tangent.x * forward.x + st.tangent.y * forward.y);
         self.stuck = if v.abs() < 0.5 && self.last_throttle > 0.3 { self.stuck + dt } else { 0.0 };
         if self.recovery.is_none() {
             let wrong = psi.abs() > RECOVER_ANGLE && car.state.velocity.length() < RECOVER_SPEED;
@@ -728,7 +729,7 @@ impl Autopilot {
             }
         }
         self.recovery = Some(r);
-        self.steer += (steer - self.steer) * (1.0 - (-dt / RECOVER_HAND).exp());
+        self.steer += (steer - self.steer) * (1.0 - (-dt / RECOVER_HAND).pexp());
         inputs.set_starter(last.drivetrain.stalled);
         self.last_throttle = 0.0;
         self.last_brake = brake;
@@ -768,7 +769,7 @@ impl Autopilot {
     fn feather(&mut self, lock: f64, dt: f64) -> f64 {
         let slip = -lock;
         let ease = if slip > LOCK_SLIP { 1.0 - (LOCK_SLIP / slip).powi(2) } else { 0.0 };
-        self.ease = if ease > self.ease { ease } else { self.ease + (ease - self.ease) * (1.0 - (-dt / LOCK_SQUEEZE).exp()) };
+        self.ease = if ease > self.ease { ease } else { self.ease + (ease - self.ease) * (1.0 - (-dt / LOCK_SQUEEZE).pexp()) };
         1.0 - self.ease
     }
 
@@ -779,7 +780,7 @@ impl Autopilot {
 
     fn lift_past(&mut self, spin: f64, allowed: f64, dt: f64) -> f64 {
         let lift = if spin > allowed { 1.0 - (allowed / spin).powi(2) } else { 0.0 };
-        self.lift = if lift > self.lift { lift } else { self.lift + (lift - self.lift) * (1.0 - (-dt / TRACTION_SQUEEZE).exp()) };
+        self.lift = if lift > self.lift { lift } else { self.lift + (lift - self.lift) * (1.0 - (-dt / TRACTION_SQUEEZE).pexp()) };
         1.0 - self.lift
     }
 
@@ -805,7 +806,7 @@ impl Autopilot {
             }
             return;
         }
-        let step = (0.0 - self.shift) * (1.0 - (-dt / SHIFT_TIME).exp());
+        let step = (0.0 - self.shift) * (1.0 - (-dt / SHIFT_TIME).pexp());
         self.shift += step.clamp(-SHIFT_RATE * dt, SHIFT_RATE * dt);
     }
 
@@ -1374,7 +1375,7 @@ mod racing_tests {
         let l = &plan.line;
         for (i, v) in plan.profile.speed.iter().enumerate() {
             let load = (1.0 + v * v * l.vertical_curvature[i] / GRAVITY).max(0.05);
-            let bank = GRAVITY * (-l.bank[i] * l.curvature[i].signum()).sin();
+            let bank = GRAVITY * (-l.bank[i] * l.curvature[i].signum()).psin();
             assert!(v * v * l.curvature[i].abs() <= (plan.grip.lateral * load + bank) * (1.0 + 1e-6) + 1e-9, "station {i}");
         }
     }
@@ -1498,7 +1499,7 @@ mod racing_tests {
         let n = track.stations().len();
         for k in 0..12 {
             let st = track.stations()[(k * n / 12 + 37) % n];
-            let along = st.tangent.y.atan2(st.tangent.x);
+            let along = st.tangent.y.patan2(st.tangent.x);
             let (yaw, offset) = if k % 2 == 0 { (along + std::f64::consts::PI, 0.0) } else { (along + std::f64::consts::FRAC_PI_2 * 1.2, st.half_width - 2.5) };
             let mut car = Car::new(def.clone());
             car.set_surface(track.clone());

@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use crate::GRAVITY;
 use crate::aero::{AeroAttitude, AeroCoefficients, PlankParams};
 use crate::aids::{AidsInput, AidsOutput, AidsState, DriverAids};
@@ -690,8 +691,8 @@ impl Car {
             self.state.orientation = heading;
             self.state.position = Vec3::new(x, y, mean + self.model.def.params.mass.cg_height);
         } else {
-            let pitch = rise_ahead.clamp(-1.0, 1.0).asin();
-            let roll = (rise_left / pitch.cos()).clamp(-1.0, 1.0).asin();
+            let pitch = rise_ahead.clamp(-1.0, 1.0).pasin();
+            let roll = (rise_left / pitch.pcos()).clamp(-1.0, 1.0).pasin();
             self.state.orientation = heading * Quat::from_axis_angle(Vec3::Y, -pitch) * Quat::from_axis_angle(Vec3::X, roll);
             let centroid = (a[FL] + a[FR] + a[RL] + a[RR]) * 0.25;
             self.state.position = Vec3::new(x, y, mean - self.state.orientation.rotate(centroid).z);
@@ -822,13 +823,13 @@ impl Car {
         let d = s.road_wheel(steering_wheel_angle).clamp(-lock, lock);
         let pitch = s.pitch(steering_wheel_angle.clamp(-s.lock(), s.lock()));
         let l = p.geometry.wheelbase;
-        let t = d.tan();
+        let t = d.ptan();
         let half = 0.5 * p.geometry.track_front * s.ackermann;
         [half, -half].map(|h| {
             let den = l - h * t;
             let u = l * t / den;
             let rate = l * l / (den * den) * (1.0 + t * t) / (1.0 + u * u) / s.ratio * pitch;
-            (u.atan(), rate)
+            (u.patan(), rate)
         })
     }
 
@@ -867,8 +868,8 @@ impl Car {
         let v = self.body_velocity();
         let attitude = AeroAttitude {
             ride_height,
-            yaw: if v.x.abs() + v.y.abs() < 0.5 { 0.0 } else { v.y.abs().atan2(v.x) },
-            roll: rot.column(1).dot(n).clamp(-1.0, 1.0).asin().abs(),
+            yaw: if v.x.abs() + v.y.abs() < 0.5 { 0.0 } else { v.y.abs().patan2(v.x) },
+            roll: rot.column(1).dot(n).clamp(-1.0, 1.0).pasin().abs(),
         };
         (attitude, axle_line)
     }
@@ -1263,9 +1264,9 @@ impl CarModel {
             });
 
             let upright = Quat::from_axis_angle(Vec3::Y, pose.pitch) * Quat::from_axis_angle(Vec3::X, -pose.camber);
-            let (sg, cg) = c.camber.sin_cos();
+            let (sg, cg) = c.camber.psin_cos();
             let hub = upright.rotate(Vec3::new(0.0, sg, cg) * c.radius);
-            let (stc, ctc) = travel_camber.sin_cos();
+            let (stc, ctc) = travel_camber.psin_cos();
             let lowest = hub - Vec3::new(0.0, stc, ctc) * c.radius;
             let spin = upright.rotate(Vec3::new(0.0, cg, -sg));
 
@@ -1288,7 +1289,7 @@ impl CarModel {
         let surface = g.map(|g| g.normal);
         if st.enveloping {
             for i in 0..4 {
-                let (ss, cs) = steer[i].sin_cos();
+                let (ss, cs) = steer[i].psin_cos();
                 let ahead = body.rot.mul_vec(Vec3::new(cs, ss, 0.0));
                 if let Some(heading) = Vec3::new(ahead.x, ahead.y, 0.0).try_normalize() {
                     g[i] = self.envelopes[i].contact(ground, kinematics[i].query, &g[i], heading);
@@ -1345,12 +1346,12 @@ impl CarModel {
             let fz = (c.tire_rate * deflection).max(0.0);
 
             let body_camber = turned.map_or(k.travel_camber, |((_, w, _), _)| w.camber);
-            let (ss, cs) = steer[i].sin_cos();
-            let (sc, cc) = body_camber.sin_cos();
+            let (ss, cs) = steer[i].psin_cos();
+            let (sc, cc) = body_camber.psin_cos();
             let axis = rot.mul_vec(Vec3::new(-ss * cc, cs * cc, -sc));
             let hx = axis.cross(n).try_normalize().unwrap_or(Vec3::X);
             let hy = n.cross(hx);
-            let camber = (-axis.dot(n)).clamp(-1.0, 1.0).asin();
+            let camber = (-axis.dot(n)).clamp(-1.0, 1.0).pasin();
 
             let disc = st.brakes.map_or(0.0, |b| b[i].disc);
             let pedal_travel = brakes.hydraulics[usize::from(!front)].1;
@@ -1475,7 +1476,7 @@ impl CarModel {
                 let b = &mut out.corners[i].brake;
                 let pad_left = st.pads.map(|pads| pads[i]);
                 let input = &patches[i].input;
-                let corner_speed = input.vx.hypot(input.vy);
+                let corner_speed = input.vx.phypot(input.vy);
                 b.hub_heat = a.step(state, b.power, corner_speed, st.wheels.ambient(i), pad_left, dt);
                 if let Some(fluid) = &p.brakes.fluid {
                     a.boil(state, fluid, dt);
@@ -1683,22 +1684,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "its digest holds the MSVC C library's rounding of sin, exp and powf (APE-487)")]
     fn state_digest_is_the_same_as_before_the_split() {
         let mut car = Car::new(as_digested(new_car().definition().clone()));
-        assert_eq!(car.state_digest(), 0xfabb_042f_f263_15af, "new");
+        assert_eq!(car.state_digest(), 0x755b_8cb2_fbe8_ca69, "new");
         car.place(3.0, -2.0, 0.4);
-        assert_eq!(car.state_digest(), 0xba85_98b8_f287_70e3, "placed");
+        assert_eq!(car.state_digest(), 0x11e0_eb62_f491_7465, "placed");
         for k in 0..3000 {
-            let c = Controls { steering_wheel_angle: 0.3 * (k as f64 * 0.003).sin(), throttle: 0.8, brake: if k > 2500 { 0.6 } else { 0.0 }, clutch: None };
+            let c = Controls { steering_wheel_angle: 0.3 * (k as f64 * 0.003).psin(), throttle: 0.8, brake: if k > 2500 { 0.6 } else { 0.0 }, clutch: None };
             car.step(&c, 1e-3);
         }
-        assert_eq!(car.state_digest(), 0x0d3b_44cf_444c_5d6f, "driven");
+        assert_eq!(car.state_digest(), 0xcaac_c627_976f_a9c4, "driven");
         car.set_fuel(Some(20.0)).unwrap();
         for _ in 0..500 {
             car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3);
         }
-        assert_eq!(car.state_digest(), 0xc45d_1780_8b2f_7521, "fuelled");
+        assert_eq!(car.state_digest(), 0x7aac_97d7_b557_623d, "fuelled");
     }
 
     #[test]
@@ -1820,7 +1820,7 @@ pub(crate) mod tests {
         let pose = c.kinematics.pose(travel);
         let a = pose.toe_axis.expect("3D rear");
         let upright = Quat::from_axis_angle(Vec3::Y, pose.pitch) * Quat::from_axis_angle(Vec3::X, -pose.camber);
-        let (sg, cg) = c.camber.sin_cos();
+        let (sg, cg) = c.camber.psin_cos();
         let axis = KingpinAxis::through(a.point, a.direction, upright.rotate(Vec3::new(0.0, sg, cg) * c.radius), upright.rotate(Vec3::new(0.0, cg, -sg)), c.radius);
         axis.steer(axis.solve(heading).0).on_ground(Vec3::Z).contact
     }
@@ -1868,8 +1868,8 @@ pub(crate) mod tests {
         let heading = car.model.corners[RL].kinematics.pose(q).steer;
         let expected = rear_contact(&car, RL, q, heading + toe) - rear_contact(&car, RL, q, heading);
         println!("{name}: 3 deg of toe moves the RL patch {:.3?} mm (axis {:.3?} mm); RR {:.4?} mm", moved * 1e3, expected * 1e3, other * 1e3);
-        assert!(expected.x.hypot(expected.y) > 1e-3, "{name}: {expected:?}");
-        let flat = |v: Vec3| v.x.hypot(v.y);
+        assert!(expected.x.phypot(expected.y) > 1e-3, "{name}: {expected:?}");
+        let flat = |v: Vec3| v.x.phypot(v.y);
         assert!(flat(moved - expected) < 0.05 * flat(expected), "{name}: moved {moved:?}, axis {expected:?}");
         assert!(flat(other) < 0.02 * flat(expected), "{name}: RR moved {other:?}");
     }
@@ -1906,10 +1906,10 @@ pub(crate) mod tests {
                 let c = &car.model.corners[i];
                 let kp = c.kinematics.pose(out.corners[i].travel);
                 let upright = Quat::from_axis_angle(Vec3::Y, kp.pitch) * Quat::from_axis_angle(Vec3::X, -kp.camber);
-                let hub = c.anchor + kp.contact + upright.rotate(Vec3::new(0.0, c.camber.sin(), c.camber.cos()) * c.radius);
+                let hub = c.anchor + kp.contact + upright.rotate(Vec3::new(0.0, c.camber.psin(), c.camber.pcos()) * c.radius);
                 let ahead = upright.rotate(Vec3::Y).cross(pose.inverse_transform_vector(Vec3::Z)).try_normalize().unwrap();
                 let patch = pose.inverse_transform_point(out.corners[i].contact) - hub;
-                let material = c.radius * kp.pitch.sin();
+                let material = c.radius * kp.pitch.psin();
                 println!("corner {i}: travel {:.1} mm, patch {:.3} mm ahead of the hub (material point {:.3} mm)", kp.travel * 1e3, patch.dot(ahead) * 1e3, -material * 1e3);
                 assert!(material.abs() > 2e-4, "corner {i}: upright pitched {} rad", kp.pitch);
                 assert!(patch.dot(ahead).abs() < 0.1 * material.abs(), "corner {i}: patch {patch:?} from the hub");
@@ -1970,7 +1970,7 @@ pub(crate) mod tests {
                     let patch = car.pose().inverse_transform_point(out.corners[FL].contact) - patch0;
                     let pose = car.model.corners[FL].kinematics.pose(out.corners[FL].travel);
                     let moved = patch - pose.contact - shift;
-                    assert!(moved.x.hypot(moved.y) < 2e-4, "{name}: patch moved {patch:?}, kingpin {shift:?}");
+                    assert!(moved.x.phypot(moved.y) < 2e-4, "{name}: patch moved {patch:?}, kingpin {shift:?}");
                 }
             }
             let (stored, done, rose) = peak;
@@ -2018,7 +2018,7 @@ pub(crate) mod tests {
         let (steps, d, slipping) = lock_to_lock(&mut car, 0.8, 10);
         println!("{name}: {:?} mm a cycle, {:?} mm net", steps.iter().map(|s| (s * 1e6).round() / 1e3).collect::<Vec<_>>(), d * 1e3);
         assert_eq!(slipping, [0.0; 4], "{name}: a brake slipped");
-        assert!(d.x.hypot(d.y) < 6e-4 && d.z.abs() < 4e-4, "{name}: moved {:?} mm", d * 1e3);
+        assert!(d.x.phypot(d.y) < 6e-4 && d.z.abs() < 4e-4, "{name}: moved {:?} mm", d * 1e3);
         assert!(steps.windows(2).all(|w| w[1] < w[0]), "{name}: moved {steps:?} m a cycle");
         assert!(steps[9] < 2e-5 && steps[9] < 0.25 * steps[0], "{name}: moved {steps:?} m a cycle");
         assert!(car.state.velocity.length() < 1e-5, "{name}: still moving at {:?}", car.state.velocity);
@@ -2430,7 +2430,7 @@ pub(crate) mod tests {
             for _ in 0..(1.0 / dt) as usize {
                 out = car.step(&Controls::default(), dt);
             }
-            let force = out.corners.iter().map(|c| c.wheel.forces.fx.hypot(c.wheel.forces.fy)).fold(0.0, f64::max);
+            let force = out.corners.iter().map(|c| c.wheel.forces.fx.phypot(c.wheel.forces.fy)).fold(0.0, f64::max);
             let toe = out.corners.iter().map(|c| c.steer_angle.abs()).fold(0.0, f64::max).to_degrees();
             println!("parked at {:.0} Hz: largest tire force {force:.1} N, toe {toe:.5} deg", 1.0 / dt);
             assert!(force < 50.0 && toe < 0.01, "{force} N, {toe} deg");
@@ -2579,7 +2579,7 @@ pub(crate) mod tests {
     fn body_roll_and_camber_gain_reach_the_tire() {
         let mut car = new_car();
         let out = corner_steadily(&mut car);
-        let roll = car.state.orientation.rotate(Vec3::Y).z.asin();
+        let roll = car.state.orientation.rotate(Vec3::Y).z.pasin();
         assert!(roll > 0.002, "roll {roll}");
         for i in 0..4 {
             let (c, axis) = (&car.model.corners[i], car.state.corners.axis[i]);
@@ -3006,7 +3006,7 @@ pub(crate) mod tests {
             car.step(&rolling, 1e-3);
         }
         let rr = car.definition().front_tire.structure.rolling_resistance;
-        let expected = 2.0 * GRAVITY * (grade.atan().sin() - rr * grade.atan().cos());
+        let expected = 2.0 * GRAVITY * (grade.patan().psin() - rr * grade.patan().pcos());
         let v = car.body_velocity().x;
         assert!((v / expected - 1.0).abs() < 0.15, "rolled to {v:.2} m/s, expected ~{expected:.2}");
     }
@@ -3080,7 +3080,7 @@ pub(crate) mod tests {
 
     #[test]
     fn enveloping_bridges_a_short_bump() {
-        let bump = |x: f64| if (0.0..0.08).contains(&x) { 0.0075 * (1.0 - (std::f64::consts::TAU * x / 0.08).cos()) } else { 0.0 };
+        let bump = |x: f64| if (0.0..0.08).contains(&x) { 0.0075 * (1.0 - (std::f64::consts::TAU * x / 0.08).pcos()) } else { 0.0 };
         let (point, cams) = (over(bump, 20.0, false), over(bump, 20.0, true));
         println!("15 x 80 mm bump at 20 m/s, front left: peak load {:.0} -> {:.0} N, peak travel rate {:.2} -> {:.2} m/s", point.0, cams.0, point.1, cams.1);
         assert!(cams.0 < 0.85 * point.0, "peak load {:.0} vs {:.0} N", cams.0, point.0);
@@ -3475,7 +3475,7 @@ pub(crate) mod tests {
         assert!((period / expected - 1.0).abs() < 0.05, "period {period} s against {expected} s");
         let peak = |a: usize, b: usize| ys[a..b].iter().fold(0.0_f64, |m, y| m.max(*y));
         let ratio = peak(crossings[1], crossings[2]) / peak(crossings[0], crossings[1]);
-        let expected_ratio = (-2.0 * std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt()).exp();
+        let expected_ratio = (-2.0 * std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt()).pexp();
         assert!((ratio / expected_ratio - 1.0).abs() < 0.15, "decay {ratio} against {expected_ratio}");
         assert!(ys.last().unwrap().abs() < 1e-4, "settled: {}", ys.last().unwrap());
         airborne.state.position.z += 2.0;
@@ -3573,8 +3573,8 @@ pub(crate) mod tests {
         }
         let dived = car.kingpin(FL).unwrap().axis();
         assert!(travel > 0.006, "travel {travel}");
-        let caster = |e: Vec3| (-e.x).atan2(e.z);
-        let kpi = |e: Vec3| (-e.y).atan2(e.z);
+        let caster = |e: Vec3| (-e.x).patan2(e.z);
+        let kpi = |e: Vec3| (-e.y).patan2(e.z);
         let pose = car.corner_kinematics(FL).pose(travel);
         assert!((caster(dived) - caster(rest) + pose.pitch).abs() < 1e-3, "caster {} -> {}", caster(rest), caster(dived));
         assert!((kpi(dived) - kpi(rest) + pose.camber).abs() < 1e-3, "kpi {} -> {}", kpi(rest), kpi(dived));
@@ -3788,7 +3788,7 @@ mod placed_on_a_track {
         let controls = Controls { brake: 0.3, ..Default::default() };
         for (k, st) in stations.iter().enumerate() {
             let s = k as f64 * SPACING;
-            car.place(st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x));
+            car.place(st.centre.x, st.centre.y, st.tangent.y.patan2(st.tangent.x));
             let first = car.step(&controls, STEP);
             let on_asphalt = first.corners.iter().all(|c| track.material_at(c.contact) == apex_track::Material::Asphalt);
             for (i, off) in on_a_crowned_banked_road::loads_off_the_road_plane(&car, &track, &first).into_iter().enumerate() {
@@ -3861,7 +3861,7 @@ mod on_a_crowned_banked_road {
             let track = car.ground().track().cloned().expect("a track");
             let st = track.stations()[track.station_index(100.0)];
             for roll_deg in [-0.2, 0.0, 0.2] {
-                car.place(st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x));
+                car.place(st.centre.x, st.centre.y, st.tangent.y.patan2(st.tangent.x));
                 car.state.orientation = car.state.orientation * Quat::from_axis_angle(Vec3::X, f64::to_radians(roll_deg));
                 let out = car.step(&Controls { brake: 0.3, ..Default::default() }, 1e-3);
                 for (i, off) in loads_off_the_road_plane(&car, &track, &out).into_iter().enumerate() {

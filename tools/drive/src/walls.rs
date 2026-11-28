@@ -133,6 +133,7 @@ pub fn impulse_and_scrape(barriers: &Option<Barriers>, car: &Car, dt: f64) -> (f
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
     use apex_track::TrackLibrary;
     use apex_vehicle::Controls;
 
@@ -153,7 +154,7 @@ mod tests {
             let mut ids = Vec::new();
             let mut on = Vec::new();
             for st in track.stations().iter().step_by(4) {
-                let yaw = st.tangent.y.atan2(st.tangent.x);
+                let yaw = st.tangent.y.patan2(st.tangent.x);
                 let body = BodyState { position: st.centre + Vec3::Z * 0.3, orientation: apex_core::math::Quat::from_axis_angle(Vec3::Z, yaw), ..BodyState::default() };
                 on.clear();
                 walls.forces(&shape, &body, &params, &mut ids, &mut on);
@@ -180,7 +181,7 @@ mod tests {
         let (mut touched, mut cases) = (0, 0);
         for w in walls.walls.iter().step_by(4) {
             let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
-            let len = dx.hypot(dy).max(1e-9);
+            let len = dx.phypot(dy).max(1e-9);
             let n = (-dy / len, dx / len);
             for _ in 0..6 {
                 let t = -0.3 + 1.6 * rand();
@@ -198,7 +199,7 @@ mod tests {
                 let flat = |w: &Wall| {
                     let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
                     let t = (((x - w.a[0]) * dx + (y - w.a[1]) * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
-                    (w.a[0] + dx * t - x).hypot(w.a[1] + dy * t - y)
+                    (w.a[0] + dx * t - x).phypot(w.a[1] + dy * t - y)
                 };
                 all.clear();
                 all.extend((0..walls.walls.len() as u32).filter(|&i| flat(&walls.walls[i as usize]) < 10.0));
@@ -250,13 +251,13 @@ mod tests {
         };
         let flat = |p: Vec3| Vec3::new(p.x - apex.x, p.y - apex.y, 0.0).length();
         let hit = walls.walls.iter().map(near).min_by(|a, b| flat(*a).total_cmp(&flat(*b))).unwrap();
-        let yaw = (hit.y - apex.y).atan2(hit.x - apex.x) + 20f64.to_radians();
-        let start = hit - Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 15.0;
+        let yaw = (hit.y - apex.y).patan2(hit.x - apex.x) + 20f64.to_radians();
+        let start = hit - Vec3::new(yaw.pcos(), yaw.psin(), 0.0) * 15.0;
         let mut contact = Barriers::new(&def, Some(walls), ContactParams::default());
         let mut car = Car::new(def);
         car.set_surface(track.clone());
         car.place(start.x, start.y, yaw);
-        car.state.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
+        car.state.velocity = Vec3::new(yaw.pcos(), yaw.psin(), 0.0) * 25.0;
         let (mut kick, mut impulse, mut frames) = (0.0f64, 0.0, Vec::new());
         let mut at_kick = (0.0f64, 0.0f64);
         let mut stats = (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -339,9 +340,9 @@ mod tests {
         let entry = st[(k + st.len() - 15) % st.len()];
         let mut car = Car::new(def.clone());
         car.set_surface(track.clone());
-        let yaw = entry.tangent.y.atan2(entry.tangent.x);
+        let yaw = entry.tangent.y.patan2(entry.tangent.x);
         car.place(entry.centre.x, entry.centre.y, yaw);
-        car.state.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 25.0;
+        car.state.velocity = Vec3::new(yaw.pcos(), yaw.psin(), 0.0) * 25.0;
         let (mut ids, mut on) = (Vec::new(), Vec::new());
         let mut hit = false;
         for _ in 0..6000 {

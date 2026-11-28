@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::Quat;
 use apex_core::trajectory::{TrajectoryChannel, TrajectoryWriter};
 use apex_vehicle::car::{FL, FR, RL, RR};
@@ -54,9 +55,9 @@ pub(crate) fn trajectory_channels() -> Vec<TrajectoryChannel> {
 }
 
 fn roll_pitch_yaw(q: Quat) -> [f64; 3] {
-    let roll = (2.0 * (q.w * q.x + q.y * q.z)).atan2(1.0 - 2.0 * (q.x * q.x + q.y * q.y));
-    let pitch = (2.0 * (q.w * q.y - q.z * q.x)).clamp(-1.0, 1.0).asin();
-    let yaw = (2.0 * (q.w * q.z + q.x * q.y)).atan2(1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+    let roll = (2.0 * (q.w * q.x + q.y * q.z)).patan2(1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+    let pitch = (2.0 * (q.w * q.y - q.z * q.x)).clamp(-1.0, 1.0).pasin();
+    let yaw = (2.0 * (q.w * q.z + q.x * q.y)).patan2(1.0 - 2.0 * (q.y * q.y + q.z * q.z));
     [roll, pitch, yaw]
 }
 

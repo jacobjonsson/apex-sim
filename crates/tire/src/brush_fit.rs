@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::brush::{Brush, BrushInput};
 use crate::thermal::ZERO_CELSIUS;
 use crate::tire::Tire;
@@ -155,7 +156,7 @@ fn stiffness_scale(target: &dyn Fn(f64) -> f64, a: &dyn Fn(f64) -> f64, fz0: f64
         r * r * (1.0 + beta_l0) * (1.0 + beta_b0) / ((1.0 + beta_l0 * r.powi(3)) * (1.0 + beta_b0 * r * r))
     };
     let k0 = target(fz0);
-    let logs: Vec<f64> = loads.iter().map(|&fz| (target(fz) / (k0 * law(fz))).ln()).collect();
+    let logs: Vec<f64> = loads.iter().map(|&fz| (target(fz) / (k0 * law(fz))).pln()).collect();
     let scale = logs.iter().sum::<f64>() / logs.len() as f64;
     (logs.iter().map(|l| (l - scale).powi(2)).sum(), scale)
 }
@@ -167,7 +168,7 @@ pub(crate) fn stiffness_with(target: &dyn Fn(f64) -> f64, a: &dyn Fn(f64) -> f64
     let a0 = a(fz0);
     let k0 = target(fz0);
     let (_, scale) = stiffness_scale(target, a, fz0, loads, beta_l0, beta_b0);
-    let c_p = k0 * scale.exp() * (1.0 + beta_l0) * (1.0 + beta_b0) / (2.0 * a0 * a0);
+    let c_p = k0 * scale.pexp() * (1.0 + beta_l0) * (1.0 + beta_b0) / (2.0 * a0 * a0);
     AxisStiffness {
         c_p,
         linear: (beta_l0 > 0.0).then(|| c_p * linear(a0) / beta_l0),
@@ -258,11 +259,11 @@ fn camber_factor(tire: &Tire, brush: &Brush, loads: &[f64]) -> f64 {
         for deg in FIT_CAMBERS_DEG {
             let (brush_fy, mf_fy) = camber_thrust(tire, &unit, fz, deg.to_radians());
             if brush_fy > 0.0 && mf_fy > 0.0 {
-                logs.push((mf_fy / brush_fy).ln());
+                logs.push((mf_fy / brush_fy).pln());
             }
         }
     }
-    if logs.is_empty() { 0.0 } else { (logs.iter().sum::<f64>() / logs.len() as f64).exp() }
+    if logs.is_empty() { 0.0 } else { (logs.iter().sum::<f64>() / logs.len() as f64).pexp() }
 }
 
 pub fn constant_mu(brush: &Brush) -> Brush {

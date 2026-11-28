@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use serde::Deserialize;
 
 pub const ZERO_CELSIUS: f64 = 273.15;
@@ -120,7 +121,7 @@ fn relax(t: f64, capacity: f64, power: f64, links: &[(f64, f64)], dt: f64) -> f6
         return t + power * dt / capacity;
     }
     let target = (power + links.iter().map(|(gj, tj)| gj * tj).sum::<f64>()) / g;
-    target + (t - target) * (-g * dt / capacity).exp()
+    target + (t - target) * (-g * dt / capacity).pexp()
 }
 
 impl Thermal {
@@ -199,7 +200,7 @@ impl Thermal {
     }
 
     fn convection(&self, speed: f64) -> (f64, f64) {
-        let v = speed.abs().powf(0.8);
+        let v = speed.abs().ppowf(0.8);
         let [sa, sb] = self.surface_convection;
         let [ca, cb] = self.carcass_convection;
         (sa + sb * v, ca + cb * v)

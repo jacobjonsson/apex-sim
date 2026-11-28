@@ -622,6 +622,7 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
     use Input::*;
 
     pub(crate) fn track(id: &str) -> TrackInfo {
@@ -931,7 +932,7 @@ mod tests {
         assert!(!tracks.is_empty());
         assert_eq!(tracks[0].id, "zandvoort");
         for t in &tracks {
-            let len: f64 = t.map.iter().zip(t.map.iter().cycle().skip(1)).map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1])).sum();
+            let len: f64 = t.map.iter().zip(t.map.iter().cycle().skip(1)).map(|(a, b)| (a[0] - b[0]).phypot(a[1] - b[1])).sum();
             assert!((len / t.length_m - 1.0).abs() < 0.03, "{}: map {len:.0} m, library {:.0} m", t.id, t.length_m);
             assert!(t.elevation[1] >= t.elevation[0]);
             assert!(!t.credits.is_empty() && !t.licence.is_empty());

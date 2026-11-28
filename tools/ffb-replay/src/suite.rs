@@ -162,6 +162,7 @@ fn write_spectrum(a: &Analysis, path: &Path) -> AnyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
     use apex_platform::ffb_policy::RimScale;
 
     fn rig(def: &CarDefinition) -> Rig {
@@ -221,7 +222,7 @@ mod tests {
     fn a_logged_session_drives_the_virtual_wheel() {
         let inputs = crate::Inputs {
             time: (0..=150).map(|i| f64::from(i) * 0.01).collect(),
-            steering_deg: (0..=150).map(|i| 20.0 * (f64::from(i) * 0.01 * std::f64::consts::TAU).sin()).collect(),
+            steering_deg: (0..=150).map(|i| 20.0 * (f64::from(i) * 0.01 * std::f64::consts::TAU).psin()).collect(),
             throttle: vec![0.3; 151],
             brake: vec![0.0; 151],
             logged: None,

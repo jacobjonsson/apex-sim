@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::car::{Car, CarOutput, Controls, FL, FR, RL, RR};
 use crate::params::CarDefinition;
 use crate::validation::{self, Metric};
@@ -230,9 +231,9 @@ fn sample(t: f64, car: &Car, c: &Controls, out: &CarOutput) -> Sample {
         yaw_rate_deg: car.state.angular_velocity.z.to_degrees(),
         ay_g: out.acceleration.y / GRAVITY,
         ax_g: out.acceleration.x / GRAVITY,
-        sideslip_deg: v.y.atan2(v.x.abs().max(0.1)).to_degrees(),
-        roll_deg: q.rotate(Vec3::Y).z.asin().to_degrees(),
-        pitch_deg: q.rotate(Vec3::X).z.asin().to_degrees(),
+        sideslip_deg: v.y.patan2(v.x.abs().max(0.1)).to_degrees(),
+        roll_deg: q.rotate(Vec3::Y).z.pasin().to_degrees(),
+        pitch_deg: q.rotate(Vec3::X).z.pasin().to_degrees(),
         fz: [FL, FR, RL, RR].map(|i| out.corners[i].fz),
     }
 }
@@ -299,11 +300,11 @@ fn sine(def: &CarDefinition, hz: f64, amplitude_deg: f64) -> FrequencyPoint {
     let (mut ys, mut yc, mut as_, mut ac, mut n) = (0.0, 0.0, 0.0, 0.0, 0.0);
     for i in 0..steps {
         let t = i as f64 * DT;
-        let c = hold.controls(&car, (amplitude_deg * (w * t).sin()).to_radians());
+        let c = hold.controls(&car, (amplitude_deg * (w * t).psin()).to_radians());
         let out = car.step(&c, DT);
         if i >= first {
             let tt = (i + 1) as f64 * DT;
-            let (s, co) = (w * tt).sin_cos();
+            let (s, co) = (w * tt).psin_cos();
             let r = car.state.angular_velocity.z.to_degrees();
             let ay = out.acceleration.y / GRAVITY;
             ys += r * s;
@@ -313,7 +314,7 @@ fn sine(def: &CarDefinition, hz: f64, amplitude_deg: f64) -> FrequencyPoint {
             n += 1.0;
         }
     }
-    let gain_phase = |s: f64, c: f64| ((2.0 / n) * s.hypot(c) / amplitude_deg, c.atan2(s).to_degrees());
+    let gain_phase = |s: f64, c: f64| ((2.0 / n) * s.phypot(c) / amplitude_deg, c.patan2(s).to_degrees());
     let (yaw_gain, yaw_phase_deg) = gain_phase(ys, yc);
     let (ay_gain, ay_phase_deg) = gain_phase(as_, ac);
     FrequencyPoint { hz, yaw_gain, yaw_phase_deg, ay_gain, ay_phase_deg }
