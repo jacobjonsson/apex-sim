@@ -924,6 +924,20 @@ fn runoff_toml(zones: &[apex_track::RunoffDefinition]) -> String {
 mod tests {
     use super::*;
 
+    fn without_hand_edits(track_file: &str) -> String {
+        let mut out = String::new();
+        let mut skipping = false;
+        for line in track_file.split_inclusive('\n') {
+            if line.starts_with("[[") || line.trim().is_empty() {
+                skipping = line.starts_with("[[runoff]] # hand edit");
+            }
+            if !skipping {
+                out.push_str(line);
+            }
+        }
+        out.replace(" and the hand edits in data/tracks/edits/zandvoort.edits.toml; edit those,", "; edit the recipe,")
+    }
+
     #[test]
     fn zandvoort_previews_with_and_without_edits() {
         if !Path::new("../../data/raw/zandvoort").is_dir() {
@@ -941,9 +955,9 @@ mod tests {
         let mut plain = Summary::default();
         build_track(&opts("plain", None), &mut plain).unwrap();
         assert!(plain.edits.is_empty() && plain.edits_file.is_none());
-        let committed = std::fs::read_to_string("../../data/tracks/zandvoort.toml").unwrap();
+        let committed = without_hand_edits(&std::fs::read_to_string("../../data/tracks/zandvoort.toml").unwrap());
         let preview = std::fs::read_to_string(tmp.join("plain/zandvoort.toml")).unwrap().replace("../../data/tracks/import/", "data/tracks/import/");
-        assert!(preview == committed, "a preview without edits differs from data/tracks/zandvoort.toml");
+        assert!(preview == committed, "a preview without edits differs from data/tracks/zandvoort.toml without its hand edits");
         assert!(tmp.join("plain/zandvoort.far.toml").exists() && tmp.join("plain/diagnostics/report.txt").exists() && tmp.join("plain/diagnostics/geometry.txt").exists());
         let csv = std::fs::read_to_string(tmp.join("plain/diagnostics/stations.csv")).unwrap();
         assert!(csv.starts_with(crate::provenance::HEADER) && csv.lines().count() > 4000, "{} rows", csv.lines().count());

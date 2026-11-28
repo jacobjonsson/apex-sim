@@ -30,7 +30,7 @@ fn build_writes_zandvoort_as_committed() {
     let tmp = std::env::temp_dir().join(format!("track-editor-build-{}", std::process::id()));
     let summary = tmp.join("summary.json");
     let out = editor()
-        .args(["build", "zandvoort", "--no-edits", "--out"])
+        .args(["build", "zandvoort", "--out"])
         .arg(&tmp)
         .arg("--summary")
         .arg(&summary)
@@ -45,6 +45,9 @@ fn build_writes_zandvoort_as_committed() {
     let s: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&summary).unwrap()).unwrap();
     assert_eq!(s["ok"], true);
     assert_eq!(s["recipe"], "data/tracks/import/zandvoort.toml");
+    assert_eq!(s["edits_file"], "data/tracks/edits/zandvoort.edits.toml");
+    let applied: Vec<&str> = s["edits"].as_array().unwrap().iter().filter(|e| e["status"] == "applied").filter_map(|e| e["id"].as_str()).collect();
+    assert_eq!(applied, ["r1", "r2"]);
     assert!(tmp.join("diagnostics/report.txt").is_file());
     let _ = std::fs::remove_dir_all(&tmp);
 }
