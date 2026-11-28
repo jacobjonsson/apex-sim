@@ -50,7 +50,8 @@ contracts `a * b + c` into a fused multiply-add on its own.
 The FF1600 envelope, the exact-digest tests and `--twice` give the same
 bits on Windows, Linux and macOS, x86-64 and arm64, so the Linux CI job
 judges the full envelope and the reference can be saved on any system.
-`libm` agrees with the MSVC runtime to an ulp (the test in `fmath.rs`);
+`libm` agrees with the MSVC runtime to an ulp and with glibc to 2 (the
+test in `fmath.rs` allows 4);
 the switch moved 281 of the reference's 547 values, at most 4.2e-8
 relative (a front tire's thermal end temperature), the lap 3e-13 s.
 `libm` is slower than the MSVC runtime for some functions (measured on

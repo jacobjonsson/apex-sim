@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::disallowed_methods)]
-    fn agrees_with_std_to_an_ulp() {
+    fn agrees_with_the_platform_library_to_a_few_ulps() {
         for i in -2000..2000 {
             let x = f64::from(i) * 0.00731;
             let pairs = [
@@ -131,7 +131,7 @@ mod tests {
             for (portable, platform) in pairs {
                 let ulp = (portable.to_bits() as i64 - platform.to_bits() as i64).abs();
                 assert!(
-                    ulp <= 1 || (portable.is_nan() && platform.is_nan()),
+                    ulp <= 4 || (portable.is_nan() && platform.is_nan()),
                     "x = {x}: {portable} against {platform}"
                 );
             }
