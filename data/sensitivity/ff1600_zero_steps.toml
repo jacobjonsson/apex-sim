@@ -1,0 +1,85 @@
+# Absolute steps for the FF1600 parameters that are set to zero (APE-437).
+#
+# `cargo xtask sensitivity` changes every other parameter by -/+ a share of
+# its value, which leaves a zero at zero. A parameter listed here is moved
+# by -/+ `step` in its own units instead (only + when `plus_only`, for a
+# value that can't go below zero), and its effect is reported per step in
+# each metric's own units, ranked in a table of its own.
+#
+# A name is a short name from the report (`car:front.bump_steer_deg_per_m`);
+# `tire:` and `wheel:` stand for both axles' files. Zeros not listed stay
+# skipped: the Pacejka terms that are zero for a symmetric tire on purpose
+# (qbz3..5, qbz10, qdz3, qdz4, qez*, rby3, ssz*...), whose non-zero values
+# only an MF fit to measured data would give.
+#
+# The steps are probe sizes, not data: about the size such a term takes in
+# published MF fits or in a car's setup sheet, so the response is the one a
+# plausible non-zero value would give.
+
+[[step]]
+name = "car:front.bump_steer_deg_per_m"
+step = 2.0
+why = "toe-in per metre of bump: 2 deg/m is 0.05 deg in 25 mm, a small bump steer left after setting the rack height"
+
+[[step]]
+name = "car:rear.bump_steer_deg_per_m"
+step = 2.0
+why = "as the front: a rear toe link a few mm off its ideal height"
+
+[[step]]
+name = "car:brakes.fluid.water_percent"
+step = 1.5
+plus_only = true
+why = "DOT 4 fluid takes up about 1.5 % water in a year (wet boiling point at 3.7 %); can't go below 0"
+
+[[step]]
+name = "tire:brush.friction.flash_pressure_exponent"
+step = 0.2
+plus_only = true
+why = "how far the contacts' flash heating follows the nominal pressure; must be in 0..=1"
+
+[[step]]
+name = "tire:lateral.phy1"
+step = 0.003
+why = "horizontal shift of Fy (ply steer), rad: a few mrad in published car-tire fits"
+
+[[step]]
+name = "tire:lateral.pvy1"
+step = 0.03
+why = "vertical shift of Fy over Fz (conicity): a few % of the load in published fits"
+
+[[step]]
+name = "tire:lateral.pky3"
+step = 1.0
+why = "cornering stiffness lost per rad of camber: 1/rad is 3.5 % at 2 deg"
+
+[[step]]
+name = "tire:lateral.pey3"
+step = 0.2
+why = "asymmetry of the lateral curvature between left and right slip"
+
+[[step]]
+name = "tire:longitudinal.pdx3"
+step = 10.0
+plus_only = true
+why = "longitudinal grip lost with camber squared: 10/rad^2 is 1.2 % at 2 deg; a camber that adds grip is not physical"
+
+[[step]]
+name = "tire:longitudinal.phx1"
+step = 0.001
+why = "horizontal shift of Fx in slip ratio"
+
+[[step]]
+name = "tire:longitudinal.pvx1"
+step = 0.01
+why = "vertical shift of Fx over Fz"
+
+[[step]]
+name = "tire:aligning.qhz1"
+step = 0.002
+why = "horizontal shift of the pneumatic trail, rad"
+
+[[step]]
+name = "tire:aligning.qdz6"
+step = 0.002
+why = "residual aligning moment over Fz R0 (conicity, ply steer): about 0.8 N m at the front's static load"
