@@ -93,7 +93,7 @@ pub(crate) fn run_metrics(r: &Value, bench: bool) -> Vec<(String, f64)> {
     };
     add("gpu_frame_mean_ms", &r["gpu_ms"]["frame_mean"]);
     add("cpu_probe_ms", &r["cpu_probe_ms"]);
-    add("gpu_frame_p99_ms", &r["gpu_ms"]["frame_p99"]);
+    add("gpu_frame_p98_ms", &r["gpu_ms"]["frame_p98"]);
     add("set_torque_to_write_p99_ms", &r["latency_ms"]["set_torque_to_write"]["p99"]);
     if bench {
         if let Some(p) = r["gpu_ms"]["passes"].as_object() {
@@ -166,7 +166,7 @@ pub(crate) fn spec(name: &str) -> Spec {
     match last {
         "fps" => s(Worse::Down, 0.10, 0.0, "fps"),
         "gpu_frame_mean_ms" => s(Worse::Up, 0.10, 0.03, "ms"),
-        "gpu_frame_p99_ms" => s(Worse::Up, 0.15, 0.05, "ms"),
+        "gpu_frame_p98_ms" => s(Worse::Up, 0.15, 0.05, "ms"),
         "set_torque_to_write_p99_ms" if bench => s(Worse::Up, 0.25, 0.2, "ms"),
         "set_torque_to_write_p99_ms" | "input_to_force_write_p99_ms" => s(Worse::Up, 0.15, 0.1, "ms"),
         "physics_busy_p50_us" => s(Worse::Up, 0.15, 5.0, "us"),

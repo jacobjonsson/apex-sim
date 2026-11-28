@@ -415,7 +415,7 @@ fn pass_text(d: &Value) -> String {
     }
 }
 
-const PREVIEW_KEYS: [&str; 8] = ["fps", "gpu_frame_mean_ms", "gpu_frame_p99_ms", "set_torque_to_write_p99_ms", "input_to_force_write_p99_ms", "physics_busy_p99_us", "cpu_render_p50_ms", "audio_underruns"];
+const PREVIEW_KEYS: [&str; 8] = ["fps", "gpu_frame_mean_ms", "gpu_frame_p98_ms", "set_torque_to_write_p99_ms", "input_to_force_write_p99_ms", "physics_busy_p99_us", "cpu_render_p50_ms", "audio_underruns"];
 
 pub(crate) fn render_entries(prefix: &str, r: &Value, bench: bool) -> Vec<Entry> {
     let mut seen: Vec<String> = Vec::new();

@@ -9,6 +9,7 @@ pub struct GpuTimes {
     pub frames: u64,
     pub frame_ms: f64,
     pub frame_p50_ms: f64,
+    pub frame_p98_ms: f64,
     pub frame_p99_ms: f64,
     pub frame_max_ms: f64,
     pub shadow_ms: f64,
@@ -77,6 +78,7 @@ impl FrameStats {
         sorted.sort_by(f32::total_cmp);
         Some(GpuTimes {
             frame_p50_ms: percentile(&sorted, 0.5),
+            frame_p98_ms: percentile(&sorted, 0.98),
             frame_p99_ms: percentile(&sorted, 0.99),
             frame_max_ms: percentile(&sorted, 1.0),
             ..means
@@ -93,6 +95,7 @@ impl FrameStats {
             frames: self.frames,
             frame_ms: mean(self.sums[0]),
             frame_p50_ms: 0.0,
+            frame_p98_ms: 0.0,
             frame_p99_ms: 0.0,
             frame_max_ms: 0.0,
             shadow_ms: if self.shadow_frames > 0 { self.sums[1] * 1e3 / self.shadow_frames as f64 } else { 0.0 },
@@ -193,6 +196,7 @@ mod tests {
         }
         let t = all.times().unwrap();
         assert!((t.frame_p99_ms - 3.0).abs() < 1e-6, "{t:?}");
+        assert!((t.frame_p98_ms - 1.5).abs() < 1e-6, "20 slow frames of 1020 stay under p98: {t:?}");
         assert_eq!((t.frames, t.screenshot_frames, t.screenshot_frame_ms), (1020, 0, 0.0));
     }
 

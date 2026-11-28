@@ -120,6 +120,7 @@ struct Gpu {
     frames: u64,
     frame_mean: f64,
     frame_p50: f64,
+    frame_p98: f64,
     frame_p99: f64,
     frame_max: f64,
     passes: BTreeMap<&'static str, f64>,
@@ -183,6 +184,7 @@ impl Run {
                 frames: g.frames,
                 frame_mean: g.frame_ms,
                 frame_p50: g.frame_p50_ms,
+                frame_p98: g.frame_p98_ms,
                 frame_p99: g.frame_p99_ms,
                 frame_max: g.frame_max_ms,
                 passes: BTreeMap::from([
