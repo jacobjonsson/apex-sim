@@ -47,7 +47,7 @@ fn build_writes_zandvoort_as_committed() {
     assert_eq!(s["recipe"], "data/tracks/import/zandvoort.toml");
     assert_eq!(s["edits_file"], "data/tracks/edits/zandvoort.edits.toml");
     let applied: Vec<&str> = s["edits"].as_array().unwrap().iter().filter(|e| e["status"] == "applied").filter_map(|e| e["id"].as_str()).collect();
-    assert_eq!(applied, ["r1", "r2"]);
+    assert_eq!(applied, ["e6", "e7", "pit_lane", "r1", "r2"]);
     assert!(tmp.join("diagnostics/report.txt").is_file());
     let _ = std::fs::remove_dir_all(&tmp);
 }

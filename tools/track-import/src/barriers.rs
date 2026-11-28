@@ -246,6 +246,10 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+pub fn bounds_asphalt(w: &Way) -> bool {
+    matches!(mapped_kind(w, false), Some(Some(k)) if k != BarrierKind::Fence)
+}
+
 fn mapped_kind(w: &Way, catch_fence: bool) -> Option<Option<BarrierKind>> {
     let pit = ["description", "name", "note"].iter().any(|k| w.tag(k).is_some_and(|v| v.to_lowercase().replace(' ', "").contains("pitwall")));
     Some(Some(match w.tag("barrier")? {

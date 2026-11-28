@@ -164,7 +164,13 @@ carry on from there:
 - `[[stand]]`: added to the recipe's `[[stand]]` list before the stands are
   traced.
 - `[pit_lane]`: `width` replaces the recipe's pit width, `points` replace
-  OpenStreetMap's pit-lane centreline (entry to exit).
+  OpenStreetMap's pit-lane centreline (entry to exit), `inner` is a line
+  (points in driving order, command line only) the lane's inner side stops
+  at, such as the painted line that bounds the gore at a pit entry. The
+  build itself narrows the lane to keep it inside mapped walls and guard
+  rails (0.3 m), off mapped buildings (1.5 m) and, past the first and last
+  25 m where it merges, off the lap's asphalt; a lane narrower than 5 m
+  keeps its outer side and overlaps the lap.
 - `[[elevation]]` (APE-424): the road's height or bank along the lap, after
   the build measured and smoothed them and before the knots; see below.
 - `enabled = false`: left out, reported skipped.

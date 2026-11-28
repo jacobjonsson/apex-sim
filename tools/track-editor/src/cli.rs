@@ -461,7 +461,7 @@ fn edits_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         outln!("{}", crate::elevation::edit_line(x, main.as_ref()));
     }
     if let Some(p) = &edits.pit_lane {
-        outln!("pit_lane width {:?}, {} points", p.width, p.points.as_ref().map_or(0, Vec::len));
+        outln!("pit_lane width {:?}, {} points, inner line {} points", p.width, p.points.as_ref().map_or(0, Vec::len), p.inner.as_ref().map_or(0, Vec::len));
     }
     let names = main.as_ref().and_then(|b| Some(geometry::edit_names(&edits.corners, &b.track, b.frame?))).unwrap_or_default();
     for (k, c) in edits.corners.iter().enumerate() {

@@ -248,6 +248,8 @@ pub struct PitEdit {
     pub width: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<GridPoint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner: Option<Vec<GridPoint>>,
 }
 
 impl Edits {
@@ -365,6 +367,9 @@ impl Edits {
         if let Some(p) = &self.pit_lane {
             if p.points.as_ref().is_some_and(|ps| ps.len() < 2 || !all_finite(ps)) {
                 return Err("pit_lane: points needs two or more points".into());
+            }
+            if p.inner.as_ref().is_some_and(|ps| ps.len() < 2 || !all_finite(ps)) {
+                return Err("pit_lane: inner needs two or more points".into());
             }
             if p.width.is_some_and(|w| !(3.0..=30.0).contains(&w)) {
                 return Err("pit_lane: width must be 3 .. 30 m".into());
@@ -519,6 +524,9 @@ impl Edits {
             if let Some(ps) = &p.points {
                 pts(&mut t, "points", ps);
             }
+            if let Some(ps) = &p.inner {
+                pts(&mut t, "inner", ps);
+            }
         }
         t
     }
@@ -625,7 +633,7 @@ mod tests {
                 height: Some(8.0),
                 corners: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
             }],
-            pit_lane: Some(PitEdit { note: None, width: Some(11.5), points: None }),
+            pit_lane: Some(PitEdit { note: None, width: Some(11.5), points: None, inner: Some(vec![[1.0, 2.0], [3.0, 4.0]]) }),
             corners: vec![CornerName { name: "Château d'Eau".into(), note: Some("placed by agent".into()), from: [7.0, 8.0], to: [9.0, 10.0] }],
             elevations: vec![
                 ElevationEdit {
