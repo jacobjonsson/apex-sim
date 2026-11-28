@@ -2,16 +2,22 @@
 
 - Status: accepted
 - Code: `tools/track-import/src/scenery.rs` (`build`, `TREE_MIN`, `ROOF_MIN`, `SMOOTH`, `ROOF_SHARE`, `BUILDING_MIN_AREA`, `BUILDING_FILL`)
-- Issues: APE-357
+- Issues: APE-357, APE-456
 
 ## Context
 
 The first-return surface (DSM: tree tops, roofs) minus the ground (DTM)
-is the canopy height, every metre over the heightmap's extent.
+is the canopy height, read on a 1 m grid over the heightmap's extent.
 OpenStreetMap maps building footprints, not all of them.
 
 ## Decision
 
+- **The grid** is laid on the surface model's own pixels, not on the
+  track's frame: its points sit on the DSM's pixel corners, so with
+  AHN4's 0.5 m pixels each 1 m cell reads the mean of the four pixels in
+  it. Laid from the start line, the grid fell somewhere else on the
+  pixels whenever the start moved, and moving it 0.3 m changed hundreds
+  of Zandvoort's trees (1232 -> 1412, only 566 within 0.5 m).
 - **Mapped buildings** (`building=*`) are as tall as the 80th percentile
   of the canopy height inside them, and dropped where the LiDAR shows
   nothing there (gone, or not yet built). Grandstands are drawn as such;

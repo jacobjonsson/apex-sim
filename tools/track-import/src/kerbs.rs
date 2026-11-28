@@ -7,7 +7,8 @@ const TO: f64 = 5.0;
 const ACROSS: f64 = 0.1;
 const WINDOW: f64 = 5.0;
 const KERB_SHARE: f64 = 0.6;
-const MIN_EACH: usize = 2;
+const MIN_EACH: f64 = 2.0;
+const ALONG: f64 = 0.2;
 const PAINT_NEAR: f64 = 0.2;
 const START_WITHIN: f64 = 2.5;
 const BORDER: f64 = 0.3;
@@ -116,32 +117,32 @@ pub fn measure_with(track: &Track, photo: &Photo, origin: (f64, f64), names: &[(
     let ds = track.length() / n as f64;
     let cells = ((TO - FROM) / ACROSS).round() as usize + 1;
     let offset = |k: usize| FROM + k as f64 * ACROSS;
-    let window = (WINDOW / ds).round() as isize;
     let wrap = |i: isize| i.rem_euclid(n as isize) as usize;
 
     let mut unreadable = vec![[false; 2]; n];
     let mut outer = vec![[None; 2]; n];
     let mut inner_at = vec![[0.0; 2]; n];
+    let mut ends = vec![[[0.0; 2]; 2]; n];
+    let rows = Rows::along(track);
     for side in 0..2 {
-        let class: Vec<Vec<u8>> = (0..n)
-            .map(|i| {
-                (0..cells)
-                    .map(|k| match photo_at(track, photo, origin, i, side, offset(k)) {
-                        Some(p) if levels.paint(p) => 2,
-                        Some(p) if levels.white(p) => 1,
-                        _ => 0,
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut class = vec![0u8; rows.count * cells];
+        let mut lumas = vec![f64::NAN; rows.count * cells];
+        for j in 0..rows.count {
+            for k in 0..cells {
+                let (x, y) = edge_point(track, side, rows.s(j), offset(k));
+                if let Some(p) = photo.at(origin.0 + x, origin.1 + y) {
+                    class[j * cells + k] = if levels.paint(p) { 2 } else { u8::from(levels.white(p)) };
+                    lumas[j * cells + k] = luma(p);
+                }
+            }
+        }
+        let near = (PAINT_NEAR / ACROSS).round() as usize;
+        let counts = Counts::of(&class, cells, rows.count, near);
         let mut dark = vec![false; n];
         for (i, d) in dark.iter_mut().enumerate() {
-            let mut lumas: Vec<f64> = (0..cells)
-                .filter(|&k| offset(k) <= SHADE_TO)
-                .filter_map(|k| photo_at(track, photo, origin, i, side, offset(k)).map(luma))
-                .collect();
-            lumas.sort_by(f64::total_cmp);
-            *d = lumas.len() < 3 || lumas[lumas.len() / 2] < SHADE;
+            let mut cell: Vec<f64> = rows.within(st[i].s, 0.5 * ds).flat_map(|j| (0..cells).filter(|&k| offset(k) <= SHADE_TO).map(move |k| j * cells + k)).map(|q| lumas[q]).filter(|v| v.is_finite()).collect();
+            cell.sort_by(f64::total_cmp);
+            *d = cell.len() < 3 || cell[cell.len() / 2] < SHADE;
         }
         for (a, b) in runs(&dark, 0) {
             if (b - a + 1) as f64 * ds >= MIN_SHADE {
@@ -150,34 +151,53 @@ pub fn measure_with(track: &Track, photo: &Photo, origin: (f64, f64), names: &[(
                 }
             }
         }
-        let near = (PAINT_NEAR / ACROSS).round() as usize;
-        for i in 0..n as isize {
+        let min_each = (MIN_EACH / rows.step).round() as u32;
+        let band = |s: f64| {
+            let span = rows.span(s, WINDOW);
             let is_kerb = |k: usize| {
-                let (mut kerbish, mut white, mut painted) = (0, 0, 0);
-                for j in -window..=window {
-                    let row = &class[wrap(i + j)];
-                    kerbish += usize::from(row[k] > 0);
-                    white += usize::from(row[k] == 1);
-                    painted += usize::from(row[k.saturating_sub(near)..(k + near + 1).min(cells)].contains(&2));
-                }
-                let all = (2 * window + 1) as usize;
-                painted >= MIN_EACH && (white >= MIN_EACH || 2 * painted >= all) && kerbish as f64 >= KERB_SHARE * all as f64
+                let [kerbish, white, painted] = counts.over(k, span);
+                let all = span.len();
+                painted >= min_each && (white >= min_each || 2 * painted >= all) && f64::from(kerbish) >= KERB_SHARE * f64::from(all)
             };
-            let Some(first) = (0..cells).take_while(|&k| offset(k) <= START_WITHIN).find(|&k| is_kerb(k)) else { continue };
-            let inside = offset(first) - BORDER;
-            if inside > 0.0 && photo_at(track, photo, origin, wrap(i), side, inside).is_none_or(green) {
-                continue;
-            }
+            let first = (0..cells).take_while(|&k| offset(k) <= START_WITHIN).find(|&k| is_kerb(k))?;
             let last = (first..cells).take_while(|&k| is_kerb(k)).last().unwrap_or(first);
-            if (last - first + 1) as f64 * ACROSS >= MIN_ACROSS {
-                outer[wrap(i)][side] = Some(offset(last) + 0.5 * ACROSS);
-                inner_at[wrap(i)][side] = offset(first) - 0.5 * ACROSS;
+            ((last - first + 1) as f64 * ACROSS >= MIN_ACROSS).then_some((first, last))
+        };
+        for i in 0..n {
+            let Some((first, last)) = band(st[i].s) else { continue };
+            let inside = offset(first) - BORDER;
+            if inside > 0.0 {
+                let grass: Vec<bool> = rows
+                    .within(st[i].s, 0.5 * ds)
+                    .map(|j| {
+                        let (x, y) = edge_point(track, side, rows.s(j), inside);
+                        photo.at(origin.0 + x, origin.1 + y).is_none_or(green)
+                    })
+                    .collect();
+                if 2 * grass.iter().filter(|&&g| g).count() >= grass.len() {
+                    continue;
+                }
             }
+            outer[i][side] = Some(offset(last) + 0.5 * ACROSS);
+            inner_at[i][side] = offset(first) - 0.5 * ACROSS;
         }
-        let own = |i: usize, inner: f64, o: f64| {
+        let looked_at = |rows_at: &mut dyn Iterator<Item = usize>, inner: f64, o: f64| {
             let ks: Vec<usize> = (0..cells).filter(|&k| offset(k) >= inner.max(0.0) && offset(k) <= o).collect();
-            let kerbish = ks.iter().filter(|&&k| class[i][k] > 0).count();
-            !ks.is_empty() && kerbish as f64 >= END_SHARE * ks.len() as f64
+            let looked: Vec<u8> = rows_at.flat_map(|j| ks.iter().map(move |&k| j * cells + k)).map(|q| class[q]).collect();
+            let kerbish = looked.iter().filter(|&&c| c > 0).count();
+            !looked.is_empty() && kerbish as f64 >= END_SHARE * looked.len() as f64
+        };
+        let own = |i: usize, inner: f64, o: f64| looked_at(&mut rows.within(st[i].s, 0.5 * ds), inner, o);
+        let reach = |s: f64, dir: f64, inner: f64, o: f64| {
+            let mut t = 0.0;
+            while t + rows.step < ds {
+                let at = s + dir * (t + rows.step);
+                if band(at).is_none() || !looked_at(&mut rows.within(at, 0.5 * rows.step), inner, o) {
+                    break;
+                }
+                t += rows.step;
+            }
+            dir * t
         };
         let found = |outer: &[[Option<f64>; 2]]| outer.iter().map(|o| o[side].is_some()).collect::<Vec<_>>();
         let pieces = runs(&found(&outer), 0);
@@ -210,6 +230,8 @@ pub fn measure_with(track: &Track, photo: &Photo, origin: (f64, f64), names: &[(
                 outer[wrap(b2)][side] = None;
                 b2 -= 1;
             }
+            ends[wrap(a2)][side][0] = reach(st[wrap(a2)].s, -1.0, inner, o);
+            ends[wrap(b2)][side][1] = reach(st[wrap(b2)].s, 1.0, inner, o);
         }
     }
 
@@ -225,8 +247,8 @@ let ranges = name_ranges(track, origin, names);
                 continue;
             }
             let photo_stations: Vec<usize> = (a..=b).map(wrap).filter(|&i| outer[i][side].is_some()).collect();
-            let (from, to) = (st[wrap(a)].s, st[wrap(b)].s);
-            let length = (b - a + 1) as f64 * ds;
+            let (from, to) = ((st[wrap(a)].s + ends[wrap(a)][side][0]).rem_euclid(track.length()), (st[wrap(b)].s + ends[wrap(b)][side][1]).rem_euclid(track.length()));
+            let length = (b - a) as f64 * ds - ends[wrap(a)][side][0] + ends[wrap(b)][side][1];
             let name = corner_name(&ranges, st[wrap((a + b) / 2)].s, track.length());
             if photo_stations.is_empty() {
                 kerbs.push(Kerb { side, from, to, length, width: None, kind: KerbKind::Raised, from_photo: false, inner: 0.0, color: [0, 0, 0], stripe: 0.0, name });
@@ -237,12 +259,13 @@ let ranges = name_ranges(track, origin, names);
             let painted = width - inner.max(0.0);
             let mut sum = [0u64; 3];
             let mut count = 0;
-            for &i in &photo_stations {
+            for j in photo_stations.iter().flat_map(|&i| rows.within(st[i].s, 0.5 * ds)) {
                 for k in 0..cells {
                     let l = offset(k);
+                    let (x, y) = edge_point(track, side, rows.s(j), l);
                     if l > inner + painted / 3.0
                         && l < inner + 2.0 * painted / 3.0
-                        && let Some(p) = photo_at(track, photo, origin, i, side, l).filter(|&p| levels.paint(p))
+                        && let Some(p) = photo.at(origin.0 + x, origin.1 + y).filter(|&p| levels.paint(p))
                     {
                         for (s, v) in sum.iter_mut().zip(p) {
                             *s += u64::from(v);
@@ -373,25 +396,104 @@ pub fn corner_name(ranges: &[(String, f64, f64)], s: f64, length: f64) -> String
     }
 }
 
-fn stripe_length(track: &Track, photo: &Photo, origin: (f64, f64), side: usize, span: (f64, f64), l: f64, levels: Levels) -> f64 {
+fn edge_point(track: &Track, side: usize, s: f64, l: f64) -> (f64, f64) {
     let st = track.stations();
     let n = st.len();
     let ds = track.length() / n as f64;
+    let at = s.rem_euclid(track.length()) / ds;
+    let (i, f) = (at.floor() as usize, at.fract());
+    let sign = if side == 1 { 1.0 } else { -1.0 };
+    let point = |t: &apex_track::Station| {
+        let d = sign * (t.half_width + l) * t.bank.cos();
+        (t.centre.x + t.left.x * d, t.centre.y + t.left.y * d)
+    };
+    let (p, q) = (point(&st[i % n]), point(&st[(i + 1) % n]));
+    (p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f)
+}
+
+struct Rows {
+    count: usize,
+    step: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    first: isize,
+    last: isize,
+}
+
+impl Span {
+    fn len(self) -> u32 {
+        (self.last - self.first + 1).max(0) as u32
+    }
+}
+
+impl Rows {
+    fn along(track: &Track) -> Self {
+        let count = ((track.length() / ALONG).round() as usize).max(1);
+        Self { count, step: track.length() / count as f64 }
+    }
+
+    fn s(&self, j: usize) -> f64 {
+        j as f64 * self.step
+    }
+
+    fn span(&self, s: f64, half: f64) -> Span {
+        Span { first: ((s - half) / self.step).ceil() as isize, last: ((s + half) / self.step).floor() as isize }
+    }
+
+    fn within(&self, s: f64, half: f64) -> impl Iterator<Item = usize> + '_ {
+        let (first, end) = (((s - half) / self.step).ceil() as isize, ((s + half) / self.step).ceil() as isize);
+        (first..end).map(|j| j.rem_euclid(self.count as isize) as usize)
+    }
+}
+
+struct Counts {
+    rows: usize,
+    prefix: Vec<[u32; 3]>,
+}
+
+impl Counts {
+    fn of(class: &[u8], cells: usize, rows: usize, near: usize) -> Self {
+        let mut prefix = vec![[0u32; 3]; cells * (rows + 1)];
+        for k in 0..cells {
+            let around = k.saturating_sub(near)..(k + near + 1).min(cells);
+            for j in 0..rows {
+                let row = &class[j * cells..(j + 1) * cells];
+                let [kerbish, white, painted] = prefix[k * (rows + 1) + j];
+                prefix[k * (rows + 1) + j + 1] = [kerbish + u32::from(row[k] > 0), white + u32::from(row[k] == 1), painted + u32::from(row[around.clone()].contains(&2))];
+            }
+        }
+        Self { rows, prefix }
+    }
+
+    fn over(&self, k: usize, span: Span) -> [u32; 3] {
+        let base = k * (self.rows + 1);
+        let at = |j: usize| self.prefix[base + j];
+        let minus = |a: [u32; 3], b: [u32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let len = span.len() as usize;
+        if len >= self.rows {
+            return at(self.rows);
+        }
+        let first = span.first.rem_euclid(self.rows as isize) as usize;
+        let end = first + len;
+        if end <= self.rows {
+            minus(at(end), at(first))
+        } else {
+            let [a, b, c] = minus(at(self.rows), at(first));
+            let [d, e, f] = at(end - self.rows);
+            [a + d, b + e, c + f]
+        }
+    }
+}
+
+fn stripe_length(track: &Track, photo: &Photo, origin: (f64, f64), side: usize, span: (f64, f64), l: f64, levels: Levels) -> f64 {
     let steps = (span.1 / STRIPE_STEP) as usize;
     let mut classes = Vec::with_capacity(steps);
     for k in 0..steps {
-        let s = span.0 + k as f64 * STRIPE_STEP;
-        let (i, f) = ((s / ds).floor() as usize, (s / ds).fract());
-        let (a, b) = (&st[i % n], &st[(i + 1) % n]);
-        let sign = if side == 1 { 1.0 } else { -1.0 };
-        let at = |t: &apex_track::Station| {
-            let d = sign * (t.half_width + l) * t.bank.cos();
-            (t.centre.x + t.left.x * d, t.centre.y + t.left.y * d)
-        };
-        let (p, q) = (at(a), at(b));
-        let px = photo.at(origin.0 + p.0 + (q.0 - p.0) * f, origin.1 + p.1 + (q.1 - p.1) * f);
+        let (x, y) = edge_point(track, side, span.0 + k as f64 * STRIPE_STEP, l);
+        let px = photo.at(origin.0 + x, origin.1 + y);
         classes.push(px.map_or(0, |p| if levels.paint(p) { 2 } else { u8::from(levels.white(p)) }));
-
     }
     let mut lengths = Vec::new();
     let (mut current, mut len) = (0u8, 0usize);
@@ -571,6 +673,59 @@ mod tests {
         }
         for p in [[205, 199, 187], [213, 201, 189], [191, 182, 173], [210, 204, 190], [121, 139, 115], [158, 160, 159], [78, 92, 108]] {
             assert!(!paint(p) && !white(p), "{p:?}");
+        }
+    }
+
+    fn oval_from(start: f64) -> Track {
+        let text = format!(
+            "name = \"oval\"\nwidth = 10.0\nspacing = 1.0\npoints = [[{start}, 0, 0], [100, 0, 0], [200, 0, 0], [209.567, 1.903, 0], [217.678, 7.322, 0], [223.097, 15.433, 0], [225, 25, 0], [223.097, 34.567, 0], [217.678, 42.678, 0], [209.567, 48.097, 0], [200, 50, 0], [100, 50, 0], [0, 50, 0], [-9.567, 48.097, 0], [-17.678, 42.678, 0], [-23.097, 34.567, 0], [-25, 25, 0], [-23.097, 15.433, 0], [-17.678, 7.322, 0], [-9.567, 1.903, 0]]\n"
+        );
+        Track::from_toml_str(&text).unwrap()
+    }
+
+    fn striped_kerb_photo(stripe: f64, kerbs: &[(f64, f64)]) -> Photo {
+        const PIXEL: f64 = 0.2;
+        let (x0, y1) = (-40.0, 80.0);
+        let (cols, rows) = ((280.0 / PIXEL) as usize, (110.0 / PIXEL) as usize);
+        let mut photo = Photo::blank(cols, rows, (x0, y1), PIXEL, None);
+        for r in 0..rows {
+            for c in 0..cols {
+                let (x, y) = (x0 + (c as f64 + 0.5) * PIXEL, y1 - (r as f64 + 0.5) * PIXEL);
+                let on_straight = (0.0..200.0).contains(&x);
+                let rgb = if on_straight && y.abs() < 5.0 {
+                    [150, 150, 150]
+                } else if on_straight && (5.0..6.0).contains(&y) && kerbs.iter().any(|&(a, b)| (a..b).contains(&x)) {
+                    if (x / stripe).floor() as i64 % 2 == 0 { [240, 60, 50] } else { [245, 245, 245] }
+                } else {
+                    [110, 160, 90]
+                };
+                let k = 3 * (r * cols + c);
+                photo.rgb[k..k + 3].copy_from_slice(&rgb);
+            }
+        }
+        photo
+    }
+
+    #[test]
+    fn photo_kerbs_hold_when_the_stations_slide_along_the_lap() {
+        let photo = striped_kerb_photo(0.5, &[(60.0, 85.0), (99.0, 150.0)]);
+        let ends = |start: f64| {
+            let track = oval_from(start);
+            let m = measure(&track, &photo, (0.0, 0.0), &[]);
+            let left: Vec<[f64; 2]> = m.kerbs.iter().filter(|k| k.side == 1 && k.from_photo).map(|k| [start + k.from, start + k.to]).collect();
+            (left, m.report[0].clone())
+        };
+        let (base, report) = ends(0.0);
+        assert_eq!(base.len(), 2, "{base:?}: {report}");
+        for (want, got) in [[60.0, 85.0], [99.0, 150.0]].iter().zip(&base) {
+            assert!((want[0] - got[0]).abs() < 2.5 && (want[1] - got[1]).abs() < 2.5, "{base:?}");
+        }
+        for start in (1..20).map(|k| f64::from(k) * 0.05) {
+            let (moved, report) = ends(start);
+            assert_eq!(moved.len(), base.len(), "start {start}: {moved:?} against {base:?}: {report}");
+            for (a, b) in moved.iter().zip(&base) {
+                assert!((a[0] - b[0]).abs() <= 0.5 && (a[1] - b[1]).abs() <= 0.5, "start {start}: {moved:?} against {base:?}");
+            }
         }
     }
 
