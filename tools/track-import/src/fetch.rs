@@ -1,4 +1,4 @@
-use crate::{geotiff, grid::Grid, json::Json, osm, photo, profile, terrain};
+use crate::{geotiff, grid::Grid, osm, photo, profile, terrain};
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -348,16 +348,16 @@ pub struct Tile {
 }
 
 pub fn intensity_tiles(answer: &str) -> Result<Vec<Tile>, String> {
-    let root = Json::parse(answer)?;
-    let results = root.get("results").and_then(Json::as_array).ok_or("survey catalogue: no results list")?;
+    let root = serde_json::from_str::<serde_json::Value>(answer).map_err(|e| format!("survey catalogue JSON: {e}"))?;
+    let results = root.get("results").and_then(serde_json::Value::as_array).ok_or("survey catalogue: no results list")?;
     let mut tiles: Vec<Tile> = Vec::new();
     for r in results {
-        let text = |a: &str, b: &str| r.get(a).and_then(|v| v.get(b)).and_then(Json::as_str).map(str::to_string);
+        let text = |a: &str, b: &str| r.get(a).and_then(|v| v.get(b)).and_then(serde_json::Value::as_str).map(str::to_string);
         if text("product", "id").as_deref() != Some(INTENSITY_PRODUCT) {
             continue;
         }
         let (Some(id), Some(label), Some(year), Some(uri)) =
-            (text("tile", "id"), text("tile", "label"), text("year", "id"), r.get("uri").and_then(Json::as_str))
+            (text("tile", "id"), text("tile", "label"), text("year", "id"), r.get("uri").and_then(serde_json::Value::as_str))
         else {
             return Err("survey catalogue: an intensity result without tile, year or uri".into());
         };
@@ -500,8 +500,8 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
         }
         Kind::Overpass | Kind::OverpassMaybeEmpty => {
             let text = String::from_utf8_lossy(bytes);
-            if let Ok(root) = Json::parse(&text)
-                && let Some(remark) = root.get("remark").and_then(Json::as_str)
+            if let Ok(root) = serde_json::from_str::<serde_json::Value>(&text)
+                && let Some(remark) = root.get("remark").and_then(serde_json::Value::as_str)
                 && remark.contains("error")
             {
                 return Attempt::Retry(format!("Overpass: {remark}"));

@@ -15,7 +15,6 @@ pub mod geotiff;
 pub mod grid;
 pub mod inflate;
 pub mod jpeg;
-pub mod json;
 pub mod kerbs;
 pub mod lap;
 pub mod library;

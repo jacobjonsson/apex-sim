@@ -1,7 +1,7 @@
 use crate::fetch::Attempt;
 use crate::geotiff::Raster;
 use crate::grid::Grid;
-use crate::json::Json;
+use serde_json::Value;
 use std::ops::Range;
 
 pub const PROFIL: &str = "https://geoservices.wallonie.be/arcgis/rest/services/GEOTRAITEMENT/Profil/GPServer/Profil/execute";
@@ -51,24 +51,24 @@ fn epsg(grid: Grid) -> u32 {
 
 pub fn place(answer: &str, g: [f64; 4], cell: f64, rows: Range<usize>, data: &mut [f32]) -> Result<usize, Attempt> {
     let (cols, all_rows) = size(g, cell);
-    let root = Json::parse(answer).map_err(|e| Attempt::Retry(format!("profile answer is not JSON ({e})")))?;
+    let root = serde_json::from_str::<Value>(answer).map_err(|e| Attempt::Retry(format!("profile answer is not JSON ({e})")))?;
     if let Some(err) = root.get("error") {
-        let msg = err.get("message").and_then(Json::as_str).unwrap_or("no message");
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("no message");
         return Err(Attempt::Retry(format!("profile service: {msg}")));
     }
     let features = root
         .get("results")
-        .and_then(Json::as_array)
+        .and_then(Value::as_array)
         .and_then(|r| r.first())
         .and_then(|r| r.get("value"))
         .and_then(|v| v.get("features"))
-        .and_then(Json::as_array)
+        .and_then(Value::as_array)
         .ok_or_else(|| Attempt::Fail("profile answer has no results.value.features".into()))?;
     let mut placed = 0;
     for f in features {
-        let paths = f.get("geometry").and_then(|g| g.get("paths")).and_then(Json::as_array).unwrap_or(&[]);
-        for v in paths.iter().filter_map(Json::as_array).flatten() {
-            let xyz: Vec<f64> = v.as_array().unwrap_or(&[]).iter().filter_map(Json::as_f64).collect();
+        let paths = f.get("geometry").and_then(|g| g.get("paths")).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        for v in paths.iter().filter_map(Value::as_array).flatten() {
+            let xyz: Vec<f64> = v.as_array().map_or(&[][..], Vec::as_slice).iter().filter_map(Value::as_f64).collect();
             let [x, y, z] = xyz[..] else {
                 return Err(Attempt::Fail("profile vertex without a height (returnZ ignored?)".into()));
             };
@@ -119,7 +119,7 @@ mod tests {
         assert!(q.contains("[[[700001.00,5590003.00],[700009.00,5590003.00]]]"), "{q}");
         assert!(q.contains("[[[700001.00,5590001.00],[700009.00,5590001.00]]]"), "{q}");
         assert!(!q.contains("5590005.00"), "row 0 not asked for: {q}");
-        assert!(Json::parse(&q).is_ok());
+        assert!(serde_json::from_str::<Value>(&q).is_ok());
     }
 
     #[test]
