@@ -14,7 +14,7 @@ version = "ff1600 v1"
 car = "cars/ff1600_placeholder.toml"
 track = "zandvoort"
 saved = "2026-11-28"
-commit = "cf6e342"
+commit = "43cee4e"
 
 [conditions]
 air_c = 20.0
@@ -54,8 +54,8 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "data/tires/ff1600_rear_placeholder.toml" = "558e4fa3e3b8eb1b3697d1e625975c87913babb19b27c34d4a5e49c99f113003"
 "data/tracks/zandvoort.ground" = "fea057f7057f3fe5f7aeb58e698c5d3a1bc9967701a25a3c9615240b8fed0d92"
 "data/tracks/zandvoort.height" = "beea54e586045f7664e326677acbbde034da06604108d9564c37f328c2cf5e4c"
-"data/tracks/zandvoort.scenery.toml" = "c15f39a4e4cd3523019970d289f2f63f21191ce5e04ac8b5d02c77f07407e50b"
-"data/tracks/zandvoort.toml" = "c56b68b86d0e58fa9812035cc7911bb0d24df9922419446d07f0ac4dfa704a33"
+"data/tracks/zandvoort.scenery.toml" = "0f28c0aebf861593287191d8d46544ab097ce55a05f2c50dee845d731f1182ce"
+"data/tracks/zandvoort.toml" = "79f3f551269fbb0491abcf93a85820f8103f79e8a1db64dfa62f0ba82fda75cb"
 "data/wheels/ff1600_front_placeholder.toml" = "57f86c2bcaea8b6d0229017ad73e0049d9730734f3cff2ace405e9ab451e9cd9"
 "data/wheels/ff1600_rear_placeholder.toml" = "81c70dc71f15b6947175c7c57851c108e5d8df3321952580a312799af3934593"
 
