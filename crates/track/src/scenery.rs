@@ -1523,7 +1523,7 @@ mod tests {
         if let Some(g) = &sc.gantry {
             let st = track.stations()[0];
             let on_pit_wall = track.pit_wall_offset(0).iter().flatten().any(|&o| (o - g.half_span).abs() < 1e-9);
-            assert!(g.half_span > st.half_width + track.kerb_strip(0)[0].max(track.kerb_strip(0)[1]) || (on_pit_wall && g.half_span > st.half_width + 0.5), "gantry posts {:.2} m out", g.half_span);
+            assert!(g.half_span > st.half_width + track.kerb_strip(0)[0].max(track.kerb_strip(0)[1]) || (on_pit_wall && g.half_span > st.half_width + crate::PIT_TIGHT_STRIP), "gantry posts {:.2} m out", g.half_span);
             assert!(g.clearance >= 5.0);
         }
         for p in sc.marshal_posts.iter().chain(sc.brake_boards.iter().map(|b| &b.at)) {

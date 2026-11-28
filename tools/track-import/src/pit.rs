@@ -23,6 +23,8 @@ const PUSH_DILATE: f64 = 30.0;
 const PUSH_SIGMA: f64 = 20.0;
 const PUSH_FADE: f64 = 100.0;
 pub const WALL_ROOM: f64 = 1.7;
+pub const WALL_ROOM_MIN: f64 = 0.45;
+const WALL_FACE: f64 = 0.15;
 const BUILDING_CLEAR: f64 = 1.5;
 const BARRIER_CLEAR: f64 = 0.3;
 const MIN_WIDTH: f64 = 5.0;
@@ -117,6 +119,7 @@ pub struct Built {
     pub lefts: Vec<P>,
     pub half: Vec<f64>,
     pub min_gap: Option<f64>,
+    pub short: Option<f64>,
     pub report: Vec<String>,
 }
 
@@ -143,7 +146,6 @@ impl Lap<'_> {
 }
 
 pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, lap: &Lap, origin: (f64, f64, f64), width_setting: Option<f64>, bounds: &Bounds) -> Result<Built, String> {
-    let clear = WALL_ROOM;
     let mut report = Vec::new();
     let mut centre = smooth_open(&resample_open(points, 1.0), OUTLINE_SIGMA);
     let m = centre.len();
@@ -215,7 +217,7 @@ pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, l
                 if d > 60.0 || from_end(k) < END_TAPER + fade {
                     return 0.0;
                 }
-                (0.5 * lap.stations[i][4] + clear + half[k] - d).max(0.0)
+                (0.5 * lap.stations[i][4] + room_from_lap(lap, i, centre[k], bounds.barriers) + half[k] - d).max(0.0)
             })
             .collect();
         let reach = (PUSH_DILATE / ds).round() as usize;
@@ -305,6 +307,35 @@ pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, l
         let line = if bounds.inner.is_empty() { "" } else { " or the line drawn for it" };
         report.push(format!("pit lane: its inner side trimmed by up to {off_lap:.1} m back to the lap's asphalt edge{line} past the first and last {END_TAPER} m"));
     }
+    let to_wall: Vec<f64> = (0..m)
+        .map(|k| {
+            if from_end(k) < END_TAPER + fade || trim_in[k] > 1e-3 {
+                return 0.0;
+            }
+            let (i, d) = lap.nearest(centre[k]);
+            let room = room_from_lap(lap, i, centre[k], bounds.barriers);
+            if room >= WALL_ROOM {
+                return 0.0;
+            }
+            let near = d - half[k] - 0.5 * lap.stations[i][4];
+            (near - room).min(width - 2.0 * half[k]).max(0.0)
+        })
+        .collect();
+    let eroded: Vec<f64> = (0..m).map(|k| to_wall[k.saturating_sub(reach)..(k + reach + 1).min(m)].iter().copied().fold(f64::INFINITY, f64::min)).collect();
+    let grow = smooth_values(&eroded, 3.0 / ds);
+    let mut widened: f64 = 0.0;
+    for k in 0..m {
+        let g = grow[k].min(to_wall[k]);
+        if g > 1e-3 {
+            let dir = away(k);
+            half[k] += 0.5 * g;
+            centre[k] = (centre[k].0 - dir.0 * 0.5 * g, centre[k].1 - dir.1 * 0.5 * g);
+            widened = widened.max(g);
+        }
+    }
+    if widened > 0.0 {
+        report.push(format!("pit lane: its inner side widened by up to {widened:.1} m to the face of the mapped wall between it and the lap"));
+    }
     let lefts = left_normals(&centre);
 
     let mut z = Vec::with_capacity(m);
@@ -328,6 +359,8 @@ pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, l
     let z = smooth_values(&z, HEIGHT_SIGMA.max(2.0 * dtm.pixel.0) / ds);
 
     let mut min_gap: Option<f64> = None;
+    let mut short: Option<f64> = None;
+    let mut by_wall = 0.0;
     let mut beside = 0.0;
     for k in 0..m {
         if from_end(k) < END_TAPER + fade {
@@ -336,15 +369,20 @@ pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, l
         let (i, d) = lap.nearest(centre[k]);
         let gap = d - half[k] - 0.5 * lap.stations[i][4];
         if gap < 15.0 {
+            let room = room_from_lap(lap, i, centre[k], bounds.barriers);
             beside += ds;
+            if room < WALL_ROOM {
+                by_wall += ds;
+            }
             min_gap = Some(min_gap.map_or(gap, |g: f64| g.min(gap)));
+            short = Some(short.map_or(gap - room, |g: f64| g.min(gap - room)));
         }
     }
     let length = polyline_length(&centre);
     report.push(format!("pit lane {length:.0} m, {width:.1} m wide ({width_source}), narrowing to {:.1} and {:.1} m where it leaves and rejoins the lap", 2.0 * end_half[0], 2.0 * end_half[1]));
     if let Some(g) = min_gap {
         report.push(format!(
-            "pit lane: beside the lap for {beside:.0} m, its near edge {g:.1} m or more from the lap's asphalt (room for the lap's grass strip and the pit wall; pushed out up to {pushed:.1} m to make it)"
+            "pit lane: beside the lap for {beside:.0} m, its near edge {g:.1} m or more from the lap's asphalt ({WALL_ROOM} m for the lap's grass strip and the pit wall, or at the face of a mapped wall between them, for {by_wall:.0} m; pushed out up to {pushed:.1} m to make it)"
         ));
     }
 
@@ -356,7 +394,21 @@ pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, l
         ks.push(m - 1);
     }
     let knots = ks.iter().map(|&k| [centre[k].0 - origin.0, centre[k].1 - origin.1, z[k] - origin.2, 2.0 * half[k]]).collect();
-    Ok(Built { knots, width, width_source, centre, lefts, half, min_gap, report })
+    Ok(Built { knots, width, width_source, centre, lefts, half, min_gap, short, report })
+}
+
+fn room_from_lap(lap: &Lap, i: usize, p: P, walls: &[Vec<P>]) -> f64 {
+    let s = lap.stations[i];
+    let lap_half = 0.5 * s[4];
+    let (dx, dy) = (p.0 - s[0], p.1 - s[1]);
+    let len = dx.hypot(dy);
+    if len < 1e-9 {
+        return WALL_ROOM;
+    }
+    match ray_to_lines((s[0], s[1]), (dx / len, dy / len), walls, false) {
+        Some(t) if t >= lap_half && t + WALL_FACE < lap_half + WALL_ROOM => (t + WALL_FACE - lap_half).max(WALL_ROOM_MIN),
+        _ => WALL_ROOM,
+    }
 }
 
 fn dist(a: P, b: P) -> f64 {
@@ -495,5 +547,21 @@ mod tests {
         assert_eq!(ray_to_lines((0.0, 0.0), (-1.0, 0.0), &rail, false), None, "an open rail does not close back to its start");
         let closed = ray_to_lines((0.0, 0.0), (-1.0, 0.0), &rail, true);
         assert!(closed.is_some_and(|t| (t - 5.0).abs() < 1e-9), "a building's outline closes: {closed:?}");
+    }
+
+    #[test]
+    fn the_lane_starts_at_a_walls_face_between_it_and_the_lap() {
+        let lift = crate::elevation::Lift::none();
+        let stations = [[0.0, 0.0, 0.0, 0.0, 12.0]];
+        let lap = Lap { stations: &stations, lift: &lift };
+        let lane = (0.0, -12.0);
+        let wall_at = |y: f64| vec![vec![(-20.0, y), (20.0, y)]];
+        let room = room_from_lap(&lap, 0, lane, &wall_at(-6.5));
+        assert!((room - (0.5 + WALL_FACE)).abs() < 1e-9, "a wall 0.5 m off the asphalt: room {room:.2} m");
+        assert_eq!(room_from_lap(&lap, 0, lane, &wall_at(-6.1)), WALL_ROOM_MIN, "a wall at the asphalt's edge leaves the least room");
+        assert_eq!(room_from_lap(&lap, 0, lane, &[]), WALL_ROOM, "no wall: room for the grass strip and a pit wall");
+        assert_eq!(room_from_lap(&lap, 0, lane, &wall_at(-9.0)), WALL_ROOM, "a wall further out than the usual room is not the pit wall");
+        assert_eq!(room_from_lap(&lap, 0, lane, &wall_at(-5.0)), WALL_ROOM, "a wall on the lap's asphalt is not between them");
+        assert_eq!(room_from_lap(&lap, 0, lane, &wall_at(6.5)), WALL_ROOM, "a wall on the far side");
     }
 }

@@ -349,6 +349,8 @@ const STRIPE: f64 = 1.0;
 pub(crate) const PIT_SKIRT: f64 = 1.0;
 const PIT_WALL_ROOM: f64 = PIT_SKIRT;
 const PIT_MIN_STRIP: f64 = 0.5;
+const PIT_SKIRT_MIN: f64 = 0.05;
+pub(crate) const PIT_TIGHT_STRIP: f64 = KERB_RAMP + 0.1;
 const PIT_VERGE_TAPER: f64 = 0.5;
 const VERGE_DROP_MIN_WIDTH: f64 = 0.1;
 const VERGE_SLOPE_MIN_WIDTH: f64 = 0.5;
@@ -485,6 +487,7 @@ pub struct PitStation {
     pub half_width: f64,
     pub lap_index: usize,
     pub lap_offset: f64,
+    pub skirt: [f64; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -511,6 +514,30 @@ impl PitLane {
         let p = &self.stations[k];
         p.lap_offset * self.side - p.half_width
     }
+
+    fn near_skirt(&self, k: usize, lap_left: Vec3, lateral: f64) -> f64 {
+        let p = &self.stations[k];
+        if lateral.abs() < p.half_width {
+            return PIT_SKIRT;
+        }
+        p.skirt[facing_lap(p.left, lap_left, lateral)]
+    }
+}
+
+fn facing_lap(lane_left: Vec3, lap_left: Vec3, lateral: f64) -> usize {
+    usize::from(lane_left.dot(lap_left) * lateral < 0.0)
+}
+
+fn near_skirt_for_gap(gap: f64) -> f64 {
+    if (PIT_SKIRT_MIN + PIT_TIGHT_STRIP..PIT_SKIRT + PIT_MIN_STRIP).contains(&gap) {
+        (gap - PIT_MIN_STRIP).max(PIT_SKIRT_MIN).min(gap - PIT_TIGHT_STRIP)
+    } else {
+        PIT_SKIRT
+    }
+}
+
+fn lap_strip_floor(room: f64) -> f64 {
+    if room < PIT_SKIRT { PIT_TIGHT_STRIP } else { PIT_MIN_STRIP }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -547,6 +574,7 @@ pub struct Track {
     pit: Option<PitLane>,
     pit_base: usize,
     pit_near: Vec<[f64; 2]>,
+    pit_room: Vec<[f64; 2]>,
     pit_clipped: Vec<[bool; 2]>,
     inner_limit: Vec<[f64; 2]>,
     band: usize,
@@ -695,9 +723,9 @@ impl Track {
             Some(p) => Some(pit_lane(p, &stations, def.spacing).map_err(TrackError::Invalid)?),
             None => None,
         };
-        let pit_near = match &pit {
+        let (pit_near, pit_room) = match &pit {
             Some(p) => pit_beside(p, &stations),
-            None => vec![[f64::INFINITY; 2]; n],
+            None => (vec![[f64::INFINITY; 2]; n], vec![[PIT_WALL_ROOM; 2]; n]),
         };
 
         let mut kerb_kinds = if def.kerbs.is_empty() {
@@ -771,7 +799,7 @@ impl Track {
         let mut pit_clipped = vec![[false; 2]; n];
         for i in 0..n {
             for side in 0..2 {
-                let limit = pit_near[i][side] - PIT_WALL_ROOM;
+                let limit = pit_near[i][side] - pit_room[i][side];
                 let flat = runoff[i][side].map_or(VERGE_FLAT, |r| r.depth);
                 if limit < neighbour_limit[i][side] && limit < stations[i].half_width + kerb_strip[i][side] + flat + verge_slope {
                     neighbour_limit[i][side] = limit;
@@ -780,7 +808,7 @@ impl Track {
             }
         }
         let clip_outer: Vec<[Option<f64>; 2]> = (0..n)
-            .map(|i| std::array::from_fn(|side| pit_clipped[i][side].then(|| neighbour_limit[i][side].max(stations[i].half_width + PIT_MIN_STRIP))))
+            .map(|i| std::array::from_fn(|side| pit_clipped[i][side].then(|| neighbour_limit[i][side].max(stations[i].half_width + lap_strip_floor(pit_room[i][side])))))
             .collect();
         let mut pit_shaped = pit_clipped.clone();
         let taper_span = (outer / (PIT_VERGE_TAPER * ds)).ceil() as isize;
@@ -835,7 +863,7 @@ impl Track {
                 let strip_drop = GRASS_DROP + (own_strip - GRASS_DROP) * height;
                 let (flat, slope) = bends::fit_verge(flat, verge_slope, inner_limit[i % n][side] - kerb_end);
                 let band_width = zone.map_or(0.0, |r| r.paved).min(flat);
-                let floor = if pit_clipped[i % n][side] { half + PIT_MIN_STRIP } else { kerb_end + 0.1 };
+                let floor = if pit_clipped[i % n][side] { half + lap_strip_floor(pit_room[i % n][side]) } else { kerb_end + 0.1 };
                 let near = neighbour_limit[i % n][side].max(floor);
                 let strip_end = kerb_end.min(near - 0.1);
                 let mut across = [half - LINE_WIDTH, half, half + KERB_RAMP, kerb_end.min(strip_end), kerb_end + flat, kerb_end + flat + slope, 0.0];
@@ -920,7 +948,7 @@ impl Track {
             if let Some(p) = &pit {
                 for (k, ps) in p.stations.iter().enumerate().step_by(stride) {
                     if p.near_edge(k) > stations[ps.lap_index].half_width + kerb_strip[ps.lap_index][0].max(kerb_strip[ps.lap_index][1]) {
-                        samples.extend([-1.0, 1.0].map(|sign| ps.centre + ps.left * (sign * (ps.half_width + PIT_SKIRT))));
+                        samples.extend([(-1.0, ps.skirt[0]), (1.0, ps.skirt[1])].map(|(sign, skirt)| ps.centre + ps.left * (sign * (ps.half_width + skirt))));
                     }
                 }
             }
@@ -1041,6 +1069,7 @@ impl Track {
             pit,
             pit_base,
             pit_near,
+            pit_room,
             pit_clipped,
             inner_limit,
             band,
@@ -1181,7 +1210,7 @@ impl Track {
         let i = index % self.stations.len();
         let outer = self.verge_outer(i);
         std::array::from_fn(|side| {
-            let skirt = self.pit_near[i][side] - PIT_SKIRT;
+            let skirt = self.pit_near[i][side] - self.pit_room[i][side];
             (self.pit_clipped[i][side] && (skirt - outer[side]).abs() < 0.05).then_some(outer[side])
         })
     }
@@ -1686,6 +1715,7 @@ fn pit_lane(def: &PitLaneDefinition, stations: &[Station], spacing: f64) -> Resu
             half_width: 0.5 * sample[4],
             lap_index: i,
             lap_offset: (centre - st.centre).dot(st.left),
+            skirt: [PIT_SKIRT; 2],
         });
     }
     for (end, p) in [("entry", &out[0]), ("exit", &out[m - 1])] {
@@ -1701,10 +1731,24 @@ fn pit_lane(def: &PitLaneDefinition, stations: &[Station], spacing: f64) -> Resu
         }
     }
     let far = out.iter().max_by(|a, b| a.lap_offset.abs().total_cmp(&b.lap_offset.abs())).map_or(1.0, |p| p.lap_offset);
-    Ok(PitLane { stations: out, length, side: if far > 0.0 { 1.0 } else { -1.0 } })
+    let side = if far > 0.0 { 1.0 } else { -1.0 };
+    tighten_skirts_beside_the_lap(&mut out, stations, side);
+    Ok(PitLane { stations: out, length, side })
 }
 
-fn pit_beside(p: &PitLane, stations: &[Station]) -> Vec<[f64; 2]> {
+fn tighten_skirts_beside_the_lap(lane: &mut [PitStation], stations: &[Station], side: f64) {
+    let gap = |p: &PitStation| p.lap_offset * side - p.half_width - stations[p.lap_index].half_width;
+    let clear = PIT_SKIRT + PIT_MIN_STRIP;
+    let Some(first) = lane.iter().position(|p| gap(p) >= clear) else { return };
+    let last = lane.iter().rposition(|p| gap(p) >= clear).unwrap_or(first);
+    for p in &mut lane[first..=last] {
+        let st = &stations[p.lap_index];
+        let skirt = near_skirt_for_gap(gap(p));
+        p.skirt[facing_lap(p.left, st.left, p.lap_offset)] = skirt;
+    }
+}
+
+fn pit_beside(p: &PitLane, stations: &[Station]) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
     let cell = 30.0;
     let key = |v: Vec3| ((v.x / cell).floor() as i64, (v.y / cell).floor() as i64);
     let mut buckets: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
@@ -1717,6 +1761,7 @@ fn pit_beside(p: &PitLane, stations: &[Station]) -> Vec<[f64; 2]> {
         .iter()
         .map(|st| {
             let mut near = [f64::INFINITY; 2];
+            let mut room = [PIT_WALL_ROOM; 2];
             let forward = Vec3::new(st.tangent.x, st.tangent.y, 0.0).try_normalize().unwrap_or(Vec3::X);
             let (kx, ky) = key(st.centre);
             let r = ((60.0 + widest) / cell).ceil() as i64;
@@ -1730,13 +1775,17 @@ fn pit_beside(p: &PitLane, stations: &[Station]) -> Vec<[f64; 2]> {
                         }
                         let lateral = d.dot(st.left);
                         let side = if lateral.abs() < ps.half_width { usize::from(p.side > 0.0) } else { usize::from(lateral > 0.0) };
-                        near[side] = near[side].min(lateral.abs() - ps.half_width);
+                        let edge = lateral.abs() - ps.half_width;
+                        if edge < near[side] {
+                            near[side] = edge;
+                            room[side] = p.near_skirt(k, st.left, lateral);
+                        }
                     }
                 }
             }
-            near
+            (near, room)
         })
-        .collect()
+        .unzip()
 }
 
 fn pit_nodes(p: &PitLane, stations: &[Station], terrain: &Terrain) -> Vec<Node> {
@@ -1745,8 +1794,8 @@ fn pit_nodes(p: &PitLane, stations: &[Station], terrain: &Terrain) -> Vec<Node> 
         let h = ps.half_width;
         for j in 0..PIT_RING {
             let d = match j {
-                0 => -(h + PIT_SKIRT),
-                j if j == PIT_RING - 1 => h + PIT_SKIRT,
+                0 => -(h + ps.skirt[0]),
+                j if j == PIT_RING - 1 => h + ps.skirt[1],
                 j => -h + 2.0 * h * (j - 1) as f64 / PIT_STRIPS as f64,
             };
             let mut q = ps.centre + ps.left * d;
@@ -2905,10 +2954,10 @@ mod pit_tests {
     fn verge_stops_at_the_pit_wall() {
         let track = zandvoort();
         let pit = track.pit_lane().unwrap();
-        let i = 40;
-        let k = pit.stations().iter().position(|p| p.lap_index == i).unwrap();
+        let roomy = |k: usize| pit.near_edge(k) - track.stations()[pit.stations()[k].lap_index].half_width >= PIT_SKIRT + PIT_MIN_STRIP + 0.1;
+        let k = (0..pit.stations().len()).find(|&k| roomy(k) && pit.stations()[k].skirt == [PIT_SKIRT; 2] && track.pit_wall_offset(pit.stations()[k].lap_index)[0].is_some()).expect("a stretch with room for the lap's strip and a full skirt");
+        let i = pit.stations()[k].lap_index;
         let near = pit.near_edge(k);
-        assert!((near - 8.0).abs() < 0.1, "the lane's near edge {near:.2} m out");
         let outer = track.verge_outer(i)[0];
         let wall = track.pit_wall_offset(i)[0].expect("a pit wall beside the lane");
         assert!((outer - (near - PIT_WALL_ROOM)).abs() < 0.05, "verge ends {outer:.2} m out");
@@ -2924,6 +2973,30 @@ mod pit_tests {
         }
         let p = Vec3::new(ends[0].centre.x, ends[0].centre.y, ends[0].centre.z + 1.0);
         assert_eq!(track.material_at(p), Material::Asphalt);
+    }
+
+    #[test]
+    fn a_lane_at_a_wall_by_the_lap_keeps_a_strip_and_a_narrow_skirt() {
+        let track = zandvoort();
+        let pit = track.pit_lane().unwrap();
+        let i = 40;
+        let k = pit.stations().iter().position(|p| p.lap_index == i).unwrap();
+        let half = track.stations()[i].half_width;
+        let near = pit.near_edge(k);
+        assert!((0.45..0.7).contains(&(near - half)), "the lane's near edge {:.2} m off the lap's asphalt", near - half);
+        let skirt = pit.stations()[k].skirt.into_iter().fold(f64::INFINITY, f64::min);
+        assert!(skirt < PIT_SKIRT, "the near skirt {skirt:.2} m");
+        let outer = track.verge_outer(i)[0];
+        assert!(outer >= half + PIT_TIGHT_STRIP - 0.01, "the lap's strip ends {:.2} m past its asphalt", outer - half);
+        assert!((outer - (near - skirt)).abs() < 0.05, "verge ends {outer:.2} m out, the skirt starts {:.2} m out", near - skirt);
+        let wall = track.pit_wall_offset(i)[0].expect("a pit wall between the lap and the lane");
+        assert!((wall - outer).abs() < 0.05, "wall at {wall:.2} m");
+        let (v, ix) = track.track_render_mesh();
+        let folds: Vec<_> = validate::mesh("track", &v, &ix, &validate::Limits::default(), |_| false)
+            .into_iter()
+            .filter(|f| matches!(f.kind, validate::Kind::FlippedNeighbour | validate::Kind::InvertedNormal))
+            .collect();
+        assert!(folds.is_empty(), "{} folded triangles, the first at s {:.0}", folds.len(), folds.first().and_then(|f| f.s).unwrap_or(0.0));
     }
 
     #[test]
@@ -3082,6 +3155,6 @@ mod height_tests {
                 digest.bytes(&v.to_bits().to_le_bytes());
             }
         }
-        assert_eq!((paved, digest.finish()), (101_898, 4_482_278_074_703_207_779), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455); the kerbs beside the MSC and Rolex paved run-off meet it, not grass (up to 3.5 cm, five kerb-end points now on the run-off, two on a kerb, APE-364); the last bits of sin, exp and powf as the portable maths library rounds them (APE-487); the pit lane 42 m shorter, entering at s 4000 and trimmed to the gore's line, the rail and the lap's edge, and the edges on the run to the line on the painted lines (APE-488, APE-490)");
+        assert_eq!((paved, digest.finish()), (102_551, 378_504_916_354_682_707), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455); the kerbs beside the MSC and Rolex paved run-off meet it, not grass (up to 3.5 cm, five kerb-end points now on the run-off, two on a kerb, APE-364); the last bits of sin, exp and powf as the portable maths library rounds them (APE-487); the pit lane 42 m shorter, entering at s 4000 and trimmed to the gore's line, the rail and the lap's edge, and the edges on the run to the line on the painted lines (APE-488, APE-490); the pit lane from the pit wall's face beside the run to the line (APE-491)");
     }
 }
