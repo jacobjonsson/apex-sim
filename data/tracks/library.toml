@@ -31,14 +31,14 @@ id = "zandvoort"
 file = "tracks/zandvoort.toml"
 name = "Zandvoort"
 layout = "Grand Prix"
-length_m = 4257
+length_m = 4256
 country = "NL"
 location = [52.38946, 4.54119]
 true_north_deg = 0.67
 time_zone = "Europe/Amsterdam"
 credits = "Terrain and surface: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DTM and DSM, via PDOK, CC0 1.0. Asphalt edges: aerial photo Luchtfoto 2024 Ortho 8 cm RGB (c) Beeldmateriaal Nederland, via PDOK, CC BY 4.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start line placed by hand from the aerial photo."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: CC0 1.0 (Actueel Hoogtebestand Nederland). Aerial photo: Creative Commons Attribution 4.0 (Beeldmateriaal Nederland)."
-robot_lap = [120.07, 121.07] # measured 2:00.572 (APE-459; 2:01.457 at APE-444)
+robot_lap = [120.81, 121.81] # measured 2:01.306 (APE-485, the refinement keeps no bump harder to steer; 2:00.572 at APE-459)
 
 [[track]]
 id = "magny_cours"
@@ -52,7 +52,7 @@ true_north_deg = -0.12
 time_zone = "Europe/Paris"
 credits = "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0. Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start line placed by hand from the aerial photo."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Licence Ouverte / Open Licence 2.0 (Etalab; IGN). Aerial photo: Licence Ouverte / Open Licence 2.0 (Etalab; IGN)."
-robot_lap = [124.22, 125.22] # measured 2:04.722 (APE-459; 2:05.759 at APE-444)
+robot_lap = [125.24, 126.24] # measured 2:05.742 (APE-485, the refinement keeps no bump harder to steer; 2:04.722 at APE-459)
 
 [[track]]
 id = "nurburgring_gp"
@@ -66,7 +66,7 @@ true_north_deg = 1.58
 time_zone = "Europe/Berlin"
 credits = "Terrain and surface: LVermGeo RLP DGM1 and DOM1 (2025), 1 m, ©GeoBasis-DE / LVermGeoRP (2026), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet]. Asphalt edges: aerial photo DOP20 (2023), 20 cm RGB, ©GeoBasis-DE / LVermGeoRP (2026), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet]. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; the ground under three bridges filled from the surface model."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Datenlizenz Deutschland - Namensnennung - Version 2.0 (GeoBasis-DE / LVermGeoRP). Aerial photo: Datenlizenz Deutschland - Namensnennung - Version 2.0 (GeoBasis-DE / LVermGeoRP)."
-robot_lap = [142.51, 143.51] # measured 2:23.011 (APE-459; 2:24.035 at APE-444)
+robot_lap = [143.90, 144.90] # measured 2:24.395 (APE-485, the refinement keeps no bump harder to steer; 2:23.011 at APE-459)
 
 [[track]]
 id = "paul_ricard"
@@ -80,4 +80,4 @@ true_north_deg = -1.91
 time_zone = "Europe/Paris"
 credits = "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0. Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; pit lane drawn by hand from the aerial photo."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Licence Ouverte / Open Licence 2.0 (Etalab; IGN). Aerial photo: Licence Ouverte / Open Licence 2.0 (Etalab; IGN)."
-robot_lap = [150.29, 151.29] # measured 2:30.787 (APE-459; 2:31.775 at APE-444)
+robot_lap = [151.32, 152.32] # measured 2:31.822 (APE-485, the refinement keeps no bump harder to steer; 2:30.787 at APE-459)

@@ -201,6 +201,14 @@ fn beside(track: &Track, x: f64, y: f64, hint: Option<usize>) -> (usize, f64, bo
     (loc.index, loc.offset.abs() - st.half_width * st.bank.cos(), loc.offset > 0.0)
 }
 
+fn kerb_beside(track: &Track, k: usize, left: bool) -> f64 {
+    let s = track.stations()[k];
+    let strip = track.kerb_strip(k)[usize::from(left)];
+    let o = (if left { 1.0 } else { -1.0 }) * (s.half_width + 0.5 * strip);
+    let mid = s.centre + s.left * o;
+    if track.material_at(Vec3::new(mid.x, mid.y, 1e6)) == apex_track::Material::Kerb { strip } else { 0.0 }
+}
+
 fn resample(pts: &[[f64; 2]], step: f64) -> Vec<([f64; 2], [f64; 2])> {
     let mut out = Vec::new();
     let mut carry = 0.0;
@@ -296,19 +304,9 @@ struct Line {
     hits: Vec<(usize, Crossing)>,
 }
 
-pub fn measure(i: &Inputs, find: bool) -> Measured {
+fn mapped(i: &Inputs, g: &Ridges) -> (Vec<Barrier>, Vec<Check>) {
     let track = i.track;
     let st = track.stations();
-    let n = st.len();
-    let ds = track.length() / n as f64;
-    let g = Ridges::new(i);
-    let mut report = Vec::new();
-    report.push(format!(
-        "barriers: DSM ridges ({RIDGE_LOW}-{RIDGE_HIGH} m above the ground, narrow) on {:.1} % of the {} x {} pixels round the track",
-        100.0 * g.ridge.iter().filter(|&&r| r).count() as f64 / g.ridge.len().max(1) as f64,
-        g.cols,
-        g.rows
-    ));
     let to_local = |p: &(f64, f64)| {
         let (e, n) = (i.to_grid)(p);
         [e - i.origin.0, n - i.origin.1]
@@ -342,7 +340,7 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
         );
         let mut check = Check { way: Some(w.id), tags, kind, length: length(&pts), from_edge, s: st[at].s, left, status: Status::Far, shift: 0.0, prominence: 0.0, height: f64::NAN, on_fence: false, solid: 0.0 };
         if from_edge < REACH {
-            let (t, prominence, height) = profile(&g, &samples);
+            let (t, prominence, height) = profile(g, &samples);
             (check.shift, check.prominence, check.height) = (t, prominence, height);
             check.status = if prominence < PROMINENCE {
                 Status::Missing
@@ -380,7 +378,43 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
             b.points = moved;
         }
     }
-    let mut pushed = 0;
+    (barriers, checks)
+}
+
+pub fn edge_caps(i: &Inputs) -> Vec<Vec<[f64; 2]>> {
+    let g = Ridges::new(i);
+    let (barriers, checks) = mapped(i, &g);
+    barriers
+        .into_iter()
+        .filter(|b| {
+            let c = &checks[b.check];
+            let solid = match b.kind {
+                BarrierKind::Fence => false,
+                BarrierKind::CatchFence => c.prominence >= RAIL_UNDER,
+                _ => true,
+            };
+            solid && matches!(c.status, Status::Present | Status::Moved) && c.from_edge < NEAR_EDGE
+        })
+        .map(|b| b.points)
+        .collect()
+}
+
+
+pub fn measure(i: &Inputs, find: bool) -> Measured {
+    let track = i.track;
+    let st = track.stations();
+    let n = st.len();
+    let ds = track.length() / n as f64;
+    let g = Ridges::new(i);
+    let mut report = Vec::new();
+    report.push(format!(
+        "barriers: DSM ridges ({RIDGE_LOW}-{RIDGE_HIGH} m above the ground, narrow) on {:.1} % of the {} x {} pixels round the track",
+        100.0 * g.ridge.iter().filter(|&&r| r).count() as f64 / g.ridge.len().max(1) as f64,
+        g.cols,
+        g.rows
+    ));
+    let (mut barriers, mut checks) = mapped(i, &g);
+    let mut pushed: Vec<String> = Vec::new();
     for b in &mut barriers {
         let mut hint = None;
         let near = resample(&b.points, 2.0).iter().any(|(p, _)| {
@@ -392,26 +426,31 @@ pub fn measure(i: &Inputs, find: bool) -> Measured {
             continue;
         }
         let mut hint = None;
-        let mut moved = false;
+        let mut most = (0.0f64, 0.0f64);
         b.points = resample(&b.points, 2.0)
             .into_iter()
             .map(|(p, _)| {
                 let (k, d, left) = beside(track, p[0], p[1], hint);
                 hint = Some(k);
                 let s = st[k];
-                let strip = track.kerb_strip(k);
-                let to = s.half_width * (1.0 - s.bank.cos()) + strip[0].max(strip[1]) + CLEAR;
+                let to = s.half_width * (1.0 - s.bank.cos()) + kerb_beside(track, k, left) + CLEAR;
                 if d < -PUSH_IN || d >= to {
                     return p;
                 }
-                moved = true;
+                if to - d > most.0 {
+                    most = (to - d, s.s);
+                }
                 let o = (if left { 1.0 } else { -1.0 }) * (to - d);
                 [p[0] + s.left.x * o, p[1] + s.left.y * o]
             })
             .collect();
-        pushed += usize::from(moved);
+        if most.0 > 0.0 {
+            let c = &checks[b.check];
+            let name = c.way.map_or_else(|| c.tags.clone(), |w| format!("way {w}"));
+            pushed.push(format!("{name} by up to {:.2} m (s {:.0})", most.0, most.1));
+        }
     }
-    report.push(format!("barriers on or by the edge of the asphalt: {pushed} moved to {CLEAR} m beyond the (wider) kerb strip"));
+    report.push(format!("barriers on or by the edge of the asphalt: {} moved to {CLEAR} m beyond the asphalt, or the kerb on their side{}{}", pushed.len(), if pushed.is_empty() { "" } else { ": " }, pushed.join(", ")));
     for k in 0..barriers.len() {
         let c = &mut checks[barriers[k].check];
         if barriers[k].kind != BarrierKind::CatchFence || !matches!(c.status, Status::Present | Status::Moved) || c.prominence < RAIL_UNDER {

@@ -564,7 +564,8 @@ mod tests {
         assert_eq!(made, 0, "4000 lapping steps allocated {made} times: {by}");
 
         trace::start();
-        let mut w = (sc.setup)(&site, &params, 1).unwrap().start();
+        let fast = Params::of(sc, &[("speed".into(), 28.0)]);
+        let mut w = (sc.setup)(&site, &fast, 1).unwrap().start();
         let (made, by) = count(&mut w, 1, 6000);
         let hit = trace::finish();
         let trace: Vec<String> = hit.iter().map(Event::to_string).collect();
