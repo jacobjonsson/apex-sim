@@ -135,19 +135,19 @@ jobs:
 
       - name: cargo xtask verify --only clippy,test,lap
         shell: bash
-        run: bash .github/scripts/check.sh "Linux: clippy, tests, drive lap 3" out/verify/summary.json -- cargo xtask verify --only clippy,test,lap
+        run: bash .github/scripts/check.sh "Linux clippy, tests, drive lap 3" out/verify/summary.json -- cargo xtask verify --only clippy,test,lap
 
       - name: drive scenario all --seeds 4
         if: ${{ !cancelled() }}
         shell: bash
-        run: bash .github/scripts/check.sh "Linux: scenarios" out/scenario/result.json -- cargo run --release -p apex-drive -- scenario all --seeds 4
+        run: bash .github/scripts/check.sh "Linux scenarios" out/scenario/result.json -- cargo run --release -p apex-drive -- scenario all --seeds 4
 
       - name: cargo xtask envelope
         if: ${{ !cancelled() }}
         shell: bash
         env:
           DETAILS_MD: out/envelope/envelope.md
-        run: bash .github/scripts/check.sh "Linux: FF1600 envelope" out/envelope/result.json -- cargo xtask envelope
+        run: bash .github/scripts/check.sh "Linux FF1600 envelope" out/envelope/result.json -- cargo xtask envelope
 
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
