@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `tools/track-import/src/kerbs.rs` (`measure_with`, `Levels`, `PDOK_LEVELS`, `RLP_LEVELS`, `WINDOW`, `SHADE`, `MIN_SHADE`, `FLAT_FROM`, `FLAT_STRIPE`)
-- Issues: APE-354, APE-416
+- Issues: APE-354, APE-416, APE-455
 
 ## Context
 
@@ -19,6 +19,16 @@ heights.
   kerb's blocks (about 7 m at Zandvoort), so it always holds both
   colours. The band starts at the asphalt's edge, or within 2.5 m of it
   where it borders the road.
+- The photo is read every 0.2 m along the lap (about its pixel), between
+  the 1 m stations, not at the stations alone: a raised kerb's stripes
+  are about a metre long, so samples a metre apart alias on them, and
+  the kerbs changed by metres (Gerlachbocht's end by 7 m, one of Hans
+  Ernst's split in two) when the stations slid a fraction of a metre
+  along the lap with the asphalt unchanged. A station's window, its own
+  paint (for the trimmed ends), its shade and the grass check inside
+  the band read all the rows in or around it, and a kerb's ends are
+  placed to the row (0.2 m) past the end station where the window and
+  the station's paint still hold.
 - A kerb is a run of such stations, gaps up to 8 m closed (up to 30 m
   where the band stays white or painted: faded paint), at least 6 m
   long, its ends trimmed to the station's own paint. Its width is the
