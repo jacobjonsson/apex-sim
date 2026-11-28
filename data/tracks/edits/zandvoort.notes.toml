@@ -5,7 +5,7 @@
 id = "n1"
 at = [97408.95, 489403.05]
 s = 0.0
-status = "open"
+status = "answered"
 created = "2026-11-19T05:47:26Z"
 title = "Hand edits ready to review: APE-411, APE-384/360, APE-364, APE-363 (+ 3 edges from findings)"
 
@@ -13,6 +13,17 @@ title = "Hand edits ready to review: APE-411, APE-384/360, APE-364, APE-363 (+ 3
 author = "agent"
 time = "2026-11-19T05:47:26Z"
 text = "Seven edits in zandvoort.edits.toml, previewed, not applied.\nAPE-411 e1: Arie Luyendykbocht's outside edge (s 3630-3815) on the barrier's inner face in the photo: the edge comes in up to 2.1 m (s 3675); width 12.7 -> 10.7 m at s 3670.\nAPE-384 / APE-360 e2: T10's left edge (s 2420-2525) out to the painted line and kerb: up to +2.9 m (s 2455), width 11.6 -> 14.2 m; the 3.2 m kerb is measured again as 1.1 m.\nAPE-364 r1, r2: paved run-off over the MSC logo (T10 left, s 2440-2505, 11 m, 648 m2) and the Rolex logo (Kumho right, s 3413-3500, 12 m, 1004 m2).\nAPE-363: no edit; Hans Ernst's gravel is cut by the hairpin's inner limit in apex_track, see the note there.\nFrom the findings: e3 Hunserug left (s 860-970) back to the track-limit line out of the paved run-off (width 12.7 -> 9.65 m at s 900, held at the 9.6 m floor); e4, e5 the straight after T10 (s 2605-2740) both edges onto the lines (width 14.3 -> 11.8 m at s 2680).\nPreview: every edit applied, no new check warnings, lap 4256.9 -> 4253.8 m. Findings 62 -> 45 (fail 17 -> 16, warn 33 -> 19, info 12 -> 10); one new warn (s 3810-3816 right, the inside guard rail) is the raw photo search overshooting at 5 stations, the built edge did not move. Robot laps 3/3 valid both builds; lap 2 2:01.793 -> 2:01.714, inside the [121.20, 122.20] window.\nPlease review in Preview and apply when happy. Applying rewrites data/tracks/zandvoort.* (the FF1600 envelope's frozen inputs), so cargo xtask envelope will need review and its reference re-saved with your OK."
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-28T14:15:10Z"
+text = "APE-364 rechecked 2026-11-28 on today's build (frame-free kerbs and trees): r1 and r2 still apply cleanly, alone or with e2-e5. r1: left s 2440-2507, paved, 11 m, 665 m2 (632 m2 with e2-e5). r2: right s 3415-3502, paved, 12 m, 954 m2. Both reach the catch fence in the photo; at Kumho up to ~2 m of paint is left where the fence bulges out (an edit has one depth). Robot laps with r1 and r2 only: identical to the current track (2:05.229 / 2:01.376 / 2:00.921, 3/3 valid). The photo search can't find these by itself: the Rolex green is grass green, the MSC navy is barely bluer than shade, and the AHN4 DSM is as smooth on the paint as on grass. So the hand edits are the fix. Still waiting on your OK to apply."
+edits = ["r1"]
+
+[[note.thread]]
+author = "agent"
+time = "2026-11-28T14:44:57Z"
+text = "Applied r1 and r2 to data/ (Jacob's OK in chat, 2026-11-28). e2-e5 are set enabled = false in the edits file so the committed track rebuilds from it; flip them back to apply them later. Robot laps unchanged; FF1600 envelope: 0 of 549 metrics moved, the reference re-saved for the two changed track hashes."
 
 [[note]]
 id = "n2"

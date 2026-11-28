@@ -1,5 +1,6 @@
 [[edge]]
 id = "e2"
+enabled = false
 note = "APE-384 / APE-360 (finding f33): the left edge of the S after Mastersbocht (T10), s 2420-2525, on the inner side of the painted line and kerb in the photo (asphalt grey ~135, the paint 210-255, every 5 m). The build stopped 1.2-2.7 m short of it (2.68 m at s 2455) and filled the gap with a 3.2 m kerb"
 side = "left"
 points = [
@@ -29,6 +30,7 @@ points = [
 
 [[edge]]
 id = "e3"
+enabled = false
 note = "Findings f9-f13 (Hunserug, s 860-970 left): the left edge on the outer side of the painted track-limit line in the photo (track asphalt ~150, the line 210-225, the darker paved run-off beyond it ~117). The edge search found no edge on the paved run-off (filled, f10) and the build ran 2.2-3.1 m past the line into it (s 880-915, width 12.7 m at s 900 against ~9 m between the line and the right kerb). The width floor (typical - 1.5 m = 9.6 m) will still hold it at 9.6 m"
 side = "left"
 points = [
@@ -59,6 +61,7 @@ points = [
 
 [[edge]]
 id = "e4"
+enabled = false
 note = "Finding f35 (s 2645-2720 left, the straight after T10): the left edge on the outer side of the painted line in the photo (asphalt ~148, the line 200-238 at 5.6-6.1 m, grass ~110 beyond). The build ran up to 1.4 m past it into the grass (s 2680), the width 14.3 m against ~12 m between the lines"
 side = "left"
 points = [
@@ -82,6 +85,7 @@ points = [
 
 [[edge]]
 id = "e5"
+enabled = false
 note = "Finding f34 (s 2605-2740 right, the same straight): the right edge on the outer side of the painted line in the photo (asphalt ~160, the line at 5.5-5.9 m, the paddock's lighter paving beyond, so the search found no edge over 51 m). The build ran up to 1.2 m past it. s 2701-2719 left out: a truck and its shadow lie across the line in the photo"
 side = "right"
 points = [
