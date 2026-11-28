@@ -31,3 +31,7 @@ pub mod terrain;
 pub mod zones;
 pub mod recipe;
 pub mod rlp;
+
+pub fn slashed(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}

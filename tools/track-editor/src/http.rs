@@ -58,6 +58,10 @@ impl Response {
         Self::bytes(status, "application/json", body.to_string().into_bytes())
     }
 
+    pub fn no_content() -> Self {
+        Self::bytes(204, "text/plain", Vec::new())
+    }
+
     pub fn not_found() -> Self {
         Self::error(404, "not found")
     }

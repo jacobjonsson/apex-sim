@@ -77,7 +77,12 @@ track-editor fetch TRACK [--dry-run] [--force] [--far] [--yes]
   (`out/track-import/<stem>/`, or `diagnostics/` for a preview): the
   measurement's provenance (APE-412), below. The track files are the
   same with or without it.
-- `--summary FILE` writes JSON, also when the build fails:
+- `--summary FILE` writes JSON, also when the build fails. Without it a
+  build into the usual places (no `--out`) writes it where the editor's
+  Build tab reads its Last build: `out/track-editor/<id>/preview-summary.json`,
+  or `apply-summary.json` with `--apply` (APE-431); the editor's watcher
+  sends a `build` event when it changes, so a command-line rebuild shows
+  in an open editor:
 
   ```text
   { ok, recipe, output_dir, track_file, edits_file,
@@ -285,7 +290,7 @@ relative to the repository, with `/`.
 | Method and path | What |
 |---|---|
 | `GET /api/tracks` | `[TrackInfo]`: `id`, `name`, `file`, `recipe`, `raw`, `has_raw`, `built`, `epsg`, `country`, `layout`, `frozen` (a governed reference in `data/reference/`, the FF1600 envelope, pins its files: Zandvoort) |
-| `GET /api/track/{id}/geometry?build=` | the built track (below) |
+| `GET /api/track/{id}/geometry?build=` | the built track (below); `build=preview`: 204 when no preview is built |
 | `GET /api/track/{id}/layers` | `[{name, available}]`: which tile layers the track has data for |
 | `GET /api/track/{id}/tile/{layer}/{z}/{x}/{y}.png?build=` | a map tile (below) |
 | `GET /api/track/{id}/edits` | the edits file (below) |
@@ -296,7 +301,7 @@ relative to the repository, with `/`.
 | `POST /api/track/{id}/notes/{nid}/status` | `{status}`: `open`, `answered` or `resolved` |
 | `POST /api/track/{id}/build` | `{target: "preview" \| "apply", edits?: true, confirm?}`: a build job (below) |
 | `POST /api/track/{id}/lap` | `{build?: "current", laps?: 1}`: robot laps, a job (below) |
-| `GET /api/track/{id}/summary?target=preview\|apply\|lap` | `{path, mtime, summary}`: the last such job's summary JSON (kept across restarts) |
+| `GET /api/track/{id}/summary?target=preview\|apply\|lap` | `{path, mtime, summary}`: the last such build's summary JSON, by a job or `track-editor build` (kept across restarts); 204 with none yet |
 | `GET /api/track/{id}/diagnostics?build=` | `{build, dir, files: [{name, size, mtime}]}` |
 | `GET /api/track/{id}/diagnostics/{file}?build=` | one of them (png, txt, svg, csv; its own content type) |
 | `GET /api/track/{id}/findings?build=` | suspicious places to look at (below) |
@@ -443,6 +448,8 @@ their grid's datum minus `frame.origin[2]`.
   barriers: [{ offset, kind, solid, height }],     // every scenery barrier the line crosses
   pit: { edges: [offset, ...] } | null,      // the pit lane's edges crossed
   dtm: [z | null], dsm: [z | null],          // per sample; null without the raw data
+  height_edits: [{ id, offset, verge }],     // the edits file's enabled height edits at this s [m]
+  dtm_edited: [z | null] | null,             // dtm + those edits, whole to the edge + 2 m, faded over the verge
   photo: [[r, g, b] | null] | null,
   surface: [z],                              // the built track's render mesh where it is, else its terrain
   material: [asphalt | line | kerb | verge | gravel | runoff | terrain],
@@ -451,6 +458,16 @@ their grid's datum minus `frame.origin[2]`.
 
 A build is loaded once and kept while its files stand still, so a
 section answers in about a millisecond once the rasters are read.
+
+`dtm_edited` is where an edited build's ground goes: the DTM plus each
+height edit's offset at this station, by the import's own spline and
+blend (`apex_track_import::elevation::offset_at`). A `shift` edit's offset
+is its values; a `set` edit's is its height less the DTM under each
+point, which the import measures against its smoothed lap instead, so it
+can differ there by a few centimetres. Bank edits are not drawn. The
+chart and the browser draw it dashed in the DTM's colour, and
+`track-editor render` labels each elevation edit's points with their
+values.
 
 ### Mesh
 

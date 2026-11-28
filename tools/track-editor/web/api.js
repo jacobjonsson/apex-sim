@@ -22,6 +22,7 @@ async function call(method, path, body, signal) {
     if (e.name === 'AbortError') throw e;
     throw new ApiError(0, `the server does not answer (${e.message})`);
   }
+  if (res.status === 204) return null;
   const type = res.headers.get('content-type') || '';
   let data = null;
   if (type.includes('json')) data = await res.json().catch(() => null);

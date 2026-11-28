@@ -635,7 +635,7 @@ pub fn findings(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Value, St
             Some(m)
         }
         Err(_) => {
-            notes.push(format!("no {}: the measurement findings (unmeasured edges, edges off the measurement, plane fit) need a build by this importer; rebuild (track-editor build)", rel(ws, &csv_path)));
+            notes.push(format!("no {}: the measurement findings (unmeasured edges, edges off the measurement, plane fit) need a build by this importer; rebuild (track-editor build)", ws.rel(&csv_path)));
             None
         }
     };
@@ -682,16 +682,12 @@ pub fn findings(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Value, St
         "track": t.id,
         "build": build.name(),
         "length": round(lap.length, 2),
-        "csv": measured.is_some().then(|| rel(ws, &csv_path)),
+        "csv": measured.is_some().then(|| ws.rel(&csv_path)),
         "notes": notes,
         "counts": counts,
         "kinds": KINDS.iter().map(|(k, what)| json!({ "kind": k, "what": what })).collect::<Vec<_>>(),
         "findings": list,
     }))
-}
-
-fn rel(ws: &Workspace, p: &std::path::Path) -> String {
-    p.strip_prefix(ws.root()).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
 pub fn barrier_name(k: apex_track::scenery::BarrierKind) -> &'static str {

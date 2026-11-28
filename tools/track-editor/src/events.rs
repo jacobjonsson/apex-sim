@@ -71,12 +71,16 @@ pub fn build_files(ws: &Workspace, t: &TrackInfo, build: Build) -> Vec<PathBuf> 
 }
 
 fn look(ws: &Workspace, t: &TrackInfo) -> Seen {
-    let stamp = |files: Vec<PathBuf>| files.iter().map(|p| mtime_ms(p)).collect();
+    let stamp = |build, summary: &str| {
+        let mut files = build_files(ws, t, build);
+        files.push(ws.editor_dir(&t.id).join(summary));
+        files.iter().map(|p| mtime_ms(p)).collect()
+    };
     Seen {
         edits: ws.edits_path(t).and_then(|p| mtime_ms(&p)),
         notes: ws.notes_path(t).and_then(|p| mtime_ms(&p)),
-        current: stamp(build_files(ws, t, Build::Current)),
-        preview: stamp(build_files(ws, t, Build::Preview)),
+        current: stamp(Build::Current, "apply-summary.json"),
+        preview: stamp(Build::Preview, "preview-summary.json"),
     }
 }
 

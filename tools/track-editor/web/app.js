@@ -448,7 +448,7 @@ async function loadLastJobs() {
     const j = await full(build);
     if (j) app.lastBuild = { ...(j.result || {}), target: j.target, jobError: j.status === 'failed' ? j.error : null };
   } else {
-    try { app.lastBuild = { ...(await api.summary(id, 'preview')).summary, target: 'preview' }; } catch {  }
+    await refreshLastBuild('preview');
   }
   if (lap) {
     const j = await full(lap);
@@ -459,18 +459,26 @@ async function loadLastJobs() {
 
 async function loadPreview() {
   try {
-    app.geo.preview = prepareTrack(await api.geometry(app.track.id, 'preview'));
+    const g = await api.geometry(app.track.id, 'preview');
+    app.geo.preview = g ? prepareTrack(g) : null;
   } catch {
     app.geo.preview = null;
   }
+}
+
+async function refreshLastBuild(target) {
+  const id = app.track.id;
+  let s = null;
+  try { s = await api.summary(id, target); } catch {  }
+  if (s && app.track && app.track.id === id) app.lastBuild = { ...s.summary, target };
 }
 
 async function reloadGeometry(build) {
   const before = app.primary;
   const centre = before ? frameToGrid(before.origin, map.cx, map.cy) : null;
   try {
-    const g = prepareTrack(await api.geometry(app.track.id, build));
-    app.geo[build] = g;
+    const raw = await api.geometry(app.track.id, build);
+    app.geo[build] = raw ? prepareTrack(raw) : null;
   } catch (e) {
     if (build === 'preview') app.geo.preview = null;
     else { app.error('Cannot reload the track', e); return; }
@@ -887,7 +895,11 @@ function onEvent(ev) {
     case 'notes': if (ev.track === app.track.id) app.loadNotes(); break;
     case 'job': onJob(ev.job); break;
     case 'build':
-      if (ev.track === app.track.id && !(app.activeJob && app.activeJob.status === 'running')) reloadGeometry(ev.build || 'preview');
+      if (ev.track === app.track.id && !(app.activeJob && app.activeJob.status === 'running')) {
+        const build = ev.build || 'preview';
+        reloadGeometry(build);
+        refreshLastBuild(build === 'current' ? 'apply' : 'preview').then(() => renderPanel('build'));
+      }
       break;
     default: break;
   }

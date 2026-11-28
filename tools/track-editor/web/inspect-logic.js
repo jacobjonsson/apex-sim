@@ -70,6 +70,7 @@ export function heightRange(sec, { reach = 3, minSpan = 2 } = {}) {
   const take = (v) => { if (v != null && Number.isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; } };
   for (const v of sec.surface || []) take(v);
   for (const v of sec.dtm || []) take(v);
+  for (const v of sec.dtm_edited || []) take(v);
   if (!Number.isFinite(lo)) return [0, minSpan];
   const base = [lo, hi];
   for (const v of sec.dsm || []) if (v != null && v <= base[1] + reach) take(v);

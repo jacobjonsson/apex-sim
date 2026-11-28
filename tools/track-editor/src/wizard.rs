@@ -947,13 +947,13 @@ pub fn write_recipe(ws: &Workspace, i: &RecipeInput) -> Result<Value, Failure> {
     let track = ws.data.join("tracks").join(format!("{}.toml", i.id));
     let exists = path.exists();
     if exists && !replaceable(&path) {
-        return Err((409, format!("{} exists and was not written by the wizard: pick another id", rel(ws, &path))));
+        return Err((409, format!("{} exists and was not written by the wizard: pick another id", ws.rel(&path))));
     }
     if !exists && track.exists() {
-        return Err((409, format!("{} exists (another track): pick another id", rel(ws, &track))));
+        return Err((409, format!("{} exists (another track): pick another id", ws.rel(&track))));
     }
     if exists && !i.overwrite && !i.dry_run {
-        return Err((409, format!("{} exists: send \"overwrite\": true to replace it", rel(ws, &path))));
+        return Err((409, format!("{} exists: send \"overwrite\": true to replace it", ws.rel(&path))));
     }
     let old = if exists { Some(std::fs::read_to_string(&path).map_err(|e| (500, format!("{}: {e}", path.display())))?.replace("\r\n", "\n")) } else { None };
     let old_far = old.as_deref().is_some_and(|t| toml::from_str::<toml::Table>(t).is_ok_and(|t| t.contains_key("far")));
@@ -974,7 +974,7 @@ pub fn write_recipe(ws: &Workspace, i: &RecipeInput) -> Result<Value, Failure> {
     }
     Ok(json!({
         "id": i.id,
-        "path": rel(ws, &path),
+        "path": ws.rel(&path),
         "written": !i.dry_run,
         "replaced": exists && !i.dry_run,
         "exists": exists,
@@ -984,10 +984,6 @@ pub fn write_recipe(ws: &Workspace, i: &RecipeInput) -> Result<Value, Failure> {
         "track": format!("data/tracks/{}.toml", i.id),
         "text": text,
     }))
-}
-
-fn rel(ws: &Workspace, p: &Path) -> String {
-    p.strip_prefix(ws.root()).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
 fn size_bytes(s: &str) -> Option<u64> {
@@ -1044,9 +1040,9 @@ fn recipe_arg(server: &Server, id: &str) -> Result<String, Response> {
     check_id(id).map_err(bad)?;
     let path = recipe_path(&server.ws, id);
     if !path.is_file() {
-        return Err(Response::error(404, &format!("no recipe {}", rel(&server.ws, &path))));
+        return Err(Response::error(404, &format!("no recipe {}", server.ws.rel(&path))));
     }
-    Ok(rel(&server.ws, &path))
+    Ok(server.ws.rel(&path))
 }
 
 fn fetch_plan(server: &Server, id: &str) -> Answer {

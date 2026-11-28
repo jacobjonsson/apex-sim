@@ -97,7 +97,8 @@ pub fn section(server: &Server, e: &Entry, build: Build, s: f64, half: f64) -> R
             None => Value::Null,
         }
     };
-    let dtm = model(float(&e.dtm));
+    let dtm_pyr = float(&e.dtm);
+    let dtm = model(dtm_pyr.clone());
     let dsm = model(float(&e.dsm));
     let photo = match frame.and(e.photo.as_ref()).and_then(|p| server.rasters.photo(p).ok()) {
         Some(pyr) => json!(ds.iter().map(|&d| { let g = grid(d); pyr.levels[0].sample(g[0], g[1]).map(|c| c.map(|v| v.round() as u8)) }).collect::<Vec<_>>()),
@@ -122,6 +123,15 @@ pub fn section(server: &Server, e: &Entry, build: Build, s: f64, half: f64) -> R
         }
     }
     let level = st.half_width * st.bank.cos();
+    let edits = server.ws.edits_path(&e.info).and_then(|p| apex_track_import::edits::Edits::load(&p).ok()).unwrap_or_default();
+    let lifts = crate::elevation::height_lifts(&b, &edits, st.s, |g| dtm_pyr.as_ref()?.levels[0].sample(g[0], g[1]).map(f64::from));
+    let dtm_edited = match (&dtm, lifts.is_empty()) {
+        (Value::Array(raw), false) => {
+            json!(raw.iter().zip(&ds).map(|(z, &d)| z.as_f64().map(|z| r3(z + crate::elevation::lift_across(&lifts, level, d)))).collect::<Vec<_>>())
+        }
+        _ => Value::Null,
+    };
+    let height_edits: Vec<Value> = lifts.iter().map(|l| json!({ "id": l.id, "offset": r3(l.offset), "verge": l.verge })).collect();
     let strip = t.kerb_strip(i);
     let kinds = t.kerb_kinds()[i];
     let verge = t.verge_outer(i);
@@ -176,6 +186,8 @@ pub fn section(server: &Server, e: &Entry, build: Build, s: f64, half: f64) -> R
         "barriers": barriers,
         "pit": pit,
         "dtm": dtm,
+        "dtm_edited": dtm_edited,
+        "height_edits": height_edits,
         "dsm": dsm,
         "photo": photo,
         "surface": surface,
@@ -261,6 +273,10 @@ pub fn cli(server: &Server, e: &Entry, a: &crate::cli::Args) -> Result<(), Strin
         .map(|b| format!("{} {} ({}{:.1} m high)", num(&b["offset"]), b["kind"].as_str().unwrap_or("?"), if b["solid"] == Value::Bool(true) { "solid, " } else { "" }, b["height"].as_f64().unwrap_or(0.0)))
         .collect();
     outln!("barriers crossed: {}", if barriers.is_empty() { "none within reach".to_string() } else { barriers.join("; ") });
+    let lifted: Vec<String> = j["height_edits"].as_array().into_iter().flatten().map(|h| format!("{} {}", h["id"].as_str().unwrap_or("?"), num(&h["offset"]))).collect();
+    if !lifted.is_empty() {
+        outln!("height edits here (the edits file's, over the DTM; on the chart its dashed DTM + edit line): {} m", lifted.join(", "));
+    }
     if let Some(p) = j["pit"]["edges"].as_array() {
         outln!("pit lane edges: {}", p.iter().map(num).collect::<Vec<_>>().join(", "));
     }
@@ -276,6 +292,7 @@ pub fn cli(server: &Server, e: &Entry, a: &crate::cli::Args) -> Result<(), Strin
 struct Parsed {
     d: Vec<f64>,
     dtm: Vec<Option<f64>>,
+    dtm_edited: Vec<Option<f64>>,
     dsm: Vec<Option<f64>>,
     photo: Vec<Option<[u8; 3]>>,
     surface: Vec<f64>,
@@ -297,6 +314,7 @@ impl Parsed {
         Self {
             d: (0..n).map(|k| from + k as f64 * STEP).collect(),
             dtm: floats(&j["dtm"]),
+            dtm_edited: floats(&j["dtm_edited"]),
             dsm: floats(&j["dsm"]),
             photo,
             surface: floats(&j["surface"]).into_iter().map(|v| v.unwrap_or(0.0)).collect(),
@@ -350,7 +368,7 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
     let half = j["half"].as_f64().unwrap_or(HALF);
     let x = |d: f64| L + (half - d) / (2.0 * half) * (right - L);
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for v in sec.surface.iter().copied().chain(sec.dtm.iter().flatten().copied()) {
+    for v in sec.surface.iter().copied().chain(sec.dtm.iter().chain(&sec.dtm_edited).flatten().copied()) {
         lo = lo.min(v);
         hi = hi.max(v);
     }
@@ -371,7 +389,7 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
     let title = format!("{} {} S {:.1}  BANK {:.1} DEG  LEFT <  > RIGHT", j["track"].as_str().unwrap_or(""), j["build"].as_str().unwrap_or(""), j["s"].as_f64().unwrap_or(0.0), j["bank_deg"].as_f64().unwrap_or(0.0));
     c.text(L, 12.0, 2.0, &title.to_uppercase(), fg, None);
     let mut lx = L;
-    for (t, col) in [("SURFACE BY MATERIAL  ", fg), ("DTM  ", DTM), ("DSM (DASHED)  ", DSM), ("LEFT EDGE  ", colour::LEFT), ("RIGHT EDGE  ", colour::RIGHT), ("KERB OUTER (DASHED)", colour::RAISED)] {
+    for (t, col) in [("SURFACE BY MATERIAL  ", fg), ("DTM  ", DTM), ("DTM + EDIT (DASHED)  ", DTM), ("DSM (DASHED)  ", DSM), ("LEFT EDGE  ", colour::LEFT), ("RIGHT EDGE  ", colour::RIGHT), ("KERB OUTER (DASHED)", colour::RAISED)] {
         lx += c.text(lx, 40.0, 1.5, t, col, None);
     }
     let z_step = [0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0].into_iter().find(|s| s / (hi - lo) * (bottom - top) >= 40.0).unwrap_or(10.0);
@@ -429,6 +447,7 @@ fn chart(j: &Value, sec: &Parsed) -> crate::draw::Canvas {
     };
     series(&mut c, &sec.dsm, DSM, true);
     series(&mut c, &sec.dtm, DTM, false);
+    series(&mut c, &sec.dtm_edited, DTM, true);
     let first = sec.d.first().copied().unwrap_or(0.0);
     for b in j["barriers"].as_array().into_iter().flatten() {
         let off = b["offset"].as_f64().unwrap_or(0.0);

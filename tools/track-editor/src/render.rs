@@ -2,7 +2,7 @@ use crate::draw::{Canvas, Rgba};
 use crate::geometry::Built;
 use crate::notes::{Notes, Status};
 use crate::tiles::{Layer, Sources, View};
-use apex_track_import::edits::{Action, BarrierAction, Edits, GridPoint, Side};
+use apex_track_import::edits::{Action, BarrierAction, ElevationEdit, ElevationMode, ElevationWhat, Edits, GridPoint, Side};
 
 pub const MAX_PX: usize = 2000;
 
@@ -393,6 +393,14 @@ fn edits(c: &mut Canvas, v: &View, b: &Built, e: &Edits, k: f64) {
         c.disc(z, 4.0 * k, faded(on));
         label(c, a, &format!("{id} {what}"), faded(on), k);
     }
+    for x in &e.elevations {
+        let pts: Vec<GridPoint> = x.points.iter().map(|p| [p[0], p[1]]).collect();
+        line(c, &pts, x.enabled, &format!("{} {}", x.id, elevation_kind(x)));
+        for p in &x.points {
+            let at = grid_px(v, &[p[0], p[1]]);
+            label(c, [at[0], at[1] + 18.0 * k], &elevation_value(x, p[2]), faded(x.enabled), k);
+        }
+    }
     if let Some(p) = &e.pit_lane
         && let Some(pts) = &p.points
     {
@@ -402,6 +410,20 @@ fn edits(c: &mut Canvas, v: &View, b: &Built, e: &Edits, k: f64) {
         let p = grid_px(v, &s.at);
         c.disc(p, 5.0 * k, [255, 230, 0, 255]);
         label(c, p, "start", [255, 230, 0, 255], k);
+    }
+}
+
+fn elevation_kind(x: &ElevationEdit) -> String {
+    let what = if x.what == ElevationWhat::Height { "height" } else { "bank" };
+    let mode = if x.mode == ElevationMode::Set { "set" } else { "shift" };
+    format!("{what} {mode}")
+}
+
+fn elevation_value(x: &ElevationEdit, value: f64) -> String {
+    let unit = if x.what == ElevationWhat::Height { "m" } else { "deg" };
+    match x.mode {
+        ElevationMode::Shift => format!("{value:+.2} {unit}"),
+        ElevationMode::Set => format!("{value:.2} {unit}"),
     }
 }
 
