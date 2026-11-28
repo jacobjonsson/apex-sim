@@ -336,7 +336,8 @@ minutes, and checks every named metric (~550) against
 fails, a value that moved or a changed frozen input (car, tire, wheel,
 track, spec files by SHA-256) needs review. `--twice` also checks the
 two runs agree bit for bit; `--save` rewrites the reference. Agents may
-re-save it themselves when a change is meant to move the car (early in
+re-save it themselves (on Windows: the reference holds the Windows
+build's numbers; off Windows run it with `--bands-only`, APE-387) when a change is meant to move the car (early in
 development, Jacob's call): nothing out of band, and every move listed,
 before -> after, in the issue's closing comment, in a commit
 of its own that says so; `--only CASE`. `cargo xtask

@@ -675,6 +675,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "its digest holds the MSVC C library's rounding of sin, exp and powf (APE-487)")]
     fn procedural_far_land_meshes_are_unchanged() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let (file, want) = ("tracks/zandvoort.toml", [0xbef2_1eca_cd1c_a25du64, 0xa551_2e08_9089_a19c, 0x7726_8056_87ec_bb49]);

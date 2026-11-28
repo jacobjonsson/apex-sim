@@ -121,7 +121,9 @@ mod tests {
         assert_eq!(resolve(&ws, "zandvoort").unwrap(), want);
         let abs = ws.root().join("data/tracks/import/zandvoort.toml");
         assert_eq!(resolve(&ws, &abs.to_string_lossy()).unwrap(), want);
-        assert_eq!(resolve(&ws, &abs.to_string_lossy().replace('/', "\\")).unwrap(), want);
+        if cfg!(windows) {
+            assert_eq!(resolve(&ws, &abs.to_string_lossy().replace('/', "\\")).unwrap(), want);
+        }
         assert_eq!(resolve(&ws, "../../data/tracks/import/zandvoort.toml").unwrap(), want);
         assert_eq!(resolve(&ws, "paul_ricard").unwrap().0, "data/tracks/import/paul_ricard.toml");
         let e = resolve(&ws, "spa").unwrap_err();

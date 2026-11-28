@@ -3036,6 +3036,7 @@ mod height_tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "its digest holds the MSVC C library's rounding of sin, exp and powf (APE-487)")]
     fn the_paved_surface_is_felt_as_before_the_verge_was_split() {
         let track = zandvoort_with(|_| {});
         let mut points = vec![];
