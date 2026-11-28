@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use apex_core::surface::SurfaceProperties;
 use apex_tire::{Ambient, BrushInput, BrushState, Carcass, HeatFlows, HeatInput, ThermalState, Tire, TireForces, TireInput};
 use serde::Deserialize;
@@ -306,7 +307,7 @@ impl<const N: usize> Wheels<N> {
         let s = &tire.structure;
         let blend = |moving: f64, still: f64| moving * (1.0 - w) + still * w;
         let cap_x = blend(MAX_SLIP_RATIO * sigma_x, STANDSTILL_SLIDING_FACTOR * peak_x / s.longitudinal_carcass_stiffness);
-        let cap_y = blend(MAX_SLIP_ANGLE.tan() * sigma_y, STANDSTILL_SLIDING_FACTOR * peak_y / s.lateral_carcass_stiffness);
+        let cap_y = blend(MAX_SLIP_ANGLE.ptan() * sigma_y, STANDSTILL_SLIDING_FACTOR * peak_y / s.lateral_carcass_stiffness);
         let ux_free = relax(ux0, slip_velocity_x, speed / sigma_x, dt);
         let uy_free = relax(uy0, -input.vy, speed / sigma_y, dt);
         self.deflection_x[i] = ux_free.clamp(-cap_x, cap_x);
@@ -321,7 +322,7 @@ impl<const N: usize> Wheels<N> {
             let extra = (true_slip - out.slip_ratio.abs()).max(0.0) * (1.0 - w);
             out.slip_ratio += extra * out.slip_ratio.signum();
         }
-        out.slip_angle = (self.deflection_y[i] / sigma_y).atan();
+        out.slip_angle = (self.deflection_y[i] / sigma_y).patan();
         let mut f = tire.mf.forces(&TireInput { fz, slip_angle: out.slip_angle, slip_ratio: out.slip_ratio, camber: input.camber, grip });
 
         f.fx += p.low_speed_damping_x * rate_x * w;
@@ -344,7 +345,7 @@ impl<const N: usize> Wheels<N> {
         };
         let reference = input.vx.abs().max(BRUSH_SLIP_SPEED_FLOOR);
         out.slip_ratio = slip_velocity_x / reference;
-        out.slip_angle = (-input.vy).atan2(reference);
+        out.slip_angle = (-input.vy).patan2(reference);
         let half_length = tire.brush_half_length(fz);
         let temperature = match brush.friction {
             Some(law) if !self.thermal_grip[i] => law.reference_temperature(),
@@ -375,7 +376,7 @@ impl<const N: usize> Wheels<N> {
         let twist_relaxation = input.vx.abs() / tire.twist_relaxation_length(fz, input.camber);
         self.twist[i] = relax(twist0, input.yaw_rate, twist_relaxation, dt).clamp(-max_twist, max_twist);
         let raw_rate = (self.twist[i] - twist0) / dt;
-        self.twist_rate[i] += (raw_rate - self.twist_rate[i]) * (1.0 - (-dt / TWIST_RATE_FILTER).exp());
+        self.twist_rate[i] += (raw_rate - self.twist_rate[i]) * (1.0 - (-dt / TWIST_RATE_FILTER).pexp());
         -(s.torsional_stiffness * self.twist[i] + s.torsional_damping * self.twist_rate[i]).clamp(-max_bore, max_bore)
     }
 
@@ -464,13 +465,13 @@ fn relax(x: f64, source: f64, rate: f64, dt: f64) -> f64 {
     if a < 1e-12 {
         x + source * dt
     } else {
-        let decay = (-a).exp();
-        x * decay + source * (-(-a).exp_m1()) / rate
+        let decay = (-a).pexp();
+        x * decay + source * (-(-a).pexp_m1()) / rate
     }
 }
 
 fn low_speed_weight(speed: f64, threshold: f64) -> f64 {
-    if speed >= threshold { 0.0 } else { 0.5 * (1.0 + (PI * speed / threshold).cos()) }
+    if speed >= threshold { 0.0 } else { 0.5 * (1.0 + (PI * speed / threshold).pcos()) }
 }
 
 #[cfg(test)]
@@ -506,7 +507,7 @@ mod tests {
         w.set_thermal(apex_tire::ThermalState::uniform(amb));
         let (fz, vx) = (1500.0, 25.0);
         w.set_rolling(vx, fz);
-        let vy = -vx * 4f64.to_radians().tan();
+        let vy = -vx * 4f64.to_radians().ptan();
         let input = WheelInput { fz, vx, vy, ..Default::default() };
         let mut first = WheelOutput::default();
         let mut out = WheelOutput::default();
@@ -552,7 +553,7 @@ mod tests {
             w.step(&input(1.0), 1e-3);
         }
         let out = w.step(&input(0.0), 1e-3);
-        let full_sliding = (3.0 * w.tire().mf.peak_lateral(fz, 0.0) / w.tire().mf.cornering_stiffness(fz, 0.0)).atan();
+        let full_sliding = (3.0 * w.tire().mf.peak_lateral(fz, 0.0) / w.tire().mf.cornering_stiffness(fz, 0.0)).patan();
         assert!(out.slip_angle.abs() <= full_sliding + 1e-9, "slip angle {} deg", out.slip_angle.to_degrees());
         assert!(out.slip_angle.abs().to_degrees() < 12.0);
     }
@@ -562,7 +563,7 @@ mod tests {
         let mut w = bare_wheel();
         let fz = CORNER_MASS * crate::GRAVITY;
         w.set_rolling(20.0, fz);
-        let vy = -20.0 * 60f64.to_radians().tan();
+        let vy = -20.0 * 60f64.to_radians().ptan();
         let mut out = WheelOutput::default();
         for _ in 0..500 {
             out = w.step(&WheelInput { fz, vx: 20.0, vy, ..Default::default() }, 1e-3);
@@ -678,7 +679,7 @@ mod tests {
         let (fz, vx) = (1500.0, 25.0);
         let run = |w: &mut Wheel, alpha_deg: f64| {
             w.set_rolling(vx, fz);
-            let vy = -vx * alpha_deg.to_radians().tan();
+            let vy = -vx * alpha_deg.to_radians().ptan();
             (0..300).map(|_| w.step(&WheelInput { fz, vx, vy, ..Default::default() }, 1e-3)).last().unwrap()
         };
         let law = thermal_wheel().tire().brush.unwrap().friction.expect("the FF1600 front has a friction law");
@@ -702,7 +703,7 @@ mod tests {
     #[test]
     fn brush_heats_with_the_slip_power_at_any_step() {
         let (fz, vx, seconds) = (1500.0, 25.0, 20.0);
-        let vy = -vx * 2.5f64.to_radians().tan();
+        let vy = -vx * 2.5f64.to_radians().ptan();
         let warm = |rate: f64| {
             let mut w = thermal_wheel();
             w.set_tire_model(TireModel::Brush).unwrap();
@@ -757,9 +758,9 @@ mod tests {
     fn brush_parks_on_a_slope_and_pulls_away() {
         let mut w = brush_wheel();
         let dt = 1e-3;
-        let theta = 0.2f64.atan();
-        let fz = CORNER_MASS * crate::GRAVITY * theta.cos();
-        let downhill = CORNER_MASS * crate::GRAVITY * theta.sin();
+        let theta = 0.2f64.patan();
+        let fz = CORNER_MASS * crate::GRAVITY * theta.pcos();
+        let downhill = CORNER_MASS * crate::GRAVITY * theta.psin();
         let (mut vx, mut x) = (0.0, 0.0);
         let step = |w: &mut Wheel, drive: f64, brake: f64, vx: &mut f64, x: &mut f64| {
             let out = w.step(&WheelInput { fz, vx: *vx, drive_torque: drive, brake_torque: brake, ..Default::default() }, dt);
@@ -902,13 +903,13 @@ mod tests {
         let fz = c.fz();
         let sigma_y = c.wheel.tire().relaxation_length_y(fz, 0.0);
         let target = 2.0_f64.to_radians();
-        let vy = -30.0 * target.tan();
+        let vy = -30.0 * target.ptan();
         let dt = 1e-4;
         let mut t = 0.0;
         loop {
             let out = c.wheel.step(&WheelInput { fz, vx: 30.0, vy, ..Default::default() }, dt);
             t += dt;
-            if out.slip_angle.tan() >= (1.0 - (-1.0f64).exp()) * target.tan() {
+            if out.slip_angle.ptan() >= (1.0 - (-1.0f64).pexp()) * target.ptan() {
                 break;
             }
         }

@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use super::calibrate::{self, AXIS_NAMES, ClutchChoice, Kind, Pedal, Step};
 use super::settings::Field;
 use super::{CAR_ROWS_SHOWN, CarInfo, MainItem, Menu, Screen, TRACK_ROWS_SHOWN, TrackInfo, TrackOption};
@@ -225,7 +226,7 @@ fn track_map(ui: &mut Ui, t: &TrackInfo, [x, y, w, h]: [f32; 4], weight: f32) {
     ui.o.polyline(&pts, true, (7.0 * weight + 1.5) * k, [0.70, 0.71, 0.72, 1.0]);
     if let [p0, p1, ..] = pts[..] {
         let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
-        let len = dx.hypot(dy).max(1e-3);
+        let len = dx.phypot(dy).max(1e-3);
         let (ux, uy) = (dx / len, dy / len);
         let (nx, ny) = (-uy, ux);
         let half = (16.0 * weight + 5.0) * k;

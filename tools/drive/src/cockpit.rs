@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::car_model::{SKIN_SIZE, cowl_top};
 use crate::scene::{Snapshot, shift_light_rpm};
 use crate::skin::{Layout, Strokes, coverage, noise, uv_extent};
@@ -30,7 +31,7 @@ pub fn wheel_pose(steering_wheel_angle: f64) -> Transform {
 pub fn rim_angle(pose: &Transform) -> f64 {
     let marker = pose.transform_point(Vec3::new(0.0, 0.0, RIM_RADIUS)) - WHEEL_CENTRE;
     let mount = wheel_mount();
-    marker.dot(Vec3::Y).atan2(marker.dot(mount.rotate(Vec3::Z)))
+    marker.dot(Vec3::Y).patan2(marker.dot(mount.rotate(Vec3::Z)))
 }
 
 const DASH_FACE: f64 = 0.396;
@@ -204,7 +205,7 @@ fn ring(radius: f64, tube_r: f64, segments: usize, around: usize) -> Mesh {
     let profile: Vec<[f64; 2]> = (0..around)
         .map(|k| {
             let a = TAU * k as f64 / around as f64;
-            [radius + tube_r * a.cos(), tube_r * a.sin()]
+            [radius + tube_r * a.pcos(), tube_r * a.psin()]
         })
         .collect();
     let mut m = lathe_uv(&profile, segments, true);
@@ -234,7 +235,7 @@ pub fn wheel_parts(segments: usize, around: usize) -> (Mesh, Mesh, Mesh) {
     for &theta in &SPOKES {
         let (a, b) = (Vec3::new(DISH, 0.0, r_in), Vec3::new(0.0, 0.0, r_out));
         let d = b - a;
-        let tilt = Quat::from_axis_angle(Vec3::Y, d.x.atan2(d.z));
+        let tilt = Quat::from_axis_angle(Vec3::Y, d.x.patan2(d.z));
         let bar = cuboid(Vec3::new(0.006, 0.026, d.length())).transformed(tilt, (a + b) * 0.5);
         spokes.append(&bar.transformed(Quat::from_axis_angle(Vec3::X, -theta), Vec3::ZERO));
     }
@@ -483,7 +484,7 @@ fn deflector_foot(y: f64) -> (Vec3, f64) {
 fn deflector() -> (Mesh, Mesh) {
     const N: usize = 13;
     let ys: Vec<f64> = (0..N).map(|k| -DEFLECTOR_HALF_WIDTH + 2.0 * DEFLECTOR_HALF_WIDTH * k as f64 / (N - 1) as f64).collect();
-    let lean = DEFLECTOR_LEAN.tan();
+    let lean = DEFLECTOR_LEAN.ptan();
     let rings: Vec<[Vec3; 4]> = ys
         .iter()
         .map(|&y| {
@@ -631,7 +632,7 @@ pub fn print_textures() -> MeshTextures {
     let srgb = |c: [f32; 3]| -> [u8; 4] {
         let e = |v: f32| {
             let v = v.clamp(0.0, 1.0);
-            let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.ppowf(1.0 / 2.4) - 0.055 };
             (s * 255.0).round() as u8
         };
         [e(c[0]), e(c[1]), e(c[2]), 255]
@@ -668,7 +669,7 @@ pub fn print_textures() -> MeshTextures {
                         (c, rough, h)
                     }
                     Print::Webbing => {
-                        let rib = (TAU * (u + v) / (0.0012 * WEBBING_SCALE)).sin();
+                        let rib = (TAU * (u + v) / (0.0012 * WEBBING_SCALE)).psin();
                         let shade = 0.9 + 0.08 * rib + 0.06 * (noise([u / 0.004, v / 0.004], 3) - 0.5);
                         (WEBBING_COLOR.map(|s| s * shade as f32), 0.75, 0.00008 * rib * WEBBING_SCALE)
                     }
@@ -892,7 +893,7 @@ mod tests {
         assert!(u < -0.01, "turning left moves the marker left in the view: {u}");
         let screen_angle = |a: f64| {
             let (u, v) = image(a);
-            (-(u - centre.0)).atan2(v - centre.1)
+            (-(u - centre.0)).patan2(v - centre.1)
         };
         let mut last = screen_angle(-1.5);
         for k in -14..=15 {
@@ -901,7 +902,7 @@ mod tests {
             assert!(s > last, "image angle must rise with the steering angle ({a})");
             last = s;
         }
-        assert!((wheel_pose(PI).transform_point(Vec3::new(0.0, 0.0, RIM_RADIUS)).z - (WHEEL_CENTRE.z - RIM_RADIUS * COLUMN_TILT.cos())).abs() < 1e-12);
+        assert!((wheel_pose(PI).transform_point(Vec3::new(0.0, 0.0, RIM_RADIUS)).z - (WHEEL_CENTRE.z - RIM_RADIUS * COLUMN_TILT.pcos())).abs() < 1e-12);
         assert!(close(rim_angle(&wheel_pose(QUARTER)), QUARTER, 1e-12));
     }
 
@@ -935,8 +936,8 @@ mod tests {
             (0..=400).all(|k| {
                 let p = EYE + (target - EYE) * (f64::from(k) / 400.0);
                 let local = pose.inverse_transform_point(p);
-                let radial = local.y.hypot(local.z) - RIM_RADIUS;
-                radial.hypot(local.x) > GRIP_RADIUS
+                let radial = local.y.phypot(local.z) - RIM_RADIUS;
+                radial.phypot(local.x) > GRIP_RADIUS
             })
         };
         let cowl_top = Vec3::new(0.405, 0.0, 0.745);
@@ -1045,7 +1046,7 @@ mod tests {
                 (0..=400).all(|k| {
                     let q = EYE + (target - EYE) * (f64::from(k) / 400.0);
                     let local = pose.inverse_transform_point(q);
-                    (local.y.hypot(local.z) - RIM_RADIUS).hypot(local.x) > GRIP_RADIUS
+                    (local.y.phypot(local.z) - RIM_RADIUS).phypot(local.x) > GRIP_RADIUS
                 }),
                 "{} hidden by the rim",
                 s.label
@@ -1100,7 +1101,7 @@ mod tests {
             orientation: wheel_mount(),
             vertical_fov: 0.9,
         };
-        let px = 120.0 / (0.45f64.tan() * back);
+        let px = 120.0 / (0.45f64.ptan() * back);
         for angle in [QUARTER, -QUARTER, 0.0] {
             let snap = Snapshot { position: origin, steering_wheel_angle: angle, rpm: 3000.0, rev_limit: 6800.0, ..Default::default() };
             let mut meshes = Vec::new();
@@ -1116,11 +1117,11 @@ mod tests {
                 [shot.rgba[i], shot.rgba[i + 1], shot.rgba[i + 2]]
             };
             let r = RIM_RADIUS * px;
-            let (u, v) = (120.0 - r * angle.sin(), 120.0 - r * angle.cos());
+            let (u, v) = (120.0 - r * angle.psin(), 120.0 - r * angle.pcos());
             let marker = at(u, v);
             let yellow = i32::from(marker[0].min(marker[1])) - i32::from(marker[2]);
             assert!(yellow > 60 && marker[0] >= 90, "angle {angle}: marker {marker:?} at ({u:.0}, {v:.0})");
-            let (u2, v2) = (120.0 + r * angle.sin(), 120.0 - r * angle.cos());
+            let (u2, v2) = (120.0 + r * angle.psin(), 120.0 - r * angle.pcos());
             if angle != 0.0 {
                 let other = at(u2, v2);
                 assert!(other.iter().all(|&c| c < 90), "angle {angle}: rim {other:?} at ({u2:.0}, {v2:.0})");

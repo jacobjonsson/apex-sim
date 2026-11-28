@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use serde::Deserialize;
 
 const ZERO_CELSIUS: f64 = 273.15;
@@ -167,16 +168,16 @@ impl FrictionLaw {
         let dx = x - self.hysteresis_log_speed;
         if dx > 0.0 {
             let h = dx / self.hysteresis_glassy_width.unwrap_or(self.hysteresis_width);
-            self.hysteresis_glassy_level + (1.0 - self.hysteresis_glassy_level) * (-0.5 * h * h).exp()
+            self.hysteresis_glassy_level + (1.0 - self.hysteresis_glassy_level) * (-0.5 * h * h).pexp()
         } else {
             let h = dx / self.hysteresis_width;
-            (-0.5 * h * h).exp()
+            (-0.5 * h * h).pexp()
         }
     }
 
     pub fn adhesion(&self, x: f64) -> f64 {
         let a = x - self.adhesion_log_speed;
-        (-self.adhesion_c * a * a).exp()
+        (-self.adhesion_c * a * a).pexp()
     }
 
     pub fn master(&self, x: f64) -> f64 {
@@ -190,12 +191,12 @@ impl FrictionLaw {
 
     pub fn temperature_grip(&self, temperature: f64, mu_scale: f64) -> f64 {
         let rise = self.flash_per_stress(GRIP_SPEED) * mu_scale * self.reference_pressure_kpa * 1e3 / self.flash_contact_fraction;
-        let (x, shift) = (GRIP_SPEED.log10(), self.shift());
+        let (x, shift) = (GRIP_SPEED.plog10(), self.shift());
         self.flashed(&shift, x, temperature, rise) / self.flashed(&shift, x, self.reference_temperature(), rise)
     }
 
     pub fn curve(&self, speed: f64, temperature: f64) -> f64 {
-        self.master(speed.max(self.min_sliding_speed).log10() + self.log_shift(temperature))
+        self.master(speed.max(self.min_sliding_speed).plog10() + self.log_shift(temperature))
     }
 
     pub fn flash_per_stress(&self, speed: f64) -> f64 {
@@ -215,7 +216,7 @@ impl FrictionLaw {
             self.reference_pressure_kpa * 1e3
         } else {
             let p_ref = self.reference_pressure_kpa * 1e3;
-            p_ref * (pressure.max(0.0) / p_ref).powf(beta)
+            p_ref * (pressure.max(0.0) / p_ref).ppowf(beta)
         }
     }
 
@@ -223,13 +224,13 @@ impl FrictionLaw {
         if self.pressure_sensitivity == 0.0 || pressure <= 0.0 {
             1.0
         } else {
-            (pressure / (self.reference_pressure_kpa * 1e3)).powf(-self.pressure_sensitivity)
+            (pressure / (self.reference_pressure_kpa * 1e3)).ppowf(-self.pressure_sensitivity)
         }
     }
 
     pub fn at(&self, speed: f64, temperature: f64, pressure: f64, mu_scale: f64) -> FrictionStep {
         let v = speed.max(self.min_sliding_speed);
-        let log_speed = v.log10();
+        let log_speed = v.plog10();
         let flash = self.flash_per_stress(v) * mu_scale / self.flash_contact_fraction;
         let shift = self.shift();
         let cold = self.master(log_speed + shift.at(temperature));
@@ -295,7 +296,7 @@ impl FrictionStep {
         } else if memory >= COLD_MEMORY {
             hot
         } else {
-            hot + (self.cold_cell() - hot) * (-memory).exp()
+            hot + (self.cold_cell() - hot) * (-memory).pexp()
         }
     }
 
@@ -429,7 +430,7 @@ pub(crate) mod tests {
         let hot = s.hot();
         let rise = l.flash_per_stress(v) * scale * hot * p / l.flash_contact_fraction;
         assert!((s.mean_flash_temperature() - rise).abs() < 1e-3 * rise, "{} vs {rise}", s.mean_flash_temperature());
-        let x = |t: f64| v.log10() + l.log_shift(t);
+        let x = |t: f64| v.plog10() + l.log_shift(t);
         let w = l.hysteresis_share;
         assert!((hot - (w * l.hysteresis(x(t)) + (1.0 - w) * l.adhesion(x(t + rise)))).abs() < 1e-5);
         assert!((s.cold() - l.curve(v, t)).abs() < 1e-12);
@@ -456,7 +457,7 @@ pub(crate) mod tests {
         let mut l = FrictionLaw { pressure_sensitivity: 0.0, ..law() };
         assert_eq!(l.pressure_factor(2e5), 1.0);
         l.pressure_sensitivity = 0.1;
-        assert!((l.pressure_factor(2e5) - (2e5 / 1.05e5f64).powf(-0.1)).abs() < 1e-12);
+        assert!((l.pressure_factor(2e5) - (2e5 / 1.05e5f64).ppowf(-0.1)).abs() < 1e-12);
         assert!(l.validate().is_ok());
         assert!(FrictionLaw { flash_contact_fraction: 0.0, ..l }.validate().is_err());
         assert!(FrictionLaw { hysteresis_share: 1.5, ..l }.validate().is_err());

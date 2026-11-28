@@ -1,3 +1,5 @@
+#![deny(clippy::disallowed_methods)]
+use apex_core::fmath::PortableMath;
 use apex_core::clock::FixedStep;
 use apex_core::rig_summary::{RigSummary, quote};
 use apex_core::telemetry::{Channel, Recorder};
@@ -380,7 +382,7 @@ fn transient(new_wheel: &dyn Fn(TireModel) -> Wheel, with_brush: bool) -> Record
     for tick in 0..=steps {
         let t = tick as f64 * dt;
         let alpha = if t >= STEP_AT { STEP_DEG.to_radians() } else { 0.0 };
-        let input = WheelInput { fz, vx: SPEED, vy: -SPEED * alpha.tan(), ..Default::default() };
+        let input = WheelInput { fz, vx: SPEED, vy: -SPEED * alpha.ptan(), ..Default::default() };
         let outs: Vec<_> = wheels.iter_mut().map(|w| w.step(&input, dt)).collect();
         let mut row = vec![t, alpha.to_degrees()];
         row.extend(outs.iter().map(|o| o.forces.fy));
@@ -486,16 +488,16 @@ fn brush_vs_mf(tire: &Tire, brush: &Brush, loads: &[f64]) -> Recorder {
     println!(
         "  patch length at {fz:.0} N: {:.0} mm (Tremlett: {:.0} mm); trail column: brush / MF",
         2e3 * tire.brush_half_length(fz),
-        56.0 * (fz / 1e3).powf(0.7)
+        56.0 * (fz / 1e3).ppowf(0.7)
     );
     rec
 }
 
 fn slope(mut wheel: Wheel, mass: f64) -> Recorder {
     let dt = FixedStep::from_rate_hz(1000, 1).dt();
-    let theta = 0.2f64.atan();
-    let fz = mass * GRAVITY * theta.cos();
-    let downhill = mass * GRAVITY * theta.sin();
+    let theta = 0.2f64.patan();
+    let fz = mass * GRAVITY * theta.pcos();
+    let downhill = mass * GRAVITY * theta.psin();
     let torque = 2.0 * downhill * wheel.tire().loaded_radius(fz);
     let mut rec = Recorder::new(vec![Channel::new("time", "s"), Channel::new("position", "mm"), Channel::new("speed", "m/s"), Channel::new("fx", "N")]);
     let (mut vx, mut x) = (0.0, 0.0);
@@ -543,9 +545,9 @@ fn cost(new_wheel: &dyn Fn(TireModel) -> Wheel) {
         let start = Instant::now();
         for i in 0..STEPS {
             let phase = i as f64 * dt;
-            let alpha = 6f64.to_radians() * (phase * 3.0).sin();
+            let alpha = 6f64.to_radians() * (phase * 3.0).psin();
             let brake = if (phase * 0.5).fract() < 0.2 { 400.0 } else { 0.0 };
-            let input = WheelInput { fz, vx: 30.0, vy: -30.0 * alpha.tan(), brake_torque: brake, drive_torque: 60.0, ..Default::default() };
+            let input = WheelInput { fz, vx: 30.0, vy: -30.0 * alpha.ptan(), brake_torque: brake, drive_torque: 60.0, ..Default::default() };
             sink += w.step(&input, dt).forces.fy;
         }
         let us = start.elapsed().as_secs_f64() * 1e6 / STEPS as f64;
@@ -841,7 +843,7 @@ fn step_steer_relaxation(mut wheel: Wheel, fz: f64) -> f64 {
     wheel.set_thermal_grip(false);
     wheel.set_rolling(SPEED, fz);
     let alpha = 0.25f64.to_radians();
-    let forces: Vec<f64> = (0..800).map(|_| wheel.step(&WheelInput { fz, vx: SPEED, vy: -SPEED * alpha.tan(), ..Default::default() }, dt).forces.fy).collect();
+    let forces: Vec<f64> = (0..800).map(|_| wheel.step(&WheelInput { fz, vx: SPEED, vy: -SPEED * alpha.ptan(), ..Default::default() }, dt).forces.fy).collect();
     let steady = forces[forces.len() - 1];
     let mut before = 0.0;
     forces
@@ -969,7 +971,7 @@ fn thermal(mut wheel: Wheel, grip: &dyn Fn(&Wheel) -> f64, model: &str) -> Recor
     let mut first_fy = None;
     for (name, alpha_deg, seconds) in PHASES {
         println!("  -- {name}");
-        let vy = -SPEED * alpha_deg.to_radians().tan();
+        let vy = -SPEED * alpha_deg.to_radians().ptan();
         let steps = (seconds / dt).round() as usize;
         let mut peak_grip: f64 = 0.0;
         for i in 1..=steps {

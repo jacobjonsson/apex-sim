@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use crate::brakes::{by_temperature, interpolate, relax};
 use serde::Deserialize;
 use std::f64::consts::PI;
@@ -52,7 +53,7 @@ type Charges = [Charge; MAX_CYLINDERS];
 const BURN_ANGLE: f64 = 45.0 * PI / 180.0;
 
 const WIEBE_A: f64 = 5.0;
-const WIEBE_M: f64 = 2.0;
+const WIEBE_M: i32 = 2;
 
 const GAUSS_8: [(f64, f64); 4] = [
     (0.183_434_642_495_649_8, 0.362_683_783_378_362),
@@ -106,15 +107,15 @@ impl OilParams {
     pub fn viscosity(&self, temperature: f64) -> f64 {
         let [v40, v100] = self.viscosity;
         let c = 95.0;
-        let b = (v40 / v100).ln() / (1.0 / (40.0 + c) - 1.0 / (100.0 + c));
-        v100 * (b * (1.0 / (temperature - ZERO_CELSIUS + c) - 1.0 / (100.0 + c))).exp()
+        let b = (v40 / v100).pln() / (1.0 / (40.0 + c) - 1.0 / (100.0 + c));
+        v100 * (b * (1.0 / (temperature - ZERO_CELSIUS + c) - 1.0 / (100.0 + c))).pexp()
     }
 
     pub fn friction_factor(&self, temperature: f64) -> f64 {
         if temperature >= self.warm {
             return 1.0;
         }
-        (self.viscosity(temperature) / self.viscosity(self.warm)).powf(self.friction_exponent)
+        (self.viscosity(temperature) / self.viscosity(self.warm)).ppowf(self.friction_exponent)
     }
 
     pub fn idle_factor(&self, temperature: f64) -> f64 {
@@ -180,13 +181,13 @@ impl CompressionParams {
     }
 
     fn compressed(&self, v: f64) -> f64 {
-        (self.volume(PI) / v).powf(POLYTROPIC)
+        (self.volume(PI) / v).ppowf(POLYTROPIC)
     }
 
     fn closed_work(&self, charge: Charge, from: f64, to: f64) -> f64 {
         let bdc = self.volume(PI);
         let n = POLYTROPIC;
-        ATMOSPHERE * (charge.a * bdc.powf(n) * (to.powf(1.0 - n) - from.powf(1.0 - n)) / (1.0 - n) - charge.b * (to - from))
+        ATMOSPHERE * (charge.a * bdc.ppowf(n) * (to.ppowf(1.0 - n) - from.ppowf(1.0 - n)) / (1.0 - n) - charge.b * (to - from))
     }
 
     fn phase(&self, i: usize, angle: f64) -> f64 {
@@ -245,7 +246,7 @@ impl CompressionParams {
     }
 
     fn leak(&self, angle: f64, dt: f64, charges: &mut Charges) {
-        let keep = (-dt / LEAK_TIME).exp();
+        let keep = (-dt / LEAK_TIME).pexp();
         for (i, c) in charges.iter_mut().enumerate().take(self.cylinders as usize) {
             let phi = self.phase(i, angle);
             if phi.abs() < PI {
@@ -265,7 +266,7 @@ impl CompressionParams {
                         return 0.0;
                     }
                     let c = charges[i];
-                    ATMOSPHERE * (c.a * self.compressed(self.volume(phi)) - c.b) * 0.5 * swept * phi.sin()
+                    ATMOSPHERE * (c.a * self.compressed(self.volume(phi)) - c.b) * 0.5 * swept * phi.psin()
                 })
                 .sum();
         }
@@ -275,12 +276,12 @@ impl CompressionParams {
 
     fn volume(&self, phi: f64) -> f64 {
         let (swept, clearance) = self.volumes();
-        clearance + 0.5 * swept * (1.0 - phi.cos())
+        clearance + 0.5 * swept * (1.0 - phi.pcos())
     }
 
     fn burnt(&self, phi: f64) -> f64 {
         let s = ((phi - self.burn_start()) / BURN_ANGLE).clamp(0.0, 1.0);
-        (1.0 - (-WIEBE_A * s.powf(WIEBE_M + 1.0)).exp()) / (1.0 - (-WIEBE_A).exp())
+        (1.0 - (-WIEBE_A * s.powi(WIEBE_M + 1)).pexp()) / (1.0 - (-WIEBE_A).pexp())
     }
 
     fn burn_rate(&self, phi: f64) -> f64 {
@@ -288,7 +289,7 @@ impl CompressionParams {
         if !(0.0..=1.0).contains(&s) {
             return 0.0;
         }
-        WIEBE_A * (WIEBE_M + 1.0) * s.powf(WIEBE_M) * (-WIEBE_A * s.powf(WIEBE_M + 1.0)).exp() / BURN_ANGLE / (1.0 - (-WIEBE_A).exp())
+        WIEBE_A * f64::from(WIEBE_M + 1) * s.powi(WIEBE_M) * (-WIEBE_A * s.powi(WIEBE_M + 1)).pexp() / BURN_ANGLE / (1.0 - (-WIEBE_A).pexp())
     }
 
     fn burn_integral(&self, phi: f64) -> f64 {
@@ -298,7 +299,7 @@ impl CompressionParams {
             return 0.0;
         }
         let half = 0.5 * (end - start);
-        let f = |theta: f64| self.burn_rate(theta) * self.volume(theta).powf(POLYTROPIC - 1.0);
+        let f = |theta: f64| self.burn_rate(theta) * self.volume(theta).ppowf(POLYTROPIC - 1.0);
         [start, start + half]
             .iter()
             .map(|&from| {
@@ -308,16 +309,29 @@ impl CompressionParams {
             .sum()
     }
 
+    fn whole_burn_integral(&self) -> f64 {
+        self.burn_integral(self.burn_start() + BURN_ANGLE)
+    }
+
     fn burn_work(&self, phi: f64) -> f64 {
+        self.burn_work_given(phi, self.whole_burn_integral())
+    }
+
+    fn burn_work_given(&self, phi: f64, whole_burn_integral: f64) -> f64 {
         if phi <= self.burn_start() {
             return 0.0;
         }
         let phi = phi.min(PI);
-        (self.burnt(phi) - self.burn_integral(phi) * self.volume(phi).powf(1.0 - POLYTROPIC)) / (POLYTROPIC - 1.0)
+        let integral = if phi >= self.burn_start() + BURN_ANGLE { whole_burn_integral } else { self.burn_integral(phi) };
+        (self.burnt(phi) - integral * self.volume(phi).ppowf(1.0 - POLYTROPIC)) / (POLYTROPIC - 1.0)
     }
 
     fn heat_for(&self, indicated: f64) -> f64 {
-        indicated * CYCLE / f64::from(self.cylinders) / self.burn_work(PI)
+        self.heat_given(indicated, self.burn_work(PI))
+    }
+
+    fn heat_given(&self, indicated: f64, full_burn_work: f64) -> f64 {
+        indicated * CYCLE / f64::from(self.cylinders) / full_burn_work
     }
 
     fn unwrapped(&self, angle: f64, per_cycle: f64, cylinder: impl Fn(f64) -> f64) -> f64 {
@@ -335,11 +349,12 @@ impl CompressionParams {
         if sweep.abs() < 1e-9 {
             return 0.0;
         }
-        let full = self.burn_work(PI);
-        let heat = self.heat_for(indicated);
+        let whole = self.whole_burn_integral();
+        let full = self.burn_work_given(PI, whole);
+        let heat = self.heat_given(indicated, full);
         let work = |a: f64| {
             let motoring = self.unwrapped(a, 0.0, |phi| self.cylinder_work_losing(phi, 0.0)) * intake / ATMOSPHERE;
-            motoring + heat * self.unwrapped(a, full, |phi| self.burn_work(phi))
+            motoring + heat * self.unwrapped(a, full, |phi| self.burn_work_given(phi, whole))
         };
         (work(angle + sweep) - work(angle)) / sweep - indicated
     }
@@ -347,8 +362,8 @@ impl CompressionParams {
     pub fn cylinder_pressure(&self, phi: f64, indicated: f64, intake: f64) -> f64 {
         let (swept, clearance) = self.volumes();
         let v = self.volume(phi);
-        let motoring = intake * ((swept + clearance) / v).powf(POLYTROPIC);
-        motoring + self.heat_for(indicated) * self.burn_integral(phi) / v.powf(POLYTROPIC)
+        let motoring = intake * ((swept + clearance) / v).ppowf(POLYTROPIC);
+        motoring + self.heat_for(indicated) * self.burn_integral(phi) / v.ppowf(POLYTROPIC)
     }
 
     pub fn firing_pressure(&self, indicated: f64, intake: f64) -> (f64, f64) {
@@ -379,7 +394,7 @@ impl CompressionParams {
     }
 
     pub fn peak_pressure(&self) -> f64 {
-        ATMOSPHERE * self.ratio.powf(POLYTROPIC)
+        ATMOSPHERE * self.ratio.ppowf(POLYTROPIC)
     }
 }
 
@@ -537,7 +552,7 @@ impl ClutchThermalParams {
 
     pub fn cooling(&self, engine_omega: f64) -> f64 {
         let [still, spun] = self.cooling;
-        still + spun * engine_omega.abs().powf(0.8)
+        still + spun * engine_omega.abs().ppowf(0.8)
     }
 }
 
@@ -1666,7 +1681,7 @@ impl Drivetrain {
         }
         let friction = p.friction_torque(rpm) * p.engine.oil.friction_factor(self.oil_temperature);
         let (engine_torque, indicated) = if self.engine == EngineState::Stalled {
-            (-friction * (self.omega / DRAG_SMOOTHING).tanh(), 0.0)
+            (-friction * (self.omega / DRAG_SMOOTHING).ptanh(), 0.0)
         } else {
             let indicated = th * (p.full_throttle_torque(rpm) + friction);
             (indicated - friction, indicated)
@@ -1693,7 +1708,7 @@ impl Drivetrain {
         let ii = p.gearbox.input_inertia;
         let ig = if in_gear { d.inertia + g * g * ii } else { d.inertia };
         let wg = self.gear_node_omega;
-        let drag = (d.drag[0] + d.drag[1] * wg.abs()) * (wg / DRAG_SMOOTHING).tanh();
+        let drag = (d.drag[0] + d.drag[1] * wg.abs()) * (wg / DRAG_SMOOTHING).ptanh();
 
         let (omega, input_omega, last_clutch) = (self.omega, self.input_omega, self.last_clutch_torque);
         let clutch_for = |a: f64, b: f64| -> (f64, f64, f64) {
@@ -1721,7 +1736,7 @@ impl Drivetrain {
             } else {
                 let wi = input_omega;
                 let [da, db] = p.gearbox.input_drag;
-                let input_drag = (da + db * wi.abs()) * (wi / DRAG_SMOOTHING).tanh();
+                let input_drag = (da + db * wi.abs()) * (wi / DRAG_SMOOTHING).ptanh();
                 let lock = ((omega - wi) / dt + crank_torque / ie + input_drag / ii) / (1.0 / ie + 1.0 / ii);
                 (grip(lock), 0.0, input_drag)
             }
@@ -2269,7 +2284,7 @@ mod tests {
         let peaks: Vec<f64> =
             (1..x.len() - 1).filter(|&i| x[i] > x[i - 1] && x[i] >= x[i + 1] && x[i] > 0.0).map(|i| x[i]).take(4).collect();
         let n = peaks.len() - 1;
-        let delta = (peaks[0] / peaks[n]).ln() / n as f64;
+        let delta = (peaks[0] / peaks[n]).pln() / n as f64;
         delta / (4.0 * PI * PI + delta * delta).sqrt()
     }
 
@@ -2704,7 +2719,7 @@ mod tests {
         let speed = rig.omegas[0];
         rig.dt.set_lever(Some(0));
         while rig.omegas[0].abs() > 1e-3 {
-            let brake = rig.omegas.map(|w| 300.0 * (w / 0.05).tanh());
+            let brake = rig.omegas.map(|w| 300.0 * (w / 0.05).ptanh());
             let out = rig.step(0.0, Some(1.0), brake, h);
             slipped += out.clutch_power * h;
         }
@@ -2738,7 +2753,7 @@ mod tests {
         assert!(rises.iter().all(|&r| (10.0..40.0).contains(&r)), "{rises:?} K a launch");
         let hot = rig.dt.s.clutch_temperature();
         for _ in 0..120_000 {
-            rig.step(0.0, Some(1.0), rig.omegas.map(|w| 300.0 * (w / 0.05).tanh()), 1e-3);
+            rig.step(0.0, Some(1.0), rig.omegas.map(|w| 300.0 * (w / 0.05).ptanh()), 1e-3);
         }
         let cooled = rig.dt.s.clutch_temperature();
         assert!(cooled < hot - 0.2 * (hot - air) && cooled > air, "{hot} K -> {cooled} K in two minutes at idle");
@@ -3181,7 +3196,7 @@ mod tests {
         }
         assert!(out.rpm > 6000.0, "blip {}", out.rpm);
         let tau = p.gearbox.input_inertia / db;
-        let expected = (w0 + da / db) * (-0.2 / tau).exp() - da / db;
+        let expected = (w0 + da / db) * (-0.2 / tau).pexp() - da / db;
         let wi = out.input_rpm * RPM_TO_RAD_S;
         assert!((wi / expected - 1.0).abs() < 2e-3, "{wi} vs {expected}");
         for _ in 0..200 {
@@ -3819,7 +3834,7 @@ mod tests {
             for _ in 0..(3600.0 / h) as usize {
                 d.step(0.0, None, [0.0; 4], [0.0; 4], [1.0; 4], h);
             }
-            let expected = air + (oil.warm - air) * (-f64::from(hour) * 3600.0 / tau).exp();
+            let expected = air + (oil.warm - air) * (-f64::from(hour) * 3600.0 / tau).pexp();
             assert!((d.oil_temperature() - expected).abs() < 0.2, "after {hour} h: {:.2} K, expected {expected:.2}", d.oil_temperature());
             assert!(d.stalled());
         }
@@ -4165,7 +4180,7 @@ mod tests {
         let phi = 0.1;
         let fine: f64 = (0..n)
             .map(|i| c.burn_start() + (f64::from(i) + 0.5) * (phi - c.burn_start()) / f64::from(n))
-            .map(|t| c.burn_rate(t) * c.volume(t).powf(POLYTROPIC - 1.0) * (phi - c.burn_start()) / f64::from(n))
+            .map(|t| c.burn_rate(t) * c.volume(t).ppowf(POLYTROPIC - 1.0) * (phi - c.burn_start()) / f64::from(n))
             .sum();
         assert!((c.burn_integral(phi) / fine - 1.0).abs() < 1e-6, "{} vs {fine}", c.burn_integral(phi));
         let (unboosted, at) = c.firing_pressure(160.0, ATMOSPHERE);

@@ -581,6 +581,7 @@ fn c_index((a, c): (usize, usize), nx: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
     use crate::scenery::Look;
     use std::path::Path;
 
@@ -640,7 +641,7 @@ mod tests {
                     let (x, y, z) = at(v);
                     let g = h.height(x.clamp(e[0], e[2]), y.clamp(e[1], e[3]));
                     let road = crate::villages::drawn_ground(&h, measured, track.terrain(), level, x, y) + crate::villages::ROAD_LIFT[usize::from(level)];
-                    let bridge = || measured.land.roads.iter().filter(|r| !r.deck.is_empty()).any(|r| r.line.iter().any(|p| (p[0] - x).hypot(p[1] - y) < r.width + 6.0)) && z > road - 0.02;
+                    let bridge = || measured.land.roads.iter().filter(|r| !r.deck.is_empty()).any(|r| r.line.iter().any(|p| (p[0] - x).phypot(p[1] - y) < r.width + 6.0)) && z > road - 0.02;
                     assert!(
                         (z - g).abs() < 0.02 || (z + SKIRT - g).abs() < 0.02 || (z - road).abs() < 0.02 || bridge(),
                         "ground vertex at ({x:.0}, {y:.0}) {z:.2}, the far land {g:.2}"
@@ -675,10 +676,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "its digest holds the MSVC C library's rounding of sin, exp and powf (APE-487)")]
     fn procedural_far_land_meshes_are_unchanged() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let (file, want) = ("tracks/zandvoort.toml", [0xbef2_1eca_cd1c_a25du64, 0xa551_2e08_9089_a19c, 0x7726_8056_87ec_bb49]);
+        let (file, want) = ("tracks/zandvoort.toml", [0x615c_aea0_b782_6ebdu64, 0x3ab5_a926_ce89_5f44, 0x7726_8056_87ec_bb49]);
         let track = apex_track::Track::load(&data, file).unwrap();
         let mut scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
         scenery.far = None;

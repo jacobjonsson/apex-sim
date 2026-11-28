@@ -71,6 +71,7 @@ pub fn lap_info(timer: &LapTimer, time: f64) -> LapInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
     use crate::autopilot::Autopilot;
     use apex_track::Track;
     use apex_vehicle::CarDefinition;
@@ -136,7 +137,7 @@ mod tests {
             let mut car = Car::new(def);
             car.set_surface(track.clone());
             let (x, y, yaw) = track.start_position();
-            car.place(x - offset * yaw.sin(), y + offset * yaw.cos(), yaw);
+            car.place(x - offset * yaw.psin(), y + offset * yaw.pcos(), yaw);
             car
         };
         let mut car = new_car(8.5);
@@ -216,7 +217,7 @@ mod tests {
             car.set_surface(track.clone());
             let st = track.stations()[track.station_index(150.0)];
             let p = st.centre + st.left * offset;
-            car.place(p.x, p.y, st.tangent.y.atan2(st.tangent.x));
+            car.place(p.x, p.y, st.tangent.y.patan2(st.tangent.x));
             let settle = apex_vehicle::Controls { clutch: Some(1.0), ..Default::default() };
             for _ in 0..500 {
                 car.step(&settle, 1e-3);

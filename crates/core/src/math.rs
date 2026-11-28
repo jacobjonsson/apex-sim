@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use crate::fmath::PortableMath;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -154,7 +155,7 @@ impl Quat {
 
     pub fn from_axis_angle(axis: Vec3, angle: f64) -> Self {
         let a = axis.try_normalize().unwrap_or(Vec3::Z);
-        let (s, c) = (0.5 * angle).sin_cos();
+        let (s, c) = (0.5 * angle).psin_cos();
         Self { w: c, x: a.x * s, y: a.y * s, z: a.z * s }
     }
 
@@ -170,12 +171,12 @@ impl Quat {
         let q = if self.w < 0.0 { -self } else { self };
         let u = q.vector();
         let s = u.length();
-        let scale = if s < 1e-8 { 2.0 / q.w } else { 2.0 * s.atan2(q.w) / s };
+        let scale = if s < 1e-8 { 2.0 / q.w } else { 2.0 * s.patan2(q.w) / s };
         u * scale
     }
 
     pub fn angle(self) -> f64 {
-        2.0 * self.vector().length().atan2(self.w.abs())
+        2.0 * self.vector().length().patan2(self.w.abs())
     }
 
     pub fn angle_to(self, o: Self) -> f64 {
@@ -541,7 +542,7 @@ mod tests {
         };
         let (e1, e2) = (error(1000), error(2000));
         assert!(e1 < 2e-3, "{e1:e}");
-        let order = (e1 / e2).log2();
+        let order = (e1 / e2).plog2();
         assert!((order - 1.0).abs() < 0.05, "order {order}");
         let error_mid = |n: usize| {
             let dt = t_end / n as f64;
@@ -551,7 +552,7 @@ mod tests {
             }
             q.angle_to(exact(t_end))
         };
-        let order = (error_mid(1000) / error_mid(2000)).log2();
+        let order = (error_mid(1000) / error_mid(2000)).plog2();
         assert!((order - 2.0).abs() < 0.1, "midpoint order {order}");
     }
 

@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_audio::{AudioFrame, Ground, Synth};
 #[cfg(windows)]
 use apex_core::latest::LatestReader;
@@ -60,7 +61,7 @@ impl SoundTap {
         if out.aero.plank_skids > 0 {
             f.plank_slide = out.aero.plank_slide.length();
         }
-        let (a_fast, a_slow) = (1.0 - (-dt * std::f64::consts::TAU * 15.0).exp(), 1.0 - (-dt * std::f64::consts::TAU * 0.5).exp());
+        let (a_fast, a_slow) = (1.0 - (-dt * std::f64::consts::TAU * 15.0).pexp(), 1.0 - (-dt * std::f64::consts::TAU * 0.5).pexp());
         for (i, (t, c)) in f.tires.iter_mut().zip(&out.corners).enumerate() {
             t.slip_power = c.wheel.slip_power;
             t.load = c.fz;

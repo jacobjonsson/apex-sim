@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::Vec3;
 use apex_core::telemetry::stream;
 #[cfg(windows)]
@@ -468,7 +469,7 @@ fn practice_starts_in_the_pit_lane() {
     let track = Arc::new(track);
     let v = Venue { track: Some(track.clone()), track_file: Some(sel.file), track_id: sel.id, pit_start: true, ..venue(TireStart::default()) };
     let (x, y, _) = track.pit_start().expect("zandvoort has a pit lane");
-    let from = |car: &Car, (x, y): (f64, f64)| (car.state.position.x - x).hypot(car.state.position.y - y);
+    let from = |car: &Car, (x, y): (f64, f64)| (car.state.position.x - x).phypot(car.state.position.y - y);
     let at = |car: &Car| from(car, (x, y));
     let mut car = v.new_car();
     assert!(at(&car) < 1e-9, "the driver starts in the pit box");

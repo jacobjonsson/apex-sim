@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::autopilot::OnTrack;
 use crate::trace;
 use apex_track::Track;
@@ -70,7 +71,7 @@ impl Marshal {
 
 pub fn rejoin(track: &Track, s: f64) -> (f64, f64, f64) {
     let st = track.stations()[track.station_index(s.rem_euclid(track.length()))];
-    (st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x))
+    (st.centre.x, st.centre.y, st.tangent.y.patan2(st.tangent.x))
 }
 
 #[cfg(test)]
@@ -93,7 +94,7 @@ mod tests {
     fn a_stuck_car_is_put_back_where_it_is() {
         let (track, mut car) = setup();
         let st = track.stations()[200];
-        car.place(st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x) + 2.5);
+        car.place(st.centre.x, st.centre.y, st.tangent.y.patan2(st.tangent.x) + 2.5);
         let me = OnTrack { s: st.s, offset: 0.0, speed: 0.0 };
         let mut m = Marshal::default();
         let mut placed = None;
@@ -104,7 +105,7 @@ mod tests {
         let loc = track.locate(Vec3::new(x, y, 0.0), None);
         assert!(loc.offset.abs() < 0.5);
         assert!((loc.s - st.s).abs() < 1.0);
-        assert!((yaw - track.stations()[loc.index].tangent.y.atan2(track.stations()[loc.index].tangent.x)).abs() < 1e-9);
+        assert!((yaw - track.stations()[loc.index].tangent.y.patan2(track.stations()[loc.index].tangent.x)).abs() < 1e-9);
         assert!(m.rescues >= 1);
     }
 
@@ -112,7 +113,7 @@ mod tests {
     fn a_car_on_its_roof_is_put_back_at_once_even_while_the_robot_tries() {
         let (track, mut car) = setup();
         let st = track.stations()[200];
-        car.place(st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x));
+        car.place(st.centre.x, st.centre.y, st.tangent.y.patan2(st.tangent.x));
         car.state.orientation = car.state.orientation * apex_core::math::Quat::from_axis_angle(Vec3::X, std::f64::consts::PI);
         let me = OnTrack { s: st.s, offset: 0.0, speed: 0.0 };
         let mut m = Marshal::default();
@@ -126,14 +127,14 @@ mod tests {
     fn a_car_driving_on_is_left_alone() {
         let (track, mut car) = setup();
         let st = track.stations()[100];
-        let yaw = st.tangent.y.atan2(st.tangent.x);
+        let yaw = st.tangent.y.patan2(st.tangent.x);
         car.place(st.centre.x, st.centre.y, yaw);
         let mut m = Marshal::default();
         let me = OnTrack { s: st.s, offset: 0.0, speed: 0.0 };
         for _ in 0..(1000.0 * (SETTLE - 1.0)) as usize {
             assert!(m.step(&track, &car, &me, false, 1e-3).is_none());
         }
-        car.state.velocity = Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 30.0;
+        car.state.velocity = Vec3::new(yaw.pcos(), yaw.psin(), 0.0) * 30.0;
         let moving = OnTrack { speed: 30.0, ..me };
         for _ in 0..20_000 {
             assert!(m.step(&track, &car, &moving, false, 1e-3).is_none());

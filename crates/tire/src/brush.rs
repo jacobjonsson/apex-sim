@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use crate::friction::FrictionLaw;
 use crate::mf::TireForces;
 use serde::Deserialize;
@@ -286,7 +287,7 @@ impl Brush {
 
     fn base_shape(&self, input: &BrushInput, old: [f64; MODES], steady: bool) -> BaseShape {
         let stiffness = self.mode_stiffness();
-        let curvature = if input.radius > 0.0 { self.camber_factor * input.camber.sin() / input.radius } else { 0.0 };
+        let curvature = if input.radius > 0.0 { self.camber_factor * input.camber.psin() / input.radius } else { 0.0 };
         let mut held = [0.0; MODES];
         for m in 0..MODES {
             if stiffness[m].is_finite() {
@@ -488,7 +489,7 @@ impl BrushInput {
             half_length,
             rolling_speed: vr,
             slip_velocity_x: vr - vx,
-            lateral_velocity: -vx * alpha.tan(),
+            lateral_velocity: -vx * alpha.ptan(),
             grip,
             temperature: 0.0,
             carcass: Carcass::RIGID,
@@ -561,7 +562,7 @@ impl BrushState {
     fn pressure_weights(&mut self, n: usize, exponent: f64) -> [f64; MAX_ELEMENTS] {
         let key = (n, exponent.to_bits());
         if self.weights_for != key {
-            let shape = |i: usize| 1.0 - cell_centre(i, n).abs().powf(exponent);
+            let shape = |i: usize| 1.0 - cell_centre(i, n).abs().ppowf(exponent);
             let sum: f64 = (0..n).map(shape).sum();
             self.weights = [0.0; MAX_ELEMENTS];
             for (i, w) in self.weights.iter_mut().enumerate().take(n) {
@@ -784,7 +785,7 @@ mod tests {
             for _ in 0..200 {
                 out = b.step(&mut s, &rolling(0.0, sigma, Carcass::RIGID), 1e-3);
             }
-            let one = b.steady_state(FZ, A, 0.0, sigma.atan(), 1.0);
+            let one = b.steady_state(FZ, A, 0.0, sigma.patan(), 1.0);
             for o in [out, one] {
                 assert!((o.forces.fy - fy).abs() < 1e-3 * mu_fz, "theta {theta}: Fy {} vs {fy}", o.forces.fy);
                 assert!((o.forces.mz - mz).abs() < 5e-3 * mu_fz * A, "theta {theta}: Mz {} vs {mz}", o.forces.mz);
@@ -804,7 +805,7 @@ mod tests {
         b.stiffness_x = 1.2e7;
         let sigma = 1e-4;
         let x = b.steady_state(FZ, A, sigma / (1.0 - sigma), 0.0, 1.0).forces;
-        let y = b.steady_state(FZ, A, 0.0, sigma.atan(), 1.0).forces;
+        let y = b.steady_state(FZ, A, 0.0, sigma.patan(), 1.0).forces;
         let (cx, cy) = (2.0 * 1.2e7 * A * A, 2.0 * 8.0e6 * A * A);
         assert!((x.fx / sigma / cx - 1.0).abs() < 1e-9, "C_x {}", x.fx / sigma);
         assert!((y.fy / sigma / cy - 1.0).abs() < 1e-9, "C_y {}", y.fy / sigma);
@@ -822,7 +823,7 @@ mod tests {
         let side = b.steady_state(FZ, A, 0.0, 80f64.to_radians(), 0.8).forces;
         assert!((side.fy - 0.8 * 1.4 * FZ).abs() < 1e-6 * FZ, "sliding Fy {}", side.fy);
         let both = b.steady_state(FZ, A, -1.0, 30f64.to_radians(), 1.0).forces;
-        let on_ellipse = (both.fx / 1.5).hypot(both.fy / 1.4) / FZ;
+        let on_ellipse = (both.fx / 1.5).phypot(both.fy / 1.4) / FZ;
         assert!((on_ellipse - 1.0).abs() < 1e-9 && both.fx < 0.0 && both.fy > 0.0, "{both:?}");
     }
 
@@ -839,7 +840,7 @@ mod tests {
             out = b.step(&mut s, &rolling(sx, sy, Carcass::RIGID), 1e-3);
         }
         let (fx, fy) = (out.forces.fx, out.forces.fy);
-        assert!((fx.hypot(fy) - f).abs() < 1e-3 * b.friction_y * FZ, "|F| {} vs {f}", fx.hypot(fy));
+        assert!((fx.phypot(fy) - f).abs() < 1e-3 * b.friction_y * FZ, "|F| {} vs {f}", fx.phypot(fy));
         assert!((fy / fx - sy / sx).abs() < 1e-3, "direction {}", fy / fx);
     }
 
@@ -989,7 +990,7 @@ mod tests {
                 let steady = b.steady(&steady_input).forces.fy;
                 for dt in [1e-3, 1.0 / 360.0] {
                     let mut s = BrushState::default();
-                    let input = BrushInput { temperature: t, camber, radius, ..rolling_at(speed, 0.0, alpha.tan(), carcass) };
+                    let input = BrushInput { temperature: t, camber, radius, ..rolling_at(speed, 0.0, alpha.ptan(), carcass) };
                     let out = (0..600).map(|_| b.step(&mut s, &input, dt)).last().unwrap();
                     assert!((out.forces.fy / steady - 1.0).abs() < 0.02, "{alpha_deg} deg, dt {dt}: {} vs {steady}", out.forces.fy);
                     assert!(out.iterations < MAX_CARCASS_ITERATIONS, "{alpha_deg} deg, dt {dt}: {} iterations", out.iterations);
@@ -1014,11 +1015,11 @@ mod tests {
     fn friction_return_lands_on_the_ellipse_along_its_normal() {
         let (k, mu, limit) = ([3.0e5, 1.0e5], [1.6, 1.2], 50.0);
         let (gx, gy) = (400.0, 300.0);
-        let (fx, fy) = friction_return(gx, gy, (gx / mu[0]).hypot(gy / mu[1]), k, mu, limit);
-        assert!(((fx / mu[0]).hypot(fy / mu[1]) / limit - 1.0).abs() < 1e-12);
+        let (fx, fy) = friction_return(gx, gy, (gx / mu[0]).phypot(gy / mu[1]), k, mu, limit);
+        assert!(((fx / mu[0]).phypot(fy / mu[1]) / limit - 1.0).abs() < 1e-12);
         let (dx, dy) = ((gx - fx) / k[0], (gy - fy) / k[1]);
         let (nx, ny) = (fx / (mu[0] * mu[0]), fy / (mu[1] * mu[1]));
-        assert!((dx * ny - dy * nx).abs() < 1e-9 * dx.hypot(dy) * nx.hypot(ny), "slide not along the normal");
+        assert!((dx * ny - dy * nx).abs() < 1e-9 * dx.phypot(dy) * nx.phypot(ny), "slide not along the normal");
     }
 
     #[test]
@@ -1068,7 +1069,7 @@ mod tests {
         for b in cases {
             let c = b.effective_slip_stiffness(A);
             let x = b.steady_state(FZ, A, sigma / (1.0 - sigma), 0.0, 1.0);
-            let y = b.steady_state(FZ, A, 0.0, sigma.atan(), 1.0);
+            let y = b.steady_state(FZ, A, 0.0, sigma.patan(), 1.0);
             assert!((x.forces.fx / sigma / c[0] - 1.0).abs() < 1e-6, "C_x {} vs {}", x.forces.fx / sigma, c[0]);
             assert!((y.forces.fy / sigma / c[1] - 1.0).abs() < 1e-6, "C_y {} vs {}", y.forces.fy / sigma, c[1]);
             assert_eq!(y.sliding, 0.0);
@@ -1079,7 +1080,7 @@ mod tests {
         }
         let a2 = A * 2f64.sqrt();
         let c2 = all.effective_slip_stiffness(a2)[1];
-        let expected = 2.0 * rigid.slip_stiffness_y(A) / ((1.0 + 0.3 * 2f64.powf(1.5)) * (1.0 + 0.6));
+        let expected = 2.0 * rigid.slip_stiffness_y(A) / ((1.0 + 0.3 * 2f64.ppowf(1.5)) * (1.0 + 0.6));
         assert!((c2 / expected - 1.0).abs() < 1e-12 && c2 < 2.0 * all.effective_slip_stiffness(A)[1]);
     }
 
@@ -1095,7 +1096,7 @@ mod tests {
             for _ in 0..1500 {
                 out = b.step(&mut s, &input, 1e-3);
             }
-            let one = b.steady(&BrushInput::at_slip(FZ, A, sx / (1.0 - sx), (sy / (1.0 - sx)).atan(), 1.0));
+            let one = b.steady(&BrushInput::at_slip(FZ, A, sx / (1.0 - sx), (sy / (1.0 - sx)).patan(), 1.0));
             for (f, g) in [(out.forces.fx, one.forces.fx), (out.forces.fy, one.forces.fy)] {
                 assert!((f - g).abs() < 1e-3 * mu_fz, "slip ({sx}, {sy}): stepped {f} vs steady {g}");
             }
@@ -1136,7 +1137,7 @@ mod tests {
             for deg in [0.5f64, 1.0, 2.0, 3.0] {
                 let gamma = deg.to_radians();
                 let (pos, neg) = (at(gamma), at(-gamma));
-                let expected = b.camber_stiffness(A, radius) * gamma.sin();
+                let expected = b.camber_stiffness(A, radius) * gamma.psin();
                 assert!(pos.forces.fy > 0.0 && (pos.forces.fy / expected - 1.0).abs() < 1e-6, "{deg} deg: {} vs {expected}", pos.forces.fy);
                 assert!((pos.forces.fy + neg.forces.fy).abs() < 1e-9 * expected);
                 assert!(pos.forces.mz.abs() < 1e-6 * expected * A && pos.forces.fx.abs() < 1e-9, "{:?}", pos.forces);
@@ -1154,7 +1155,7 @@ mod tests {
         let input = BrushInput { camber: 0.05, radius, ..rolling(0.0, 0.0, carcass) };
         let mut s = BrushState::default();
         let fy = (0..1000).map(|_| b.step(&mut s, &input, 1e-3).forces.fy).last().unwrap();
-        let expected = b.camber_stiffness(A, radius) * 0.05f64.sin();
+        let expected = b.camber_stiffness(A, radius) * 0.05f64.psin();
         assert!((fy / expected - 1.0).abs() < 1e-3, "rolling: {fy} vs {expected}");
     }
 

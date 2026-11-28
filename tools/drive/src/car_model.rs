@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::livery::{Livery, paint_material, tire_material};
 use crate::skin::{self, Layout};
 use crate::visual::{MirrorFace, Shading};
@@ -119,7 +120,7 @@ impl CarModel {
         let r = self.radius[corner / 2];
         let pose = self.kinematics[corner].pose(w.travel);
         let patch = self.design_patch(corner) + pose.contact;
-        let centre = patch + Vec3::new(0.0, w.camber.sin(), w.camber.cos()) * r;
+        let centre = patch + Vec3::new(0.0, w.camber.psin(), w.camber.pcos()) * r;
         let steer = Quat::from_axis_angle(Vec3::Z, w.steer);
         let pivot = if corner < 2 { self.kingpin_at(corner, w.travel, centre.z) } else { centre };
         let centre = pivot + steer.rotate(centre - pivot);
@@ -133,7 +134,7 @@ impl CarModel {
         let lbj = Vec3::new(x, d.y + lp.lower_ball_joint.0, lp.lower_ball_joint.1);
         let mut ubj = Vec3::new(x, d.y + lp.upper_ball_joint.0, lp.upper_ball_joint.1);
         if corner < 2 {
-            ubj.x -= (ubj.z - lbj.z) * self.caster.tan();
+            ubj.x -= (ubj.z - lbj.z) * self.caster.ptan();
         }
         (lbj, ubj)
     }
@@ -204,7 +205,7 @@ impl CarModel {
 
             let z = 0.19;
             let arm_end = self.kingpin_at(corner, w.travel, z) + Quat::from_axis_angle(Vec3::Z, w.steer).rotate(Vec3::new(0.11, -s * 0.02, 0.0));
-            let shift = 0.11 * 0.5 * (wheels[0].steer.sin() + wheels[1].steer.sin());
+            let shift = 0.11 * 0.5 * (wheels[0].steer.psin() + wheels[1].steer.psin());
             link(self.kingpin_at(corner, w.travel, z), arm_end, 0.012, Part::Upright);
             link(arm_end, Vec3::new(ax + 0.11, s * 0.20 + shift, z), 0.009, Part::Rod);
             (b3, top)
@@ -304,13 +305,13 @@ fn scale2(a: V2, k: f64) -> V2 {
     (a.0 * k, a.1 * k)
 }
 fn len2(a: V2) -> f64 {
-    a.0.hypot(a.1)
+    a.0.phypot(a.1)
 }
 fn unit2(a: V2) -> V2 {
     scale2(a, 1.0 / len2(a).max(1e-12))
 }
 fn rot2(a: V2, angle: f64) -> V2 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.psin_cos();
     (a.0 * c - a.1 * s, a.0 * s + a.1 * c)
 }
 fn circles(c0: V2, r0: f64, c1: V2, r1: f64) -> Option<[V2; 2]> {
@@ -440,7 +441,7 @@ fn loft_top(sections: &[Section], x: f64, y: f64) -> f64 {
     let s = section_at(sections, x);
     let (a, b) = (s.half_width, 0.5 * (s.top - s.bottom));
     let t = (y.abs() / a).min(1.0);
-    0.5 * (s.top + s.bottom) + b * (1.0 - t.powf(s.exponent)).max(0.0).powf(1.0 / s.exponent)
+    0.5 * (s.top + s.bottom) + b * (1.0 - t.ppowf(s.exponent)).max(0.0).ppowf(1.0 / s.exponent)
 }
 
 pub fn cowl_top(x: f64, y: f64) -> f64 {
@@ -452,7 +453,7 @@ fn loft_side(sections: &[Section], x: f64, z: f64) -> f64 {
     let s = section_at(sections, x);
     let (a, b) = (s.half_width, 0.5 * (s.top - s.bottom));
     let t = ((z - 0.5 * (s.top + s.bottom)).abs() / b).min(1.0);
-    a * (1.0 - t.powf(s.exponent)).max(0.0).powf(1.0 / s.exponent)
+    a * (1.0 - t.ppowf(s.exponent)).max(0.0).ppowf(1.0 / s.exponent)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -660,8 +661,8 @@ fn hub_profile(face: f64, segments: usize) -> Vec<[f64; 2]> {
     let mut p = vec![[0.0, face - 0.03], [R, face - 0.03], [R, face + BOSS]];
     for k in 1..=steps {
         let t = FRAC_PI_2 * k as f64 / steps as f64;
-        let r = if k == steps { 0.0 } else { R * t.cos() };
-        p.push([r, face + BOSS + DOME * t.sin()]);
+        let r = if k == steps { 0.0 } else { R * t.pcos() };
+        p.push([r, face + BOSS + DOME * t.psin()]);
     }
     p
 }
@@ -686,7 +687,7 @@ fn spoke_disc(tire: &TireShape) -> Mesh {
     for k in 0..SEGMENTS {
         let a = TAU * f64::from(k) / f64::from(SEGMENTS);
         for r in [r0, r1] {
-            let (x, z) = (r * a.sin(), r * a.cos());
+            let (x, z) = (r * a.psin(), r * a.pcos());
             m.vertices.push(MeshVertex { position: [x as f32, y as f32, z as f32], normal: [0.0, 1.0, 0.0], color: [1.0; 3], uv: [x as f32, z as f32] });
         }
         let (i, j) = (2 * k, 2 * ((k + 1) % SEGMENTS));
@@ -742,7 +743,7 @@ fn spring(length: f64) -> Mesh {
             let t = i as f64 / n as f64;
             let a = TAU * TURNS * t;
             LoftSection {
-                center: Vec3::new(coil * a.cos(), coil * a.sin(), wire + (length - 2.0 * wire) * t),
+                center: Vec3::new(coil * a.pcos(), coil * a.psin(), wire + (length - 2.0 * wire) * t),
                 outline: superellipse(wire, wire, 2.0, 8),
             }
         })
@@ -1340,14 +1341,14 @@ mod tests {
             assert!((hi.z - tire.mf.unloaded_radius).abs() < 1e-3 && (lo.z + tire.mf.unloaded_radius).abs() < 1e-3);
             let width = hi.y - lo.y;
             assert!(width > tire.structure.tread_width && width < 1.2 * tire.structure.tread_width, "section width {width}");
-            let rim_r = p.rims[a].vertices.iter().map(|v| f64::from(v.position[0]).hypot(f64::from(v.position[2]))).fold(0.0, f64::max);
+            let rim_r = p.rims[a].vertices.iter().map(|v| f64::from(v.position[0]).phypot(f64::from(v.position[2]))).fold(0.0, f64::max);
             assert!(rim_r < RIM_RADIUS && rim_r > RIM_RADIUS - 0.01);
             let mean_y = |m: &Mesh| m.vertices.iter().map(|v| f64::from(v.position[1])).sum::<f64>() / m.vertices.len() as f64;
             assert!(mean_y(&p.rims[a]) > 0.01, "rim face at {}", mean_y(&p.rims[a]));
             let spoke_out = p.spokes[a].vertices.iter().map(|v| f64::from(v.position[1])).fold(f64::MIN, f64::max);
             let disc_y = mean_y(&p.spoke_discs[a]);
             assert!(disc_y > spoke_out && disc_y < spoke_out + 0.001, "disc at {disc_y}, spokes to {spoke_out}");
-            let reach = |m: &Mesh| m.vertices.iter().map(|v| f64::from(v.position[0]).hypot(f64::from(v.position[2]))).fold(0.0, f64::max);
+            let reach = |m: &Mesh| m.vertices.iter().map(|v| f64::from(v.position[0]).phypot(f64::from(v.position[2]))).fold(0.0, f64::max);
             assert!((reach(&p.spoke_discs[a]) - reach(&p.spokes[a])).abs() < 0.002);
         }
         assert_eq!(m.axle_x[0] - m.axle_x[1], d.params.geometry.wheelbase);
@@ -1374,7 +1375,7 @@ mod tests {
                             let t = m.wheel_pose(i, &wheel(travel, 0.0, steer, 0.0));
                             let local = t.inverse_transform_point(q);
                             let (r, hw) = (m.tires[a].outer_radius + 0.01, 0.5 * m.tires[a].width + 0.01);
-                            let inside = local.x.hypot(local.z) < r && local.y.abs() < hw;
+                            let inside = local.x.phypot(local.z) < r && local.y.abs() < hw;
                             assert!(!inside, "bodywork at {q:?} inside wheel {i} (steer {steer:.2}, travel {travel})");
                         }
                     }
@@ -1401,7 +1402,7 @@ mod tests {
             assert_eq!(apex_render::effects::spoke_coverage(a, r, SPOKES, SPOKE_HALF_WIDTH, 0.0), 1.0);
             let near = p.spokes[0].vertices.iter().any(|v| {
                 let (x, z) = (f64::from(v.position[0]), f64::from(v.position[2]));
-                (x.atan2(z).rem_euclid(TAU) - a).abs() < 0.3 && x.hypot(z) > r
+                (x.patan2(z).rem_euclid(TAU) - a).abs() < 0.3 && x.phypot(z) > r
             });
             assert!(near, "spoke {k}");
         }
@@ -1442,7 +1443,7 @@ mod tests {
 
             let leaned = m.wheel_pose(i, &wheel(0.0, 0.05, 0.0, 0.0));
             let top = leaned.rotation.rotate(Vec3::Z);
-            assert!((top.y - 0.05f64.sin()).abs() < 1e-9 && top.x.abs() < 1e-9);
+            assert!((top.y - 0.05f64.psin()).abs() < 1e-9 && top.x.abs() < 1e-9);
 
             let spun = m.wheel_pose(i, &wheel(0.0, 0.0, 0.0, FRAC_PI_2));
             assert!(close(spun.rotation.rotate(Vec3::Z), Vec3::X, 1e-9), "corner {i}");
@@ -1450,7 +1451,7 @@ mod tests {
 
             let steered = m.wheel_pose(i, &wheel(0.0, 0.0, 0.3, 0.0));
             let axle = steered.rotation.rotate(Vec3::Y) * s;
-            let heading = (-axle.x).atan2(axle.y);
+            let heading = (-axle.x).patan2(axle.y);
             assert!((heading - 0.3).abs() < 1e-9, "corner {i}: heading {heading}");
             if i < 2 {
                 let moved = steered.translation - rest.translation;
@@ -1549,7 +1550,7 @@ mod tests {
             w[0].travel = travel;
             let p = m.corner_parts(0, &w);
             let l = p.links.iter().find(|l| l.part == Part::Rod).unwrap();
-            (l.b.y - l.a.y).hypot(l.b.z - l.a.z)
+            (l.b.y - l.a.y).phypot(l.b.z - l.a.z)
         };
         for travel in [0.04, -0.03] {
             assert!((rod(travel) - rod(0.0)).abs() < 1e-9, "pushrod {} -> {}", rod(0.0), rod(travel));
@@ -1658,7 +1659,7 @@ mod tests {
             t.color[0][best.1]
         };
         let livery = Livery::of(7);
-        let srgb = |c: [f32; 3]| c.map(|v| (255.0 * v.powf(1.0 / 2.2)) as i32);
+        let srgb = |c: [f32; 3]| c.map(|v| (255.0 * v.ppowf(1.0 / 2.2)) as i32);
         let near = |got: [u8; 4], want: [f32; 3]| (0..3).all(|i| (i32::from(got[i]) - srgb(want)[i]).abs() < 25);
         let nose_top = Vec3::new(1.6, 0.0, loft_top(&NOSE, 1.6, 0.0));
         assert!(near(texel(0, nose_top), livery.stripe), "nose top {:?}", texel(0, nose_top));
@@ -1680,7 +1681,7 @@ mod tests {
         let side_y = 0.5 * 0.84 * tire.width + 0.01;
         let letters = (0..80)
             .map(|k| f64::from(k) / 80.0 * 0.16 - 0.08)
-            .filter(|&a| texel(front, Vec3::new(-rt * a.sin(), side_y, rt * a.cos())).iter().take(3).all(|&c| c > 120))
+            .filter(|&a| texel(front, Vec3::new(-rt * a.psin(), side_y, rt * a.pcos())).iter().take(3).all(|&c| c > 120))
             .count();
         assert!(letters > 3, "no lettering round the top of the sidewall");
         let tread = texel(front, Vec3::new(0.0, 0.0, tire.outer_radius));
@@ -1730,7 +1731,7 @@ mod tests {
             .unwrap();
         let shot = renderer.take_screenshot().unwrap().expect("no screenshot");
         let px = |x: f64, y: f64, z: f64| {
-            let scale = 100.0 / (0.45f64.tan() * (height + model.cg_height - z));
+            let scale = 100.0 / (0.45f64.ptan() * (height + model.cg_height - z));
             let (u, v) = (160.0 - y * scale, 100.0 - x * scale);
             let i = ((v.round() as u32 * shot.width + u.round() as u32) * 4) as usize;
             [shot.rgba[i], shot.rgba[i + 1], shot.rgba[i + 2]]

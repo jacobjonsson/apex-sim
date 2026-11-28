@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::far::{FarLand, LandUse};
 use crate::scenery::{Scenery, Tree, hash2, unit, value_noise};
 use apex_core::math::Vec3;
@@ -64,8 +65,8 @@ fn roofed(l: &FarLand) -> Vec<bool> {
     let mut out = vec![false; l.cols * l.rows];
     let reach = 0.5 * l.cell + ROOF_REACH;
     for b in &l.buildings {
-        let (sn, cs) = b.angle.sin_cos();
-        let r = b.half[0].hypot(b.half[1]) + reach;
+        let (sn, cs) = b.angle.psin_cos();
+        let r = b.half[0].phypot(b.half[1]) + reach;
         let cell = |v: f64, o: f64, n: usize| ((((v - o) / l.cell).floor().max(0.0)) as usize).min(n - 1);
         let (i0, i1) = (cell(b.centre[0] - r, l.origin[0], l.cols), cell(b.centre[0] + r, l.origin[0], l.cols) + 1);
         let (j0, j1) = (cell(b.centre[1] - r, l.origin[1], l.rows), cell(b.centre[1] + r, l.origin[1], l.rows) + 1);
@@ -74,7 +75,7 @@ fn roofed(l: &FarLand) -> Vec<bool> {
                 let [x, y] = l.position(i, j);
                 let (dx, dy) = (x - b.centre[0], y - b.centre[1]);
                 let (u, v) = ((dx * cs + dy * sn).abs() - b.half[0], (-dx * sn + dy * cs).abs() - b.half[1]);
-                if u.max(0.0).hypot(v.max(0.0)) < reach {
+                if u.max(0.0).phypot(v.max(0.0)) < reach {
                     out[l.index(i, j)] = true;
                 }
             }
@@ -90,7 +91,7 @@ pub fn clear_buildings(l: &FarLand, track: &Track, scenery: &Scenery) -> Vec<boo
     let mut points: Vec<[f64; 3]> = Vec::new();
     let mut outlines: Vec<Vec<[f64; 2]>> = Vec::new();
     let line = |a: [f64; 2], b: [f64; 2], r: f64, points: &mut Vec<[f64; 3]>| {
-        let n = ((b[0] - a[0]).hypot(b[1] - a[1])).ceil().max(1.0) as usize;
+        let n = ((b[0] - a[0]).phypot(b[1] - a[1])).ceil().max(1.0) as usize;
         for k in 0..=n {
             let t = k as f64 / n as f64;
             points.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, r]);
@@ -132,16 +133,16 @@ pub fn clear_buildings(l: &FarLand, track: &Track, scenery: &Scenery) -> Vec<boo
     l.buildings
         .iter()
         .map(|b| {
-            let r = b.half[0].hypot(b.half[1]) + reach;
+            let r = b.half[0].phypot(b.half[1]) + reach;
             let c = b.centre;
             if c[0] < lo[0] - r || c[0] > hi[0] + r || c[1] < lo[1] - r || c[1] > hi[1] + r {
                 return true;
             }
-            let (sn, cs) = b.angle.sin_cos();
+            let (sn, cs) = b.angle.psin_cos();
             let out = |x: f64, y: f64| {
                 let (dx, dy) = (x - c[0], y - c[1]);
                 let (u, v) = ((dx * cs + dy * sn).abs() - b.half[0], (-dx * sn + dy * cs).abs() - b.half[1]);
-                u.max(0.0).hypot(v.max(0.0))
+                u.max(0.0).phypot(v.max(0.0))
             };
             let (k0, k1) = (key(c[0] - r, c[1] - r), key(c[0] + r, c[1] + r));
             for bx in k0.0..=k1.0 {
@@ -359,7 +360,7 @@ impl Horizon {
         for (a, line) in land.hedges.iter().enumerate() {
             for (b, s) in line.windows(2).enumerate() {
                 let (p, q) = (s[0], s[1]);
-                let len = (q[0] - p[0]).hypot(q[1] - p[1]);
+                let len = (q[0] - p[0]).phypot(q[1] - p[1]);
                 let mid = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
                 if len < 1.0 || !self.covers(mid[0], mid[1]) || (mid[0] > c[0] && mid[0] < c[2] && mid[1] > c[1] && mid[1] < c[3]) {
                     continue;
@@ -413,7 +414,7 @@ impl Horizon {
                 for i in i0..=i1.min(cols - 1) {
                     let [x, y] = l.position(i, j);
                     let t = (((x - p[0]) * dx + (y - p[1]) * dy) / len2).clamp(0.0, 1.0);
-                    if (x - p[0] - t * dx).hypot(y - p[1] - t * dy) < r {
+                    if (x - p[0] - t * dx).phypot(y - p[1] - t * dy) < r {
                         hedged[l.index(i, j)] = true;
                     }
                 }
@@ -495,7 +496,7 @@ impl Horizon {
         }
         let r = &self.inner;
         let mut q = [x.clamp(r[0], r[2]), y.clamp(r[1], r[3])];
-        let d = (x - q[0]).hypot(y - q[1]);
+        let d = (x - q[0]).phypot(y - q[1]);
         if d == 0.0 {
             let to = [x - r[0], r[2] - x, y - r[1], r[3] - y];
             let k = (0..4).min_by(|&a, &b| to[a].total_cmp(&to[b])).unwrap_or(0);
@@ -511,7 +512,7 @@ impl Horizon {
         let base = e + (self.mean - e) * smooth(0.0, 2500.0, d);
         let hills = 0.65 * value_noise(x / 2300.0 + 7.1, y / 2300.0 - 3.3) + 0.35 * value_noise(x / 900.0 - 1.7, y / 900.0 + 5.9) - 0.5;
         let z = base + 2.0 * self.relief * hills * smooth(0.0, 1800.0, d);
-        let far = (x - self.centre[0]).hypot(y - self.centre[1]);
+        let far = (x - self.centre[0]).phypot(y - self.centre[1]);
         (z * (1.0 - smooth(RADIUS - TAPER, RADIUS, far))).max(0.0)
     }
 
@@ -523,7 +524,7 @@ impl Horizon {
                 let e = m.extent();
                 outside && x > e[0] && x < e[2] && y > e[1] && y < e[3]
             }
-            None => outside && (x - self.centre[0]).hypot(y - self.centre[1]) < RADIUS,
+            None => outside && (x - self.centre[0]).phypot(y - self.centre[1]) < RADIUS,
         }
     }
 
@@ -599,7 +600,7 @@ impl Horizon {
                 }
                 let c = [corner(i, j), corner(i + 1, j), corner(i + 1, j + 1), corner(i, j + 1)];
                 let (mx, my) = ((c[0][0] + c[2][0]) * 0.5, (c[0][1] + c[2][1]) * 0.5);
-                if (mx - self.centre[0]).hypot(my - self.centre[1]) > RADIUS - 0.5 * FIELD {
+                if (mx - self.centre[0]).phypot(my - self.centre[1]) > RADIUS - 0.5 * FIELD {
                     continue;
                 }
                 let h = hash2(i as u64, j as u64 ^ 0xF1E1D5);
@@ -639,7 +640,7 @@ impl Horizon {
                     if unit(h) > 0.62 {
                         continue;
                     }
-                    let len = (q[0] - p[0]).hypot(q[1] - p[1]);
+                    let len = (q[0] - p[0]).phypot(q[1] - p[1]);
                     let mut trees = Vec::new();
                     let mut s = 10.0 + 40.0 * unit(h >> 20);
                     let mut k = 0u64;
@@ -659,7 +660,7 @@ impl Horizon {
 
 pub fn nearest_edge(r: &Rect, x: f64, y: f64) -> ([f64; 2], f64) {
     let q = [x.clamp(r[0], r[2]), y.clamp(r[1], r[3])];
-    let d = (x - q[0]).hypot(y - q[1]);
+    let d = (x - q[0]).phypot(y - q[1]);
     if d > 0.0 {
         return (q, d);
     }
@@ -768,7 +769,7 @@ mod tests {
             let q = perimeter_point(&r, perimeter(&r) * f64::from(k) / 64.0);
             let c = [0.5 * (r[0] + r[2]), 0.5 * (r[1] + r[3])];
             let (dx, dy) = (q[0] - c[0], q[1] - c[1]);
-            let n = dx.hypot(dy);
+            let n = dx.phypot(dy);
             let mut last = track.terrain().height(q[0] - 30.0 * dx / n, q[1] - 30.0 * dy / n);
             for s in -29..400 {
                 let (x, y) = (q[0] + f64::from(s) * dx / n, q[1] + f64::from(s) * dy / n);
@@ -839,7 +840,7 @@ mod tests {
             assert!(area(&f.corners) > 0.15 * FIELD * FIELD, "{f:?}");
             let (mx, my) = (f.corners.iter().map(|c| c[0]).sum::<f64>() / 4.0, f.corners.iter().map(|c| c[1]).sum::<f64>() / 4.0);
             assert!(!(mx > core[0] && mx < core[2] && my > core[1] && my < core[3]), "a field in the core: {f:?}");
-            assert!((mx - h.centre[0]).hypot(my - h.centre[1]) < RADIUS);
+            assert!((mx - h.centre[0]).phypot(my - h.centre[1]) < RADIUS);
             for c in f.corners {
                 assert!(!(c[0] > core[0] + 1e-6 && c[0] < core[2] - 1e-6 && c[1] > core[1] + 1e-6 && c[1] < core[3] - 1e-6), "{f:?}");
             }
@@ -893,7 +894,7 @@ mod tests {
         for k in 0..2000 {
             let a = f64::from(k) * 0.37;
             let d = 200.0 + 3500.0 * unit(hash2(k as u64, 3));
-            let (x, y) = (h.centre[0] + d * a.cos(), h.centre[1] + d * a.sin());
+            let (x, y) = (h.centre[0] + d * a.pcos(), h.centre[1] + d * a.psin());
             if h.covers(x, y) {
                 let z = h.height(x, y);
                 lo = lo.min(z);
@@ -925,9 +926,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "its digest holds the MSVC C library's rounding of sin, exp and powf (APE-487)")]
     fn procedural_far_land_is_unchanged() {
-        let (file, want) = ("tracks/zandvoort.toml", 0x2bb2_f3e3_3d7f_5fe8u64);
+        let (file, want) = ("tracks/zandvoort.toml", 0x29848b2bbd4c6bddu64);
         let (track, scenery) = load_procedural(file);
         let h = Horizon::build(&track, &scenery);
         let got = procedural_digest(&h);
@@ -942,20 +942,20 @@ mod tests {
             let h = Horizon::build(&track, &scenery);
             let m = h.measured.as_ref().unwrap();
             let c = h.core;
-            let mut by_x: Vec<_> = m.land.buildings.iter().map(|b| (b.half[0].hypot(b.half[1]) + ROOF_REACH + 1.0, b)).collect();
+            let mut by_x: Vec<_> = m.land.buildings.iter().map(|b| (b.half[0].phypot(b.half[1]) + ROOF_REACH + 1.0, b)).collect();
             by_x.sort_by(|a, b| a.1.centre[0].total_cmp(&b.1.centre[0]));
             let widest = by_x.iter().map(|n| n.0).fold(0.0, f64::max);
             for t in &h.trees {
                 assert!(!(t.base.x > c[0] && t.base.x < c[2] && t.base.y > c[1] && t.base.y < c[3]), "{file}: {t:?} in the core");
                 let from = by_x.partition_point(|n| n.1.centre[0] < t.base.x - widest);
                 for &(reach, b) in by_x[from..].iter().take_while(|n| n.1.centre[0] <= t.base.x + widest) {
-                    if (t.base.x - b.centre[0]).hypot(t.base.y - b.centre[1]) > reach {
+                    if (t.base.x - b.centre[0]).phypot(t.base.y - b.centre[1]) > reach {
                         continue;
                     }
-                    let (sn, cs) = b.angle.sin_cos();
+                    let (sn, cs) = b.angle.psin_cos();
                     let (dx, dy) = (t.base.x - b.centre[0], t.base.y - b.centre[1]);
                     let (u, v) = ((dx * cs + dy * sn).abs() - b.half[0], (-dx * sn + dy * cs).abs() - b.half[1]);
-                    assert!(u.max(0.0).hypot(v.max(0.0)) > ROOF_REACH, "{file}: {t:?} on {b:?}");
+                    assert!(u.max(0.0).phypot(v.max(0.0)) > ROOF_REACH, "{file}: {t:?} on {b:?}");
                 }
             }
             let woods = m.woods.iter().filter(|&&w| w > 0.0).count();
@@ -1033,12 +1033,12 @@ mod tests {
                     assert!(!crate::scenery::point_in_polygon(&o.footprint, b.centre[0], b.centre[1]), "{file}: {b:?} in a building of the track's");
                 }
                 for t in &scenery.trees {
-                    let (sn, cs) = b.angle.sin_cos();
+                    let (sn, cs) = b.angle.psin_cos();
                     let (dx, dy) = (t.base.x - b.centre[0], t.base.y - b.centre[1]);
                     assert!((dx * cs + dy * sn).abs() > b.half[0] || (-dx * sn + dy * cs).abs() > b.half[1], "{file}: {b:?} on a tree {t:?}");
                 }
-                let s = track.stations().iter().min_by(|a, z| (a.centre.x - b.centre[0]).hypot(a.centre.y - b.centre[1]).total_cmp(&(z.centre.x - b.centre[0]).hypot(z.centre.y - b.centre[1]))).unwrap();
-                assert!((s.centre.x - b.centre[0]).hypot(s.centre.y - b.centre[1]) > s.half_width + CLEAR_OF_TRACK, "{file}: {b:?} by the track");
+                let s = track.stations().iter().min_by(|a, z| (a.centre.x - b.centre[0]).phypot(a.centre.y - b.centre[1]).total_cmp(&(z.centre.x - b.centre[0]).phypot(z.centre.y - b.centre[1]))).unwrap();
+                assert!((s.centre.x - b.centre[0]).phypot(s.centre.y - b.centre[1]) > s.half_width + CLEAR_OF_TRACK, "{file}: {b:?} by the track");
             }
             eprintln!("{file}: {kept} of the {near} far buildings round the track clear of it and its scenery");
             assert!(kept > 0 && kept < near, "{file}: {kept} of {near}");

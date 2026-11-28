@@ -89,10 +89,11 @@ impl From<KerbStrip> for Ground {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
 
     #[test]
     fn height_is_the_contacts_height() {
-        let road: fn(f64) -> f64 = |x| 0.05 * (x * 3.0).sin();
+        let road: fn(f64) -> f64 = |x| 0.05 * (x * 3.0).psin();
         let grounds = [
             Ground::Flat,
             Ground::Plane { grade: 0.03, properties: SurfaceProperties::ASPHALT },
@@ -103,7 +104,7 @@ mod tests {
         for g in &grounds {
             for k in 0..500 {
                 let t = f64::from(k);
-                let p = Vec3::new(-3.0 + 0.031 * t, (0.7 * t).sin() * 2.0, 0.2);
+                let p = Vec3::new(-3.0 + 0.031 * t, (0.7 * t).psin() * 2.0, 0.2);
                 assert_eq!(g.height(p).to_bits(), g.contact(p).point.z.to_bits(), "{g:?} at {p:?}");
             }
             let four = [Vec3::new(1.0, 0.5, 0.0), Vec3::new(1.0, -0.5, 0.0), Vec3::new(-1.0, 0.5, 0.0), Vec3::new(4.0, 0.6, 0.0)];

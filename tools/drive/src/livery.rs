@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::car_model::{NumberPanel, Panel};
 use crate::skin::{Bake, EMPTY, Layout, Strokes, coverage};
 use apex_render::mesh::TireShape;
@@ -226,7 +227,7 @@ fn design(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering
         t.height -= (SEAM_DEPTH * (1.0 - (d / (2.0 * SEAM_HALF)).powi(2)).max(0.0)) as f32;
         let fx = x + ahead * FASTENER_OFFSET;
         let fv = (v / FASTENER_PITCH).round() * FASTENER_PITCH;
-        let r = (p[0] - fx).hypot(v - fv);
+        let r = (p[0] - fx).phypot(v - fv);
         if r < FASTENER_RADIUS + aa && nrm[2] > -0.3 {
             let cover = coverage(FASTENER_RADIUS - r, aa);
             let dome = (1.0 - (r / FASTENER_RADIUS).powi(2)).max(0.0);
@@ -241,7 +242,7 @@ fn design(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering
             continue;
         }
         if let Some(q) = number_panel.project(p, nrm) {
-            let r = q[0].hypot(q[1]);
+            let r = q[0].phypot(q[1]);
             if r < ROUNDEL_RADIUS + aa {
                 found.roundels.push((k, coverage(ROUNDEL_RADIUS - r, aa) as f32, [q[0] as f32, q[1] as f32]));
             }
@@ -285,8 +286,8 @@ fn tire_texel(lettering: &TireLettering, p: [f64; 3], n: [f64; 3], aa: f64) -> T
     t.fixed = Some(RUBBER_COLOR);
     let s = n[1].signum();
     let (x, y) = (-s * p[0], p[2]);
-    let r = x.hypot(y);
-    let phi = x.atan2(y);
+    let r = x.phypot(y);
+    let phi = x.patan2(y);
     let rt = tire.rim_radius + 0.55 * (tire.outer_radius - tire.rim_radius);
     let (maker, size) = (&lettering.maker, &lettering.size);
     let mut ink = 0.0f64;
@@ -342,7 +343,7 @@ fn colour_layer(number: u32, texels: &[Texel], roundels: &[(usize, f32, [f32; 2]
 
 fn srgb(linear: f32) -> u8 {
     let c = linear.clamp(0.0, 1.0);
-    let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.ppowf(1.0 / 2.4) - 0.055 };
     (s * 255.0).round() as u8
 }
 
@@ -396,7 +397,7 @@ mod tests {
     fn numbers_fit_their_roundels() {
         for n in 1..=99 {
             let d = digit_strokes(n);
-            let reach = d.segments.iter().flat_map(|&(a, b)| [a, b]).map(|p| p[0].hypot(p[1]) + d.half).fold(0.0, f64::max);
+            let reach = d.segments.iter().flat_map(|&(a, b)| [a, b]).map(|p| p[0].phypot(p[1]) + d.half).fold(0.0, f64::max);
             assert!(reach < 0.97 * ROUNDEL_RADIUS, "#{n}: digits reach {reach:.3} m");
         }
     }

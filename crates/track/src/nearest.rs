@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 pub(crate) const HINT_REACH: usize = 60;
 const NEAR_REACH: f64 = 16.0;
 const CELL: f64 = 8.0;
@@ -29,7 +30,7 @@ impl StationCentres {
                 }
                 (near + 1..=HINT_REACH)
                     .flat_map(|k| [(i + k) % n, (i + n - k) % n])
-                    .map(|j| (x[j] - x[i]).hypot(y[j] - y[i]))
+                    .map(|j| (x[j] - x[i]).phypot(y[j] - y[i]))
                     .fold(f64::INFINITY, f64::min)
             })
             .collect();
@@ -247,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_short_loop_scans_its_whole_window() {
-        let c = StationCentres::build((0..50).map(|k| (f64::from(k).cos() * 8.0, f64::from(k).sin() * 8.0)), 1.0);
+        let c = StationCentres::build((0..50).map(|k| (f64::from(k).pcos() * 8.0, f64::from(k).psin() * 8.0)), 1.0);
         let mut point = |r: &mut Rng| (r.next() * 30.0 - 15.0, r.next() * 30.0 - 15.0);
         agrees(&c, 2_000, &mut point, 3);
         let empty = StationCentres::build(std::iter::empty(), 1.0);

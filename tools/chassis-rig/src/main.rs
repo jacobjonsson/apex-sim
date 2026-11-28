@@ -1,3 +1,5 @@
+#![deny(clippy::disallowed_methods)]
+use apex_core::fmath::PortableMath;
 use apex_core::clock::FixedStep;
 use apex_core::math::Vec3;
 use apex_core::rig_summary::{RigSummary, RigTarget};
@@ -674,7 +676,7 @@ fn record(rec: &mut Recorder, t: f64, car: &Car, c: &Controls, out: &CarOutput) 
         car.state.angular_velocity.z.to_degrees(),
         out.acceleration.y / GRAVITY,
         out.acceleration.x / GRAVITY,
-        v.y.atan2(v.x.abs().max(0.1)).to_degrees(),
+        v.y.patan2(v.x.abs().max(0.1)).to_degrees(),
         out.steering_torque,
     ];
     row.extend([FL, FR, RL, RR].map(|i| out.corners[i].fz));
@@ -975,7 +977,7 @@ fn kinematics(def: &CarDefinition) {
             "        static camber {:+.2} deg, toe {:+.3} deg a wheel (+ = in; {:+.2} mm over both wheels at the tire's diameter), {at_rest:+.3} at rest",
             axle.static_camber_deg,
             axle.static_toe_deg,
-            2.0 * axle.static_toe_deg.to_radians().tan() * 2.0 * tire.mf.unloaded_radius * 1e3,
+            2.0 * axle.static_toe_deg.to_radians().ptan() * 2.0 * tire.mf.unloaded_radius * 1e3,
         );
         hardpoints(def, front);
         curves(def, &car, front);
@@ -1147,7 +1149,7 @@ fn hardpoints(def: &CarDefinition, front: bool) {
             mm(w.front),
             mm(w.rear),
             mm(w.ball_joint),
-            (-d.y).atan2(d.x).to_degrees()
+            (-d.y).patan2(d.x).to_degrees()
         );
     }
     println!(
@@ -1170,7 +1172,7 @@ fn rubber_loops(def: &CarDefinition) {
         }
         let cycle_over = |depth: f64, hz: f64, period: f64| {
             let n = (period * hz).round() as usize;
-            let travel = |k: usize| b.gap + 0.5 * depth * (1.0 - (std::f64::consts::TAU * k as f64 / n as f64).cos());
+            let travel = |k: usize| b.gap + 0.5 * depth * (1.0 - (std::f64::consts::TAU * k as f64 / n as f64).pcos());
             let (mut h, mut f) = (0.0, 0.0);
             let (mut put, mut back) = (0.0, 0.0);
             for k in 1..=n {
@@ -1299,8 +1301,8 @@ fn curves(def: &CarDefinition, car: &Car, front: bool) {
         .filter_map(|&q| {
             let (a, b) = (kl.pose(-q), kr.pose(q));
             let (y, z) = apex_vehicle::suspension::roll_centre(track, &a, &b)?;
-            let tilt = (2.0 * q / track).atan();
-            let (s, c) = tilt.sin_cos();
+            let tilt = (2.0 * q / track).patan();
+            let (s, c) = tilt.psin_cos();
             Some(format!("{:.0} mm: {:+.0} / {:.0}", q * 1e3, (y * c - z * s) * 1e3, (y * s + z * c) * 1e3))
         })
         .collect();
@@ -1442,7 +1444,7 @@ fn skidpad(mut car: Car) -> Recorder {
     let track = 0.5 * (p.geometry.track_front + p.geometry.track_rear);
     let transfer = (c[FR].fz + c[RR].fz) - (c[FL].fz + c[RL].fz);
     let expected = 2.0 * p.mass.mass * ay * p.mass.cg_height / track;
-    let roll = car.state.orientation.rotate(Vec3::Y).z.asin();
+    let roll = car.state.orientation.rotate(Vec3::Y).z.pasin();
     metric("skidpad.lateral", "g", ay / GRAVITY);
     metric("skidpad.roll_gradient", "deg/g", roll.to_degrees() / (ay / GRAVITY));
     metric("skidpad.load_transfer", "N", transfer);
@@ -2329,7 +2331,7 @@ fn aero(def: &CarDefinition) {
     for heave in [-25.0, -15.0, -5.0, 0.0, 5.0, 15.0] {
         print!("    {heave:>+10.0}");
         for p in pitches {
-            let dz = half * f64::tan(f64::to_radians(p));
+            let dz = half * f64::to_radians(p).ptan();
             let c = at(hf0 + heave * 1e-3 - dz, hr0 + heave * 1e-3 + dz, 0.0, 0.0);
             print!(" {:>13}", format!("{:.3} / {:.1}", c.total(), c.front_share() * 100.0));
         }
@@ -2337,7 +2339,7 @@ fn aero(def: &CarDefinition) {
     }
     println!(
         "    (0.3 deg of pitch is {:.1} mm at each reference point)",
-        half * 0.3_f64.to_radians().tan() * 1e3
+        half * 0.3_f64.to_radians().ptan() * 1e3
     );
     for (name, curve, yaw) in [("yaw", &map.yaw, true), ("roll", &map.roll, false)] {
         let Some(c) = curve else { continue };

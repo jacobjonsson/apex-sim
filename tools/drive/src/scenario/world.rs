@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use super::{Params, Site};
 use crate::autopilot::{Autopilot, OnTrack};
 use crate::laps::wheel_contacts;
@@ -44,7 +45,7 @@ impl Setup {
         let track = Arc::clone(&self.site.track);
         let st = track.stations()[track.station_index(s.rem_euclid(track.length()))];
         let p = st.centre + st.left * offset;
-        self.focus.place(p.x, p.y, st.tangent.y.atan2(st.tangent.x) + yaw);
+        self.focus.place(p.x, p.y, st.tangent.y.patan2(st.tangent.x) + yaw);
         if speed > 0.0 {
             self.focus.set_speed(speed);
         }
@@ -262,8 +263,8 @@ impl World {
         self.progress += d;
         self.at = at;
         let bv = car.body_velocity();
-        let speed = bv.x.hypot(bv.y);
-        let slip = bv.y.atan2(bv.x).to_degrees().abs();
+        let speed = bv.x.phypot(bv.y);
+        let slip = bv.y.patan2(bv.x).to_degrees().abs();
         let w = &mut self.watch;
         let t = self.t;
         match w.spin {

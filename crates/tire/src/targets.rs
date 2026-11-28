@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::brush::{Brush, BrushInput, Carcass};
 use crate::brush_fit;
 use crate::friction::FrictionLaw;
@@ -277,7 +278,7 @@ pub fn brush_temperature_curve(t: &TuningTire, brush: &Brush) -> Vec<(f64, f64)>
 }
 
 pub fn loss_per_doubling(fz_lo: f64, lo: f64, fz_hi: f64, hi: f64) -> f64 {
-    1.0 - (hi / lo).powf(1.0 / (fz_hi / fz_lo).log2())
+    1.0 - (hi / lo).ppowf(1.0 / (fz_hi / fz_lo).plog2())
 }
 
 pub fn warm_up(curve: &[(f64, f64)]) -> Option<f64> {

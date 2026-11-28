@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_render::texture::{Layer, NormalY, ScannedSet, StandIn, SurfaceTextures, scanned_size, stand_in};
 use serde::Deserialize;
 use std::io::{BufRead, Write as _};
@@ -570,7 +571,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16,
         23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
-    let k: [u32; 64] = std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32);
+    let k: [u32; 64] = std::array::from_fn(|i| ((i as f64 + 1.0).psin().abs() * 4_294_967_296.0) as u32);
     let mut h: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
     for block in padded(data, false).as_chunks::<64>().0 {
         let m: [u32; 16] = std::array::from_fn(|i| u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().expect("4 bytes")));

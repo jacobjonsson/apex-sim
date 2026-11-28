@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::Vec3;
 use crate::quality::Quality;
 use crate::head::HeadPose;
@@ -88,15 +89,15 @@ impl ShotView {
             }
             ShotView::SunOrbit { bearing, distance, height, target } => {
                 let fwd = s.orientation.rotate(Vec3::X);
-                let from_sun = sun.y.atan2(sun.x) - fwd.y.atan2(fwd.x);
+                let from_sun = sun.y.patan2(sun.x) - fwd.y.patan2(fwd.x);
                 Some(shape.orbit_camera(s, fov, from_sun + bearing, distance, height, target))
             }
             ShotView::Scenery(_) => None,
             ShotView::Mirror(zoom) => {
                 let eye = shape.cockpit_camera(s, fov, head).position;
                 let look = s.pose().transform_point(shape.mirror() - Vec3::new(0.0, 0.0, shape.cg_height())) - eye;
-                let heading = look.y.atan2(look.x);
-                let pitch = -look.z.atan2(look.x.hypot(look.y));
+                let heading = look.y.patan2(look.x);
+                let pitch = -look.z.patan2(look.x.phypot(look.y));
                 let orientation = apex_core::math::Quat::from_axis_angle(Vec3::Z, heading) * apex_core::math::Quat::from_axis_angle(Vec3::Y, pitch);
                 Some(apex_render::Camera { position: eye, orientation, vertical_fov: zoom })
             }

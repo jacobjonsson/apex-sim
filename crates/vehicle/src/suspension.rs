@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use apex_core::math::Vec3;
 use serde::Deserialize;
 
@@ -48,7 +49,7 @@ impl CornerPose {
     }
 
     pub fn turn_rate(&self) -> Vec3 {
-        let (s, c) = self.pitch.sin_cos();
+        let (s, c) = self.pitch.psin_cos();
         Vec3::new(-self.camber_rate * c, self.pitch_rate, self.camber_rate * s)
     }
 
@@ -120,7 +121,7 @@ impl Hardpoints {
         let (l, u) = (self.lower.ball_joint, self.upper.ball_joint);
         let e = u - l;
         let ground = l - e * (l.z / e.z);
-        ((-e.x).atan2(e.z), (-e.y).atan2(e.z), ground.x, -ground.y)
+        ((-e.x).patan2(e.z), (-e.y).patan2(e.z), ground.x, -ground.y)
     }
 
     pub fn shifted(&self, shift: Vec3) -> Self {
@@ -213,21 +214,21 @@ impl AxleGeometry {
         }
         let k = self.corner_linear(front);
         let omega = Vec3::new(-k.camber_rate, k.pitch_rate, 0.0);
-        let e = Vec3::new(-g.axis_caster.tan(), -g.axis_inclination.tan(), 1.0);
+        let e = Vec3::new(-g.axis_caster.ptan(), -g.axis_inclination.ptan(), 1.0);
         let ground = Vec3::new(g.axis_trail, -g.axis_offset, 0.0);
         let (lbj, ubj) = (ground + e * hl, ground + e * hu);
         let velocity = |p: Vec3| k.contact_rate + omega.cross(p);
         let arm = |bj: Vec3, len: f64, sweep: f64| -> Result<Wishbone, String> {
             let n = velocity(bj).try_normalize().ok_or("linkage: a ball joint does not move")?;
             let axis = (Vec3::X - n * n.x).try_normalize().ok_or("linkage: a ball joint moves fore-aft")?;
-            let axis = if sweep == 0.0 { axis } else { axis * sweep.cos() + axis.cross(n) * sweep.sin() };
+            let axis = if sweep == 0.0 { axis } else { axis * sweep.pcos() + axis.cross(n) * sweep.psin() };
             let out = axis.cross(n);
             let out = if out.y < 0.0 { -out } else { out };
             let pivot = bj - out * len;
             Ok(Wishbone { front: pivot + axis * PIVOT_SPREAD, rear: pivot - axis * PIVOT_SPREAD, ball_joint: bj })
         };
         let u = (ubj - lbj).try_normalize().ok_or("linkage: ball joints coincide")?;
-        let tan_g = g.static_camber.tan();
+        let tan_g = g.static_camber.ptan();
         let turn = (k.steer_rate - omega.y * tan_g) / (u.y * tan_g + u.z);
         let omega = omega + u * turn;
         let outer = tie_rod.outer;
@@ -331,7 +332,7 @@ impl CornerKinematics {
         let fv = linkage.solve(travel);
         let (pitch, dz_dpitch) = self.side_view(travel);
         let (x_ic, h) = self.sv_ic;
-        let (s, c) = pitch.sin_cos();
+        let (s, c) = pitch.psin_cos();
         let s_ = self.side;
         CornerPose {
             travel,
@@ -353,7 +354,7 @@ impl CornerKinematics {
         let mut p = travel * self.pitch_rate;
         let mut rate = x_ic;
         for _ in 0..12 {
-            let (s, c) = p.sin_cos();
+            let (s, c) = p.psin_cos();
             let err = x_ic * s + h * (1.0 - c) - travel;
             rate = x_ic * c + h * s;
             if err.abs() < 1e-14 {
@@ -392,7 +393,7 @@ impl CornerKinematics {
     pub fn fv_instant_centre(&self, travel: f64) -> Option<(f64, f64)> {
         if self.spatial.is_some() {
             let p = self.pose(travel);
-            let w = -p.camber_rate * p.pitch.cos();
+            let w = -p.camber_rate * p.pitch.pcos();
             return (w.abs() > 1e-12).then(|| (p.contact.y - 1.0 / w, p.contact.z + p.contact_rate.y / w));
         }
         let l = self.linkage.as_ref()?;
@@ -560,17 +561,17 @@ impl V2 {
         self.y * o.z - self.z * o.y
     }
     fn len(self) -> f64 {
-        self.y.hypot(self.z)
+        self.y.phypot(self.z)
     }
     fn perp(self) -> Self {
         Self::new(-self.z, self.y)
     }
     fn rotate(self, angle: f64) -> Self {
-        let (s, c) = angle.sin_cos();
+        let (s, c) = angle.psin_cos();
         Self::new(self.y * c - self.z * s, self.y * s + self.z * c)
     }
     fn angle(self) -> f64 {
-        self.z.atan2(self.y)
+        self.z.patan2(self.y)
     }
 }
 
@@ -621,7 +622,7 @@ impl Linkage {
         if !(hl > 0.0 && hu > hl && al > 0.0 && au > 0.0 && g.wheel_radius > 0.0) {
             return Err("linkage: need 0 < lower < upper ball joint height and arm lengths > 0".into());
         }
-        let (s, t) = (g.axis_offset, g.axis_inclination.tan());
+        let (s, t) = (g.axis_offset, g.axis_inclination.ptan());
         let lbj = V2::new(-s - hl * t, hl);
         let ubj = V2::new(-s - hu * t, hu);
         let towards_ic = |bj: V2, len: f64| -> Result<V2, String> {
@@ -634,7 +635,7 @@ impl Linkage {
         let lower_pivot = towards_ic(lbj, al)?;
         let upper_pivot = towards_ic(ubj, au)?;
         let r = g.wheel_radius;
-        let (sg, cg) = g.static_camber.sin_cos();
+        let (sg, cg) = g.static_camber.psin_cos();
         let up = ubj.sub(lbj);
         let mut l = Self {
             lower_pivot,
@@ -667,7 +668,7 @@ impl Linkage {
     }
 
     fn at(&self, phi: f64) -> Option<FvState> {
-        let lbj = self.lower_pivot.add(V2::new(phi.cos(), phi.sin()).scale(self.lower_arm));
+        let lbj = self.lower_pivot.add(V2::new(phi.pcos(), phi.psin()).scale(self.lower_arm));
         let d = self.upper_pivot.sub(lbj);
         let dist = d.len();
         let a = (self.coupler * self.coupler - self.upper_arm * self.upper_arm + dist * dist) / (2.0 * dist);
@@ -683,7 +684,7 @@ impl Linkage {
         let turn = ubj.sub(lbj).angle() - self.coupler_angle;
         let centre = lbj.add(self.centre.sub(self.lbj).rotate(turn));
         let camber = self.camber0 - turn;
-        let contact = centre.sub(V2::new(camber.sin(), camber.cos()).scale(self.radius));
+        let contact = centre.sub(V2::new(camber.psin(), camber.pcos()).scale(self.radius));
 
         let v_lbj = lbj.sub(self.lower_pivot).perp();
         let (p1, p2) = (ubj.sub(lbj).perp(), ubj.sub(self.upper_pivot).perp());
@@ -743,23 +744,23 @@ impl Linkage {
 const PIVOT_SPREAD: f64 = 0.15;
 
 fn rotate(v: Vec3, e: Vec3, angle: f64) -> Vec3 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.psin_cos();
     v * c + e.cross(v) * s + e * (e.dot(v) * (1.0 - c))
 }
 
 fn turn_upright(v: Vec3, camber: f64, pitch: f64) -> Vec3 {
-    let (sc, cc) = camber.sin_cos();
+    let (sc, cc) = camber.psin_cos();
     let w = Vec3::new(v.x, v.y * cc + v.z * sc, -v.y * sc + v.z * cc);
-    let (sp, cp) = pitch.sin_cos();
+    let (sp, cp) = pitch.psin_cos();
     Vec3::new(w.x * cp + w.z * sp, w.y, -w.x * sp + w.z * cp)
 }
 
 fn solve_angle(a: f64, b: f64, c: f64, sign: f64) -> Option<f64> {
-    let k = c / a.hypot(b);
+    let k = c / a.phypot(b);
     if k.is_nan() || k.abs() > 1.0 {
         return None;
     }
-    let t = b.atan2(a) + sign * k.acos();
+    let t = b.patan2(a) + sign * k.pacos();
     Some(if t > std::f64::consts::PI { t - std::f64::consts::TAU } else { t })
 }
 
@@ -769,7 +770,7 @@ fn branch_at_zero(a: f64, b: f64, c: f64) -> Result<f64, String> {
     if near(sign) > 1e-6 {
         return Err("hardpoints: the linkage does not assemble at ride height (a link is the wrong length)".into());
     }
-    if b.abs() < 1e-9 * a.hypot(b) {
+    if b.abs() < 1e-9 * a.phypot(b) {
         return Err("hardpoints: the linkage is at a dead centre at ride height".into());
     }
     Ok(sign)
@@ -797,7 +798,7 @@ impl Arm {
     }
 
     fn at(&self, angle: f64) -> Vec3 {
-        let (s, c) = angle.sin_cos();
+        let (s, c) = angle.psin_cos();
         self.pivot + self.r0 * c + self.b0 * s
     }
 
@@ -862,7 +863,7 @@ impl SpatialLinkage {
         if h.wheel_radius.is_nan() || h.wheel_radius <= 0.0 {
             return Err("hardpoints: wheel radius must be > 0".into());
         }
-        let (sg, cg) = h.static_camber.sin_cos();
+        let (sg, cg) = h.static_camber.psin_cos();
         let mut l = Self {
             lower,
             upper,
@@ -870,7 +871,7 @@ impl SpatialLinkage {
             ubj0,
             coupler,
             e0,
-            e0_yz: (e0.y.hypot(e0.z), e0.z.atan2(e0.y)),
+            e0_yz: (e0.y.phypot(e0.z), e0.z.patan2(e0.y)),
             upper_branch: 1.0,
             inner,
             outer0,
@@ -930,9 +931,9 @@ impl SpatialLinkage {
         if k.is_nan() || k.abs() > 1.0 {
             return None;
         }
-        let camber = beta - k.acos();
+        let camber = beta - k.pacos();
         let w = turn_upright(self.e0, camber, 0.0);
-        let pitch = (w.z * u.x - w.x * u.z).atan2(w.z * u.z + w.x * u.x);
+        let pitch = (w.z * u.x - w.x * u.z).patan2(w.z * u.z + w.x * u.x);
         let unsteered = |p: Vec3| lbj + turn_upright(p - self.lbj0, camber, pitch);
         let contact = unsteered(Vec3::ZERO);
 
@@ -943,7 +944,7 @@ impl SpatialLinkage {
             return None;
         }
         let u_rate = (k_u * (v_l.dot(du) / den) - v_l) / self.coupler;
-        let (sp, cp) = pitch.sin_cos();
+        let (sp, cp) = pitch.psin_cos();
         let camber_rate = u_rate.y / w.z;
         let pitch_rate = (u_rate.x + camber_rate * sp * u.y) / u.z;
         let omega = Vec3::new(-camber_rate * cp, pitch_rate, camber_rate * sp);
@@ -956,7 +957,7 @@ impl SpatialLinkage {
         let m = turn_upright(self.outer0 - self.lbj0, camber, pitch);
         let (a, b, c, m_par, m_perp) = self.rod_equation(lbj, u, m, inner);
         let psi = solve_angle(a, b, c, self.rod_branch)?;
-        let (s, co) = psi.sin_cos();
+        let (s, co) = psi.psin_cos();
         let outer = lbj + m_par + m_perp * co + u.cross(m_perp) * s;
         let spin = rotate(turn_upright(self.spin0, camber, pitch), u, psi);
         let across = u.cross(u_rate);
@@ -980,7 +981,7 @@ impl SpatialLinkage {
             camber_rate: camber_rate * per,
             pitch,
             pitch_rate: pitch_rate * per,
-            steer: (-spin.x).atan2(spin.y),
+            steer: (-spin.x).patan2(spin.y),
             steer_rate: steer_rate * per,
             steer_per_rack,
             lbj,
@@ -1233,8 +1234,8 @@ mod tests {
         let (x_ic, h) = (-a.sv_swing_arm_length, a.sv_ic_height);
         for q in [-0.05, 0.05] {
             let p = k.pose(q);
-            let d0 = x_ic.hypot(h);
-            let d = (p.contact.x - x_ic).hypot(p.contact.z - h);
+            let d0 = x_ic.phypot(h);
+            let d = (p.contact.x - x_ic).phypot(p.contact.z - h);
             assert!((d - d0).abs() < 1e-12);
             assert!(p.pitch * q < 0.0);
         }
@@ -1244,7 +1245,7 @@ mod tests {
     fn linkage_points_keep_the_arm_lengths_and_follow_the_travel() {
         let a = with_linkage();
         let g = a.linkage.unwrap();
-        let d = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).hypot(p.1 - q.1);
+        let d = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).phypot(p.1 - q.1);
         for left in [true, false] {
             let k = a.corner(true, left);
             let side = if left { 1.0 } else { -1.0 };
@@ -1464,7 +1465,7 @@ mod tests {
         let h = fwd.hardpoints(true).unwrap().unwrap();
         for w in [&h.lower, &h.upper] {
             let d = w.front - w.rear;
-            let sweep = (-d.y).atan2(d.x).to_degrees();
+            let sweep = (-d.y).patan2(d.x).to_degrees();
             assert!(sweep > 4.0 && sweep < 7.0, "plan-view sweep {sweep} deg");
         }
         let anti = |a: &AxleGeometry, q: f64| a.corner(true, true).pose(q).anti_brake(true, 0.6, 0.3, 2.4);
@@ -1540,10 +1541,10 @@ mod tests {
                 let p = k.pose(q);
                 let (icy, icz) = k.fv_instant_centre(q).unwrap();
                 let (dy, dz) = (icy - p.contact.y, icz - p.contact.z);
-                assert!((dy * p.contact_rate.y + dz).abs() < 1e-9 * dy.hypot(dz), "q {q}");
+                assert!((dy * p.contact_rate.y + dz).abs() < 1e-9 * dy.phypot(dz), "q {q}");
                 let lp = k.linkage_points(q).unwrap();
                 assert_eq!(lp.lower_pivot, rest.lower_pivot);
-                assert!(((lp.wheel_centre.0 - p.contact.y).hypot(lp.wheel_centre.1 - p.contact.z) - 0.26).abs() < 2e-3);
+                assert!(((lp.wheel_centre.0 - p.contact.y).phypot(lp.wheel_centre.1 - p.contact.z) - 0.26).abs() < 2e-3);
             }
         }
         let (icy, icz) = a.corner(true, true).fv_instant_centre(0.0).unwrap();

@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::virtual_wheel::Trace;
 use std::f64::consts::TAU;
 
@@ -208,7 +209,7 @@ pub const BANDS: [(f64, f64); 5] = [(0.0, 2.0), (2.0, 8.0), (8.0, 30.0), (30.0, 
 
 fn oscillation(trace: &Trace, limits: &Limits) -> (Vec<Event>, Spectrum) {
     let n = WINDOW;
-    let hann: Vec<f64> = (0..n).map(|i| 0.5 - 0.5 * (TAU * i as f64 / n as f64).cos()).collect();
+    let hann: Vec<f64> = (0..n).map(|i| 0.5 - 0.5 * (TAU * i as f64 / n as f64).pcos()).collect();
     let gain: f64 = hann.iter().sum();
     let bin_hz = 1.0 / (n as f64 * trace.period);
     let mut events = Vec::new();
@@ -222,7 +223,7 @@ fn oscillation(trace: &Trace, limits: &Limits) -> (Vec<Event>, Spectrum) {
             detrend_into(span, &hann, &mut re);
             im.fill(0.0);
             fft(&mut re, &mut im);
-            let amplitude = |k: usize| 2.0 * re[k].hypot(im[k]) / gain;
+            let amplitude = |k: usize| 2.0 * re[k].phypot(im[k]) / gain;
             for (k, p) in power.iter_mut().enumerate() {
                 *p += amplitude(k).powi(2);
             }
@@ -282,7 +283,7 @@ fn fft(re: &mut [f64], im: &mut [f64]) {
     }
     let mut len = 2;
     while len <= n {
-        let (ws, wc) = (-TAU / len as f64).sin_cos();
+        let (ws, wc) = (-TAU / len as f64).psin_cos();
         for chunk in (0..n).step_by(len) {
             let (mut cr, mut ci) = (1.0, 0.0);
             for k in 0..len / 2 {
@@ -345,7 +346,7 @@ mod tests {
     #[test]
     fn the_fft_finds_a_sine_at_its_bin() {
         let hz = 40.0 * 1000.0 / WINDOW as f64;
-        let t = trace((0..4000).map(|i| 0.2 + 0.05 * (TAU * hz * i as f64 * 1e-3).sin()).collect());
+        let t = trace((0..4000).map(|i| 0.2 + 0.05 * (TAU * hz * i as f64 * 1e-3).psin()).collect());
         let (events, spectrum) = oscillation(&t, &Limits::default());
         assert!(events.iter().all(|e| (e.hz - hz).abs() < 1e-9 && (e.value - 0.05).abs() < 1e-3), "{:?}", events[0]);
         assert!((spectrum.band_rms(70.0, 90.0) - 0.05 / 2f64.sqrt()).abs() < 1e-3);
@@ -362,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_clean_ramp_has_no_findings_and_its_faults_are_found() {
-        let clean = trace((0..3000).map(|i| (i as f64 * 1e-3 * 0.3).sin() * 0.5).collect());
+        let clean = trace((0..3000).map(|i| (i as f64 * 1e-3 * 0.3).psin() * 0.5).collect());
         assert_eq!(analyse(&clean, &Limits::default()).findings, vec![]);
 
         let mut bad = clean.clone();

@@ -90,6 +90,7 @@ pub fn resample_open(knots: &[Knot], spacing: f64) -> (Vec<Knot>, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apex_core::fmath::PortableMath;
     use std::f64::consts::TAU;
 
     #[test]
@@ -98,7 +99,7 @@ mod tests {
         let knots: Vec<Knot> = (0..12)
             .map(|i| {
                 let a = TAU * f64::from(i) / 12.0;
-                [r * a.cos(), r * a.sin(), 0.0, 0.0, 10.0]
+                [r * a.pcos(), r * a.psin(), 0.0, 0.0, 10.0]
             })
             .collect();
         let (samples, length) = resample_closed(&knots, 1.0);

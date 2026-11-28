@@ -1,3 +1,5 @@
+#![deny(clippy::disallowed_methods)]
+use apex_core::fmath::PortableMath;
 use apex_vehicle::invariants::{self, Limits};
 pub use apex_vehicle::invariants::{Fault, Inject};
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, GRAVITY};
@@ -249,7 +251,7 @@ fn path_error(a: &[Sample], b: &[Sample], tol: f64, map: impl Fn(&Sample) -> [f6
     let mut worst: f64 = 0.0;
     for (x, y) in a.iter().zip(b) {
         let m = map(y);
-        let e = (x.pos[0] - m[0]).hypot(x.pos[1] - m[1]);
+        let e = (x.pos[0] - m[0]).phypot(x.pos[1] - m[1]);
         worst = worst.max(e);
         if e.is_nan() || e > tol {
             return Err((e, x.step));
@@ -377,7 +379,7 @@ pub static PROPERTIES: [Property; 9] = [
             let a = simulate(lab, case, Frame::default())?;
             let th = case.shift[2];
             let b = simulate(lab, case, Frame { yaw: th, ..Frame::default() })?;
-            let (s, c) = th.sin_cos();
+            let (s, c) = th.psin_cos();
             path_error(&a, &b, tol, |p| [c * p.pos[0] + s * p.pos[1], -s * p.pos[0] + c * p.pos[1]]).map(Some).map_err(|(e, k)| diverged("rotation", e, k, tol, "m"))
         },
     },
@@ -403,7 +405,7 @@ pub static PROPERTIES: [Property; 9] = [
         },
         check: |lab, case, tol| {
             let a = simulate(lab, case, Frame::default())?;
-            let speed = |s: &Sample| s.vel[0].hypot(s.vel[1]);
+            let speed = |s: &Sample| s.vel[0].phypot(s.vel[1]);
             let lag = (0.5 / (SAMPLE as f64 * DT)) as usize;
             let mut worst: f64 = f64::NEG_INFINITY;
             for j in lag..a.len() {
@@ -449,8 +451,8 @@ pub static PROPERTIES: [Property; 9] = [
             let (soft, firm) = if scale(p) <= scale(case.other) { (scale(p), scale(case.other)) } else { (scale(case.other), scale(p)) };
             let dist = |pedal: f64| -> Result<(f64, bool), Failure> {
                 let a = simulate(lab, case, Frame { brake: Some(pedal), ..Frame::default() })?;
-                let stop = a.iter().position(|s| s.vel[0].hypot(s.vel[1]) < 0.3).ok_or(Failure { what: "brake_monotone".into(), detail: format!("did not stop at pedal {pedal:.3}"), step: None, t: None, state: None })?;
-                let locked = a[..stop].iter().any(|s| s.slip > LOCK_SLIP && s.vel[0].hypot(s.vel[1]) > 1.0);
+                let stop = a.iter().position(|s| s.vel[0].phypot(s.vel[1]) < 0.3).ok_or(Failure { what: "brake_monotone".into(), detail: format!("did not stop at pedal {pedal:.3}"), step: None, t: None, state: None })?;
+                let locked = a[..stop].iter().any(|s| s.slip > LOCK_SLIP && s.vel[0].phypot(s.vel[1]) > 1.0);
                 Ok((a[stop].pos[0] - a[0].pos[0], locked))
             };
             let ((ds, ls), (df, lf)) = (dist(soft)?, dist(firm)?);
@@ -502,11 +504,11 @@ pub static PROPERTIES: [Property; 9] = [
                 prev = s;
                 let t = (s.step - s0.step) as f64 * DT;
                 let dvz = (s.vel[2] - s0.vel[2]) + GRAVITY * t;
-                let dvh = (s.vel[0] - s0.vel[0]).hypot(s.vel[1] - s0.vel[1]);
-                let e = (dvz.hypot(dvh) - drag).max(0.0);
+                let dvh = (s.vel[0] - s0.vel[0]).phypot(s.vel[1] - s0.vel[1]);
+                let e = (dvz.phypot(dvh) - drag).max(0.0);
                 worst = worst.max(e);
                 if e > tol {
-                    return Err(Failure { what: "free_fall".into(), detail: format!("velocity off free fall by {:.5} m/s ({dvz:+.5} up, {dvh:.5} across), {e:.5} m/s beyond the drag's {drag:.5}, after {t:.2} s in the air", dvz.hypot(dvh)), step: Some(s.step), t: Some(s.step as f64 * DT), state: None });
+                    return Err(Failure { what: "free_fall".into(), detail: format!("velocity off free fall by {:.5} m/s ({dvz:+.5} up, {dvh:.5} across), {e:.5} m/s beyond the drag's {drag:.5}, after {t:.2} s in the air", dvz.phypot(dvh)), step: Some(s.step), t: Some(s.step as f64 * DT), state: None });
                 }
             }
             Ok(Some(worst))
@@ -536,7 +538,7 @@ pub static PROPERTIES: [Property; 9] = [
             let o = a[0].pos;
             let mut worst: f64 = 0.0;
             for s in &a {
-                let d = (s.pos[0] - o[0]).hypot(s.pos[1] - o[1]);
+                let d = (s.pos[0] - o[0]).phypot(s.pos[1] - o[1]);
                 worst = worst.max(d);
                 if d > tol {
                     return Err(Failure { what: "standstill".into(), detail: format!("moved {d:.4} m with the brake on"), step: Some(s.step), t: Some(s.step as f64 * DT), state: None });

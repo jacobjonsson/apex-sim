@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_methods)]
 pub mod brush;
 pub mod brush_fit;
 pub mod friction;

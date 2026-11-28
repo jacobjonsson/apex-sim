@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::{Quat, Vec3};
 use apex_render::mesh::{Mesh, cuboid, lathe, sphere, tube};
 use apex_render::{Camera, Detail, Material, MeshId, MeshInstance, MeshVertex, StaticMesh};
@@ -266,7 +267,7 @@ impl SceneryMeshes {
         }
         let near = |p: Vec3| {
             let s = (((p.x - from.x) * d.x + (p.y - from.y) * d.y) / flat).clamp(0.0, 1.0);
-            (s, (from.x + s * d.x - p.x).hypot(from.y + s * d.y - p.y))
+            (s, (from.x + s * d.x - p.x).phypot(from.y + s * d.y - p.y))
         };
         let trees = self.scenery.trees.iter().enumerate().all(|(k, t)| {
             if k == skip {
@@ -278,7 +279,7 @@ impl SceneryMeshes {
         trees
             && self.scenery.buildings.iter().all(|b| {
                 let c = b.footprint.iter().fold([0.0, 0.0], |a, p| [a[0] + p[0], a[1] + p[1]]).map(|v| v / b.footprint.len().max(1) as f64);
-                let r = b.footprint.iter().map(|p| (p[0] - c[0]).hypot(p[1] - c[1])).fold(0.0, f64::max);
+                let r = b.footprint.iter().map(|p| (p[0] - c[0]).phypot(p[1] - c[1])).fold(0.0, f64::max);
                 let (s, gap) = near(Vec3::new(c[0], c[1], 0.0));
                 !(0.02..0.98).contains(&s) || gap > r || from.z + s * d.z > b.top
             })
@@ -290,7 +291,7 @@ impl SceneryMeshes {
             let d = at - from;
             Camera {
                 position: from,
-                orientation: Quat::from_axis_angle(Vec3::Z, d.y.atan2(d.x)) * Quat::from_axis_angle(Vec3::Y, -d.z.atan2(d.x.hypot(d.y))),
+                orientation: Quat::from_axis_angle(Vec3::Z, d.y.patan2(d.x)) * Quat::from_axis_angle(Vec3::Y, -d.z.patan2(d.x.phypot(d.y))),
                 vertical_fov: fov,
             }
         };
@@ -341,10 +342,10 @@ impl SceneryMeshes {
                 return None;
             }
             let mut c = look(from, at);
-            let angle = |z: f64| (z - from.z).atan2((t.base.x - from.x).hypot(t.base.y - from.y));
+            let angle = |z: f64| (z - from.z).patan2((t.base.x - from.x).phypot(t.base.y - from.y));
             c.vertical_fov = (1.15 * (angle(t.base.z + 1.05 * t.height) - angle(t.base.z + 0.4 * t.height))).clamp(0.2 * fov, 0.8 * fov);
             let (ahead, left, up) = (c.orientation.rotate(Vec3::X), c.orientation.rotate(Vec3::Y), c.orientation.rotate(Vec3::Z));
-            let tv = (0.5 * c.vertical_fov).tan();
+            let tv = (0.5 * c.vertical_fov).ptan();
             let th = tv * 16.0 / 9.0;
             let reach = 1.25 * (at - from).length();
             let clear = [-0.9, -0.45, 0.45, 0.9]
@@ -393,7 +394,7 @@ fn sweep(path: &[Vec3], profile: &[[f64; 2]], color: &dyn Fn(usize) -> [f32; 3])
     for k in 0..n {
         let (p, q) = (profile[k], profile[(k + 1) % n]);
         let (dl, du) = (q[0] - p[0], q[1] - p[1]);
-        let len = dl.hypot(du);
+        let len = dl.phypot(du);
         if len < 1e-9 {
             continue;
         }
@@ -478,7 +479,7 @@ fn block(centre: Vec3, yaw: f64, size: Vec3, color: [f32; 3]) -> Mesh {
 }
 
 fn yaw_of(v: Vec3) -> f64 {
-    v.y.atan2(v.x)
+    v.y.patan2(v.x)
 }
 
 pub(crate) fn rand(seed: u32, salt: u32) -> f64 {
@@ -495,7 +496,7 @@ const WHITE: [f32; 3] = [0.62, 0.62, 0.6];
 const DARK: [f32; 3] = [0.03, 0.03, 0.035];
 
 fn length_of(points: &[Vec3]) -> f64 {
-    points.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum()
+    points.windows(2).map(|w| (w[1].x - w[0].x).phypot(w[1].y - w[0].y)).sum()
 }
 
 fn along(points: &[Vec3], step: f64, offset: f64) -> Vec<(Vec3, Vec3)> {
@@ -533,7 +534,7 @@ fn add_barrier(b: &mut Batches, barrier: &Barrier) {
         let mut end = start + 1;
         let mut len = 0.0;
         while end + 1 < pts.len() && len < 0.5 * PATCH {
-            len += (pts[end].x - pts[end - 1].x).hypot(pts[end].y - pts[end - 1].y);
+            len += (pts[end].x - pts[end - 1].x).phypot(pts[end].y - pts[end - 1].y);
             end += 1;
         }
         let piece = &pts[start..=end];
@@ -611,7 +612,7 @@ fn add_fabric(b: &mut Batches, at: Vec3, pts: &[Vec3], z0: f64, z1: f64) {
     let mut s = 0.0;
     for (i, p) in pts.iter().enumerate() {
         if i > 0 {
-            s += (p.x - pts[i - 1].x).hypot(p.y - pts[i - 1].y);
+            s += (p.x - pts[i - 1].x).phypot(p.y - pts[i - 1].y);
         }
         let a = pts[i.saturating_sub(1)];
         let c = pts[(i + 1).min(pts.len() - 1)];
@@ -634,7 +635,7 @@ fn prism(footprint: &[[f64; 2]], z0: f64, z1: f64, wall: [f32; 3], roof: [f32; 3
     for k in 0..n {
         let (a, c) = (footprint[k], footprint[(k + 1) % n]);
         let (dx, dy) = (c[0] - a[0], c[1] - a[1]);
-        let len = dx.hypot(dy);
+        let len = dx.phypot(dy);
         if len < 1e-6 {
             continue;
         }
@@ -729,12 +730,12 @@ fn grown(fp: &[[f64; 2]], d: f64) -> Vec<[f64; 2]> {
             let (p, a, c) = (fp[k], fp[(k + n - 1) % n], fp[(k + 1) % n]);
             let e = |u: [f64; 2], v: [f64; 2]| {
                 let (dx, dy) = (v[0] - u[0], v[1] - u[1]);
-                let l = dx.hypot(dy).max(1e-9);
+                let l = dx.phypot(dy).max(1e-9);
                 [dy / l, -dx / l]
             };
             let (n1, n2) = (e(a, p), e(p, c));
             let m = [n1[0] + n2[0], n1[1] + n2[1]];
-            let l = m[0].hypot(m[1]).max(1e-9);
+            let l = m[0].phypot(m[1]).max(1e-9);
             [p[0] + d * m[0] / l, p[1] + d * m[1] / l]
         })
         .collect()
@@ -860,7 +861,7 @@ const PHOTO_TO_ALBEDO: f32 = 0.55;
 
 fn srgb_to_linear(v: u8) -> f32 {
     let c = f32::from(v) / 255.0;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).ppowf(2.4) }
 }
 
 fn add_pits(b: &mut Batches, pits: &Pits) {
@@ -1111,7 +1112,7 @@ impl Crown {
                 let a = TAU * (f64::from(k) / f64::from(n) + 0.25 * r(110 + k));
                 let up = (r(130 + k) - 0.4) * rise * rz;
                 let s = size * (0.85 + 0.3 * r(150 + k));
-                let off = Vec3::new(a.cos() * out * rad, a.sin() * out * rad, up) + lean;
+                let off = Vec3::new(a.pcos() * out * rad, a.psin() * out * rad, up) + lean;
                 lobes.push(Lobe { centre: c + off, radii: Vec3::new(s * rad, s * rad, s * rad * flat) });
             }
         };
@@ -1207,16 +1208,16 @@ pub fn leaf_cards(crown: &Crown, base: Vec3, seed: u32, cards: Cards, color: [f3
             salt += 7;
             let r = |i: u32| rand(seed, salt + i);
             let (p, normal) = if cone {
-                let f = r(0).powf(0.8);
+                let f = r(0).ppowf(0.8);
                 let a = TAU * r(1);
                 let rad = lobe.radii.x * (1.0 - f) * (out + 0.2 * r(2));
-                let p = lobe.centre + Vec3::new(a.cos() * rad, a.sin() * rad, f * lobe.radii.z * 0.95);
-                (p, Vec3::new(a.cos(), a.sin(), lobe.radii.x / lobe.radii.z).try_normalize().unwrap_or(Vec3::Z))
+                let p = lobe.centre + Vec3::new(a.pcos() * rad, a.psin() * rad, f * lobe.radii.z * 0.95);
+                (p, Vec3::new(a.pcos(), a.psin(), lobe.radii.x / lobe.radii.z).try_normalize().unwrap_or(Vec3::Z))
             } else {
-                let z = if upper { r(0).sqrt() } else { 2.0 * r(0).powf(0.85) - 1.0 };
+                let z = if upper { r(0).sqrt() } else { 2.0 * r(0).ppowf(0.85) - 1.0 };
                 let a = TAU * r(1);
                 let ring = (1.0 - z * z).max(0.0).sqrt();
-                let d = Vec3::new(ring * a.cos(), ring * a.sin(), z);
+                let d = Vec3::new(ring * a.pcos(), ring * a.psin(), z);
                 let p = lobe.centre + Vec3::new(d.x * lobe.radii.x, d.y * lobe.radii.y, d.z * lobe.radii.z) * (out + 0.25 * r(2));
                 let own = Vec3::new(d.x / lobe.radii.x, d.y / lobe.radii.y, d.z / lobe.radii.z).try_normalize().unwrap_or(Vec3::Z);
                 let q = p - hull.centre;
@@ -1231,7 +1232,7 @@ pub fn leaf_cards(crown: &Crown, base: Vec3, seed: u32, cards: Cards, color: [f3
             let height = (q.z / hull.radii.z).clamp(-1.0, 1.0);
             let shade = (0.62 + 0.3 * outward + 0.12 * height) * (0.88 + 0.24 * r(3));
             let s = half * (0.75 + 0.5 * r(4));
-            let (sn, cs) = (TAU * r(5)).sin_cos();
+            let (sn, cs) = (TAU * r(5)).psin_cos();
             let first = m.vertices.len() as u32;
             for (cx, cy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                 let uv = [(s * (cs * cx - sn * cy)) as f32, (s * (sn * cx + cs * cy)) as f32];
@@ -1385,7 +1386,7 @@ fn spruce_core(radius: f64, height: f64) -> Mesh {
     for v in &mut m.vertices {
         let out = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), 0.0);
         if v.normal[2] > 0.0 && out.length() > 1e-6 {
-            v.normal = f32x3(out * (DOWN.cos() / out.length()) - Vec3::Z * DOWN.sin());
+            v.normal = f32x3(out * (DOWN.pcos() / out.length()) - Vec3::Z * DOWN.psin());
         }
     }
     m
@@ -1423,7 +1424,7 @@ fn limbs(crown: &Crown, base: Vec3, seed: u32, branches: bool) -> Mesh {
             let root = bezier(from, bend, to, t);
             let a = TAU * (f64::from(j) / 3.0 + 0.3 * r(9 + j));
             let up = 0.15 + 0.7 * r(12 + j);
-            let d = Vec3::new(a.cos() * (1.0 - up * up).sqrt(), a.sin() * (1.0 - up * up).sqrt(), up);
+            let d = Vec3::new(a.pcos() * (1.0 - up * up).sqrt(), a.psin() * (1.0 - up * up).sqrt(), up);
             let tip = base + l.centre + Vec3::new(d.x * l.radii.x, d.y * l.radii.y, d.z * l.radii.z) * (0.85 + 0.15 * r(15 + j));
             let span = tip - root;
             let sl = span.length();
@@ -1473,7 +1474,7 @@ fn limb(path: &[Vec3], radius: f64, taper: f64, sides: usize) -> Mesh {
         rings.push(
             (0..sides)
                 .map(|k| {
-                    let (sn, cs) = (TAU * k as f64 / sides as f64).sin_cos();
+                    let (sn, cs) = (TAU * k as f64 / sides as f64).psin_cos();
                     let out = u * cs + v * sn;
                     push(&mut m, path[i] + out * r, out, BARK);
                     (m.vertices.len() - 1) as u32
@@ -1685,7 +1686,7 @@ mod tests {
             assert!(!c.lobes.is_empty() && c.trunk_radius > 0.0 && c.trunk_top > 0.0 && c.trunk_top < h);
             let top = c.lobes.iter().map(|l| l.centre.z + l.radii.z).fold(0.0, f64::max);
             assert!(top > 0.75 * h && top < 1.2 * h, "{c:?}: top {top:.1} of {h:.1}");
-            let wide = c.lobes.iter().map(|l| l.centre.x.hypot(l.centre.y) + l.radii.x).fold(0.0, f64::max);
+            let wide = c.lobes.iter().map(|l| l.centre.x.phypot(l.centre.y) + l.radii.x).fold(0.0, f64::max);
             assert!(wide > 0.5 * t.crown.min(0.35 * h) && wide < 1.6 * t.crown.max(0.8) + 0.5, "{c:?}: {wide:.1} wide for a {:.1} crown", t.crown);
             assert!(c.lobes.iter().all(|l| l.centre.z - l.radii.z > -0.5 || c.species == Species::Spruce), "{c:?}");
             if t.crown / h > 0.42 && !t.conifer {
@@ -1733,7 +1734,7 @@ mod tests {
                 assert_eq!(v.uv, [1.0, 0.0], "bark");
                 let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2])) - t.base;
                 if p.z < crown.trunk_top - 0.3 * h.radii.z - 0.01 {
-                    assert!(p.x.hypot(p.y) < 1.2 * crown.trunk_radius, "{p:?}");
+                    assert!(p.x.phypot(p.y) < 1.2 * crown.trunk_radius, "{p:?}");
                     continue;
                 }
                 let q = p - h.centre;
@@ -1749,7 +1750,7 @@ mod tests {
         assert_eq!(m.indices.len() / 3, 30);
         for v in &m.vertices {
             let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
-            assert!(p.x.hypot(p.y) <= 0.75 * radius * (1.0 - p.z / height) + 1e-3 && p.z >= -1e-6 && p.z < height, "{p:?}");
+            assert!(p.x.phypot(p.y) <= 0.75 * radius * (1.0 - p.z / height) + 1e-3 && p.z >= -1e-6 && p.z < height, "{p:?}");
         }
         let eye = Vec3::new(12.0, 0.0, -1.0);
         let facing = |m: &Mesh| {
@@ -1780,11 +1781,11 @@ mod tests {
             assert!((24..=60).contains(&n), "{:?}: {n} cards", crown.species);
             for card in cards.vertices.chunks(4) {
                 assert!(card.iter().all(|v| v.position == card[0].position && v.normal == card[0].normal));
-                let s = (card[0].uv[0].hypot(card[0].uv[1])) / 2f32.sqrt();
+                let s = (card[0].uv[0].phypot(card[0].uv[1])) / 2f32.sqrt();
                 assert!((0.7..=1.3).contains(&s), "half size {s}");
                 for k in 0..4 {
                     let (a, b) = (card[k].uv, card[(k + 1) % 4].uv);
-                    assert!(((a[0] - b[0]).hypot(a[1] - b[1]) - 2.0 * s).abs() < 1e-4, "a square");
+                    assert!(((a[0] - b[0]).phypot(a[1] - b[1]) - 2.0 * s).abs() < 1e-4, "a square");
                     assert!((a[0] + card[(k + 2) % 4].uv[0]).abs() < 1e-5, "about the centre");
                 }
                 let p = Vec3::new(f64::from(card[0].position[0]), f64::from(card[0].position[1]), f64::from(card[0].position[2])) - t.base;

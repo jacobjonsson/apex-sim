@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::{GripLimits, RacingLine, Track, TrackError};
 use apex_core::math::Vec3;
 use serde::Deserialize;
@@ -381,7 +382,7 @@ impl Scenery {
                 if b.footprint.iter().any(|&[x, y]| x >= near_lane[0] && y >= near_lane[1] && x <= near_lane[2] && y <= near_lane[3]) {
                     let fronts = garage_fronts(lane, &b.footprint);
                     let n = b.footprint.len();
-                    let length: f64 = fronts.iter().map(|&e| (b.footprint[(e + 1) % n][0] - b.footprint[e][0]).hypot(b.footprint[(e + 1) % n][1] - b.footprint[e][1])).sum();
+                    let length: f64 = fronts.iter().map(|&e| (b.footprint[(e + 1) % n][0] - b.footprint[e][0]).phypot(b.footprint[(e + 1) % n][1] - b.footprint[e][1])).sum();
                     if length > 0.0 && best.as_ref().is_none_or(|b| length > b.2) {
                         best = Some((k, fronts, length));
                     }
@@ -480,7 +481,7 @@ impl<'a> NearTrack<'a> {
         for bx in kx - r..=kx + r {
             for by in ky - r..=ky + r {
                 for &i in self.buckets.get(&(bx, by)).into_iter().flatten() {
-                    let d = (st[i].centre.x - x).hypot(st[i].centre.y - y);
+                    let d = (st[i].centre.x - x).phypot(st[i].centre.y - y);
                     if d <= reach && best.is_none_or(|b| d < b.1) {
                         best = Some((i, d));
                     }
@@ -494,7 +495,7 @@ impl<'a> NearTrack<'a> {
         match self.nearest(x, y, reach + 20.0) {
             Some((i, d)) => {
                 let st = self.track.stations()[i];
-                (d - st.half_width * st.bank.cos()).min(reach)
+                (d - st.half_width * st.bank.pcos()).min(reach)
             }
             None => reach,
         }
@@ -529,7 +530,7 @@ impl PointGrid {
         let (kx, ky) = ((x / self.cell).floor() as i64, (y / self.cell).floor() as i64);
         let k = (r / self.cell).ceil() as i64;
         (kx - k..=kx + k).any(|bx| {
-            (ky - k..=ky + k).any(|by| self.buckets.get(&(bx, by)).is_some_and(|ps| ps.iter().any(|p| (p.x - x).hypot(p.y - y) <= r)))
+            (ky - k..=ky + k).any(|by| self.buckets.get(&(bx, by)).is_some_and(|ps| ps.iter().any(|p| (p.x - x).phypot(p.y - y) <= r)))
         })
     }
 }
@@ -592,7 +593,7 @@ fn distance_to_polygon(p: &[[f64; 2]], x: f64, y: f64) -> f64 {
             let (a, b) = (p[i], p[(i + 1) % n]);
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let t = (((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy).max(1e-12)).clamp(0.0, 1.0);
-            (a[0] + t * dx - x).hypot(a[1] + t * dy - y)
+            (a[0] + t * dx - x).phypot(a[1] + t * dy - y)
         })
         .fold(f64::INFINITY, f64::min)
 }
@@ -606,7 +607,7 @@ pub fn min_area_rect(points: &[[f64; 2]]) -> Option<([f64; 2], [f64; 2], [f64; 2
     let mut best: Option<Candidate> = None;
     for i in 0..hull.len() {
         let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
-        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let len = (b[0] - a[0]).phypot(b[1] - a[1]);
         if len < 1e-9 {
             continue;
         }
@@ -664,7 +665,7 @@ fn garage_fronts(lane: &crate::PitLane, fp: &[[f64; 2]]) -> Vec<usize> {
     for k in 0..n {
         let (a, b) = (fp[k], fp[(k + 1) % n]);
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let len = dx.hypot(dy);
+        let len = dx.phypot(dy);
         if len < 3.0 {
             continue;
         }
@@ -718,7 +719,7 @@ fn split_runs(points: &[Vec3], keep: impl Fn(&Vec3) -> bool) -> Vec<Vec<Vec3>> {
 fn densify(track: &Track, points: &[Vec3], step: f64) -> Vec<Vec3> {
     let mut out = vec![Vec3::new(points[0].x, points[0].y, ground_height(track, points[0].x, points[0].y))];
     for w in points.windows(2) {
-        let d = (w[1].x - w[0].x).hypot(w[1].y - w[0].y);
+        let d = (w[1].x - w[0].x).phypot(w[1].y - w[0].y);
         let k = (d / step).ceil().max(1.0) as usize;
         for j in 1..=k {
             let t = j as f64 / k as f64;
@@ -884,7 +885,7 @@ fn place_barriers(track: &Track, near: &NearTrack, mapped: &PointGrid, pit_wall:
             match p {
                 Some((q, kd)) if Some(kd) == kind => {
                     if let Some(last) = run.last()
-                        && (last.x - q.x).hypot(last.y - q.y) > 4.0 * BARRIER_STEP
+                        && (last.x - q.x).phypot(last.y - q.y) > 4.0 * BARRIER_STEP
                     {
                         flush(&mut run, kind, &mut out);
                     }
@@ -960,7 +961,7 @@ fn nearest_other_part(track: &Track, near: &NearTrack, i: usize, x: f64, y: f64)
                 if along < 60.0 {
                     continue;
                 }
-                let d = (st[j].centre.x - x).hypot(st[j].centre.y - y);
+                let d = (st[j].centre.x - x).phypot(st[j].centre.y - y);
                 if best.is_none_or(|b| d < b.0) {
                     best = Some((d, j));
                 }
@@ -1075,7 +1076,7 @@ fn pits_beside_lane(track: &Track, lane: &crate::PitLane, side: Side, footprints
     let walled: Vec<bool> = (0..st.len())
         .map(|k| {
             let (p, q) = (st[k.saturating_sub(span)].tangent, st[(k + span).min(st.len() - 1)].tangent);
-            let turn = (p.x * q.y - p.y * q.x).atan2(p.x * q.x + p.y * q.y).abs();
+            let turn = (p.x * q.y - p.y * q.x).patan2(p.x * q.x + p.y * q.y).abs();
             track.pit_wall_offset(st[k].lap_index)[side.index()].is_some() && turn < 2.0 * span as f64 * ds * PIT_STRAIGHT
         })
         .collect();
@@ -1362,7 +1363,7 @@ mod tests {
         let square = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0], [1.0, 0.5]];
         assert_eq!(convex_hull(&square).len(), 4);
         assert!((polygon_area(&convex_hull(&square)) - 2.0).abs() < 1e-12, "counter-clockwise");
-        let (s, c) = 0.6f64.sin_cos();
+        let (s, c) = 0.6f64.psin_cos();
         let pts: Vec<[f64; 2]> = [[-2.0, -0.5], [2.0, -0.5], [2.0, 0.5], [-2.0, 0.5]].iter().map(|p| [10.0 + c * p[0] - s * p[1], 5.0 + s * p[0] + c * p[1]]).collect();
         let (centre, u, h) = min_area_rect(&pts).unwrap();
         assert!((centre[0] - 10.0).abs() < 1e-9 && (centre[1] - 5.0).abs() < 1e-9);
@@ -1440,7 +1441,7 @@ mod tests {
         let fp = &pit[0].footprint;
         let fronts: f64 = pit[0].garages.iter().map(|&k| {
             let (a, b) = (fp[k], fp[(k + 1) % fp.len()]);
-            (b[0] - a[0]).hypot(b[1] - a[1])
+            (b[0] - a[0]).phypot(b[1] - a[1])
         }).sum();
         assert!(fronts > 150.0, "{fronts:.0} m of garage fronts");
         let ground = sc.ground.as_ref().expect("the ground's cover");
@@ -1465,7 +1466,7 @@ mod tests {
     }
 
     fn polyline_length(p: &[Vec3]) -> f64 {
-        p.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum()
+        p.windows(2).map(|w| (w[1].x - w[0].x).phypot(w[1].y - w[0].y)).sum()
     }
 
     pub(crate) fn check_clear_of_track(track: &Track, sc: &Scenery) {
@@ -1565,7 +1566,7 @@ mod tests {
             .iter()
             .filter(|b| b.kind == BarrierKind::GuardRail && b.points.len() > 2 && b.points.len() != 20)
             .flat_map(|b| b.points.iter())
-            .any(|q| (q.x - mapped_mid.x).hypot(q.y - mapped_mid.y) < 2.0);
+            .any(|q| (q.x - mapped_mid.x).phypot(q.y - mapped_mid.y) < 2.0);
         assert!(!placed_near);
     }
 
@@ -1689,7 +1690,7 @@ mod tests {
             })
             .collect();
         for (k, a) in shared.iter().enumerate() {
-            let twins = shared[k + 1..].iter().filter(|b| (b.x - a.x).hypot(b.y - a.y) < 0.5).count();
+            let twins = shared[k + 1..].iter().filter(|b| (b.x - a.x).phypot(b.y - a.y) < 0.5).count();
             assert_eq!(twins, 0, "two barriers at {a:?}");
         }
     }

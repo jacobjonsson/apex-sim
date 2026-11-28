@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+use apex_core::fmath::PortableMath;
 use apex_core::math::Vec3;
 use apex_core::surface::{Surface, SurfaceContact};
 use apex_tire::Enveloping;
@@ -20,15 +21,15 @@ struct Cam {
 impl Cam {
     fn drop(&self, u: f64) -> f64 {
         let t = u.abs() / self.a;
-        if t >= 1.0 { f64::INFINITY } else { self.b * (1.0 - (1.0 - t.powf(self.c)).powf(1.0 / self.c)) }
+        if t >= 1.0 { f64::INFINITY } else { self.b * (1.0 - (1.0 - t.ppowf(self.c)).ppowf(1.0 / self.c)) }
     }
 
     fn where_slope(&self, m: f64) -> f64 {
         if m == 0.0 || self.c <= 1.0 {
             return 0.0;
         }
-        let q = (m.abs() * self.a / self.b).powf(self.c / (self.c - 1.0));
-        let t = (q / (1.0 + q)).powf(1.0 / self.c);
+        let q = (m.abs() * self.a / self.b).ppowf(self.c / (self.c - 1.0));
+        let t = (q / (1.0 + q)).ppowf(1.0 / self.c);
         self.a * t * m.signum()
     }
 }
@@ -55,7 +56,7 @@ impl TireEnvelope {
         let cam = Cam { a: params.length * r0, b: params.height * r0, c: params.order };
         let spacing = params.shift * 2.0 * half_length;
         let h = params.max_step.min(cam.b);
-        let reach = cam.a * (1.0 - (1.0 - h / cam.b).powf(cam.c)).powf(1.0 / cam.c);
+        let reach = cam.a * (1.0 - (1.0 - h / cam.b).ppowf(cam.c)).ppowf(1.0 / cam.c);
         let half = 0.5 * spacing + reach;
         let intervals = (2.0 * half / params.sample_spacing).ceil().clamp(2.0, (MAX_SAMPLES - 2) as f64);
         let step = 2.0 * half / intervals;
@@ -209,7 +210,7 @@ mod tests {
         let n = Vec3::new(-0.1, 0.0, 1.0).try_normalize().unwrap();
         let slope = Profile(|x: f64| 0.1 * x);
         let c = SurfaceContact { point: Vec3::new(3.0, 1.0, 0.3), normal: n, properties: SurfaceProperties::ASPHALT };
-        let h = Vec3::new(30f64.to_radians().cos(), 30f64.to_radians().sin(), 0.0);
+        let h = Vec3::new(30f64.to_radians().pcos(), 30f64.to_radians().psin(), 0.0);
         assert_eq!(env.contact(&slope, Vec3::new(3.0, 1.0, 0.6), &c, h), c);
     }
 
@@ -235,7 +236,7 @@ mod tests {
     #[test]
     fn rolling_is_continuous() {
         let env = front();
-        let road = |x: f64| 0.004 * (x / 0.3).sin() + 0.002 * (x / 0.07).cos();
+        let road = |x: f64| 0.004 * (x / 0.3).psin() + 0.002 * (x / 0.07).pcos();
         let z: Vec<f64> = (0..20000).map(|k| at(&env, &road, k as f64 * 1e-4).0).collect();
         let jump = z.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
         assert!(jump < 3e-5, "effective height jumps {jump} m in 0.1 mm of travel");
@@ -245,7 +246,7 @@ mod tests {
     fn short_bumps_are_bridged() {
         let env = front();
         let peak = |len: f64| {
-            let road = move |x: f64| if (0.0..len).contains(&x) { 0.005 * (1.0 - (std::f64::consts::TAU * x / len).cos()) } else { 0.0 };
+            let road = move |x: f64| if (0.0..len).contains(&x) { 0.005 * (1.0 - (std::f64::consts::TAU * x / len).pcos()) } else { 0.0 };
             (-600..=600 + (len * 1e3) as i64).map(|k| at(&env, &road, k as f64 * 1e-3).0).fold(0.0, f64::max) / 0.01
         };
         let lengths = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0];
@@ -264,7 +265,7 @@ mod tests {
     fn sine_road_is_attenuated_below_the_patch_scale() {
         let env = front();
         let ratio = |wavelength: f64| {
-            let road = move |x: f64| 0.003 * (std::f64::consts::TAU * x / wavelength).sin();
+            let road = move |x: f64| 0.003 * (std::f64::consts::TAU * x / wavelength).psin();
             let z: Vec<f64> = (0..4000)
                 .map(|k| {
                     let x = k as f64 * 1e-3;

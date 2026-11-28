@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::Vec3;
 use apex_core::latency::{self, Histogram, Measured, PresentLog, RefreshEstimate};
 use apex_core::{profile, profile_frame, profile_scope};
@@ -292,9 +293,9 @@ pub(crate) fn render_loop(
             Some(t) => format!(
                 "triple screen ({:.0} deg wide; centre screen {:.0} deg tall at 16:9, {:.0} deg up to {:.0} deg down)",
                 t.horizontal_fov(16.0 / 9.0).to_degrees(),
-                2.0 * (0.5 * t.screen_width / (16.0 / 9.0) / t.distance).atan().to_degrees(),
-                ((0.5 * t.screen_width / (16.0 / 9.0) - t.eye_height) / t.distance).atan().to_degrees(),
-                ((0.5 * t.screen_width / (16.0 / 9.0) + t.eye_height) / t.distance).atan().to_degrees()
+                2.0 * (0.5 * t.screen_width / (16.0 / 9.0) / t.distance).patan().to_degrees(),
+                ((0.5 * t.screen_width / (16.0 / 9.0) - t.eye_height) / t.distance).patan().to_degrees(),
+                ((0.5 * t.screen_width / (16.0 / 9.0) + t.eye_height) / t.distance).patan().to_degrees()
             ),
             None => format!("single screen, {:.0} deg vertical FOV", cfg.vertical_fov_deg),
         }
@@ -368,7 +369,7 @@ pub(crate) fn render_loop(
                 Some(m) => {
                     let e = m.extent();
                     let treed = m.land.canopy.iter().filter(|&&c| c > 0.0).count() as f64 / m.land.canopy.len() as f64;
-                    let roads: f64 = m.land.roads.iter().map(|r| r.line.windows(2).map(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1])).sum::<f64>()).sum();
+                    let roads: f64 = m.land.roads.iter().map(|r| r.line.windows(2).map(|s| (s[1][0] - s[0][0]).phypot(s[1][1] - s[0][1])).sum::<f64>()).sum();
                     format!(
                         "measured, {:.1} x {:.1} km at {} m ({:.0} % under trees), {hedges}, {} buildings, {:.0} km of major roads, the plane beyond at {:.0} m",
                         (e[2] - e[0]) / 1e3,
@@ -702,8 +703,8 @@ pub(crate) fn render_loop(
                         snap.rpm,
                         w[0].steer.to_degrees(),
                         w[1].steer.to_degrees(),
-                        -x.z.asin().to_degrees(),
-                        y.z.asin().to_degrees(),
+                        -x.z.pasin().to_degrees(),
+                        y.z.pasin().to_degrees(),
                         w[0].travel * 1e3,
                         w[1].travel * 1e3,
                         w[2].travel * 1e3,
@@ -795,7 +796,7 @@ pub(crate) fn render_loop(
             (Some(key), Some((lo, hi))) => println!(
                 "exposure: {:.2} at the end ({:+.1} stops from midday), {:.2} .. {:.2} over the run; scene key {:.2} mean (log2 luminance; midday {:.2})",
                 a.exposure(),
-                (a.exposure() / apex_render::exposure::BASE_EXPOSURE).log2(),
+                (a.exposure() / apex_render::exposure::BASE_EXPOSURE).plog2(),
                 lo,
                 hi,
                 key,

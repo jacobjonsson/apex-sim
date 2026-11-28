@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::horizon::{MEASURED_COARSE, MEASURED_PATCH};
 use crate::scenery::{Batches, Look, Range, push, rand};
 use apex_core::math::Vec3;
@@ -202,7 +203,7 @@ fn clip(poly: &[[f64; 2]], f: impl Fn([f64; 2]) -> f64) -> Vec<[f64; 2]> {
 fn road(b: &mut Batches, g: &Ground, level: Level, r: &Road) {
     let l = &g.m.land;
     let mut with_deck: Vec<([f64; 2], f64)> = r.line.iter().copied().zip(r.deck.iter().copied().chain(std::iter::repeat(f64::NAN))).collect();
-    with_deck.dedup_by(|a, b| (a.0[0] - b.0[0]).hypot(a.0[1] - b.0[1]) < 0.01);
+    with_deck.dedup_by(|a, b| (a.0[0] - b.0[0]).phypot(a.0[1] - b.0[1]) < 0.01);
     let (pts, deck): (Vec<[f64; 2]>, Vec<f64>) = with_deck.into_iter().unzip();
     if pts.len() < 2 {
         return;
@@ -211,7 +212,7 @@ fn road(b: &mut Batches, g: &Ground, level: Level, r: &Road) {
         .windows(2)
         .map(|s| {
             let (dx, dy) = (s[1][0] - s[0][0], s[1][1] - s[0][1]);
-            let len = dx.hypot(dy).max(1e-9);
+            let len = dx.phypot(dy).max(1e-9);
             [-dy / len, dx / len]
         })
         .collect();
@@ -219,7 +220,7 @@ fn road(b: &mut Batches, g: &Ground, level: Level, r: &Road) {
     let offset = |k: usize| -> [f64; 2] {
         let (a, c) = (lefts[k.saturating_sub(1)], lefts[k.min(lefts.len() - 1)]);
         let (mx, my) = (a[0] + c[0], a[1] + c[1]);
-        let ml = mx.hypot(my);
+        let ml = mx.phypot(my);
         if ml < 1e-6 {
             return [c[0] * half, c[1] * half];
         }
@@ -306,7 +307,7 @@ fn bridge(b: &mut Batches, g: &Ground, level: Level, pts: &[[f64; 2]], deck: &[f
     let lift = ROAD_LIFT[usize::from(level.step > 1)];
     let along: Vec<f64> = std::iter::once(0.0)
         .chain(pts.windows(2).scan(0.0, |s, w| {
-            *s += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+            *s += (w[1][0] - w[0][0]).phypot(w[1][1] - w[0][1]);
             Some(*s)
         }))
         .collect();
@@ -368,7 +369,7 @@ fn building(b: &mut Batches, g: &Ground, level: Level, house: &FarBuilding, k: u
     if (level.step > 1 && floor < FAR_MIN) || !g.m.clear.get(k as usize).copied().unwrap_or(true) {
         return;
     }
-    let (u, v) = ([house.angle.cos(), house.angle.sin()], [-house.angle.sin(), house.angle.cos()]);
+    let (u, v) = ([house.angle.pcos(), house.angle.psin()], [-house.angle.psin(), house.angle.pcos()]);
     let c = house.centre;
     let at = |s: f64, t: f64| [c[0] + s * house.half[0] * u[0] + t * house.half[1] * v[0], c[1] + s * house.half[0] * u[1] + t * house.half[1] * v[1]];
     let corners = [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)];
@@ -492,7 +493,7 @@ mod tests {
                     by_track += usize::from(in_core(house.centre));
                     let zs: Vec<f64> = triangles(mesh).iter().flatten().map(|p| p.z).collect();
                     let (lo, hi) = zs.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &z| (lo.min(z), hi.max(z)));
-                    let (u, v) = ([house.angle.cos(), house.angle.sin()], [-house.angle.sin(), house.angle.cos()]);
+                    let (u, v) = ([house.angle.pcos(), house.angle.psin()], [-house.angle.psin(), house.angle.pcos()]);
                     let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(s, t)| {
                         let (x, y) = (house.centre[0] + s * house.half[0] * u[0] + t * house.half[1] * v[0], house.centre[1] + s * house.half[0] * u[1] + t * house.half[1] * v[1]);
                         g.under(level, x, y)
@@ -525,7 +526,7 @@ mod tests {
                                 }
                             }
                             for p in [r.line[0], r.line[r.line.len() - 1]] {
-                                let end = triangles(&mesh).iter().flatten().filter(|q| (q.x - p[0]).hypot(q.y - p[1]) < 0.6 * r.width + 0.1).map(|q| q.z - g.drawn(level, q.x, q.y)).fold(f64::INFINITY, f64::min);
+                                let end = triangles(&mesh).iter().flatten().filter(|q| (q.x - p[0]).phypot(q.y - p[1]) < 0.6 * r.width + 0.1).map(|q| q.z - g.drawn(level, q.x, q.y)).fold(f64::INFINITY, f64::min);
                                 assert!(end < lift + 0.6, "{id}: a bridge's end {end:.2} m over the ground at ({:.0}, {:.0})", p[0], p[1]);
                             }
                             continue;
@@ -556,7 +557,7 @@ mod tests {
                     .iter()
                     .flat_map(|r| r.line.windows(2))
                     .flat_map(|w| {
-                        let n = ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / 5.0).ceil().max(1.0) as usize;
+                        let n = ((w[1][0] - w[0][0]).phypot(w[1][1] - w[0][1]) / 5.0).ceil().max(1.0) as usize;
                         (0..=n).map(move |k| {
                             let t = k as f64 / n as f64;
                             [w[0][0] + t * (w[1][0] - w[0][0]), w[0][1] + t * (w[1][1] - w[0][1])]

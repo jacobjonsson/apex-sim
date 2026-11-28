@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_methods)]
 pub mod aero;
 pub mod aids;
 pub mod brakes;

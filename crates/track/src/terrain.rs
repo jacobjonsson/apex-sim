@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::Vec3;
 
 const CELL: f64 = 4.0;
@@ -150,7 +151,7 @@ impl Terrain {
                         continue;
                     }
                     let (_, gx, gy) = self.height_and_gradient(x, y);
-                    let slope = gx.hypot(gy).atan();
+                    let slope = gx.phypot(gy).patan();
                     if slope > worst.0 {
                         worst = (slope, x, y);
                     }
@@ -191,7 +192,7 @@ mod tests {
         let samples: Vec<Vec3> = (0..90)
             .map(|k| {
                 let a = f64::from(k) / 90.0 * std::f64::consts::TAU;
-                Vec3::new(100.0 * a.cos(), 100.0 * a.sin(), 3.0)
+                Vec3::new(100.0 * a.pcos(), 100.0 * a.psin(), 3.0)
             })
             .collect();
         let t = Terrain::from_edges(&samples);
@@ -210,6 +211,6 @@ mod tests {
             let fy = (t.height(x, y + e) - t.height(x, y - e)) / (2.0 * e);
             assert!((gx - fx).abs() < 1e-6 && (gy - fy).abs() < 1e-6, "{h}: {gx} {fx} {gy} {fy}");
         }
-        assert!(t.max_slope().0.tan() < 0.025, "{}", t.max_slope().0.to_degrees());
+        assert!(t.max_slope().0.ptan() < 0.025, "{}", t.max_slope().0.to_degrees());
     }
 }

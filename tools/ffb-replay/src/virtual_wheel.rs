@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::{DT, Inputs, sample};
 use apex_platform::ffb_policy::{ColumnFeel, OutputPolicy, RimScale, SoftLock, TickInput, WheelSpeed, quantize_force};
 use apex_vehicle::{Car, CarDefinition, Controls};
@@ -90,7 +91,7 @@ impl Fault {
         match self.kind {
             FaultKind::Spike => command + self.size,
             FaultKind::Nan => f64::NAN,
-            FaultKind::Oscillation => command + OSCILLATION_AMPLITUDE * (TAU * self.size * (t - self.at)).sin(),
+            FaultKind::Oscillation => command + OSCILLATION_AMPLITUDE * (TAU * self.size * (t - self.at)).psin(),
             FaultKind::Clip => command * self.size,
             FaultKind::Drift if run > 0 => command + self.size,
             FaultKind::Drift | FaultKind::Gap | FaultKind::Late => command,
@@ -150,7 +151,7 @@ pub fn script_steering(t: f64) -> f64 {
     let deg = if t < 1.0 {
         0.0
     } else if t < 4.0 {
-        40.0 * fade(t, 1.0, 4.0) * (TAU * 0.5 * (t - 1.0)).sin()
+        40.0 * fade(t, 1.0, 4.0) * (TAU * 0.5 * (t - 1.0)).psin()
     } else if t < 5.0 {
         0.0
     } else if t < 6.5 {
@@ -160,7 +161,7 @@ pub fn script_steering(t: f64) -> f64 {
     } else {
         let u = t - 7.0;
         let phase = TAU * (0.5 * u + 2.5 / 6.0 * u * u);
-        30.0 * fade(t, 7.0, SCRIPT_SECONDS) * phase.sin()
+        30.0 * fade(t, 7.0, SCRIPT_SECONDS) * phase.psin()
     };
     deg.to_radians()
 }

@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::car::{Car, CarOutput, Controls};
 use crate::drivetrain::{CentreDiffParams, DriveLayout};
 use crate::params::{CarDefinition, CvJointParams};
@@ -671,7 +672,7 @@ impl KerbStrip {
             return 0.0;
         }
         let ramp = (x / 0.25).min((12.0 - x) / 0.25).min(1.0);
-        ramp * (0.03 + 0.006 * (std::f64::consts::TAU * x / 0.5).sin())
+        ramp * (0.03 + 0.006 * (std::f64::consts::TAU * x / 0.5).psin())
     }
 }
 
@@ -709,7 +710,7 @@ pub fn split_mu_braking(mut car: Car, kmh: f64, left: f64, right: f64, steer: bo
     let mut seen = std::collections::VecDeque::new();
     while car.state.velocity.length() > 0.05 && t < 15.0 {
         let ahead = car.state.orientation.rotate(Vec3::X);
-        seen.push_back((ahead.y.atan2(ahead.x), car.state.angular_velocity.z));
+        seen.push_back((ahead.y.patan2(ahead.x), car.state.angular_velocity.z));
         let sw = match (steer, seen.len() as f64 * DT > REACTION) {
             (true, true) => {
                 let (heading, yaw) = seen.pop_front().unwrap_or_default();
@@ -724,7 +725,7 @@ pub fn split_mu_braking(mut car: Car, kmh: f64, left: f64, right: f64, steer: bo
         t += DT;
     }
     let ahead = car.state.orientation.rotate(Vec3::X);
-    s.heading = ahead.y.atan2(ahead.x).to_degrees();
+    s.heading = ahead.y.patan2(ahead.x).to_degrees();
     s.lateral = car.state.position.y;
     s
 }
@@ -773,11 +774,11 @@ pub fn sine_with_dwell(mut car: Car, amplitude: f64) -> SineWithDwell {
     let (mut t, mut yaw1, mut yaw175) = (0.0, f64::NAN, f64::NAN);
     while t < end + 2.0 {
         let sw = if t < dwell_at {
-            amplitude * (std::f64::consts::TAU * F * t).sin()
+            amplitude * (std::f64::consts::TAU * F * t).psin()
         } else if t < dwell_at + dwell {
             -amplitude
         } else if t < end {
-            amplitude * (std::f64::consts::TAU * F * (t - dwell)).sin()
+            amplitude * (std::f64::consts::TAU * F * (t - dwell)).psin()
         } else {
             0.0
         };

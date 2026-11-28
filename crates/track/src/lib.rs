@@ -1,3 +1,5 @@
+#![deny(clippy::disallowed_methods)]
+use apex_core::fmath::PortableMath;
 mod bends;
 pub mod caster;
 pub mod far;
@@ -410,11 +412,11 @@ impl Station {
     }
 
     pub fn surface_rise(&self, offset: f64) -> f64 {
-        let plane = offset * self.bank.tan();
+        let plane = offset * self.bank.ptan();
         if !self.has_profile() {
             return plane;
         }
-        plane + self.profile_height(offset / self.bank.cos())
+        plane + self.profile_height(offset / self.bank.pcos())
     }
 
     pub fn bank_at(&self, offset: f64) -> f64 {
@@ -422,9 +424,9 @@ impl Station {
             return self.bank;
         }
         const SPAN: f64 = 1.0;
-        let d = offset / self.bank.cos();
+        let d = offset / self.bank.pcos();
         let slope = (self.profile_height(d + SPAN) - self.profile_height(d - SPAN)) / (2.0 * SPAN);
-        (self.bank.tan() + slope / self.bank.cos()).atan()
+        (self.bank.ptan() + slope / self.bank.pcos()).patan()
     }
 }
 
@@ -674,7 +676,7 @@ impl Track {
                 Station { s: i as f64 * ds, centre: at(i), tangent, left, bank: k[3], curvature: 0.0, half_width: 0.5 * k[4], profile }
             })
             .collect();
-        let headings: Vec<f64> = stations.iter().map(|st| st.tangent.y.atan2(st.tangent.x)).collect();
+        let headings: Vec<f64> = stations.iter().map(|st| st.tangent.y.patan2(st.tangent.x)).collect();
         for (i, st) in stations.iter_mut().enumerate() {
             let d = (headings[(i + 1) % n] - headings[(i + n - 1) % n] + PI).rem_euclid(TAU) - PI;
             st.curvature = d / (2.0 * ds);
@@ -925,7 +927,7 @@ impl Track {
                 let edge = edge_node.z;
                 let k = i * ring_len + outer;
                 let p = nodes[k].position;
-                let reach = if pit_shaped[i % n][side] { 1.0 } else { ((p.x - edge_node.x).hypot(p.y - edge_node.y) / VERGE_SLOPE_MIN_WIDTH).min(1.0) };
+                let reach = if pit_shaped[i % n][side] { 1.0 } else { ((p.x - edge_node.x).phypot(p.y - edge_node.y) / VERGE_SLOPE_MIN_WIDTH).min(1.0) };
                 slope_short[i][side] = reach < 1.0;
                 let ground = terrain.height(p.x, p.y);
                 nodes[k].position.z = if pit_shaped[i % n][side] {
@@ -1148,7 +1150,7 @@ impl Track {
         let c = self.stations[i].centre;
         let d = |k: usize| {
             let p = self.nodes[i * self.ring + k].position;
-            (p.x - c.x).hypot(p.y - c.y)
+            (p.x - c.x).phypot(p.y - c.y)
         };
         [d(0), d(self.ring - 1)]
     }
@@ -1198,7 +1200,7 @@ impl Track {
                     continue;
                 }
                 let (a, b) = (self.nodes[i * self.ring + inner].position, self.nodes[i * self.ring + outer].position);
-                let slope = (b.z - a.z).abs().atan2(Vec3::new(b.x - a.x, b.y - a.y, 0.0).length());
+                let slope = (b.z - a.z).abs().patan2(Vec3::new(b.x - a.x, b.y - a.y, 0.0).length());
                 all.push(slope);
                 if slope > worst.max {
                     worst = VergeSlope { max: slope, s: self.stations[i].s, side, p95: 0.0 };
@@ -1258,7 +1260,7 @@ impl Track {
         let n = self.stations.len();
         let back = (self.definition.grid_offset / (self.length / n as f64)).round() as usize % n;
         let st = self.stations[(n - back) % n];
-        (st.centre.x, st.centre.y, st.tangent.y.atan2(st.tangent.x))
+        (st.centre.x, st.centre.y, st.tangent.y.patan2(st.tangent.x))
     }
 
     pub fn grid_slot(&self, k: usize) -> (f64, f64, f64) {
@@ -1267,7 +1269,7 @@ impl Track {
         let side = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
         let offset = side * GRID_ABREAST.min(st.half_width - 1.5).max(0.0);
         let p = st.centre + st.left * offset;
-        (p.x, p.y, st.tangent.y.atan2(st.tangent.x))
+        (p.x, p.y, st.tangent.y.patan2(st.tangent.x))
     }
 
     pub fn pit_start(&self) -> Option<(f64, f64, f64)> {
@@ -1280,7 +1282,7 @@ impl Track {
         let k = (line.unwrap_or(0)..st.len()).filter(|&k| clear(k)).min_by(|&a, &b| (st[a].s - target).abs().total_cmp(&(st[b].s - target).abs()))?;
         let p = &st[k];
         let spot = p.centre + p.left * (pit.side() * (p.half_width - PIT_BOX_FROM_EDGE).max(0.0));
-        Some((spot.x, spot.y, p.tangent.y.atan2(p.tangent.x)))
+        Some((spot.x, spot.y, p.tangent.y.patan2(p.tangent.x)))
     }
 
     pub fn close_approaches(&self, min_distance: f64) -> Vec<(f64, f64, f64)> {
@@ -1389,7 +1391,7 @@ impl Track {
         if (self.terrain.height(mid.x, mid.y) - mid.z).abs() <= GROUND_EDGE_LIFT {
             return vec![corners];
         }
-        let pieces = ((pa.x - pb.x).hypot(pa.y - pb.y) / GROUND_EDGE_STEP).ceil().clamp(2.0, GROUND_EDGE_PIECES) as usize;
+        let pieces = ((pa.x - pb.x).phypot(pa.y - pb.y) / GROUND_EDGE_STEP).ceil().clamp(2.0, GROUND_EDGE_PIECES) as usize;
         let at = |from: RenderVertex, to: RenderVertex, t: f64, on_ground: bool| {
             let mut v = from;
             v.position = from.position + (to.position - from.position) * t;
@@ -1534,7 +1536,7 @@ impl Track {
     fn detailed_height(&self, p: Vec3, material: Material, mut z: f64, ridge: f64, s: impl FnOnce() -> f64) -> f64 {
         z += self.definition.roughness * material.roughness_scale() * roughness(p.x, p.y);
         if ridge > 0.0 {
-            z += ridge * 0.5 * (1.0 - (TAU * s() / KERB_RIDGE_LENGTH).cos());
+            z += ridge * 0.5 * (1.0 - (TAU * s() / KERB_RIDGE_LENGTH).pcos());
         }
         z
     }
@@ -1653,7 +1655,7 @@ fn pit_lane(def: &PitLaneDefinition, stations: &[Station], spacing: f64) -> Resu
         let centre = at(k);
         let mut i = nearest_station(stations, centre, hint);
         if hint.is_some() {
-            let d = |j: usize| (stations[j].centre.x - centre.x).hypot(stations[j].centre.y - centre.y);
+            let d = |j: usize| (stations[j].centre.x - centre.x).phypot(stations[j].centre.y - centre.y);
             let n = stations.len();
             let ahead = nearest_station(stations, centre, None);
             if (ahead + n - i) % n < n / 2 && d(ahead) + PIT_JUMP_NEARER < d(i) {
@@ -1758,7 +1760,7 @@ fn pit_nodes(p: &PitLane, stations: &[Station], terrain: &Terrain) -> Vec<Node> 
 }
 
 fn wear_at(s: f64) -> f32 {
-    let w = 0.5 + 0.25 * (s * 0.071).sin() + 0.25 * (s * 0.023 + 1.3).sin();
+    let w = 0.5 + 0.25 * (s * 0.071).psin() + 0.25 * (s * 0.023 + 1.3).psin();
     (0.35 + 0.65 * w.clamp(0.0, 1.0)) as f32
 }
 
@@ -2011,7 +2013,7 @@ fn kerb_stations(kerbs: &[KerbDefinition], stations: &[Station], length: f64) ->
 }
 
 fn banked_left_of(st: &Station) -> Vec3 {
-    st.left * st.bank.cos() + Vec3::Z * st.bank.sin()
+    st.left * st.bank.pcos() + Vec3::Z * st.bank.psin()
 }
 
 fn neighbour_limits(stations: &[Station], ds: f64, kerb_strip: &[[f64; 2]], reach: f64, same: f64) -> Vec<[f64; 2]> {
@@ -2138,7 +2140,7 @@ mod tests {
         assert!((rise(5.5) - (0.2 + 0.08 * 0.5)).abs() < 1e-6, "{}", rise(5.5));
         assert!((rise(-7.0) - (0.2 + 0.08 * t.definition.kerb_width)).abs() < 1e-6, "{}", rise(-7.0));
         assert!(at(3.75).normal.y < -0.03 && at(-3.75).normal.y > 0.03, "{:?} {:?}", at(3.75).normal, at(-3.75).normal);
-        assert!((st.bank_at(3.75) - 0.08f64.atan()).abs() < 1e-9 && st.bank_at(0.0).abs() < 1e-9);
+        assert!((st.bank_at(3.75) - 0.08f64.patan()).abs() < 1e-9 && st.bank_at(0.0).abs() < 1e-9);
         assert!((st.surface_rise(-3.75) - 0.1).abs() < 1e-9);
         assert!(Track::from_toml_str(&format!("{OVAL}\nprofile = [[0, 0, 0, 0, 0]]\n")).is_err());
     }
@@ -2391,7 +2393,7 @@ mod tests {
         let loc = t.locate(Vec3::new(x, y, 0.0), None);
         assert!((loc.s - (t.length() - 15.0)).abs() < 1.0 && loc.offset.abs() < 0.01, "{loc:?}");
         let tangent = t.stations()[loc.index].tangent;
-        assert!((yaw - tangent.y.atan2(tangent.x)).abs() < 1e-9);
+        assert!((yaw - tangent.y.patan2(tangent.x)).abs() < 1e-9);
     }
 
     #[test]
@@ -2706,7 +2708,7 @@ mod terrain_tests {
         for (i, st) in flat.stations().iter().enumerate().step_by(3) {
             let next = flat.stations()[(i + 1) % n];
             let (narrow, wide) = (st.half_width.min(next.half_width), st.half_width.max(next.half_width));
-            let level = st.bank.abs().max(next.bank.abs()).cos();
+            let level = st.bank.abs().max(next.bank.abs()).pcos();
             let strip = |side: usize, f: fn(f64, f64) -> f64| f(flat.kerb_strip(i)[side], flat.kerb_strip((i + 1) % n)[side]);
             for along in [0.0, 0.37, 0.81] {
                 let centre = st.centre + (next.centre - st.centre) * along;
@@ -2755,7 +2757,7 @@ mod terrain_tests {
                 if across < 0.05 {
                     continue;
                 }
-                let slope = (b.z - a.z).abs().atan2(across);
+                let slope = (b.z - a.z).abs().patan2(across);
                 all.push(slope);
                 if slope > worst.max {
                     worst = VergeSlope { max: slope, s: t.stations[i].s, side, p95: 0.0 };
@@ -2816,7 +2818,7 @@ mod terrain_tests {
                 }
             }
         }
-        let most = 0.02 * t.terrain_max_slope().0.tan() + 0.0005;
+        let most = 0.02 * t.terrain_max_slope().0.ptan() + 0.0005;
         assert!(worst < most, "height jumped {:.2} mm in 2 cm (at most {:.2})", 1e3 * worst, 1e3 * most);
     }
 
@@ -2936,7 +2938,7 @@ mod pit_tests {
         let track = zandvoort();
         let pit = track.pit_lane().unwrap();
         let on_lane = |p: Vec3| {
-            let ps = pit.stations().iter().min_by(|a, b| (p.x - a.centre.x).hypot(p.y - a.centre.y).total_cmp(&(p.x - b.centre.x).hypot(p.y - b.centre.y))).unwrap();
+            let ps = pit.stations().iter().min_by(|a, b| (p.x - a.centre.x).phypot(p.y - a.centre.y).total_cmp(&(p.x - b.centre.x).phypot(p.y - b.centre.y))).unwrap();
             ((p.x - ps.centre.x) * ps.left.x + (p.y - ps.centre.y) * ps.left.y).abs() < ps.half_width - 0.2
         };
         let (side, out) = (usize::from(pit.side() > 0.0), pit.side());
@@ -3036,7 +3038,6 @@ mod height_tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "its digest holds the MSVC C library's rounding of sin, exp and powf (APE-487)")]
     fn the_paved_surface_is_felt_as_before_the_verge_was_split() {
         let track = zandvoort_with(|_| {});
         let mut points = vec![];
@@ -3065,6 +3066,6 @@ mod height_tests {
                 digest.bytes(&v.to_bits().to_le_bytes());
             }
         }
-        assert_eq!((paved, digest.finish()), (102_940, 8_823_816_242_205_214_320), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455); the kerbs beside the MSC and Rolex paved run-off meet it, not grass (up to 3.5 cm, five kerb-end points now on the run-off, two on a kerb, APE-364)");
+        assert_eq!((paved, digest.finish()), (102_940, 9_300_720_664_862_333_541), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455); the kerbs beside the MSC and Rolex paved run-off meet it, not grass (up to 3.5 cm, five kerb-end points now on the run-off, two on a kerb, APE-364); the last bits of sin, exp and powf as the portable maths library rounds them (APE-487)");
     }
 }

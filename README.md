@@ -115,7 +115,7 @@ PR, on two Windows runners and a Linux one side by side:
   --seeds 4` and `apex-props run all`. Each step runs even when the one
   before it failed.
 - **Linux headless tools**: `cargo xtask verify --only clippy,test,lap`,
-  `drive scenario all --seeds 4` and `cargo xtask envelope --bands-only` on Linux, so
+  `drive scenario all --seeds 4` and `cargo xtask envelope` on Linux, so
   the build off Windows doesn't rot ("Working without the PC" below).
 
 Each check writes its `cargo xtask report` to the run's summary page and
@@ -141,19 +141,16 @@ wheel or the sound card needs the Windows PC (APE-387).
 | `cargo xtask test`, `cargo clippy --workspace --all-targets` | yes | yes (the GPU, window and DirectInput tests are Windows-only) |
 | `drive lap`, `scenario` (and `long`), `campaign`, `tracks`, `textures`, `audio`, `replay FILE --headless` | yes | yes |
 | `chassis-rig`, `tire-rig`, `ffb-replay`, `track-info`, `apex-props`, `apex-shots`, `track-editor` | yes | yes |
-| `cargo xtask envelope`, `ab ... lap scenario chassis-rig tire-rig parking trajectory`, `sensitivity`, `validation` | yes | yes; judge the envelope with `--bands-only` (below) |
+| `cargo xtask envelope`, `ab ... lap scenario chassis-rig tire-rig parking trajectory`, `sensitivity`, `validation` | yes | yes |
 | `cargo xtask verify` | every step | comments, clippy, tests, `lap 3` and `--long`, `--envelope`; the preview shows as skipped (needs Windows/D3D12); `--perf` is refused |
 | `drive` (driving), `calibrate*`, `menu`, `menu-preview`, `preview`, `bench`, `fixtures`, `replay` with a window, `ffb-spike`, the `telemetry-plot` window | yes | no: `drive` says it needs Windows |
 
-The numbers are not bit-for-bit those of Windows: the C library rounds
-`sin`, `exp` and `powf` differently (MSVC against glibc), so they part in
-the last digits (measured on CI: rigs within 6e-14 relative, lap times
-equal to the microsecond, the lap's steering slew within 1e-8; no metric
-out of band). The reference envelope holds the Windows build's numbers:
-off Windows judge it with `cargo xtask envelope --bands-only` (bands,
-frozen inputs and missing metrics judged; moved values listed), and
-re-save it only on Windows. Five exact-digest tests are ignored off
-Windows. APE-487 is to make the numbers the same everywhere.
+The numbers are the same bits as on Windows: the simulation's `sin`,
+`exp`, `powf` and the other transcendental functions come from the
+pure-Rust `libm` crate (`apex_core::fmath::PortableMath`), not the
+system's C library (APE-487). So the envelope and the exact-digest tests
+are judged in full on every system, and the reference may be re-saved on
+any of them.
 
 `apex-render` needs no DXC off Windows: its build skips the shaders.
 `data/raw` is only needed to import tracks and fetch textures; the

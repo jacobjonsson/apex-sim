@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use crate::brush::Brush;
 use crate::brush_fit::{self, AxisStiffness};
 use crate::friction::FrictionLaw;
@@ -98,8 +99,8 @@ pub fn fit(t: &TuningTire, max_load_factor: f64) -> Result<Fitted, String> {
 }
 
 fn geometric_mean(ratios: impl Iterator<Item = f64>) -> f64 {
-    let logs: Vec<f64> = ratios.map(f64::ln).collect();
-    if logs.is_empty() { 1.0 } else { (logs.iter().sum::<f64>() / logs.len() as f64).exp() }
+    let logs: Vec<f64> = ratios.map(PortableMath::pln).collect();
+    if logs.is_empty() { 1.0 } else { (logs.iter().sum::<f64>() / logs.len() as f64).pexp() }
 }
 
 fn window(t: &TuningTire, b: &mut Brush, tg: &Targets) {
@@ -214,7 +215,7 @@ fn stiffness(t: &TuningTire, b: &mut Brush, tg: &Targets, axis: usize, start: &B
         brush_fit::set_axis(b, axis, s);
         return;
     }
-    let theoretical = |v: f64| if axis == 1 { v.to_radians().tan() } else { v / (1.0 + v) };
+    let theoretical = |v: f64| if axis == 1 { v.to_radians().ptan() } else { v / (1.0 + v) };
     let mut loads: Vec<f64> = list.iter().map(|e| e.load).collect();
     loads.sort_by(f64::total_cmp);
     loads.dedup();
@@ -223,7 +224,7 @@ fn stiffness(t: &TuningTire, b: &mut Brush, tg: &Targets, axis: usize, start: &B
         let mut worst: f64 = 0.0;
         for e in list {
             let slip = brush_peak(t, b, e.load, axis == 1).0;
-            let now = if axis == 1 { slip.tan() } else { slip / (1.0 + slip) };
+            let now = if axis == 1 { slip.ptan() } else { slip / (1.0 + slip) };
             let c = b.effective_slip_stiffness(t.half_length(b, e.load))[axis];
             implied.push((e.load, c * (now / theoretical(e.value)).clamp(0.8, 1.25)));
             worst = worst.max((now / theoretical(e.value) - 1.0).abs());
@@ -264,8 +265,8 @@ fn current_axis(b: &Brush, axis: usize) -> AxisStiffness {
 }
 
 fn log_interpolate(table: &[(f64, f64)], x: f64) -> f64 {
-    let logs: Vec<(f64, f64)> = table.iter().map(|p| (p.0.ln(), p.1.ln())).collect();
-    brush_fit::interpolate(&logs, x.ln()).exp()
+    let logs: Vec<(f64, f64)> = table.iter().map(|p| (p.0.pln(), p.1.pln())).collect();
+    brush_fit::interpolate(&logs, x.pln()).pexp()
 }
 
 fn camber(t: &TuningTire, b: &mut Brush, tg: &Targets) {

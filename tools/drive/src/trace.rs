@@ -1,3 +1,4 @@
+use apex_core::fmath::PortableMath;
 use apex_core::math::Vec3;
 use apex_vehicle::contact::{Contact, Part, WallMap};
 use apex_vehicle::invariants::Inject;
@@ -87,7 +88,7 @@ fn wall_kind(walls: &WallMap, c: &Contact, ids: &mut Vec<u32>) -> &'static str {
         let (dx, dy) = (w.b[0] - w.a[0], w.b[1] - w.a[1]);
         let len2 = dx * dx + dy * dy;
         let t = if len2 > 1e-12 { (((c.point.x - w.a[0]) * dx + (c.point.y - w.a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        (w.a[0] + dx * t - c.point.x).hypot(w.a[1] + dy * t - c.point.y)
+        (w.a[0] + dx * t - c.point.x).phypot(w.a[1] + dy * t - c.point.y)
     };
     ids.iter()
         .map(|&i| &walls.walls[i as usize])
@@ -350,7 +351,7 @@ impl Sink {
         }
         let closing = contacts.iter().map(|c| c.closing_speed).fold(f64::NEG_INFINITY, f64::max);
         self.episodes.push(Episode { car, kind, since: t, last: step, last_t: t, impulse: push * dt, peak: push, deepest: deepest.depth, part: deepest.part_a, speed, away: velocity.dot(deepest.normal) });
-        let angle = if speed > 0.1 { (closing / speed).clamp(-1.0, 1.0).acos().to_degrees() } else { 90.0 };
+        let angle = if speed > 0.1 { (closing / speed).clamp(-1.0, 1.0).pacos().to_degrees() } else { 90.0 };
         self.push(car as usize, What::Barrier { kind, part: deepest.part_a, speed, closing, angle });
     }
 
