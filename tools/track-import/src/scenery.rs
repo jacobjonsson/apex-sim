@@ -72,7 +72,9 @@ impl Grid {
 pub fn build(i: &Inputs) -> Built {
     let mut report = Vec::new();
     let [ex0, ey0, ex1, ey1] = i.extent;
-    let (x0, y0) = ((ex0 + BORDER).floor(), (ey0 + BORDER).floor());
+    let corner_east = i.dsm.origin.0;
+    let corner_north = i.dsm.origin.1;
+    let (x0, y0) = (on_lattice(ex0 + BORDER, corner_east - i.origin.0), on_lattice(ey0 + BORDER, corner_north - i.origin.1));
     let (cols, rows) = (((ex1 - BORDER) - x0).floor().max(0.0) as usize, ((ey1 - BORDER) - y0).floor().max(0.0) as usize);
     let mut g = Grid { x0, y0, cols, rows, dsm: vec![f64::NAN; cols * rows], chm: vec![f64::NAN; cols * rows] };
     let mut covered = 0usize;
@@ -329,6 +331,11 @@ pub fn build(i: &Inputs) -> Built {
     Built { trees, buildings, barriers, report, image }
 }
 
+fn on_lattice(from: f64, sample: f64) -> f64 {
+    let corner = sample - 0.5;
+    corner + (from - corner).ceil()
+}
+
 fn grandstand_note(w: &Way, height: f64) -> Option<String> {
     (w.tag("building") == Some("grandstand")).then(|| format!("{} (OpenStreetMap way {}): in the surface model, {height:.1} m", w.tag("name").unwrap_or("grandstand"), w.id))
 }
@@ -491,4 +498,57 @@ fn overlay(g: &Grid, trees: &[[f64; 4]], buildings: &[FoundBuilding], barriers: 
         }
     }
     (w, h, img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIXEL: f64 = 0.5;
+    const WEST: f64 = 1000.0;
+    const NORTH: f64 = 5200.0;
+
+    fn canopy(trees: &[[f64; 4]]) -> (Raster, Raster) {
+        let (cols, rows) = ((400.0 / PIXEL) as usize, (200.0 / PIXEL) as usize);
+        let mut dsm = vec![0.0f32; cols * rows];
+        for r in 0..rows {
+            for c in 0..cols {
+                let (e, n) = (WEST + (c as f64 + 0.5) * PIXEL, NORTH - (r as f64 + 0.5) * PIXEL);
+                let rough = ((c * 7919 + r * 104_729) % 997) as f64 / 997.0 - 0.5;
+                let top = trees.iter().map(|t| t[2] * (-((e - t[0]).powi(2) + (n - t[1]).powi(2)) / (2.0 * t[3] * t[3])).exp()).fold(0.0, f64::max);
+                dsm[r * cols + c] = (top + if top > 1.0 { 0.6 * rough } else { 0.0 }) as f32;
+            }
+        }
+        let raster = |data| Raster { cols, rows, origin: (WEST, NORTH), pixel: (PIXEL, PIXEL), data, nodata: None, epsg: None };
+        (raster(vec![0.0; cols * rows]), raster(dsm))
+    }
+
+    #[test]
+    fn trees_hold_when_the_track_frame_moves_by_a_fraction_of_a_cell() {
+        let planted: Vec<[f64; 4]> = (0..40)
+            .map(|k| {
+                let (a, b) = (k % 10, k / 10);
+                [WEST + 40.0 + 30.0 * f64::from(a) + f64::from((k * 37) % 11) * 0.37, NORTH - 30.0 - 25.0 * f64::from(b) - f64::from((k * 53) % 7) * 0.41, 6.0 + f64::from((k * 29) % 13), 1.8 + f64::from((k * 17) % 5) * 0.4]
+            })
+            .collect();
+        let (dtm, dsm) = canopy(&planted);
+        let track = Track::from_toml_str("name = \"oval\"\nwidth = 10.0\npoints = [[0, 0, 0], [100, 0, 0], [200, 0, 0], [260, 60, 0], [200, 120, 0], [100, 120, 0], [0, 120, 0], [-60, 60, 0]]\n").unwrap();
+        let barriers = crate::barriers::Measured { barriers: Vec::new(), checks: Vec::new(), report: Vec::new() };
+        let to_grid = |p: &(f64, f64)| *p;
+        let trees_from = |origin: (f64, f64)| {
+            let extent = [WEST - origin.0, NORTH - 200.0 - origin.1, WEST + 400.0 - origin.0, NORTH - origin.1];
+            let inputs = Inputs { dtm: &dtm, dsm: &dsm, features: &[], origin, extent, track: &track, to_grid: &to_grid, barriers: &barriers };
+            build(&inputs).trees.iter().map(|t| [t[0] + origin.0, t[1] + origin.1, t[2]]).collect::<Vec<_>>()
+        };
+        let base = trees_from((WEST + 60.0, NORTH - 380.0));
+        assert!(base.len().abs_diff(planted.len()) <= 2, "{} trees found of {} planted", base.len(), planted.len());
+        for (de, dn) in [(0.13, 0.0), (0.0, 0.31), (0.27, 0.52), (0.71, 0.9), (0.5, 0.5)] {
+            let moved = trees_from((WEST + 60.0 + de, NORTH - 380.0 + dn));
+            assert_eq!(moved.len(), base.len(), "moved by {de}, {dn}");
+            for t in &moved {
+                let near = base.iter().map(|b| (b[0] - t[0]).hypot(b[1] - t[1])).fold(f64::MAX, f64::min);
+                assert!(near < 0.01, "moved by {de}, {dn}: a tree at {t:?} is {near:.2} m from the nearest found before");
+            }
+        }
+    }
 }
