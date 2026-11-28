@@ -119,13 +119,18 @@ struct Options {
     only: Option<Vec<String>>,
     track: Option<String>,
     repeats: usize,
+    has_d3d12: bool,
 }
 
 const STEPS: [&str; 10] = ["comments", "clippy", "test", "build", "lap", "preview", "bench", "perf", "long", "envelope"];
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
-        let mut o = Self { args: args.to_vec(), repeats: 3, ..Self::default() };
+        Self::parse_on(args, cfg!(windows))
+    }
+
+    fn parse_on(args: &[String], has_d3d12: bool) -> Result<Self, String> {
+        let mut o = Self { args: args.to_vec(), repeats: 3, has_d3d12, ..Self::default() };
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut value = |what: &str| it.next().filter(|v| !v.starts_with("--")).cloned().ok_or(format!("{a} needs {what}"));
@@ -147,6 +152,9 @@ impl Options {
                 other => return Err(format!("unknown option {other:?}")),
             }
         }
+        if o.perf && !o.has_d3d12 {
+            return Err(format!("--perf needs Windows ({NEEDS_D3D12}): its steps time the renderer"));
+        }
         if o.quick && o.perf {
             return Err("--quick or --perf, not both".into());
         }
@@ -157,6 +165,19 @@ impl Options {
     }
 
     fn steps(&self) -> Vec<&'static str> {
+        let mut steps: Vec<&'static str> = self.wanted().into_iter().filter(|s| self.has_d3d12 || !GPU_STEPS.contains(s)).collect();
+        if steps.iter().any(|s| DRIVE_STEPS.contains(s)) && !steps.contains(&"build") {
+            let at = steps.iter().position(|s| DRIVE_STEPS.contains(s)).unwrap_or(0);
+            steps.insert(at, "build");
+        }
+        steps
+    }
+
+    fn skipped(&self) -> Vec<&'static str> {
+        if self.has_d3d12 { Vec::new() } else { self.wanted().into_iter().filter(|s| GPU_STEPS.contains(s)).collect() }
+    }
+
+    fn wanted(&self) -> Vec<&'static str> {
         let wanted = |s: &str| match &self.only {
             Some(only) => only.iter().any(|o| o == s),
             None if s == "envelope" => self.envelope,
@@ -164,16 +185,13 @@ impl Options {
             None if s == "long" => self.long,
             None => !matches!(s, "bench" | "perf") || self.perf,
         };
-        let mut steps: Vec<&'static str> = STEPS.into_iter().filter(|s| wanted(s)).collect();
-        if steps.iter().any(|s| DRIVE_STEPS.contains(s)) && !steps.contains(&"build") {
-            let at = steps.iter().position(|s| DRIVE_STEPS.contains(s)).unwrap_or(0);
-            steps.insert(at, "build");
-        }
-        steps
+        STEPS.into_iter().filter(|s| wanted(s)).collect()
     }
 }
 
 const DRIVE_STEPS: [&str; 5] = ["lap", "preview", "bench", "perf", "long"];
+const GPU_STEPS: [&str; 3] = ["preview", "bench", "perf"];
+const NEEDS_D3D12: &str = "needs Windows/D3D12";
 
 #[derive(Debug, Default)]
 struct Outcome {
@@ -230,7 +248,11 @@ fn verify(o: &Options) -> ExitCode {
     let provenance = Provenance::collect("main");
     let approved = refs::Approved::of(provenance.reference_commit.as_deref());
     let steps = o.steps();
+    let skipped = o.skipped();
     println!("verify: {}{}", steps.join(", "), if o.quick { " (quick)" } else { "" });
+    for name in &skipped {
+        println!("  {name:<8} ... skipped ({NEEDS_D3D12})");
+    }
     let mut outcomes: Vec<Outcome> = Vec::new();
     let mut drive_exe: Option<PathBuf> = None;
     let mut perf_runs = perf::Runs::default();
@@ -269,7 +291,7 @@ fn verify(o: &Options) -> ExitCode {
     println!("  {:<8} ... {} in {:.0} s  {}", governed.name, step_status(&governed).word(), governed.seconds, governed.line);
     outcomes.push(governed);
     let checks: Vec<Check> = outcomes.iter().flat_map(Outcome::checks).collect();
-    let config = json!({ "quick": o.quick, "perf": o.perf, "only": o.only, "track": o.track, "save_baseline": o.save_baseline, "repeats": o.repeats, "steps": steps, "perf_gate": gate.as_ref().map(perf::Gate::json) });
+    let config = json!({ "quick": o.quick, "perf": o.perf, "only": o.only, "track": o.track, "save_baseline": o.save_baseline, "repeats": o.repeats, "steps": steps, "skipped": skipped.iter().map(|s| (s.to_string(), Value::from(NEEDS_D3D12))).collect::<serde_json::Map<_, _>>(), "perf_gate": gate.as_ref().map(perf::Gate::json) });
     let command = shell_join(&["cargo", "xtask", "verify"].into_iter().map(String::from).chain(o.args.iter().cloned()).collect::<Vec<_>>());
     let mut report = Report::new("xtask verify", command, started_utc, round(started.elapsed().as_secs_f64(), 1), config, provenance, checks);
     report.provenance.machine.gpu = outcomes.iter().find_map(|s| s.numbers["adapter"].as_str().map(String::from));
@@ -278,7 +300,7 @@ fn verify(o: &Options) -> ExitCode {
     if let Err(e) = fs::write(&path, report.to_json()) {
         eprintln!("xtask verify: cannot write {path}: {e}");
     }
-    print_table(&outcomes, &report, &path);
+    print_table(&outcomes, &skipped, &report, &path);
     match &bundle {
         Ok((_, dir)) => println!("  evidence   {} (`cargo xtask report latest`)", apex_evidence::slash(dir)),
         Err(e) => println!("  evidence   not bundled: {e}"),
@@ -334,10 +356,13 @@ fn step_status(s: &Outcome) -> Status {
     s.checks().first().map_or(Status::Fail, |c| c.status)
 }
 
-fn print_table(outcomes: &[Outcome], report: &Report, path: &str) {
+fn print_table(outcomes: &[Outcome], skipped: &[&str], report: &Report, path: &str) {
     println!("\n  step       result        time  numbers");
     for s in outcomes {
         println!("  {:<10} {:<12} {:>5.0} s  {}", s.name, step_status(s).word(), s.seconds, s.line);
+    }
+    for name in skipped {
+        println!("  {name:<10} {:<12} {:>5} s  {NEEDS_D3D12}", "skipped", "-");
     }
     println!("  {:<10} {:<12} {:>5.0} s  {path}", "total", report.status.word(), report.seconds);
 }
@@ -1015,7 +1040,11 @@ mod tests {
     use super::*;
 
     fn opts(args: &[&str]) -> Result<Options, String> {
-        Options::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        Options::parse_on(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), true)
+    }
+
+    fn opts_without_d3d12(args: &[&str]) -> Result<Options, String> {
+        Options::parse_on(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false)
     }
 
     #[test]
@@ -1031,6 +1060,19 @@ mod tests {
         assert!(opts(&["--save-baseline"]).is_err());
         assert!(opts(&["--only", "perf", "--save-baseline"]).is_ok());
         assert!(opts(&["--track"]).is_err());
+    }
+
+    #[test]
+    fn without_d3d12_the_renderer_steps_are_skipped_not_failed() {
+        let o = opts_without_d3d12(&[]).unwrap();
+        assert_eq!(o.steps(), ["comments", "clippy", "test", "build", "lap"]);
+        assert_eq!(o.skipped(), ["preview"]);
+        assert_eq!(opts_without_d3d12(&["--long"]).unwrap().steps(), ["comments", "clippy", "test", "build", "lap", "long"]);
+        let only = opts_without_d3d12(&["--only", "preview"]).unwrap();
+        assert!(only.steps().is_empty() && only.skipped() == ["preview"]);
+        assert!(opts_without_d3d12(&["--perf"]).is_err());
+        assert!(opts_without_d3d12(&["--only", "perf", "--save-baseline"]).unwrap().steps().is_empty());
+        assert!(opts(&[]).unwrap().skipped().is_empty());
     }
 
     #[test]

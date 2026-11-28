@@ -1,12 +1,6 @@
 #[global_allocator]
 static ALLOC: apex_platform::alloc_count::CountingAlloc = apex_platform::alloc_count::CountingAlloc;
 
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("drive needs Windows (DirectInput).");
-}
-
-#[cfg(windows)]
 fn main() -> std::process::ExitCode {
     match app::run(std::env::args().skip(1).collect()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -28,11 +22,11 @@ mod laps;
 mod learn;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod replay;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod arms;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod car_model;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod visual;
 mod livery;
 mod skin;
@@ -42,26 +36,27 @@ mod scenario;
 mod fixtures;
 mod trace;
 mod walls;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod cockpit;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod effects;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod head;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod marshal;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod tv;
 mod horizon;
 mod villages;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod quality;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod scene;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod scenery;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod surface;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod sound;
 #[cfg(windows)]
 mod test_scene;
@@ -74,35 +69,49 @@ mod pads;
 #[cfg(windows)]
 mod frontend;
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod app {
     mod audio;
+    #[cfg(windows)]
     mod bench;
+    mod bench_skies;
+    #[cfg(windows)]
     mod calibrate;
+    #[cfg(windows)]
     mod fixtures;
+    #[cfg(windows)]
     mod front_end;
     mod lap;
     mod playback;
+    mod record;
+    #[cfg(windows)]
+    mod replay_window;
+    #[cfg(windows)]
     mod preview;
     mod scenario;
+    #[cfg(windows)]
     mod session;
     mod cli;
     mod config;
     mod display;
+    #[cfg(windows)]
     mod render_loop;
     mod shared;
     mod steer_stats;
     mod step_meter;
     mod summary;
     mod targets;
+    #[cfg(windows)]
     mod telemetry;
     mod trajectory;
     mod venue;
+    #[cfg(windows)]
     mod video;
     #[cfg(test)]
     mod tests;
 
     use apex_core::telemetry::stream;
+    #[cfg(windows)]
     use crate::dash;
     use crate::quality::Quality;
     use apex_render::sun::DateTime;
@@ -110,17 +119,29 @@ mod app {
     use std::error::Error;
     use std::path::{Path, PathBuf};
     use self::audio::{render_replay_audio, render_robot_audio};
-    use self::bench::{BENCH_SKIES, bench};
+    #[cfg(windows)]
+    use self::bench::bench;
+    use self::bench_skies::BENCH_SKIES;
+    #[cfg(windows)]
     use self::calibrate::{calibrate, calibrate_buttons, calibrate_menu, calibrate_shifter};
     use self::cli::{COMMANDS, USAGE, parsed, real, seconds, value};
     use self::config::DEFAULT_YEAR;
     use self::display::DisplayArgs;
+    #[cfg(windows)]
     use self::front_end::{front_end, menu_preview};
     use self::lap::headless_laps;
-    use self::playback::play;
+    use self::playback::play_headless;
+    #[cfg(windows)]
     use self::preview::{budget_verdict, preview};
+    #[cfg(windows)]
+    use self::replay_window::play;
+    #[cfg(windows)]
     use self::session::drive;
-    use self::venue::{PadsArg, Pace, Robot, TireStart, Venue, list_tracks, practice};
+    #[cfg(windows)]
+    use self::venue::{PadsArg, practice};
+    #[cfg(not(windows))]
+    use self::venue::PadsArg;
+    use self::venue::{Pace, Robot, TireStart, Venue, list_tracks};
 
     pub(crate) type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -153,6 +174,26 @@ mod app {
         Audio { file: Option<PathBuf>, seconds: Option<f64> },
         Menu,
         MenuPreview,
+    }
+
+    #[cfg(not(windows))]
+    impl Mode {
+        fn command(&self) -> &'static str {
+            match self {
+                Mode::Drive => "driving (drive with no command)",
+                Mode::Calibrate { .. } => "drive calibrate",
+                Mode::CalibrateButtons => "drive calibrate-buttons",
+                Mode::CalibrateShifter => "drive calibrate-shifter",
+                Mode::CalibrateMenu => "drive calibrate-menu",
+                Mode::Preview { .. } => "drive preview",
+                Mode::Bench { .. } => "drive bench",
+                Mode::Lap { .. } => "drive lap",
+                Mode::Replay { .. } => "drive replay without --headless",
+                Mode::Audio { .. } => "drive audio",
+                Mode::Menu => "drive menu",
+                Mode::MenuPreview => "drive menu-preview",
+            }
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -443,7 +484,12 @@ mod app {
         ))
     }
 
-    pub fn run(args: Vec<String>) -> AnyResult<()> {
+    #[cfg(not(windows))]
+    fn needs_windows(command: &str) -> String {
+        format!("{command} needs Windows (Direct3D 12, DirectInput): on this system drive runs lap, scenario, campaign, tracks, textures, audio and replay --headless")
+    }
+
+        pub fn run(args: Vec<String>) -> AnyResult<()> {
         let (mode, o) = match parse(&args).map_err(|e| format!("{e}\n\n{USAGE}"))? {
             Cli::Help => {
                 println!("{USAGE}");
@@ -453,16 +499,23 @@ mod app {
             Cli::Textures(action) => return Ok(crate::textures::command(&action)?),
             Cli::Scenario(action) => return self::scenario::command(&action),
             Cli::Campaign(action) => return self::scenario::campaign_command(&action),
+            #[cfg(windows)]
             Cli::Fixtures(action) => return self::fixtures::command(&action),
+            #[cfg(windows)]
             Cli::DashBeacon => {
                 dash::beacon();
                 return Ok(());
             }
+            #[cfg(not(windows))]
+            Cli::Fixtures(_) => return Err(needs_windows("drive fixtures").into()),
+            #[cfg(not(windows))]
+            Cli::DashBeacon => return Err(needs_windows("drive dash-beacon").into()),
             Cli::Run(mode, options) => (mode, options),
         };
         let display = &o.display;
         let venue = || Venue::open(Path::new("data"), &o.car_file, (!o.proving_ground).then_some(o.track.as_deref()), o.tires, o.auto_start, o.wet).and_then(|v| Venue { damage: o.damage, fuel_arg: o.fuel, ..v }.refuel()).and_then(|v| v.with_brakes(o.pads, o.fluid_age));
         let record_to = |default: &str| o.record.clone().unwrap_or_else(|| PathBuf::from(format!("out/drive/{default}")));
+        #[cfg(windows)]
         let _live = matches!(mode, Mode::Drive | Mode::Menu).then(apex_platform::gpu_lock::DriveLive::hold);
         let summary_mode = match mode {
             Mode::Preview { .. } => Some("preview"),
@@ -477,9 +530,13 @@ mod app {
         };
         let result = (|| -> AnyResult<()> {
         match mode {
+            #[cfg(windows)]
             Mode::Calibrate { device } => calibrate(device.as_deref()),
+            #[cfg(windows)]
             Mode::CalibrateButtons => calibrate_buttons(),
+            #[cfg(windows)]
             Mode::CalibrateShifter => calibrate_shifter(&venue()?),
+            #[cfg(windows)]
             Mode::Preview { seconds } => {
                 let venue = venue()?;
                 let record = record_to("preview.replay");
@@ -493,6 +550,7 @@ mod app {
                 }
                 verdict
             }
+            #[cfg(windows)]
             Mode::Bench { seconds } => bench(&venue()?, seconds, display, &record_to("bench.replay"), o.robot, summary.as_ref()),
             Mode::Lap { laps } => {
                 let venue = venue()?;
@@ -504,7 +562,9 @@ mod app {
                 }
                 result
             }
-            Mode::Replay { file } => play(&file, o.headless, o.speed, display, o.stream_port, o.trajectory.as_deref()),
+            Mode::Replay { file } if o.headless => play_headless(&file, o.trajectory.as_deref()),
+            #[cfg(windows)]
+            Mode::Replay { file } => play(&file, o.speed, display, o.stream_port),
             Mode::Audio { file, seconds } => {
                 let out = o.record.clone().unwrap_or_else(|| PathBuf::from("out/audio/robot.wav"));
                 match file {
@@ -512,8 +572,11 @@ mod app {
                     None => render_robot_audio(&venue()?, seconds.unwrap_or(70.0), o.robot, &out, display.sound.volume),
                 }
             }
+            #[cfg(windows)]
             Mode::CalibrateMenu => calibrate_menu(),
+            #[cfg(windows)]
             Mode::MenuPreview => menu_preview(display, o.track.as_deref()),
+            #[cfg(windows)]
             Mode::Menu => match front_end(display, o.track.as_deref())? {
                 Some(sel) => {
                     let fuel_arg = sel.fuel.map(|pct| FuelArg::Share(f64::from(pct) / 100.0)).or(o.fuel);
@@ -525,10 +588,13 @@ mod app {
                 }
                 None => Ok(()),
             },
+            #[cfg(windows)]
             Mode::Drive => {
                 let venue = Venue { pit_start: true, ..venue()? };
                 practice(&venue, |v| drive(v, &o.car_file, o.gain, o.no_dash, display, o.stream_port, &record_to("session.replay")))
             }
+            #[cfg(not(windows))]
+            windowed => Err(needs_windows(windowed.command()).into()),
         }
         })();
         if let (Some(s), Some(mode), Err(e)) = (&summary, summary_mode, &result) {

@@ -4,7 +4,9 @@ use crate::skin::{Layout, Strokes, coverage, noise, uv_extent};
 use apex_core::math::{Quat, Transform, Vec3};
 use apex_render::mesh::{LoftSection, cuboid, lathe, lathe_uv, loft, sphere, superellipse, tube, z_to};
 use apex_render::mesh_textures::encode_normal;
-use apex_render::{Material, Mesh, MeshId, MeshInstance, MeshTextures, MeshVertex, Renderer, TextureLayers, font};
+use apex_render::{Material, Mesh, MeshId, MeshInstance, MeshTextures, MeshVertex, font};
+#[cfg(windows)]
+use apex_render::{Renderer, TextureLayers};
 use std::f64::consts::{PI, TAU};
 
 pub const EYE: Vec3 = Vec3::new(-0.35, 0.0, 0.85);
@@ -729,6 +731,7 @@ pub struct CockpitMeshes {
 }
 
 impl CockpitMeshes {
+    #[cfg(windows)]
     pub fn new(renderer: &mut Renderer, rev_limit: f64, cg_height: f64, gears: usize, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let p = parts(rev_limit);
         let ids = renderer.add_meshes(&[
@@ -1072,6 +1075,7 @@ mod tests {
         assert!(lo.x > DASH_FACE && hi.y < 0.135 && lo.y > -0.135);
     }
 
+    #[cfg(windows)]
     #[test]
     fn steering_wheel_renders_turned_on_the_gpu() {
         let _gpu = apex_platform::gpu_lock::for_test();

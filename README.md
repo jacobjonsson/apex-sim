@@ -106,7 +106,7 @@ Turn it off with `[dash] enabled = false` in `config/controls.toml` or
 Changes reach `main` by a local merge once `cargo xtask verify` passes
 on the PC (no pull requests; CLAUDE.md, "Verify a change"). GitHub
 Actions (`.github/workflows/ci.yml`) checks each push to `main`, and any
-PR, on two Windows runners side by side:
+PR, on two Windows runners and a Linux one side by side:
 
 - **Tests and references**: `cargo xtask verify --only test`, the
   workspace's tests and the governed references (`refs`).
@@ -114,6 +114,9 @@ PR, on two Windows runners side by side:
   verify --only clippy`, `cargo xtask envelope`, `drive scenario all
   --seeds 4` and `apex-props run all`. Each step runs even when the one
   before it failed.
+- **Linux headless tools**: `cargo xtask verify --only clippy,test,lap`,
+  `drive scenario all --seeds 4` and `cargo xtask envelope` on Linux, so
+  the build off Windows doesn't rot ("Working without the PC" below).
 
 Each check writes its `cargo xtask report` to the run's summary page and
 uploads its `out/` results as the run's artifacts. Exit 3, needs review
@@ -126,6 +129,25 @@ suite (`cargo xtask verify --long`), `cargo xtask envelope --twice` and
 more property cases (`apex-props run all --cases 400`). Run those on the
 PC.
 docs/adr/workspace/ci-workflows.md has the reasons.
+
+## Working without the PC
+
+The physics, the robot and the rigs build and run on Linux and macOS
+(a cloud sandbox, a MacBook). Anything that opens a window, the GPU, the
+wheel or the sound card needs the Windows PC (APE-387).
+
+| | Windows PC | Linux, macOS |
+|---|---|---|
+| `cargo xtask test`, `cargo clippy --workspace --all-targets` | yes | yes (the GPU, window and DirectInput tests are Windows-only) |
+| `drive lap`, `scenario` (and `long`), `campaign`, `tracks`, `textures`, `audio`, `replay FILE --headless` | yes | yes |
+| `chassis-rig`, `tire-rig`, `ffb-replay`, `track-info`, `apex-props`, `apex-shots`, `track-editor` | yes | yes |
+| `cargo xtask envelope`, `ab ... lap scenario chassis-rig tire-rig parking trajectory`, `sensitivity`, `validation` | yes | yes |
+| `cargo xtask verify` | every step | comments, clippy, tests, `lap 3` and `--long`, `--envelope`; the preview shows as skipped (needs Windows/D3D12); `--perf` is refused |
+| `drive` (driving), `calibrate*`, `menu`, `menu-preview`, `preview`, `bench`, `fixtures`, `replay` with a window, `ffb-spike`, the `telemetry-plot` window | yes | no: `drive` says it needs Windows |
+
+`apex-render` needs no DXC off Windows: its build skips the shaders.
+`data/raw` is only needed to import tracks and fetch textures; the
+library tracks and the tests read the committed `data/tracks`.
 
 ## Builds for agents
 

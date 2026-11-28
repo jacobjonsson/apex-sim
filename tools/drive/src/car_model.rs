@@ -1,10 +1,14 @@
 use crate::livery::{Livery, paint_material, tire_material};
 use crate::skin::{self, Layout};
-use crate::visual::{MirrorFace, Piece, Shading, VisualModel};
+use crate::visual::{MirrorFace, Shading};
+#[cfg(windows)]
+use crate::visual::{Piece, VisualModel};
 use crate::scene::{Snapshot, WheelState};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
 use apex_render::mesh::{LoftSection, TireShape, cuboid, lathe, lathe_uv, loft, loft_uv, sphere, superellipse, tube, z_to};
-use apex_render::{GrainAxis, Material, Mesh, MeshId, MeshInstance, MeshPacker, MeshTextures, MeshVertex, Mirror, PackedMeshes, Renderer, TextureLayers, UploadedMeshTextures};
+use apex_render::{GrainAxis, Material, Mesh, MeshId, MeshInstance, MeshTextures, MeshVertex, Mirror, TextureLayers};
+#[cfg(windows)]
+use apex_render::{MeshPacker, PackedMeshes, Renderer, UploadedMeshTextures};
 use apex_vehicle::CarDefinition;
 use apex_vehicle::suspension::{CornerKinematics, LinkagePoints};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -957,6 +961,7 @@ impl<T: Copy> ModelParts<T> {
     }
 }
 
+#[cfg(windows)]
 pub struct PreparedCar {
     model: CarModel,
     packed: PackedMeshes,
@@ -968,11 +973,13 @@ pub struct PreparedCar {
 }
 
 impl CarMeshes {
+    #[cfg(windows)]
     pub fn new(renderer: &mut Renderer, model: CarModel, numbers: u32) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let prepared = Self::prepare(&renderer.packer(), model, numbers)?;
         Ok(Self::upload(renderer, prepared))
     }
 
+    #[cfg(windows)]
     pub fn prepare(packer: &MeshPacker, model: CarModel, numbers: u32) -> Result<PreparedCar, Box<dyn std::error::Error + Send + Sync>> {
         let visual = model.visual.as_deref().map(VisualModel::load).transpose()?;
         if let (Some(v), Some(path)) = (&visual, &model.visual) {
@@ -1037,6 +1044,7 @@ impl CarMeshes {
         Ok(PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye })
     }
 
+    #[cfg(windows)]
     pub fn upload(renderer: &mut Renderer, prepared: PreparedCar) -> Self {
         let PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye } = prepared;
         renderer.set_uploaded_mesh_textures(textures);
@@ -1680,6 +1688,7 @@ mod tests {
         assert!(tread[0] > wall[0] && tread[0] < 80, "tread {tread:?}, sidewall {wall:?}");
     }
 
+    #[cfg(windows)]
     #[test]
     fn car_renders_on_the_gpu() {
         let _gpu = apex_platform::gpu_lock::for_test();

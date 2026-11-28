@@ -35,9 +35,8 @@ metric's units (APE-437); the other zeros are listed as skipped.
   --step F       relative step (default 0.1: -/+10 %)
   --cases LIST   chassis (chassis-rig validation table, ~2 s a run), lap
                  (drive lap 3 at Zandvoort, the robot's pace a share of the
-                 car's grip; Windows only) and lap-fixed (the same at the
-                 fixed 1.1 g, for comparison; Windows only). Default chassis
-                 and lap on Windows, chassis elsewhere
+                 car's grip) and lap-fixed (the same at the fixed 1.1 g,
+                 for comparison). Default chassis and lap
   --kinds LIST   provenance kinds to sweep: reg, pub, inf, est, feel, model
                  (default all but model; `all` for every kind)
   --only LIST    sweep only parameters whose file:path or short name
@@ -66,7 +65,7 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut o = Self {
             step: 0.1,
-            cases: if cfg!(windows) { vec!["chassis".into(), "lap".into()] } else { vec!["chassis".into()] },
+            cases: vec!["chassis".into(), "lap".into()],
             kinds: Kind::ALL.into_iter().filter(|k| *k != Kind::Model).collect(),
             only: Vec::new(),
             lap_noise: LAP_NOISE_S,
@@ -694,10 +693,6 @@ fn run(o: &Options) -> Result<ExitCode, String> {
         skipped.len(),
         by_kind
     );
-    if !cfg!(windows) && o.cases.iter().any(|c| c == "lap") {
-        return Err("the lap case needs Windows (drive needs DirectInput to build)".into());
-    }
-
     let log = out.join("build.log").to_string_lossy().to_string();
     let exes = build(&o.cases, &log)?;
 

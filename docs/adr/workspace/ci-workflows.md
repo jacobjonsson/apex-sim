@@ -1,4 +1,4 @@
-# CI checks the sim on every pull request, on two Windows runners, and leaves the slow suites to the PC
+# CI checks the sim on every pull request, on two Windows runners and a Linux one, and leaves the slow suites to the PC
 
 - Status: accepted
 - Code: `.github/workflows/ci.yml`, `.github/scripts/check.sh`
@@ -45,6 +45,12 @@ billed.
   (measured 2026-11-25), so they are left out to save the minutes.
 - No preview shots, bench or perf gate in CI: they need a GPU and a fixed
   machine. `cargo xtask verify` on the PC runs them.
+- A third job runs the headless tools on Linux (APE-387): clippy, the
+  tests, `drive lap 3`, `scenario all --seeds 4` and the envelope. It
+  keeps the build off Windows from rotting, so cloud agents and a Mac
+  can check physics work; Linux minutes bill at a third of the Windows
+  rate. It needs no DXC: `apex-render`'s build skips the shaders off
+  Windows.
 - No comments in the workflow files and the script (CLAUDE.md): this
   record holds the reasons.
 

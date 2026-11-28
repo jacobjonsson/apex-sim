@@ -231,7 +231,10 @@ package or test.)
 cargo clippy --workspace --all-targets
 ```
 
-The project targets Windows (DirectInput, Direct3D 12).
+The project targets Windows (DirectInput, Direct3D 12). The physics,
+the robot, the rigs and `cargo xtask verify` (without the preview and
+`--perf`) also run on Linux and macOS: README.md, "Working without the
+PC".
 
 `apex-render`'s build compiles the shaders to DXIL with a pinned DXC
 (`crates/render/dxc.toml`; nothing is compiled at startup, there is no
@@ -350,7 +353,7 @@ cargo xtask sensitivity
 
 Scales each numeric FF1600 car, tire and wheel parameter by -/+10 %
 (`--step`), one at a time, reruns `chassis-rig --validation-only` (~2 s)
-and, on Windows, `drive lap 3 --pace grip` at Zandvoort, and ranks the
+and `drive lap 3 --pace grip` at Zandvoort, and ranks the
 parameters by the elasticity of the lap time and the validation targets,
 each with its provenance kind (APE-436). The robot plans that lap at
 0.832 of the car's own ramp-steer limit (1.1 g as the FF1600 is), so a

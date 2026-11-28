@@ -790,6 +790,7 @@ mod tests {
         assert!(count(&d, SOFT) < soft, "this lap's sector 2 is no longer grey");
     }
 
+    #[cfg(windows)]
     #[test]
     fn pedal_bars_show_their_fill_on_the_gpu() {
         let _gpu = apex_platform::gpu_lock::for_test();

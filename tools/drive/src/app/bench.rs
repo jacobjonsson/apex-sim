@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 use super::display::DisplayArgs;
 use super::AnyResult;
+use super::bench_skies::bench_skies;
 use super::preview::preview;
 use super::render_loop::{RenderReport, STRETCH};
 use super::summary::Context;
@@ -14,38 +15,6 @@ pub(crate) const BENCH_PATH: &str = "out/drive/bench.csv";
 pub(crate) const BENCH_SIZE: (u32, u32) = (5760, 1080);
 
 pub(crate) const BENCH_SCENE_PATH: &str = "out/drive/bench_scene.csv";
-
-pub(crate) struct BenchSky {
-    pub(crate) name: &'static str,
-    date: &'static str,
-    time: &'static str,
-}
-
-pub(crate) const BENCH_SKIES: [BenchSky; 3] = [
-    BenchSky { name: "june", date: "06-20", time: "14:00" },
-    BenchSky { name: "january", date: "01-15", time: "14:00" },
-    BenchSky { name: "evening", date: "06-20", time: "20:00" },
-];
-const BENCH_DEFAULT_SKIES: usize = 2;
-
-fn bench_skies(display: &DisplayArgs) -> AnyResult<Vec<&'static BenchSky>> {
-    let by_hand = display.date.is_some() || display.time.is_some() || display.sun.is_some();
-    match display.skies.as_deref() {
-        None if by_hand => Ok(Vec::new()),
-        Some(_) if by_hand => Err("bench: --skies or --date/--time/--sun, not both".into()),
-        None => Ok(BENCH_SKIES[..BENCH_DEFAULT_SKIES].iter().collect()),
-        Some("all") => Ok(BENCH_SKIES.iter().collect()),
-        Some(list) => list
-            .split(',')
-            .map(|n| {
-                BENCH_SKIES.iter().find(|s| s.name == n.trim()).ok_or_else(|| {
-                    let names: Vec<&str> = BENCH_SKIES.iter().map(|s| s.name).collect();
-                    format!("bench: no sky {n:?} (--skies takes {} or all)", names.join(", ")).into()
-                })
-            })
-            .collect(),
-    }
-}
 
 const LAP_START: f64 = 10.0;
 const BENCH_LAP_PATH: &str = "out/drive/bench_lap.csv";

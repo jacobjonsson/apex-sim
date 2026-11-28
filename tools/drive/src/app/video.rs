@@ -8,38 +8,11 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use super::AnyResult;
+use super::record::Record;
 
-pub(crate) const DEFAULT_FPS: u32 = 60;
 pub(crate) const FFMPEG_ENV: &str = "APEX_FFMPEG";
 const CRF: &str = "18";
 const QUEUE: usize = 8;
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct Record {
-    pub(crate) video: Option<PathBuf>,
-    pub(crate) frames: Option<PathBuf>,
-    pub(crate) fps: Option<u32>,
-    pub(crate) clip: Option<(f64, f64)>,
-    pub(crate) ffmpeg: Option<PathBuf>,
-}
-
-impl Record {
-    pub(crate) fn on(&self) -> bool {
-        self.video.is_some() || self.frames.is_some()
-    }
-
-    pub(crate) fn fps(&self) -> u32 {
-        self.fps.unwrap_or(DEFAULT_FPS)
-    }
-
-    pub(crate) fn wants(&self, t: f64) -> bool {
-        self.clip.is_none_or(|(from, to)| t >= from - 1e-9 && t <= to + 1e-9)
-    }
-
-    pub(crate) fn past(&self, t: f64) -> bool {
-        self.clip.is_some_and(|(_, to)| t > to + 1e-9)
-    }
-}
 
 pub(crate) fn find_ffmpeg(given: Option<&Path>) -> AnyResult<PathBuf> {
     let named = given.map(Path::to_path_buf).or_else(|| env::var_os(FFMPEG_ENV).map(PathBuf::from));
