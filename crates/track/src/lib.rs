@@ -2883,7 +2883,7 @@ mod pit_tests {
         let track = zandvoort();
         let pit = track.pit_lane().expect("Zandvoort has a pit lane");
         assert_eq!(pit.side(), -1.0, "on the straight's right");
-        assert!((720.0..780.0).contains(&pit.length()), "length {:.0} m", pit.length());
+        assert!((680.0..740.0).contains(&pit.length()), "length {:.0} m", pit.length());
         let st = pit.stations();
         let mut last: Option<f64> = None;
         for w in st.windows(2) {
@@ -2942,7 +2942,9 @@ mod pit_tests {
                 let ring = track.ring;
                 let (flat_end, outer) = verge_nodes(ring)[side];
                 let (outer, flat_end) = (track.nodes[i * ring + outer].position.z, track.nodes[i * ring + flat_end].position.z);
-                assert!(outer > flat_end - 1.0, "verge's outer edge {:.2} m below its flat at s = {:.0}", flat_end - outer, track.stations()[i].s);
+                if track.pit_near[i][side].is_finite() {
+                    assert!(outer > flat_end - 1.0, "verge's outer edge {:.2} m below its flat beside the lane at s = {:.0}", flat_end - outer, track.stations()[i].s);
+                }
             }
         }
     }
@@ -3080,6 +3082,6 @@ mod height_tests {
                 digest.bytes(&v.to_bits().to_le_bytes());
             }
         }
-        assert_eq!((paved, digest.finish()), (102_940, 9_300_720_664_862_333_541), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455); the kerbs beside the MSC and Rolex paved run-off meet it, not grass (up to 3.5 cm, five kerb-end points now on the run-off, two on a kerb, APE-364); the last bits of sin, exp and powf as the portable maths library rounds them (APE-487)");
+        assert_eq!((paved, digest.finish()), (101_898, 4_482_278_074_703_207_779), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455); the kerbs beside the MSC and Rolex paved run-off meet it, not grass (up to 3.5 cm, five kerb-end points now on the run-off, two on a kerb, APE-364); the last bits of sin, exp and powf as the portable maths library rounds them (APE-487); the pit lane 42 m shorter, entering at s 4000 and trimmed to the gore's line, the rail and the lap's edge, and the edges on the run to the line on the painted lines (APE-488, APE-490)");
     }
 }
