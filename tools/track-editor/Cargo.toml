@@ -14,6 +14,7 @@ path = "src/main.rs"
 apex-core.workspace = true
 apex-track.workspace = true
 apex-track-import = { path = "../track-import" }
+apex-evidence.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

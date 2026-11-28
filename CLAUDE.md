@@ -198,7 +198,13 @@ We track the project in Linear, team **APE**
     grid point, `kerbs` the kerb list and straightened strip, `notes` his
     notes with a picture each, `note TRACK reply NID "..." --edits e3`,
     `preview` a build of the edits into `out/` with before/after
-    pictures, `lap` robot laps on it.
+    pictures, `lap` robot laps on it. `report TRACK` runs every located
+    check (findings, geometry, start/grid/pit placement, boundaries, the
+    terrain edge, barriers on the asphalt, the robot's racing line) into
+    one result (`out/track-editor/<id>/report/`: `map.png`, a picture per
+    problem, `coverage.txt`, `result.json` for `cargo xtask report`),
+    each problem with its s, grid E,N and a command that reruns just that
+    check on that stretch (`--check ID --from S --to S`)
     `serve` is the browser editor (local only). Hand fixes go in
     `data/tracks/edits/<id>.edits.toml`; never apply them to `data/`
     (the editor's Apply, `build --apply`) without Jacob's OK: it changes

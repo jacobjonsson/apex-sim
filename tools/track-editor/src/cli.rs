@@ -48,6 +48,10 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
   sheet TRACK [--every 100] [--size 90] [--from S --to S] [--build current|preview] [--compare]
       [--layers ...] [--overlays ...]          a crop every N m along the lap, 3 x 3 contact sheets, index.txt
   findings TRACK [--build current|preview] [--json]   suspicious places to look at (APE-412)
+  report TRACK [--build current|preview] [--check ID[,ID]] [--from S --to S] [--pictures N] [--list]
+                                              every located check (findings, geometry, placement, boundary,
+                                              terrain edge, barriers, racing line) as one verification result
+                                              with a map, pictures, coverage and a rerun per problem (APE-343)
   validate TRACK [--build current|preview] [--out FILE.json]   the mesh and surface checks (apex_track::validate):
                                               nonmanifold, inverted, folds, cracks, islands, slivers,
                                               width / bank / grade jumps, render against collision heights,
@@ -83,6 +87,7 @@ const SWITCHES: &[&str] = &[
     "--no-far",
     "--replace-far",
     "--overwrite",
+    "--list",
 ];
 
 impl Args {
@@ -183,21 +188,34 @@ pub fn run(server: Server, all: &[String]) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Centre {
+pub(crate) enum Centre {
     At(f64, f64),
     Frame([f64; 2]),
     Grid([f64; 2]),
 }
 
-struct Pic {
-    centre: Centre,
-    size: f64,
-    px: usize,
-    layers: Vec<Layer>,
-    overlays: Vec<Overlay>,
+pub(crate) struct Pic {
+    pub centre: Centre,
+    pub size: f64,
+    pub px: usize,
+    pub layers: Vec<Layer>,
+    pub overlays: Vec<Overlay>,
 }
 
 fn picture(server: &Server, e: &Entry, main: &Built, compare: Option<&Built>, pic: &Pic, out: &Path) -> Result<View, String> {
+    let (c, view) = canvas(server, e, main, compare, pic)?;
+    write_png(&c, out)?;
+    Ok(view)
+}
+
+pub(crate) fn write_png(c: &crate::draw::Canvas, out: &Path) -> Result<(), String> {
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    }
+    std::fs::write(out, crate::tiles::png_rgba(c.w, c.h, &c.rgba)).map_err(|err| format!("{}: {err}", out.display()))
+}
+
+pub(crate) fn canvas(server: &Server, e: &Entry, main: &Built, compare: Option<&Built>, pic: &Pic) -> Result<(crate::draw::Canvas, View), String> {
     let origin = main.origin();
     let (centre, where_) = match pic.centre {
         Centre::At(s, off) => {
@@ -228,15 +246,10 @@ fn picture(server: &Server, e: &Entry, main: &Built, compare: Option<&Built>, pi
     let name = main.corner_at(main.track.stations()[main.nearest(centre[0], centre[1])].s);
     let title = format!("{} {} {}{} {:.0} M", e.info.id, main.build.name(), where_, name.map_or(String::new(), |n| format!(" {}", n.name)), pic.size).to_uppercase();
     let scene = Scene { view, layers: &pic.layers, sources: &sources, overlays: &pic.overlays, main, compare, edits: edits.as_ref(), notes: notes.as_ref(), title };
-    let c = render::render(&scene);
-    if let Some(dir) = out.parent() {
-        std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
-    }
-    std::fs::write(out, crate::tiles::png_rgba(c.w, c.h, &c.rgba)).map_err(|err| format!("{}: {err}", out.display()))?;
-    Ok(view)
+    Ok((render::render(&scene), view))
 }
 
-fn grid_of_pixels(v: &View) -> String {
+pub(crate) fn grid_of_pixels(v: &View) -> String {
     let (e0, n0) = (v.origin[0] + v.x0, v.origin[1] + v.y1);
     let (ec, nc) = (e0 + 0.5 * v.res * v.w as f64, n0 - 0.5 * v.res * v.h as f64);
     format!(
@@ -256,7 +269,7 @@ where
     }
 }
 
-const DEFAULT_OVERLAYS: [Overlay; 7] = [Overlay::Track, Overlay::Kerbs, Overlay::Runoff, Overlay::Barriers, Overlay::Edits, Overlay::Notes, Overlay::Grid];
+pub(crate) const DEFAULT_OVERLAYS: [Overlay; 7] = [Overlay::Track, Overlay::Kerbs, Overlay::Runoff, Overlay::Barriers, Overlay::Edits, Overlay::Notes, Overlay::Grid];
 
 fn render_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     a.only(&["--at", "--s", "--offset", "--center", "--centre", "--grid", "--size", "--px", "--layers", "--overlays", "--build", "--compare"])?;

@@ -53,7 +53,13 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
    odd kerbs, plane-fit residuals), each with s, side and a grid point to
    render at; `out/track-import/<stem>/stations.csv` says per 1 m station
    where each edge came from (photo, intensity, grass, hand, filled) and
-   how far the smoothing moved it.
+   how far the smoothing moved it. `te report zandvoort` runs every
+   located check at once (findings, geometry, start, grid and pit
+   placement, boundaries, the terrain edge, barriers on the asphalt, the
+   robot's racing line): `out/track-editor/<id>/report/` has `map.png`,
+   a picture per problem in `at/`, `coverage.txt` and `result.json`,
+   where each problem has the command that reruns just it
+   (`--check ID --from S --to S`).
 3. **Get grid coordinates.** Every position in the edits file is on the
    recipe's source grid (easting, northing in metres: RD New for
    Zandvoort, UTM 31N for Magny-Cours), not in the track frame. `render`

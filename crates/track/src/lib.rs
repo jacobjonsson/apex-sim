@@ -2,6 +2,7 @@
 use apex_core::fmath::PortableMath;
 mod bends;
 pub mod caster;
+pub mod checks;
 pub mod far;
 mod library;
 pub mod horizon;
@@ -550,6 +551,14 @@ pub struct Track {
     inner_limit: Vec<[f64; 2]>,
     band: usize,
     ground_edge: Vec<[bool; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VergeStep {
+    pub index: usize,
+    pub side: usize,
+    pub at: Vec3,
+    pub step: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1217,8 +1226,12 @@ impl Track {
     }
 
     pub fn verge_edge_step(&self) -> f64 {
+        self.verge_edge_steps().iter().map(|v| v.step).fold(0.0, f64::max)
+    }
+
+    pub fn verge_edge_steps(&self) -> Vec<VergeStep> {
         let n = self.stations.len();
-        let mut worst: f64 = 0.0;
+        let mut out = Vec::with_capacity(2 * n);
         for i in 0..n {
             for (side, (inner, outer)) in verge_nodes(self.ring).into_iter().enumerate() {
                 if (0..4).any(|k| self.pit_clipped[(i + n + k - 1) % n][side]) || (0..2).any(|k| self.verge_meets_neighbour(i + k)[side]) {
@@ -1230,10 +1243,11 @@ impl Track {
                 let p = Vec3::new(edge.x + 1e-3 * inward.x, edge.y + 1e-3 * inward.y, 1e6);
                 let Some((tri, w, flat)) = self.triangle_at(p) else { continue };
                 let mesh = self.felt_height(tri, w, p, flat);
-                worst = worst.max((mesh - self.terrain.height(p.x, p.y)).abs());
+                let ground = self.terrain.height(p.x, p.y);
+                out.push(VergeStep { index: i, side, at: Vec3::new(p.x, p.y, mesh), step: (mesh - ground).abs() });
             }
         }
-        worst
+        out
     }
 
     pub fn locate(&self, p: Vec3, hint: Option<usize>) -> Location {

@@ -15,6 +15,7 @@ Every validator writes a report in one JSON schema,
 | `cargo xtask verify` | `out/verify/summary.json` |
 | `drive scenario ...` | `out/scenario/result.json` (or beside `--trace`) |
 | `props run ...` | `out/props/result.json` (docs/PROPERTIES.md) |
+| `track-editor report TRACK` | `out/track-editor/<id>/report/result.json` (docs/TRACK_EDITOR.md, Diagnostic report) |
 
 One reader handles all of them:
 

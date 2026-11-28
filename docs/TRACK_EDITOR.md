@@ -429,6 +429,63 @@ Luyendykbocht's measured edge past the wall, APE-411, at s 3637-3801 left;
 the wide kerb over the white line, APE-384, at s 2434-2495 left) and
 Magny-Cours 30.
 
+### Diagnostic report
+
+`track-editor report TRACK` (`tools/track-editor/src/report.rs`, APE-343)
+runs every located check of a build and writes one result in the shared
+schema (docs/VERIFICATION.md), so a failing check leads to a stretch of
+the lap and the command that reruns just it:
+
+| Family | Checks | From |
+|---|---|---|
+| `findings` | the findings above, one check per kind | `findings.rs` |
+| `geometry` | the mesh and surface checks of `validate`, one per kind | `apex_track::validate` |
+| `placement` | `start_line` (the line across the asphalt, the car's start position on it), `grid_slot` (60 slots on the asphalt, 4 m apart), `pit_box` (on the lane's asphalt, level, facing down it, off the lap, past the line) | `apex_track::checks`, the library test's rules |
+| `boundary` | `self_overlap` (separate parts of the lap 1 m apart between kerbs), `centre_off_asphalt`, `centre_height` (the felt surface within 2 cm of the centreline) | the same |
+| `terrain` | `terrain_step`: the track mesh's outer edge against the terrain just inside it (warn 5 cm, fail 15 cm) | `Track::verge_edge_steps` |
+| `barrier` | `barrier_on_track`: a barrier point on the lap's asphalt, paint or kerbs (a pit wall: inside the asphalt edge) | `apex_track::checks` |
+| `line` | the robot's minimum-curvature line (`--inset`, default 1.2 m): `line_off_track`, `line_jump` (a step over twice the median, or 0.5 m of height), `line_kink` (over 0.35 rad in a step fails; a radius under 8 m warns), `line_through_barrier` (crosses a solid barrier) | the same |
+
+A check fails when it found a `fail`; `warn` and `info` are listed and
+counted. A check that could not look (the measurement kinds without a
+`stations.csv`) needs review. Each problem is numbered along the lap
+(`p1`, `p2`, ...) with its stretch (`s_from` .. `s_to`, across the line
+when `s_to` is lower), side, grid E,N, value and message, and in
+`details.problems[]` of its check: `rerun` (just that check over the
+stretch with 10 m either side), `where` and `render` commands. Problems
+close together (5 m; 12 m for barriers and overlaps) join into one.
+
+```text
+out/track-editor/<id>/report/          (--check or --from/--to: report/rerun/; --out DIR)
+  result.json     the result: a check per kind, track.<id>.<family>.<kind>
+  report.txt      the same for people, every problem, the coverage table
+  coverage.txt    every --every metres (100): the corner, how many checks
+                  covered it, the worst found there and the problems' ids
+  map.png         the whole lap, every problem a dot by severity (red
+                  fail, amber warn, blue info), fail and warn labelled
+  at/<p>-<check>.png   the worst --pictures problems (24) at 60-300 m,
+                  the problem ringed, the others dotted
+```
+
+Coverage says where a check looked: every station for the lap-wide
+checks, the stations round the start line, the grid slots and the pit
+box, the stations beside barriers for `barrier`, the stations whose
+verge meets the terrain for `terrain`. `cargo xtask report
+out/track-editor/<id>/report` reads the result; the command exits with
+its status (0 pass, 1 fail, 3 needs review). `--check` takes an id
+(`geometry.crack`), a family (`line`) or a name (`grid_slot`), several
+with commas; `--list` lists them. The library test
+(`every_library_track_is_sound`) runs the placement and boundary checks
+on every track and prints each failure with its rerun command.
+
+On this machine (about 4 s a track): Zandvoort 197 problems, 4 checks
+failing: the 3 measurement findings, and a guard rail on the lap's
+asphalt at s 3977-3997 right, where the built edge runs 3.3 m past the
+measured one; Magny-Cours and the Nürburgring fail `terrain_step` (0.21 m
+at Lycée, 0.33 m at Yokohama-S); Paul Ricard warns there. No track fails
+placement, boundary or the racing line. The other three's current builds
+have no `stations.csv`, so their 5 measurement kinds need review.
+
 ### Cross-section
 
 `?s=` picks the station nearest that lap distance; samples every 0.25 m
@@ -819,6 +876,7 @@ track-editor preview TRACK [--no-edits] [--log]
 track-editor lap TRACK [--build current|preview] [--laps N]
 track-editor geometry TRACK [--build current|preview]
 track-editor findings TRACK [--build current|preview] [--json]
+track-editor report TRACK [--build current|preview] [--check ID[,ID]] [--from S --to S] [--pictures N] [--every 100] [--inset 1.2] [--out DIR] [--list]
 track-editor validate TRACK [--build current|preview] [--out FILE.json]
 ```
 
@@ -998,6 +1056,10 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
 - `findings`: the findings (above), one line each: id, severity, kind,
   s, side, grid point, message; then the counts by kind. `--json` prints
   the API's answer.
+- `report`: the diagnostic report (above): a line per check (status,
+  problems, coverage), every failing problem with its s, side, grid point
+  and corner, and where the files are; exits 0, 1 or 3 as `cargo xtask
+  report`.
 
 ## Inspecting in the browser
 

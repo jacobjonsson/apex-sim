@@ -126,7 +126,7 @@ pub struct Band {
 }
 
 impl Band {
-    fn judge(self, value: f64) -> Option<Severity> {
+    pub fn judge(self, value: f64) -> Option<Severity> {
         if value >= self.fail {
             Some(Severity::Fail)
         } else if value >= self.warn {

@@ -17,6 +17,17 @@ pub enum BarrierKind {
 }
 
 impl BarrierKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::GuardRail => "guard_rail",
+            Self::TyreWall => "tyre_wall",
+            Self::Wall => "wall",
+            Self::PitWall => "pit_wall",
+            Self::CatchFence => "catch_fence",
+            Self::Fence => "fence",
+        }
+    }
+
     pub fn height(self) -> f64 {
         match self {
             Self::GuardRail => 0.8,

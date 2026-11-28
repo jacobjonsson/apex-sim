@@ -691,15 +691,7 @@ pub fn findings(ws: &Workspace, t: &TrackInfo, build: Build) -> Result<Value, St
 }
 
 pub fn barrier_name(k: apex_track::scenery::BarrierKind) -> &'static str {
-    use apex_track::scenery::BarrierKind as B;
-    match k {
-        B::GuardRail => "guard_rail",
-        B::TyreWall => "tyre_wall",
-        B::Wall => "wall",
-        B::PitWall => "pit_wall",
-        B::CatchFence => "catch_fence",
-        B::Fence => "fence",
-    }
+    k.name()
 }
 
 pub fn cli(server: &crate::api::Server, args: &[String]) -> Result<(), String> {

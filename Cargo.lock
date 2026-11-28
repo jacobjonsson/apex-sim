@@ -156,6 +156,7 @@ name = "apex-track-editor"
 version = "0.1.0"
 dependencies = [
  "apex-core",
+ "apex-evidence",
  "apex-track",
  "apex-track-import",
  "serde",

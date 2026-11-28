@@ -23,6 +23,7 @@ mod notes;
 mod rasters;
 mod recipe_merge;
 mod render;
+mod report;
 mod section;
 mod sheet;
 mod strip;
@@ -81,6 +82,7 @@ fn run() -> Result<(), String> {
         Some("new") => wizard::cli(&ws, &args[1..]),
         Some("sheet") => sheet::run(api::Server::new(ws, web), &args[1..]),
         Some("findings") => findings::cli(&api::Server::new(ws, web), &args[1..]),
+        Some("report") => report::cli(&api::Server::new(ws, web), &args[1..]),
         _ => cli::run(api::Server::new(ws, web), &args),
     }
 }

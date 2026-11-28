@@ -226,64 +226,21 @@ mod tests {
         let lib = TrackLibrary::load(&data()).expect("library");
         for t in &lib.tracks {
             let track = Track::load(&data(), &t.file).unwrap_or_else(|e| panic!("{}: does not load: {e}", t.id));
-            let (_, wide) = track.edge_offset_range();
-            let stations = track.stations();
-            let index = |s: f64| (s / track.length() * stations.len() as f64).round() as usize % stations.len();
-            let reach = |s: f64| {
-                let strip = track.kerb_strip(index(s));
-                stations[index(s)].half_width + strip[0].max(strip[1])
-            };
-            let overlaps: Vec<_> = track
-                .close_approaches(2.0 * (wide + track.widest_kerb_strip()) + 1.0)
-                .into_iter()
-                .filter(|&(s1, s2, d)| d < reach(s1) + reach(s2) + 1.0)
+            let outcomes: Vec<_> = crate::checks::placement(&track).into_iter().chain(crate::checks::boundary(&track)).collect();
+            let failed: Vec<String> = outcomes
+                .iter()
+                .flat_map(|o| o.problems.iter())
+                .map(|p| format!("  {}\n    rerun: cargo run --release -p apex-track-editor -- report {} --check {} --from {:.0} --to {:.0}", p.describe(), t.id, p.check.id(), p.s - 10.0, p.s_to + 10.0))
                 .collect();
-            assert!(overlaps.is_empty(), "{}: separate parts of the lap closer than 1 m between kerbs at (s1, s2, distance) {overlaps:.0?}", t.id);
-            let paint = [Material::Asphalt.properties(), Material::Line.properties()];
-            let mut lines = 0;
-            for st in track.stations() {
-                let c = track.contact(st.centre + Vec3::Z * 0.3);
-                assert!(paint.contains(&c.properties), "{}: centreline off the asphalt at s = {:.1} m", t.id, st.s);
-                lines += usize::from(c.properties == paint[1]);
-                let z = st.centre.z + st.profile_height(0.0);
-                assert!((c.point.z - z).abs() < 0.02, "{}: s = {:.1} m: surface {:.3} m vs centreline {z:.3} m", t.id, st.s, c.point.z);
-            }
+            assert!(failed.is_empty(), "{}: {} problems\n{}", t.id, failed.len(), failed.join("\n"));
+            let paint = Material::Line.properties();
+            let lines = track.stations().iter().filter(|st| track.contact(st.centre + Vec3::Z * 0.3).properties == paint).count();
             assert!(lines * 10 < track.stations().len(), "{}: {lines} centreline stations on paint", t.id);
             assert!(t.robot_lap.is_some(), "{}: add robot_lap = [fastest, slowest] to library.toml", t.id);
-            let slots: Vec<_> = (0..60).map(|k| track.grid_slot(k)).collect();
-            for (k, &(x, y, yaw)) in slots.iter().enumerate() {
-                let side = Vec3::new(-yaw.psin(), yaw.pcos(), 0.0) * 1.0;
-                for p in [Vec3::new(x, y, 0.0) + side, Vec3::new(x, y, 0.0) - side] {
-                    let z = track.stations()[track.locate(p, None).index].centre.z;
-                    let c = track.contact(Vec3::new(p.x, p.y, z + 0.3));
-                    assert!(paint.contains(&c.properties), "{}: grid slot {k} off the asphalt", t.id);
-                }
-                for (j, &(x2, y2, _)) in slots[..k].iter().enumerate() {
-                    assert!((x - x2).phypot(y - y2) > 4.0, "{}: grid slots {j} and {k} overlap", t.id);
-                }
-            }
-            match (track.pit_lane(), track.pit_start()) {
-                (None, None) => {}
-                (Some(pit), Some((x, y, yaw))) => {
-                    let (along, side) = (Vec3::new(yaw.pcos(), yaw.psin(), 0.0), Vec3::new(-yaw.psin(), yaw.pcos(), 0.0));
-                    let near = pit.stations().iter().min_by(|a, b| (a.centre.x - x).phypot(a.centre.y - y).total_cmp(&(b.centre.x - x).phypot(b.centre.y - y))).expect("a lane");
-                    assert!(along.dot(near.tangent) > 0.95, "{}: the pit box faces off down the lane", t.id);
-                    for (a, s) in [(2.0, 1.0), (2.0, -1.0), (-2.0, 1.0), (-2.0, -1.0)] {
-                        let p = Vec3::new(x, y, 0.0) + along * a + side * s;
-                        let c = track.contact(Vec3::new(p.x, p.y, near.centre.z + 0.5));
-                        assert_eq!(c.properties, paint[0], "{}: pit box corner off the lane's asphalt", t.id);
-                        assert!((c.point.z - near.centre.z).abs() < 0.3, "{}: pit box corner at {:.2} m, lane at {:.2} m", t.id, c.point.z, near.centre.z);
-                        let at = track.locate(p, None);
-                        assert!(at.offset.abs() > track.edge_offset_at(at.index) + track.kerb_strip(at.index)[0].max(track.kerb_strip(at.index)[1]), "{}: pit box on the lap", t.id);
-                    }
-                    let st = pit.stations();
-                    let lap_s = |p: &crate::PitStation| track.stations()[p.lap_index].s;
-                    let passes = st.windows(2).any(|w| lap_s(&w[0]) - lap_s(&w[1]) > 0.5 * track.length());
-                    let s = track.locate(Vec3::new(x, y, 0.0), None).s;
-                    assert!(!passes || s < 0.5 * track.length(), "{}: the pit box at s = {s:.0} m stands before the line", t.id);
-                    println!("{}: pit box {:.0} m down the {:.0} m lane, lap s = {s:.0} m", t.id, near.s, pit.length());
-                }
-                (lane, start) => panic!("{}: pit lane {} but pit start {start:?}", t.id, lane.is_some()),
+            if let (Some(pit), Some((x, y, _))) = (track.pit_lane(), track.pit_start()) {
+                let near = pit.stations().iter().min_by(|a, b| (a.centre.x - x).phypot(a.centre.y - y).total_cmp(&(b.centre.x - x).phypot(b.centre.y - y))).expect("a lane");
+                let s = track.locate(Vec3::new(x, y, 0.0), None).s;
+                println!("{}: pit box {:.0} m down the {:.0} m lane, lap s = {s:.0} m", t.id, near.s, pit.length());
             }
             println!("{}: {} stations on asphalt ({lines} on the start line), no self-overlap", t.id, track.stations().len());
         }
