@@ -24,6 +24,7 @@ const PUSH_SIGMA: f64 = 20.0;
 const PUSH_FADE: f64 = 100.0;
 pub const WALL_ROOM: f64 = 1.7;
 const BUILDING_CLEAR: f64 = 1.5;
+const BARRIER_CLEAR: f64 = 0.3;
 const MIN_WIDTH: f64 = 5.0;
 const OUTLINE_SIGMA: f64 = 3.0;
 const HEIGHT_SIGMA: f64 = 3.0;
@@ -119,6 +120,12 @@ pub struct Built {
     pub report: Vec<String>,
 }
 
+pub struct Bounds<'a> {
+    pub buildings: &'a [Vec<P>],
+    pub barriers: &'a [Vec<P>],
+    pub inner: &'a [Vec<P>],
+}
+
 pub struct Lap<'a> {
     pub stations: &'a [[f64; 5]],
     pub lift: &'a crate::elevation::Lift,
@@ -135,7 +142,7 @@ impl Lap<'_> {
     }
 }
 
-pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, lap: &Lap, origin: (f64, f64, f64), width_setting: Option<f64>, buildings: &[Vec<P>]) -> Result<Built, String> {
+pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, lap: &Lap, origin: (f64, f64, f64), width_setting: Option<f64>, bounds: &Bounds) -> Result<Built, String> {
     let clear = WALL_ROOM;
     let mut report = Vec::new();
     let mut centre = smooth_open(&resample_open(points, 1.0), OUTLINE_SIGMA);
@@ -243,30 +250,60 @@ pub fn build(points: &[P], dtm: &Raster, intensity: &crate::build::EdgeSource, l
         })
         .collect();
     let away = |k: usize| dirs[k];
-    let raw: Vec<f64> = (0..m)
+    let cut_to = |k: usize, hit: Option<f64>, clear: f64| match hit {
+        Some(t) if t < half[k] + clear => (half[k] - 0.5 * (t - clear + half[k])).max(0.0),
+        _ => 0.0,
+    };
+    let mut by_barrier = false;
+    let outward: Vec<f64> = (0..m)
         .map(|k| {
             let dir = away(k);
-            match ray_to_polygons(centre[k], dir, buildings) {
-                Some(t) if t < half[k] + BUILDING_CLEAR => (half[k] - 0.5 * (t - BUILDING_CLEAR + half[k])).max(0.0),
-                _ => 0.0,
+            let building = cut_to(k, ray_to_lines(centre[k], dir, bounds.buildings, true), BUILDING_CLEAR);
+            let barrier = if from_end(k) < END_TAPER { 0.0 } else { cut_to(k, ray_to_lines(centre[k], dir, bounds.barriers, false), BARRIER_CLEAR) };
+            by_barrier |= barrier > building;
+            building.max(barrier)
+        })
+        .collect();
+    let on_lap: Vec<f64> = (0..m)
+        .map(|k| {
+            if from_end(k) < END_TAPER {
+                return 0.0;
             }
+            let (i, d) = lap.nearest(centre[k]);
+            let lap_edge = 0.5 * (0.5 * lap.stations[i][4] + half[k] - d);
+            let dir = away(k);
+            let line = match ray_to_lines(centre[k], (-dir.0, -dir.1), bounds.inner, false) {
+                Some(t) if t < half[k] => 0.5 * (half[k] - t),
+                _ => 0.0,
+            };
+            lap_edge.max(line).max(0.0)
         })
         .collect();
     let reach = (5.0 / ds).round() as usize;
-    let dilated: Vec<f64> = (0..m).map(|k| raw[k.saturating_sub(reach)..(k + reach + 1).min(m)].iter().copied().fold(0.0, f64::max)).collect();
-    let trim = smooth_values(&dilated, 3.0 / ds);
-    let mut narrowed: f64 = 0.0;
+    let spread = |raw: &[f64]| {
+        let dilated: Vec<f64> = (0..m).map(|k| raw[k.saturating_sub(reach)..(k + reach + 1).min(m)].iter().copied().fold(0.0, f64::max)).collect();
+        smooth_values(&dilated, 3.0 / ds)
+    };
+    let (trim_out, trim_in) = (spread(&outward), spread(&on_lap));
+    let (mut narrowed, mut off_lap): (f64, f64) = (0.0, 0.0);
     for k in 0..m {
-        let cut = trim[k].min(half[k] - 0.5 * MIN_WIDTH).max(0.0);
-        if cut > 1e-3 {
+        let out = trim_out[k].min(half[k] - 0.5 * MIN_WIDTH).max(0.0);
+        let inn = trim_in[k].min(half[k] - out - 0.5 * MIN_WIDTH).max(0.0);
+        if out + inn > 1e-3 {
             let dir = away(k);
-            half[k] -= cut;
-            centre[k] = (centre[k].0 - dir.0 * cut, centre[k].1 - dir.1 * cut);
-            narrowed = narrowed.max(2.0 * cut);
+            half[k] -= out + inn;
+            centre[k] = (centre[k].0 + dir.0 * (inn - out), centre[k].1 + dir.1 * (inn - out));
+            narrowed = narrowed.max(2.0 * out);
+            off_lap = off_lap.max(2.0 * inn);
         }
     }
     if narrowed > 0.0 {
-        report.push(format!("pit lane: narrowed by up to {narrowed:.1} m to keep {BUILDING_CLEAR} m from mapped buildings"));
+        let what = if by_barrier { format!("{BUILDING_CLEAR} m from mapped buildings and {BARRIER_CLEAR} m from the mapped walls and guard rails beyond it") } else { format!("{BUILDING_CLEAR} m from mapped buildings") };
+        report.push(format!("pit lane: narrowed by up to {narrowed:.1} m to keep {what}"));
+    }
+    if off_lap > 0.0 {
+        let line = if bounds.inner.is_empty() { "" } else { " or the line drawn for it" };
+        report.push(format!("pit lane: its inner side trimmed by up to {off_lap:.1} m back to the lap's asphalt edge{line} past the first and last {END_TAPER} m"));
     }
     let lefts = left_normals(&centre);
 
@@ -373,11 +410,12 @@ fn smooth_open(p: &[P], sigma: f64) -> Vec<P> {
     x.into_iter().zip(y).collect()
 }
 
-fn ray_to_polygons(p: P, dir: P, polygons: &[Vec<P>]) -> Option<f64> {
+fn ray_to_lines(p: P, dir: P, lines: &[Vec<P>], closed: bool) -> Option<f64> {
     let mut best: Option<f64> = None;
-    for poly in polygons {
-        for k in 0..poly.len() {
-            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+    for line in lines {
+        let segments = if closed { line.len() } else { line.len().saturating_sub(1) };
+        for k in 0..segments {
+            let (a, b) = (line[k], line[(k + 1) % line.len()]);
             let (ex, ey) = (b.0 - a.0, b.1 - a.1);
             let den = dir.0 * ey - dir.1 * ex;
             if den.abs() < 1e-12 {
@@ -446,5 +484,16 @@ mod tests {
         assert_eq!(p.len(), 17);
         let s = smooth_values(&[0.0, 1.0, 0.0, 1.0, 5.0], 1.0);
         assert_eq!((s[0], s[4]), (0.0, 5.0));
+    }
+
+    #[test]
+    fn a_ray_meets_a_rail_only_along_it_and_a_building_all_round() {
+        let rail = vec![vec![(-5.0, 4.0), (5.0, 4.0), (5.0, -4.0), (-5.0, -4.0)]];
+        let up = ray_to_lines((0.0, 0.0), (0.0, 1.0), &rail, false);
+        assert!(up.is_some_and(|t| (t - 4.0).abs() < 1e-9), "{up:?}");
+        assert!(ray_to_lines((0.0, 0.0), (1.0, 0.0), &rail, false).is_some_and(|t| (t - 5.0).abs() < 1e-9));
+        assert_eq!(ray_to_lines((0.0, 0.0), (-1.0, 0.0), &rail, false), None, "an open rail does not close back to its start");
+        let closed = ray_to_lines((0.0, 0.0), (-1.0, 0.0), &rail, true);
+        assert!(closed.is_some_and(|t| (t - 5.0).abs() < 1e-9), "a building's outline closes: {closed:?}");
     }
 }

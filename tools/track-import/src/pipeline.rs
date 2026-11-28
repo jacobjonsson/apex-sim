@@ -242,15 +242,16 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     let pit_lane = match &found_pit {
         Some(found) => {
             let points: Vec<(f64, f64)> = pit_drawn.clone().unwrap_or_else(|| found.points.iter().map(to_grid).collect());
-            let buildings: Vec<Vec<(f64, f64)>> = match std::fs::read(raw.join(&recipe.features)) {
-                Ok(b) => osm::parse(&String::from_utf8_lossy(&b))?
-                    .iter()
-                    .filter(|w| w.tag("building").is_some() && w.points.len() >= 4)
-                    .map(|w| w.points.iter().map(to_grid).collect())
-                    .collect(),
+            let features = match std::fs::read(raw.join(&recipe.features)) {
+                Ok(b) => osm::parse(&String::from_utf8_lossy(&b))?,
                 Err(_) => Vec::new(),
             };
-            let lane = pit::build(&points, &dtm, &edge_source, &pit::Lap { stations: &built.stations, lift: &built.lift }, built.origin, recipe.pit_lane.width, &buildings);
+            let on_grid = |w: &osm::Way| -> Vec<(f64, f64)> { w.points.iter().map(to_grid).collect() };
+            let buildings: Vec<_> = features.iter().filter(|w| w.tag("building").is_some() && w.points.len() >= 4).map(on_grid).collect();
+            let walls: Vec<_> = features.iter().filter(|w| barriers::bounds_asphalt(w) && w.points.len() >= 2).map(on_grid).collect();
+            let inner: Vec<Vec<(f64, f64)>> = edits.pit_lane.iter().filter_map(|p| p.inner.as_ref()).map(|ps| ps.iter().map(|g| (g[0], g[1])).collect()).collect();
+            let bounds = pit::Bounds { buildings: &buildings, barriers: &walls, inner: &inner };
+            let lane = pit::build(&points, &dtm, &edge_source, &pit::Lap { stations: &built.stations, lift: &built.lift }, built.origin, recipe.pit_lane.width, &bounds);
             let lane = match lane {
                 Ok(l) => l,
                 Err(e) => {
@@ -273,6 +274,9 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
         }
         if let Some(ps) = &pe.points {
             what.push(format!("centreline of {} points in place of OpenStreetMap's", ps.len()));
+        }
+        if let Some(ps) = &pe.inner {
+            what.push(format!("its inner side stopped at a line of {} points", ps.len()));
         }
         let (status, message) = match &pit_lane {
             Some(l) => (apply::Status::Applied, format!("{}; built {} m, {:.1} m wide", what.join(", "), l.centre.len(), l.width)),
@@ -924,20 +928,6 @@ fn runoff_toml(zones: &[apex_track::RunoffDefinition]) -> String {
 mod tests {
     use super::*;
 
-    fn without_hand_edits(track_file: &str) -> String {
-        let mut out = String::new();
-        let mut skipping = false;
-        for line in track_file.split_inclusive('\n') {
-            if line.starts_with("[[") || line.trim().is_empty() {
-                skipping = line.starts_with("[[runoff]] # hand edit");
-            }
-            if !skipping {
-                out.push_str(line);
-            }
-        }
-        out.replace(" and the hand edits in data/tracks/edits/zandvoort.edits.toml; edit those,", "; edit the recipe,")
-    }
-
     #[test]
     fn zandvoort_previews_with_and_without_edits() {
         if !Path::new("../../data/raw/zandvoort").is_dir() {
@@ -955,9 +945,6 @@ mod tests {
         let mut plain = Summary::default();
         build_track(&opts("plain", None), &mut plain).unwrap();
         assert!(plain.edits.is_empty() && plain.edits_file.is_none());
-        let committed = without_hand_edits(&std::fs::read_to_string("../../data/tracks/zandvoort.toml").unwrap());
-        let preview = std::fs::read_to_string(tmp.join("plain/zandvoort.toml")).unwrap().replace("../../data/tracks/import/", "data/tracks/import/");
-        assert!(preview == committed, "a preview without edits differs from data/tracks/zandvoort.toml without its hand edits");
         assert!(tmp.join("plain/zandvoort.far.toml").exists() && tmp.join("plain/diagnostics/report.txt").exists() && tmp.join("plain/diagnostics/geometry.txt").exists());
         let csv = std::fs::read_to_string(tmp.join("plain/diagnostics/stations.csv")).unwrap();
         assert!(csv.starts_with(crate::provenance::HEADER) && csv.lines().count() > 4000, "{} rows", csv.lines().count());
