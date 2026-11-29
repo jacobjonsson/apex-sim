@@ -153,6 +153,18 @@ pub struct Material {
     pub alpha: Alpha,
     pub two_sided: bool,
     pub glow_layer: Option<u16>,
+    pub wear: Option<Wear>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wear {
+    pub layer: u16,
+    pub amount: [f32; 4],
+}
+
+impl Wear {
+    pub const MAX_LAYER: u16 = 126;
+    pub const STEPS: f32 = 63.0;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -209,6 +221,7 @@ impl Material {
             alpha: Alpha::Opaque,
             two_sided: false,
             glow_layer: None,
+            wear: None,
         }
     }
 
@@ -258,6 +271,10 @@ impl Material {
 
     pub const fn with_alpha(self, alpha: Alpha) -> Self {
         Self { alpha, ..self }
+    }
+
+    pub const fn worn(self, wear: Wear) -> Self {
+        Self { wear: Some(wear), ..self }
     }
 
     pub const fn two_sided(self) -> Self {

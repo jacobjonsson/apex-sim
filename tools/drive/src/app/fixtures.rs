@@ -333,6 +333,7 @@ fn shoot(scene: &Scene, dir: &Path) -> AnyResult<(RenderReport, Plan)> {
     let (spot, yaw) = place(&track, scene.at.s, scene.at.offset);
     let steer = scene.at.steer_deg.to_radians();
     let (seconds, roll) = (plan.seconds, plan.roll);
+    let worn = scene.wear;
     let shared = Arc::new(Shared::default());
     let (mut to_render, from_physics) = handoffs();
     let physics = {
@@ -343,7 +344,8 @@ fn shoot(scene: &Scene, dir: &Path) -> AnyResult<(RenderReport, Plan)> {
             let parked = Controls { steering_wheel_angle: steer, throttle: 0.0, brake: 1.0, clutch: None };
             let mut c = parked;
             let mut out = CarOutput::default();
-            let mut snap = Snapshot::of(&car, &out, &c, 0.0, &Snapshot::default());
+            let mut wear = worn.map_or(crate::wear::Wear::default(), crate::wear::Wear::worn);
+            let mut snap = Snapshot { wear, ..Snapshot::of(&car, &out, &c, 0.0, &Snapshot::default()) };
             to_render.snapshot.publish(&snap);
             while !shared.rendering.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(1));
@@ -360,9 +362,10 @@ fn shoot(scene: &Scene, dir: &Path) -> AnyResult<(RenderReport, Plan)> {
                     }
                     c = controls(&parked, roll, steps, car.body_velocity().x);
                     out = car.step(&c, dt);
+                    wear = wear.grown(&crate::wear::Exposure::of(&car, &out, dt));
                     steps += 1;
                 }
-                snap = Snapshot::of(&car, &out, &c, steps as f64 * dt, &snap);
+                snap = Snapshot { wear, ..Snapshot::of(&car, &out, &c, steps as f64 * dt, &snap) };
                 to_render.snapshot.publish(&snap);
                 shared.steps_done(steps);
             }

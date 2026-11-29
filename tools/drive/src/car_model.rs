@@ -1,5 +1,5 @@
 use apex_core::fmath::PortableMath;
-use crate::livery::{paint_material, suit_material, tire_material};
+use crate::livery::{WEAR_LAYER, paint_material, suit_material, tire_material};
 use crate::skin::{self, Layout};
 use crate::visual::{MirrorFace, Shading};
 #[cfg(windows)]
@@ -1014,6 +1014,16 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     }
 }
 
+const BRAKE_DUST: [f32; 3] = [0.09, 0.075, 0.06];
+const DUST_COVER: f32 = 0.75;
+const DUST_ROUGHNESS: f32 = 0.8;
+
+fn dusty(m: Material, dust: f32) -> Material {
+    let k = DUST_COVER * dust.clamp(0.0, 1.0);
+    let base_color = std::array::from_fn(|i| m.base_color[i] + (BRAKE_DUST[i] - m.base_color[i]) * k);
+    Material { base_color, roughness: m.roughness + (DUST_ROUGHNESS - m.roughness) * k, ..m }
+}
+
 const MIRROR_GLASS: Material = Material::metal([0.9; 3], 0.08);
 
 pub struct CarMeshes {
@@ -1308,7 +1318,7 @@ impl CarMeshes {
             let mat = if mat == LAMP {
                 self.lamp()
             } else if mat == PAINT {
-                paint_material(layer)
+                paint_material(layer).worn(apex_render::Wear { layer: WEAR_LAYER, amount: s.wear.amounts() })
             } else if mat == SUIT {
                 suit_material(layer)
             } else {
@@ -1364,7 +1374,7 @@ impl CarMeshes {
             let t = m.wheel_pose(i, w);
             let (pos, rot) = (world(t.translation), q * t.rotation);
             out.push(MeshInstance::new(ids.tires[i / 2], pos, rot, tire_material(layer)));
-            out.push(MeshInstance::new(ids.rims[i / 2], pos, rot, RIM));
+            out.push(MeshInstance::new(ids.rims[i / 2], pos, rot, dusty(RIM, s.wear.dust())));
             if spokes_blurred(w.omega, shutter) {
                 let blur = ALLOY.spokes((w.omega * shutter) as f32, SPOKES, SPOKE_HALF_WIDTH as f32);
                 out.push(MeshInstance::new(ids.spoke_discs[i / 2], pos, rot, blur));
@@ -1766,7 +1776,7 @@ mod tests {
         }
         let numbers = [7];
         let t = skin_textures(&m, &numbers);
-        assert_eq!((t.color.len(), t.orm.len(), t.normal.len()), (1, 1, 1));
+        assert_eq!((t.color.len(), t.orm.len(), t.normal.len()), (1, 1 + usize::from(crate::livery::WEAR_LAYER), 1), "the ORM layer and the wear masks after it");
         t.check().unwrap();
         let mapped: Vec<Mesh> = panels.iter().enumerate().map(|(k, (_, mesh))| layout.map(k, mesh)).collect();
         let parts: Vec<(usize, &Mesh)> = mapped.iter().enumerate().collect();

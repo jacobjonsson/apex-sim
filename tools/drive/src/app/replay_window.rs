@@ -120,7 +120,7 @@ pub(crate) fn play(path: &Path, speed: f64, display: &DisplayArgs, stream_port: 
                         }
                     }
                 }
-                snap = Snapshot::of(&pb.car, &pb.out, &pb.controls, pb.time(), &snap);
+                snap = Snapshot { wear: pb.wear, ..Snapshot::of(&pb.car, &pb.out, &pb.controls, pb.time(), &snap) };
                 snap.hud = hud_data(&pb.car, &pb.out, &pb.controls, lock_deg, None, &pb.timer, pb.time());
                 snap.hud.paused = shared.paused.load(Ordering::SeqCst);
                 snap.input_stamp = latency::stamp(now);

@@ -37,6 +37,7 @@ mod scenario;
 mod fixtures;
 mod trace;
 mod walls;
+mod wear;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cockpit;
 #[cfg_attr(not(windows), allow(dead_code))]

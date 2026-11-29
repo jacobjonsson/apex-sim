@@ -1565,6 +1565,38 @@ float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, f
     return float4(c, saturate(luminance(ambient * tr) / total));
 }
 
+static const float3 WEAR_RUBBER = float3(0.012, 0.011, 0.010);
+static const float3 WEAR_GRIME = float3(0.085, 0.07, 0.05);
+static const float3 WEAR_SPRAY = float3(0.05, 0.045, 0.038);
+static const float3 WEAR_PRIMER = float3(0.52, 0.52, 0.49);
+
+bool two_sided()
+{
+    return (asuint(cover.z) & 1u) != 0u;
+}
+
+void apply_wear(float2 uv, inout float3 albedo, inout float roughness, inout float metallic, inout float clearcoat)
+{
+    uint bits = asuint(cover.z);
+    uint layer = (bits >> 1) & 127u;
+    if (layer == 0u)
+        return;
+    float4 lands = mesh_orm_tex.Sample(aniso_wrap, float3(uv, layer - 1u));
+    float4 amount = float4((bits >> 8) & 63u, (bits >> 14) & 63u, (bits >> 20) & 63u, (bits >> 26) & 63u) / 63.0;
+    float rubber = saturate((amount.x - (1.0 - lands.r)) * 6.0);
+    float grime = lands.g * amount.y * 0.7;
+    float chips = saturate((amount.z - (1.0 - lands.b)) * 10.0);
+    float spray = lands.a * amount.w * 0.6;
+    albedo = lerp(albedo, WEAR_GRIME, grime);
+    albedo = lerp(albedo, WEAR_SPRAY, spray);
+    albedo = lerp(albedo, WEAR_PRIMER, chips);
+    albedo = lerp(albedo, WEAR_RUBBER, rubber);
+    roughness = lerp(lerp(roughness, 0.75, max(grime, spray)), 0.9, max(rubber, 0.5 * chips));
+    float bare = max(rubber, max(chips, grime));
+    metallic *= 1.0 - bare;
+    clearcoat *= 1.0 - max(rubber, chips);
+}
+
 float4 shade_textured(float3 col, float roughness, float metallic, float clearcoat, float3 emitted, float2 uv, float3 wpos, float3 nrm)
 {
     float3 ng = normalize(nrm);
@@ -1582,6 +1614,7 @@ float4 shade_textured(float3 col, float roughness, float metallic, float clearco
         roughness *= orm.g;
         metallic *= orm.b;
     }
+    apply_wear(uv, albedo, roughness, metallic, clearcoat);
     if (surface.w >= 0.0)
     {
         float2 t = mesh_normal_tex.Sample(aniso_wrap, float3(uv, surface.w)) * 2.0 - 1.0;
@@ -1654,7 +1687,7 @@ PSIn facing_viewer(PSIn i, bool front)
 
 float4 ps_lit_cut_out(PSIn i, bool front : SV_IsFrontFace, out uint coverage : SV_Coverage) : SV_Target
 {
-    if (!front && cover.z < 0.5)
+    if (!front && !two_sided())
         discard;
     coverage = cut_mask(i.uv, i.pos);
     if (coverage == 0)
@@ -2233,7 +2266,7 @@ float4 shade_glass(float roughness, float3 wpos, float3 nrm)
 
 float4 shade_blended(PSIn i, bool front)
 {
-    if (diagnosing() || (!front && cover.z < 0.5))
+    if (diagnosing() || (!front && !two_sided()))
         discard;
     float4 c = shade_lit(facing_viewer(i, front), LIT_CAR);
     return float4(c.rgb, saturate(cover_alpha(i.uv)));

@@ -67,6 +67,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
             let mut meter = None;
             let mut c = Controls::default();
             let dt = 1.0 / f64::from(PHYSICS_HZ);
+            let mut wear = crate::wear::Wear::default();
             let mut snap = Snapshot::of(&car, &CarOutput::default(), &c, 0.0, &Snapshot::default());
             to_render.snapshot.publish(&snap);
             while !shared.rendering.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst) {
@@ -115,6 +116,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                     };
                     tape.step(&c);
                     out = car.step(&c, dt);
+                    wear = wear.grown(&crate::wear::Exposure::of(&car, &out, dt));
                     let (impulse, scrape) = crate::walls::impulse_and_scrape(&barriers, &car, dt);
                     sound_tap.touch(impulse, scrape);
                     to_render.sound.publish(sound_tap.update(&car, &out, &c, venue.track.as_deref(), dt));
@@ -141,7 +143,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                     }
                 }
                 step_time.add(busy.elapsed());
-                snap = Snapshot::of(&car, &out, &c, steps as f64 * dt, &snap);
+                snap = Snapshot { wear, ..Snapshot::of(&car, &out, &c, steps as f64 * dt, &snap) };
                 snap.hud = hud_data(&car, &out, &c, lock_deg, meter, &timer, steps as f64 * dt);
                 snap.input_stamp = input_stamp;
                 to_render.snapshot.publish(&snap);

@@ -153,6 +153,7 @@ struct Texel {
     accent: f32,
     trim: f32,
     badge: f32,
+    lands: [f32; 4],
     stripe: f32,
     seam: f32,
     height: f32,
@@ -196,6 +197,7 @@ pub fn car_textures(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[Tir
 
     let orm = texels.iter().map(|t| [255, unorm(f64::from(t.roughness)), unorm(f64::from(t.metal)), 255]).collect();
     let normal = normals(bake, &texels);
+    let wear = texels.iter().map(|t| t.lands.map(|v| unorm(f64::from(v)))).collect();
     let color = std::thread::scope(|s| {
         let jobs: Vec<_> = numbers
             .iter()
@@ -207,7 +209,7 @@ pub fn car_textures(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[Tir
             .collect();
         jobs.into_iter().map(|j| j.join().expect("livery colouring panicked")).collect()
     });
-    MeshTextures { size: n, color, orm: vec![orm], normal: vec![normal] }
+    MeshTextures { size: n, color, orm: vec![orm, wear], normal: vec![normal] }
 }
 
 fn unorm(v: f64) -> u8 {
@@ -232,6 +234,7 @@ fn design(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering
         _ => {}
     }
     let [_, v] = layout.part_uv(region, k % n, k / n);
+    t.lands = wear_lands(panel, p, nrm);
     if matches!(panel, Panel::Nose | Panel::EngineCover) {
         t.stripe = coverage(STRIPE_HALF - v.abs(), aa) as f32;
     }
@@ -278,6 +281,53 @@ fn design(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering
         }
     }
     t
+}
+
+pub const WEAR_LAYER: u16 = 1;
+const MARBLE_SIZE: f64 = 0.005;
+const CHIP_CELL: f64 = 0.016;
+const CHIP_RADIUS: (f64, f64) = (0.0015, 0.004);
+
+fn smooth(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn wear_lands(panel: Panel, p: [f64; 3], nrm: [f64; 3]) -> [f32; 4] {
+    let [x, y, z] = p;
+    let low = 1.0 - smooth(0.08, 0.45, z);
+    let ahead = smooth(0.2, 0.9, nrm[0]);
+    let behind = smooth(0.2, 0.9, -nrm[0]);
+    let side = smooth(0.3, 0.8, nrm[1].abs());
+    let flat = [x + 0.37 * y, z + 0.61 * y];
+    let catches_marbles = match panel {
+        Panel::Sidepod => 0.45 + 0.5 * ahead,
+        Panel::EngineCover => 0.15 + 0.35 * smooth(-0.85, -1.15, x),
+        Panel::CockpitSide | Panel::Tub => 0.25 * low,
+        Panel::Nose => 0.15 * ahead,
+        _ => 0.0,
+    };
+    let marble = crate::skin::noise([flat[0] / MARBLE_SIZE, flat[1] / MARBLE_SIZE], 11);
+    let rubber = catches_marbles * smooth(0.62, 0.9, marble);
+    let streak = crate::skin::noise([flat[0] * 2.5, flat[1] * 45.0], 23);
+    let grime = (0.25 + 0.6 * low + 0.15 * behind) * (0.7 + 0.3 * streak);
+    let leading = ahead * match panel {
+        Panel::Nose | Panel::Sidepod => 1.0,
+        Panel::Plain => 0.0,
+        _ => 0.4,
+    };
+    let chips = leading * chip(flat);
+    let spray = (side * low + 0.6 * behind) * smooth(0.35, 0.75, streak);
+    [rubber, grime.clamp(0.0, 1.0), chips, spray.clamp(0.0, 1.0)].map(|v| v as f32)
+}
+
+fn chip(q: [f64; 2]) -> f64 {
+    let (cx, cy) = ((q[0] / CHIP_CELL).floor(), (q[1] / CHIP_CELL).floor());
+    let (ix, iy) = (cx as i64, cy as i64);
+    let centre = [(cx + 0.2 + 0.6 * crate::skin::hash(ix, iy, 31)) * CHIP_CELL, (cy + 0.2 + 0.6 * crate::skin::hash(ix, iy, 37)) * CHIP_CELL];
+    let r = CHIP_RADIUS.0 + (CHIP_RADIUS.1 - CHIP_RADIUS.0) * crate::skin::hash(ix, iy, 41);
+    let d = (q[0] - centre[0]).phypot(q[1] - centre[1]);
+    if d < r { crate::skin::hash(ix, iy, 43) } else { 0.0 }
 }
 
 const HELMET_ROUGHNESS: f32 = 0.3;

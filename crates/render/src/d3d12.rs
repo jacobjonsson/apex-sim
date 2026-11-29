@@ -14,7 +14,7 @@ use crate::pipeline_cache::{self, Pipelines};
 use crate::dxil;
 use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part, UploadedMeshTextures};
 use crate::{
-    Alpha, CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, Grade, GroundMap, Mat4, Material, Mesh, MeshId, MeshTextures, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
+    Alpha, Wear, CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, Grade, GroundMap, Mat4, Material, Mesh, MeshId, MeshTextures, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
     TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, in_draw_range, invert, mesh_world, normal_scale, sphere_in_frustum, views,
 };
 use apex_core::math::Vec3;
@@ -476,7 +476,15 @@ fn cover(material: &Material) -> [f32; 4] {
         Alpha::Blend(o) => (-1.0, o),
     };
     let glow = material.glow_layer.map_or(-1.0, f32::from);
-    [cut_below, glow, if material.two_sided { 1.0 } else { 0.0 }, opacity]
+    [cut_below, glow, f32::from_bits(sides_and_wear(material)), opacity]
+}
+
+fn sides_and_wear(material: &Material) -> u32 {
+    let sides = u32::from(material.two_sided);
+    let Some(w) = material.wear.filter(|w| w.layer <= Wear::MAX_LAYER) else { return sides };
+    let step = |a: f32| (a.clamp(0.0, 1.0) * Wear::STEPS).round() as u32;
+    let [a, b, c, d] = w.amount.map(step);
+    sides | (u32::from(w.layer) + 1) << 1 | a << 8 | b << 14 | c << 20 | d << 26
 }
 
 fn detail_id(detail: Detail) -> f32 {
