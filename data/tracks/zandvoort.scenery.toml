@@ -3613,10 +3613,10 @@ roof = false
 colour = [148, 152, 151]
 footprint = [[-49.8, 2.1], [-21.8, -5.5], [44.2, 141.4], [18.2, 152.7]]
 
-# Main straight, south (traced on the 2024 photo): not in the surface model (put up for the race): 12.8 m from its shadow on the 2024 photo
+# Main straight, south (traced on the 2024 photo): not in the surface model (put up for the race): 12.4 m from its shadow on the 2024 photo
 [[building]]
 kind = "grandstand"
-height = 12.8
+height = 12.4
 roof = false
 colour = [150, 158, 159]
 footprint = [[-145.8, -224.3], [-119.8, -235.3], [-57.8, -90.3], [-86.8, -81.9]]
