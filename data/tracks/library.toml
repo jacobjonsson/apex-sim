@@ -45,37 +45,37 @@ id = "magny_cours"
 file = "tracks/magny_cours.toml"
 name = "Magny-Cours"
 layout = "Grand Prix"
-length_m = 4446
+length_m = 4451
 country = "FR"
-location = [46.86408, 3.16371]
+location = [46.86409, 3.16372]
 true_north_deg = -0.12
 time_zone = "Europe/Paris"
 credits = "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0. Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start line placed by hand from the aerial photo."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Licence Ouverte / Open Licence 2.0 (Etalab; IGN). Aerial photo: Licence Ouverte / Open Licence 2.0 (Etalab; IGN)."
-robot_lap = [125.24, 126.24] # measured 2:05.742 (APE-485, the refinement keeps no bump harder to steer; 2:04.722 at APE-459)
+robot_lap = [125.92, 126.92] # measured 2:06.422 (rebuilt with APE-479's fanned Adelaide and APE-448's IGN kerb levels; 2:05.742 at APE-485)
 
 [[track]]
 id = "nurburgring_gp"
 file = "tracks/nurburgring_gp.toml"
 name = "Nürburgring"
 layout = "Grand Prix"
-length_m = 5123
+length_m = 5122
 country = "DE"
-location = [50.33400, 6.94529]
+location = [50.33401, 6.94527]
 true_north_deg = 1.58
 time_zone = "Europe/Berlin"
 credits = "Terrain and surface: LVermGeo RLP DGM1 and DOM1 (2025), 1 m, ©GeoBasis-DE / LVermGeoRP (2026), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet]. Asphalt edges: aerial photo DOP20 (2023), 20 cm RGB, ©GeoBasis-DE / LVermGeoRP (2026), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet]. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; the ground under three bridges filled from the surface model."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Datenlizenz Deutschland - Namensnennung - Version 2.0 (GeoBasis-DE / LVermGeoRP). Aerial photo: Datenlizenz Deutschland - Namensnennung - Version 2.0 (GeoBasis-DE / LVermGeoRP)."
-robot_lap = [143.90, 144.90] # measured 2:24.395 (APE-485, the refinement keeps no bump harder to steer; 2:23.011 at APE-459)
+robot_lap = [144.41, 145.41] # measured 2:24.905 (rebuilt with APE-479's T1 at its painted width; 2:24.395 at APE-485)
 
 [[track]]
 id = "paul_ricard"
 file = "tracks/paul_ricard.toml"
 name = "Paul Ricard"
 layout = "1A-V2"
-length_m = 5777
+length_m = 5775
 country = "FR"
-location = [43.25119, 5.79306]
+location = [43.25118, 5.79305]
 true_north_deg = -1.91
 time_zone = "Europe/Paris"
 credits = "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0. Asphalt edges: aerial photo IGN BD ORTHO 2026, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; pit lane drawn by hand from the aerial photo."
