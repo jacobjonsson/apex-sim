@@ -148,10 +148,12 @@ carry on from there:
     from the measurement's centre, so a stray edge (a shadow, a paved
     strip) is still held as before. Over those 15 m the edges ease back
     into the measurement's.
-  - The hairpin cap (`fit_tight_bends`: the inside and a kerb's room
-    within 0.75 of the bend's radius, under `apex_track`'s 0.8, so the
-    track loads) still holds where hand edges set the width, because the
-    track would fold there. The inside gives way first, which moves the
+  - Where hand edges set the width of every station over the hairpin
+    cap and the track can fan the inside round the bend, the hand width
+    is kept ("width kept at ... the inside fans round the bend"). Else
+    the hairpin cap (`fit_tight_bends`: the inside and a kerb's room
+    within 0.85 of the bend's radius, so the track loads) still holds
+    where hand edges set the width, because the track would fold there. The inside gives way first, which moves the
     centre out and eases the bend, and the hand line is kept; only what
     is left after 4 such tries is capped on both sides. The report says
     where the inside gave way.

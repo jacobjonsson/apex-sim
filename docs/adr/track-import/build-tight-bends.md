@@ -24,8 +24,11 @@ widths are left exactly as they are. The margin under 0.9 covers
 `apex_track`'s own curvature from the 4 m knots, and the kerbs (0.75
 under the 0.8 of the radius `apex_track` held before APE-423).
 
-The cap holds where a hand-drawn edge sets the width too: the track must
-load. There the inside gives way first and the hand line is kept. For a
+Where every station over the cap is set by hand edges and the track can
+fan the inside round the bend (`track/bends-fan-inside.md`, APE-479),
+the hand width is kept and nothing is capped. Otherwise the cap holds
+where a hand-drawn edge sets the width too: the track must load. There
+the inside gives way first and the hand line is kept. For a
 round bend the inside giving way by x moves the centre out by x / 2 and
 the cap by `BEND_SHARE` x / 2 per side, so
 

@@ -236,6 +236,7 @@ decision, change its record in the same commit.
 
 ### track
 
+- [A hairpin whose asphalt reaches past its centre fans its inside round one point, so it keeps its painted width](track/bends-fan-inside.md)
 - [A cross-section stops short of where it would meet a neighbouring one, so tight bends keep their width and inside run-off without folding](track/bends-fold-limits.md)
 - [The ground casts shadows through a coarse caster that never rises above the ground drawn](track/caster-ground-shadow-caster.md)
 - [Measured far land is a drawn-only grid file on its source's datum, shared by a venue's layouts](track/far-measured-far-land-format.md)

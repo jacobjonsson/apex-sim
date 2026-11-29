@@ -1545,14 +1545,20 @@ fn fit_tight_bends(centre: &[P], width: Vec<f64>, by_hand: &[bool]) -> (Vec<f64>
     if count == 0 {
         return (width, None, vec![Limits::NONE; m]);
     }
+    let tightest = radius.iter().copied().fold(f64::INFINITY, f64::min);
+    let hand = (0..m).filter(|&j| over[j] && by_hand[j]).count();
+    if hand == count && fans_round_the_inside(centre, &width) {
+        let line = format!(
+            "width kept at {count} stations where the centre bends as tight as {tightest:.1} m: hand edges set it, and the inside fans round the bend where straight cross-sections would fold"
+        );
+        return (width, Some(line), vec![Limits::NONE; m]);
+    }
     let capped: Vec<f64> = (0..m).map(|j| width[j].min(cap[j])).collect();
     let eased = smooth_closed(&capped, BEND_EASE / DS);
     let near = |j: usize| (-BEND_REACH..=BEND_REACH).any(|k| over[(j as isize + k).rem_euclid(m as isize) as usize]);
     let out: Vec<f64> = (0..m).map(|j| if near(j) { capped[j].min(eased[j]) } else { width[j] }).collect();
     let held: Vec<Limits> = (0..m).map(|j| if out[j] >= width[j] { Limits::NONE } else if by_hand[j] { Limits::FOLD } else { Limits::BEND }).collect();
     let least = (0..m).filter(|&j| over[j]).map(|j| out[j]).fold(f64::INFINITY, f64::min);
-    let tightest = radius.iter().copied().fold(f64::INFINITY, f64::min);
-    let hand = (0..m).filter(|&j| over[j] && by_hand[j]).count();
     let line = if hand == 0 {
         format!("width capped at {count} stations (to {least:.1} m at the least) where the centre bends as tight as {tightest:.1} m: the inside would fold (a hairpin whose outer edge was not found)")
     } else {
@@ -1561,6 +1567,17 @@ fn fit_tight_bends(centre: &[P], width: Vec<f64>, by_hand: &[bool]) -> (Vec<f64>
         )
     };
     (out, Some(line), held)
+}
+
+const FAN_VERGE: f64 = 5.0;
+
+fn fans_round_the_inside(centre: &[P], width: &[f64]) -> bool {
+    let plan = |p: &P| [p.0, p.1];
+    let centres: Vec<_> = centre.iter().map(plan).collect();
+    let lefts: Vec<_> = left_normals(centre).iter().map(plan).collect();
+    let reach: Vec<f64> = width.iter().map(|w| 0.5 * w + BEND_ROOM).collect();
+    let window = (4.0 * (reach.iter().fold(0.0f64, |a, &b| a.max(b)) + FAN_VERGE) / DS).ceil() as usize;
+    [-1.0, 1.0].into_iter().all(|sign| apex_track::bends::fan_inside(&centres, &lefts, &reach, sign, window).is_ok())
 }
 
 
@@ -1618,6 +1635,28 @@ fn robust_line(samples: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn keeps_a_hand_width_whose_inside_fans_round_a_hairpin() {
+        let r = 9.0;
+        let half_turn = 70f64.to_radians();
+        let t = r * half_turn.tan();
+        let (u_in, u_out) = ((-(20f64.to_radians()).sin(), (20f64.to_radians()).cos()), (-(20f64.to_radians()).sin(), -(20f64.to_radians()).cos()));
+        let mut pts: Vec<P> = (0..=150).rev().map(|k| (-u_in.0 * (t + f64::from(k)), -u_in.1 * (t + f64::from(k)))).collect();
+        let start = (-u_in.0 * t, -u_in.1 * t);
+        let centre = (start.0 - u_in.1 * r, start.1 + u_in.0 * r);
+        let a0 = (start.1 - centre.1).atan2(start.0 - centre.0);
+        pts.extend((1..32).map(|k| a0 + 2.0 * half_turn * f64::from(k) / 32.0).map(|a| (centre.0 + r * a.cos(), centre.1 + r * a.sin())));
+        pts.extend((0..=150).map(|k| (u_out.0 * (t + f64::from(k)), u_out.1 * (t + f64::from(k)))));
+        let centre = resample(&pts, DS);
+        let m = centre.len();
+        let (kept, line, held) = fit_tight_bends(&centre, vec![20.0; m], &vec![true; m]);
+        let line = line.expect("the hairpin is reported");
+        assert!(line.starts_with("width kept at"), "{line}");
+        assert!(kept.iter().all(|&w| w == 20.0) && held.iter().all(|&h| h == Limits::NONE));
+        let (capped, line, _) = fit_tight_bends(&centre, vec![20.0; m], &vec![false; m]);
+        assert!(line.is_some_and(|l| l.starts_with("width capped")) && capped.iter().any(|&w| w < 20.0));
+    }
 
     #[test]
     fn caps_the_width_only_where_a_bend_would_fold() {
