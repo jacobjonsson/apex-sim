@@ -190,6 +190,8 @@ impl Server {
             ("POST", ["notes"]) => self.add_note(t, r),
             ("POST", ["notes", nid, "reply"]) => self.reply_note(t, nid, r),
             ("POST", ["notes", nid, "status"]) => self.note_status(t, nid, r),
+            ("POST", ["notes", nid, "hold"]) => self.note_hold(t, nid, r),
+            (_, ["picture"]) if get => self.picture(t, r),
             ("POST", ["build"]) => self.start_build(t, r),
             ("POST", ["lap"]) => self.start_lap(t, r),
             (_, ["summary"]) if get => self.summary(t, r),
@@ -337,6 +339,22 @@ impl Server {
         let b: Value = r.json()?;
         let status = Status::parse(b["status"].as_str().ok_or_else(|| bad("the body needs `status`"))?).map_err(bad)?;
         self.change_notes(t, |n| n.set_status(nid, status).map(|()| None))
+    }
+
+    fn note_hold(&self, t: &TrackInfo, nid: &str, r: &Request) -> Answer {
+        let b: Value = r.json()?;
+        let hold = b["hold"].as_bool().ok_or_else(|| bad("the body needs `hold`: true or false"))?;
+        self.change_notes(t, |n| n.set_hold(nid, hold).map(|()| None))
+    }
+
+    fn picture(&self, t: &TrackInfo, r: &Request) -> Answer {
+        let rel = r.param("path").ok_or_else(|| bad("picture?path=out/track-editor/<id>/....png"))?;
+        let own = format!("{}/", self.ws.rel(&self.ws.editor_dir(&t.id)));
+        if !crate::notes::picture_path_ok(rel) || !rel.starts_with(&own) {
+            return Err(bad(format!("{rel:?}: a .png under {own}")));
+        }
+        let path = self.ws.root().join(rel);
+        std::fs::read(&path).map(|b| Response::bytes(200, "image/png", b)).map_err(|_| not_found(format!("no {rel}")))
     }
 
     pub fn build_spec(&self, t: &TrackInfo, target: Target, edits: bool) -> Result<Spec, String> {

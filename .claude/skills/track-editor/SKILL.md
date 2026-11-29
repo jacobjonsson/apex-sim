@@ -160,7 +160,11 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
    makes an open note `answered`; Jacob resolves it (or answers back,
    which opens it again). Do not resolve his notes yourself unless he asks.
    If he has the editor open, his browser shows the edits, the preview
-   and the reply as they land.
+   and the reply as they land. `--pictures out/...png,...` attaches
+   pictures he can open from the thread. When `track-editor watch`
+   started you (the prompt says so), work only that note, reply once, and
+   leave the trail to the watcher: it posts the edits, findings, laps and
+   the preview's pictures after you.
 
 ## Rules
 

@@ -48,6 +48,8 @@ export const api = {
   addNote: (id, note) => call('POST', `${t(id)}/notes`, note),
   reply: (id, nid, body) => call('POST', `${t(id)}/notes/${encodeURIComponent(nid)}/reply`, body),
   noteStatus: (id, nid, status) => call('POST', `${t(id)}/notes/${encodeURIComponent(nid)}/status`, { status }),
+  noteHold: (id, nid, hold) => call('POST', `${t(id)}/notes/${encodeURIComponent(nid)}/hold`, { hold }),
+  pictureUrl: (id, path) => `${t(id)}/picture?path=${encodeURIComponent(path)}`,
   build: (id, body) => call('POST', `${t(id)}/build`, body),
   lap: (id, body) => call('POST', `${t(id)}/lap`, body),
   jobs: (id) => call('GET', `/api/jobs?track=${encodeURIComponent(id)}`),

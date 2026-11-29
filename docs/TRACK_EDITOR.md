@@ -305,6 +305,11 @@ relative to the repository, with `/`.
 | `POST /api/track/{id}/notes` | `{at?: [E, N], s?, text, author?, title?}`: a new note (below) |
 | `POST /api/track/{id}/notes/{nid}/reply` | `{text, author?, edits?: [id], status?}` |
 | `POST /api/track/{id}/notes/{nid}/status` | `{status}`: `open`, `answered` or `resolved` |
+| `POST /api/track/{id}/notes/{nid}/hold` | `{hold}`: `true` keeps `track-editor watch` off the note |
+| `GET /api/track/{id}/picture?path=` | a PNG under `out/track-editor/<id>/` named by a message's `pictures` |
+| `GET /api/track/{id}/recorded` | the track's recorded laps (below) |
+| `POST /api/track/{id}/recorded?name=` | save one, the file as the body (below) |
+| `GET /api/track/{id}/recorded/{name}?build=` | check it on a build (below) |
 | `POST /api/track/{id}/build` | `{target: "preview" \| "apply", edits?: true, confirm?}`: a build job (below) |
 | `POST /api/track/{id}/lap` | `{build?: "current", laps?: 1}`: robot laps, a job (below) |
 | `GET /api/track/{id}/summary?target=preview\|apply\|lap` | `{path, mtime, summary}`: the last such build's summary JSON, by a job or `track-editor build` (kept across restarts); 204 with none yet |
@@ -568,6 +573,7 @@ id = "n1"
 at = [97520.40, 489611.25]        # easting, northing on the source grid [m]
 s = 312.4                         # lap distance on the build it was made on [m] (optional)
 status = "open"                   # open | answered | resolved
+hold = true                       # optional: track-editor watch leaves it
 created = "2026-11-18T21:04:05Z"
 title = "Kerb missing on the exit of Tarzan"
 
@@ -581,6 +587,7 @@ author = "agent"
 time = "2026-11-18T21:10:00Z"
 text = "Added k1 (raised, 1.2 m)."
 edits = ["k1"]                    # the edits it made or means
+pictures = ["out/track-editor/zandvoort/watch/n1-20261118T211000Z/k1.png"]   # optional: PNGs under out/
 ```
 
 A `Note` in JSON is the same: `{id, at, s, status, created, title,
@@ -590,7 +597,46 @@ current build (the nearest station; the centreline point at `s`). Its
 `title` defaults to the text's first line (80 characters). Ids are `n` and
 one more than the highest. A reply by `agent` to an open note makes it
 `answered`, a reply by anyone else to an answered note `open` again,
-unless `status` says otherwise; the new note's answer has `id`.
+unless `status` says otherwise; the new note's answer has `id`. The
+`watcher` (below) counts with `agent`: its messages never reopen a note.
+A note is *waiting* when it is open, not held and its last message is by
+neither `agent` nor `watcher`.
+
+### The watcher: `track-editor watch TRACK`
+
+`track-editor watch TRACK` (APE-426; `tools/track-editor/src/watch.rs`)
+polls the notes file every `--poll` seconds (5) and works each waiting
+note, the oldest first, one at a time: a lock file
+`out/track-editor/<id>/watch.lock` keeps a second watch off the track.
+Notes already waiting when it starts are left alone unless `--all`;
+`--once` works one note and stops; `--dry-run` prints the command for
+the next note and stops. For each note it:
+
+1. posts a `watcher` message: picked up, the command, the limits and the
+   log's path (`out/track-editor/<id>/watch/<nid>-<time>/agent.log`);
+2. runs the agent from the repository: `claude -p PROMPT
+   --max-budget-usd 5 --output-format json --allowedTools Read Glob Grep
+   "Edit(data/tracks/edits/**)" "Bash(cargo run --profile fast-release -p
+   apex-track-editor --:*)" ...`; the prompt names the note and the
+   track-editor skill and carries the thread. `--budget USD` is the cost
+   cap a note, `--timeout MIN` (30) stops it, `--command "PROGRAM ARG
+   ..."` replaces the command (`{prompt}`, `{track}`, `{note}`,
+   `{budget}`, `{log_dir}`, `{text}` are filled in; one word one
+   argument). The agent runs with `APEX_TRACK_EDITOR_NO_APPLY=1`, so
+   `build --apply` refuses;
+3. posts the trail as a second `watcher` message: how long it ran (exit
+   code, or stopped at the time limit), turns and cost from claude's JSON,
+   whether the agent replied, the edits it added, changed or removed (as
+   the message's `edits`), and when it built a preview the findings
+   current -> preview and the before/after pictures
+   (`preview/edits/all.png` and each changed edit's, copied beside the
+   log, as the message's `pictures`), the robot's best lap on the preview
+   against the current build when it ran laps, and a warning if the
+   track's files in `data/` changed.
+
+An agent that does not reply leaves the note open with the watcher's
+message last: it is not taken again until someone writes in it. **Hold**
+in the editor (or `note TRACK hold NID`) keeps a note for a person.
 
 ### Recorded laps
 
@@ -912,8 +958,10 @@ track-editor trace TRACK --side left|right --from S --to S (--line [--line-side 
     [--every 2] [--window 4] [--bridge 10] [--build current|preview] [--against ID] [--write ID [--note "..."]] [--edits FILE]
 track-editor notes TRACK [--all]
 track-editor note TRACK add (--at E,N | --s S[:OFFSET]) "text" [--author A] [--title T]
-track-editor note TRACK reply NID "text" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
-track-editor note TRACK resolve NID          # (reopen NID too)
+track-editor note TRACK reply NID "text" [--author agent] [--edits e1,e2] [--pictures out/a.png,...] [--status open|answered|resolved]
+track-editor note TRACK resolve NID          # (reopen NID, hold NID, release NID too)
+track-editor watch TRACK [--all] [--once] [--dry-run] [--budget 5] [--timeout 30] [--poll 5] [--command "PROGRAM ARG ..."]
+track-editor trace-check TRACK FILE [--build current|preview] [--save] [--json]
 track-editor edits TRACK
 track-editor profile TRACK [--from S --to S] [--every 10] [--build current|preview] [--against preview|current|TRACK|none]
 track-editor preview TRACK [--no-edits] [--log]
@@ -1066,7 +1114,10 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
 - `notes`: the notes not resolved (`--all`: every one), each with its
   place on the current build and its thread, and a picture 60 m round it
   in `out/track-editor/<id>/notes/<nid>.png`.
-- `note add|reply|resolve`: as the API (the author defaults to `agent`).
+- `note add|reply|resolve|reopen|hold|release`: as the API (the author
+  defaults to `agent`); `reply --pictures` names PNGs under `out/` for the
+  editor to show in the thread.
+- `watch`: the watcher (above).
 - `edits`: the edits file and one line an edit: id, kind (`whole` for
   `replace = "whole"`), side, the stretch of the current build it covers
   (s), point count, note; each elevation edit (what and mode, its points'
@@ -1128,6 +1179,9 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
   its 5 to 95 % speeds); the profiles gain **Recorded height** (over the
   build's, dashed, the datum taken off) and **Recorded speed** rows for
   its best lap.
+- **Notes** tab: **Hold** on a note keeps `track-editor watch` off it
+  (held notes say so in the list); a message's **Pictures** open in the
+  viewer; the watcher's messages are drawn smaller.
 - **Findings** tab: the build's findings sorted by s, coloured by severity
   (blue info, amber warn, red fail), filtered by kind (the chips) and
   least severity. A click zooms the map to the stretch and pins its middle
