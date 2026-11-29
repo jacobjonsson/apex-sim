@@ -2,6 +2,7 @@ use crate::scenery::{BARE, Batches, Look, Range, Season, Species, add_far_tree, 
 use apex_core::math::Vec3;
 use apex_render::mesh::Mesh;
 use apex_render::StaticMesh;
+use apex_track::GroundRegion;
 use apex_track::far::LandUse;
 use apex_track::horizon::{Field, Hedgerow, Horizon, Land, Measured};
 use apex_track::scenery::Tree;
@@ -317,7 +318,7 @@ fn crop(seed: u32, season: Season) -> [f64; 3] {
     color.map(|c| c * v)
 }
 
-fn use_color(use_: LandUse, tone: u8, season: Season) -> [f64; 3] {
+fn use_color(use_: LandUse, tone: u8, season: Season, region: GroundRegion) -> [f64; 3] {
     let seed = (u32::from(tone) + 1).wrapping_mul(0x9E37_79B9) ^ (use_ as u32).wrapping_mul(0x85EB_CA6B);
     let mix = |a: [f64; 3], b: [f64; 3], t: f64| -> [f64; 3] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t) };
     match use_ {
@@ -329,15 +330,24 @@ fn use_color(use_: LandUse, tone: u8, season: Season) -> [f64; 3] {
         LandUse::Bare => [0.12, 0.11, 0.09],
         LandUse::Water => WATER,
         LandUse::Sand => [0.26, 0.235, 0.175].map(|c| c * (0.92 + 0.16 * rand(seed, 4))),
-        LandUse::Dune => dune_mosaic([0.14, 0.76, 0.05, 0.05]).map(|c| c * (0.9 + 0.2 * rand(seed, 4))),
-        LandUse::Scrub => dune_mosaic([0.14, 0.72, 0.09, 0.05]).map(|c| c * (0.88 + 0.24 * rand(seed, 4))),
+        LandUse::Dune => region.mosaic(open_share(region)).map(|c| c * (0.9 + 0.2 * rand(seed, 4))),
+        LandUse::Scrub => region.mosaic(scrub_share(region)).map(|c| c * (0.88 + 0.24 * rand(seed, 4))),
     }
 }
 
-const DUNE_TONES: [[f64; 3]; 4] = [[0.26, 0.235, 0.175], [0.095, 0.095, 0.05], [0.03, 0.04, 0.016], [0.066, 0.09, 0.026]];
+fn open_share(region: GroundRegion) -> [f64; 4] {
+    match region {
+        GroundRegion::Dunes | GroundRegion::Temperate => [0.14, 0.76, 0.05, 0.05],
+        GroundRegion::Mediterranean => [0.2, 0.6, 0.15, 0.05],
+    }
+}
 
-fn dune_mosaic(share: [f64; 4]) -> [f64; 3] {
-    std::array::from_fn(|k| (0..4).map(|q| share[q] * DUNE_TONES[q][k]).sum())
+fn scrub_share(region: GroundRegion) -> [f64; 4] {
+    match region {
+        GroundRegion::Dunes => [0.14, 0.72, 0.09, 0.05],
+        GroundRegion::Mediterranean => [0.3, 0.2, 0.45, 0.05],
+        GroundRegion::Temperate => [0.08, 0.42, 0.45, 0.05],
+    }
 }
 
 pub(crate) const WATER: [f64; 3] = [0.018, 0.03, 0.032];
@@ -424,7 +434,7 @@ fn measured_patch(b: &mut Batches, h: &Horizon, m: &Measured, is: &[usize], js: 
         let n = block(a, c).count().max(1) as f64;
         let color = block(a, c).fold([0.0; 3], |acc, (i, j)| {
             let (u, tone) = l.land_use(i, j);
-            let k = use_color(u, tone, season);
+            let k = use_color(u, tone, season, h.region);
             [acc[0] + k[0] / n, acc[1] + k[1] / n, acc[2] + k[2] / n]
         });
         points.push(at);

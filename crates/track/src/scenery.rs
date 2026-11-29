@@ -112,6 +112,8 @@ pub struct GroundRef {
     pub cell: f64,
     pub cols: usize,
     pub rows: usize,
+    #[serde(default)]
+    pub region: crate::GroundRegion,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +123,7 @@ pub struct GroundCover {
     pub cols: usize,
     pub rows: usize,
     pub texels: Vec<[f32; 4]>,
+    pub region: crate::GroundRegion,
 }
 
 impl GroundCover {
@@ -130,7 +133,7 @@ impl GroundCover {
         }
         let q = |v: u8| f32::from(v) / 15.0;
         let texels = bytes.as_chunks::<2>().0.iter().map(|b| [q(b[0] & 15), q(b[0] >> 4), q(b[1] & 15), q(b[1] >> 4)]).collect();
-        Ok(Self { origin: r.origin, cell: r.cell, cols: r.cols, rows: r.rows, texels })
+        Ok(Self { origin: r.origin, cell: r.cell, cols: r.cols, rows: r.rows, texels, region: r.region })
     }
 
     pub fn at(&self, x: f64, y: f64) -> [f32; 4] {
@@ -281,6 +284,7 @@ pub struct Scenery {
     pub far: Option<std::sync::Arc<crate::far::FarLand>>,
     pub ground: Option<std::sync::Arc<GroundCover>>,
     pub ponds: Vec<Pond>,
+    pub region: crate::GroundRegion,
 }
 
 const BARRIER_STEP: f64 = 2.0;
@@ -443,6 +447,7 @@ impl Scenery {
         }
 
         sc.ponds = file.pond.iter().filter(|p| p.outline.len() >= 3 && p.level.is_finite()).cloned().collect();
+        sc.region = file.ground.as_ref().map_or_else(crate::GroundRegion::default, |g| g.region);
         sc.gantry = place_gantry(track);
         sc.marshal_posts = place_marshal_posts(track, &near, &sc);
         sc.brake_boards = place_brake_boards(track, &near);
@@ -1526,9 +1531,15 @@ mod tests {
 
     #[test]
     fn ground_cover_unpacks_and_blends() {
-        let r = GroundRef { file: "x".into(), origin: [10.0, 20.0], cell: 2.0, cols: 2, rows: 2 };
+        let r: GroundRef = toml::from_str("file = \"x\"
+origin = [10.0, 20.0]
+cell = 2.0
+cols = 2
+rows = 2
+region = \"mediterranean\"").unwrap();
         let bytes = [0x0F, 0x00, 0xF0, 0x00, 0x00, 0x0F, 0x00, 0xF0];
         let g = GroundCover::from_bytes(&r, &bytes).unwrap();
+        assert_eq!(g.region, crate::GroundRegion::Mediterranean);
         assert_eq!(g.at(10.0, 20.0), [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(g.at(12.0, 22.0), [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(g.at(11.0, 21.0), [0.25; 4]);
@@ -1627,6 +1638,7 @@ mod tests {
         };
         let sc = Scenery::build(&track, &file);
         assert_eq!(sc.ponds, file.pond[..1]);
+        assert_eq!(sc.region, crate::GroundRegion::Dunes);
         check_clear_of_track(&track, &sc);
         let fences: Vec<&Barrier> = sc.barriers.iter().filter(|b| b.kind == BarrierKind::Fence).collect();
         assert_eq!(fences.len(), 2, "the fence across the track is cut in two");

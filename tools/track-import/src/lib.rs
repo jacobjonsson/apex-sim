@@ -20,6 +20,7 @@ pub mod lap;
 pub mod library;
 pub mod osm;
 pub mod photo;
+pub mod photo_dates;
 pub mod pipeline;
 pub mod pit;
 pub mod ponds;

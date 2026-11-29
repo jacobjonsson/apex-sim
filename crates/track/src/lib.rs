@@ -9,6 +9,7 @@ pub mod horizon;
 mod min_time;
 mod nearest;
 pub mod racing_line;
+pub mod region;
 pub mod scenery;
 mod spline;
 mod terrain;
@@ -21,6 +22,7 @@ pub use library::{Selection, TrackEntry, TrackLibrary};
 pub use runoff::{Runoff, RunoffProfile};
 pub use min_time::Refinement;
 pub use racing_line::{AxleGrip, GripLimits, RacingLine, SpeedProfile};
+pub use region::GroundRegion;
 pub use scenery::Scenery;
 pub use terrain::{HEIGHTMAP_FADE, Terrain};
 pub use timing::{

@@ -15,11 +15,12 @@ pub struct BuildOptions {
     pub out: Option<PathBuf>,
     pub edits: Option<PathBuf>,
     pub no_edits: bool,
+    pub far: bool,
 }
 
 impl BuildOptions {
     pub fn new(data: impl Into<PathBuf>, recipe: impl Into<String>) -> Self {
-        Self { data: data.into(), recipe: recipe.into(), out: None, edits: None, no_edits: false }
+        Self { data: data.into(), recipe: recipe.into(), out: None, edits: None, no_edits: false, far: false }
     }
 }
 
@@ -92,6 +93,21 @@ pub fn fetch(recipe_path: &str, data: &Path, opts: fetch::Options) -> Result<(),
         }),
     };
     fetch::run(&sources, data, opts)
+}
+
+fn photo_years(raw: &Path, lap: &[[f64; 2]], recipe_path: &str) -> Result<Vec<u32>, String> {
+    let path = raw.join(crate::photo_dates::FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        println!("photo dates: none in {} (the credit names no year; {})", crate::slashed(raw), fetch_hint(recipe_path));
+        return Ok(Vec::new());
+    };
+    let flights = crate::photo_dates::parse(&text).map_err(|e| format!("{}: {e}", crate::slashed(&path)))?;
+    let shares = crate::photo_dates::shares(&flights, lap);
+    println!(
+        "photo dates: the lap under shots flown in {}",
+        if shares.is_empty() { "no year the file knows".to_string() } else { shares.iter().map(|(y, s)| format!("{y} ({:.0} %)", 100.0 * s)).collect::<Vec<_>>().join(", ") }
+    );
+    Ok(crate::photo_dates::credited(&shares))
 }
 
 fn fetch_hint(recipe_path: &str) -> String {
@@ -448,7 +464,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     });
 
     let far_ref = match &recipe.far {
-        Some(f) if preview => {
+        Some(f) if preview && !opts.far => {
             let far_data = data.join(&f.output);
             let far_name = format!("{}.far", far_data.file_name().and_then(|s| s.to_str()).ok_or("bad far output name")?);
             let mut copied = true;
@@ -466,7 +482,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
             copied.then(|| format!("{far_name}.toml"))
         }
         Some(f) => {
-            let far_out = data.join(&f.output);
+            let far_out = if preview { out_dir.join(Path::new(&f.output).file_name().ok_or("bad far output name")?) } else { data.join(&f.output) };
             let far_name = format!("{}.far", far_out.file_name().and_then(|s| s.to_str()).ok_or("bad far output name")?);
             if far_out.parent() != out.parent() {
                 return Err(format!("[far] output {} must be beside the track file {}", f.output, recipe.output).into());
@@ -623,13 +639,13 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
                     ),
                     None => None,
                 };
-                let c = cover::measure(p, (built.origin.0, built.origin.1), track, far_land.as_ref(), (h.origin, h.cell, h.cols, h.rows), &ponds);
+                let c = cover::measure(p, (built.origin.0, built.origin.1), track, far_land.as_ref(), (h.origin, h.cell, h.cols, h.rows), &ponds, recipe.ground_region());
                 for line in &c.report {
                     println!("  {line}");
                 }
                 let ground_name = format!("{stem}.ground");
                 std::fs::write(out.with_file_name(&ground_name), cover::bytes(&c))?;
-                text.push_str(&cover::table(&c, &ground_name));
+                text.push_str(&cover::table(&c, &ground_name, recipe.ground_region()));
                 std::fs::create_dir_all(&dir)?;
                 let (w, hh, rgb) = &c.image;
                 std::fs::write(dir.join("cover.png"), diagnostics::png(*w, *hh, rgb))?;
@@ -730,12 +746,18 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
         return Err(format!("{failed} check(s) failed; see {}", crate::slashed(&dir.join("report.txt"))).into());
     }
 
+    let photo_years = if recipe.photo {
+        let lap: Vec<[f64; 2]> = loaded.as_ref().map_or_else(|_| Vec::new(), |t| t.stations().iter().map(|s| [s.centre.x + built.origin.0, s.centre.y + built.origin.1]).collect());
+        photo_years(&raw, &lap, &recipe_path)?
+    } else {
+        Vec::new()
+    };
     match (&recipe.library, &facts) {
         _ if preview => println!("library: a preview; {} not updated", apex_track::TrackLibrary::FILE),
         (Some(info), Ok(f)) => {
             let path = data.join(apex_track::TrackLibrary::FILE);
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let entry = library::Entry::new(&stem, &rel, info, f.length, &library::Sources { terrain: recipe.terrain, intensity_years, photo: recipe.photo }, (built.origin.0, built.origin.1));
+            let entry = library::Entry::new(&stem, &rel, info, f.length, &library::Sources { terrain: recipe.terrain, intensity_years, photo: recipe.photo, photo_years }, (built.origin.0, built.origin.1));
             let (new_text, change) = library::upsert(&text, &entry)?;
             if change != library::Change::Unchanged {
                 std::fs::write(&path, new_text)?;
@@ -965,6 +987,7 @@ mod tests {
             out: Some(tmp.join(dir)),
             edits: edits.map(PathBuf::from),
             no_edits: edits.is_none(),
+            far: false,
         };
         let mut plain = Summary::default();
         build_track(&opts("plain", None), &mut plain).unwrap();

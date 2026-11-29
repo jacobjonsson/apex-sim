@@ -237,6 +237,7 @@ pub struct PackedGroundMap {
     texture: ID3D12Resource,
     origin: [f64; 2],
     extent: [f64; 2],
+    cover_tones: [[f32; 3]; 3],
 }
 
 impl MeshPacker {
@@ -260,7 +261,7 @@ impl MeshPacker {
             texels.extend_from_slice(&map.cover);
         }
         let texture = upload_map(self, GROUND_MAP_FORMAT, map.columns, 2 * map.rows, as_bytes(&texels))?;
-        Ok(PackedGroundMap { texture, origin: map.origin, extent: [map.columns as f64 * map.cell, map.rows as f64 * map.cell] })
+        Ok(PackedGroundMap { texture, origin: map.origin, extent: [map.columns as f64 * map.cell, map.rows as f64 * map.cell], cover_tones: map.cover_tones })
     }
 }
 
@@ -401,6 +402,11 @@ struct SurfaceConstants {
     layer_mean: [[f32; 4]; crate::texture::LAYERS],
     track_params: [f32; 4],
     ground_params: [f32; 4],
+    cover_tones: [[f32; 4]; 3],
+}
+
+fn cover_constants(tones: [[f32; 3]; 3]) -> [[f32; 4]; 3] {
+    tones.map(|[r, g, b]| [r, g, b, 0.0])
 }
 
 fn tile_constants(tiles: &[f64; crate::texture::LAYERS]) -> [[f32; 4]; 2] {
@@ -1522,6 +1528,7 @@ impl Renderer {
                 tiles: tile_constants(&textures.tiles),
                 detail_params: [(1.0 / MACRO_TILE) as f32, 0.0, 0.0, textures.ground_gradient_scale()],
                 layer_mean: textures.means,
+                cover_tones: cover_constants(crate::DEFAULT_COVER_TONES),
                 ..Default::default()
             };
 
@@ -2071,6 +2078,7 @@ impl Renderer {
         let old = self._ground_map.replace(map.texture);
         self.retire_texture(old);
         self.surfaces.detail_params[1] = 1.0;
+        self.surfaces.cover_tones = cover_constants(map.cover_tones);
         self.ground_map = Some((map.origin, map.extent));
     }
 

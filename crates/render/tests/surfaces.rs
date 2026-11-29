@@ -165,6 +165,7 @@ fn surface_detail_rubber_decals_and_ground_map() {
             rows: 4,
             texels: vec![[t[0], t[1], 128, 255]; 16],
             cover: Vec::new(),
+            cover_tones: apex_render::DEFAULT_COVER_TONES,
         };
         r.set_ground_map(&map).unwrap();
         patch(&shoot(&mut r), 0.0, 0.0).0

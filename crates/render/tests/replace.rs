@@ -82,7 +82,7 @@ fn switching_tracks_leaves_nothing_behind() {
 
     let decal = Decal { corners: [Vec3::new(3.0, -0.2, 0.0), Vec3::new(3.0, 0.2, 0.0), Vec3::new(4.0, 0.2, 0.0), Vec3::new(4.0, -0.2, 0.0)], opacity: [1.0; 2], distance: [0.0, 1.0] };
     let rubber = TrackMap { length: 1000.0, half_width: 8.0, columns: 512, rows: 16, rubber: vec![80; 512 * 16] };
-    let ground = GroundMap { origin: [-500.0, -500.0], cell: 2.0, columns: 500, rows: 500, texels: vec![[128, 128, 128, 255]; 500 * 500], cover: Vec::new() };
+    let ground = GroundMap { origin: [-500.0, -500.0], cell: 2.0, columns: 500, rows: 500, texels: vec![[128, 128, 128, 255]; 500 * 500], cover: Vec::new(), cover_tones: apex_render::DEFAULT_COVER_TONES };
     let car = sphere(0.3, 16);
     let mut car_ids = Vec::new();
     let mut held = Vec::new();

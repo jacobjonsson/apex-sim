@@ -43,11 +43,11 @@ fn enter_root(ws: &Workspace) -> Result<(), String> {
     std::env::set_current_dir(ws.root()).map_err(|e| format!("{}: {e}", ws.root().display()))
 }
 
-pub const BUILD_USAGE: &str = "usage: track-editor build TRACK [--apply] [--out DIR] [--no-edits | --edits FILE] [--summary FILE]
+pub const BUILD_USAGE: &str = "usage: track-editor build TRACK [--apply] [--out DIR] [--far] [--no-edits | --edits FILE] [--summary FILE]
   a preview build into out/track-editor/<id>/preview/ (or --out DIR): data/ and the library are left alone,
   its summary in out/track-editor/<id>/preview-summary.json (apply-summary.json with --apply), where the
   editor's Last build panel reads it, unless --out or --summary FILE says otherwise;
-  the far land is copied from data/. --apply builds into data/ as the sim loads it (the far land too) and
+  the far land is copied from data/ (--far: built into the preview from its inputs too). --apply builds into data/ as the sim loads it (the far land too) and
   writes the library entry: only with Jacob's OK (Zandvoort's files are the FF1600 envelope's frozen inputs).
   TRACK: a track's id or a recipe's path.";
 
@@ -57,7 +57,7 @@ pub fn build(ws: &Workspace, args: &[String]) -> Result<(), String> {
         outln!("{BUILD_USAGE}");
         return Ok(());
     }
-    a.only(&["--apply", "--out", "--no-edits", "--edits", "--summary"]).map_err(|e| format!("{}\n{BUILD_USAGE}", e.lines().next().unwrap_or("")))?;
+    a.only(&["--apply", "--out", "--no-edits", "--edits", "--summary", "--far"]).map_err(|e| format!("{}\n{BUILD_USAGE}", e.lines().next().unwrap_or("")))?;
     let [track] = a.positional.as_slice() else { return Err(format!("build needs one TRACK\n{BUILD_USAGE}")) };
     if a.has("--apply") && crate::watch::apply_forbidden() {
         return Err(format!("--apply is refused here ({} is set: an agent started by track-editor watch never writes data/); preview, and ask Jacob to apply", crate::watch::NO_APPLY));
@@ -79,7 +79,7 @@ pub fn build(ws: &Workspace, args: &[String]) -> Result<(), String> {
         None => None,
     };
     enter_root(ws)?;
-    let opts = pipeline::BuildOptions { out, edits, no_edits: a.has("--no-edits"), ..pipeline::BuildOptions::new("data", recipe) };
+    let opts = pipeline::BuildOptions { out, edits, no_edits: a.has("--no-edits"), far: a.has("--far"), ..pipeline::BuildOptions::new("data", recipe) };
     let summary = pipeline::build(&opts);
     if let Some(p) = &summary_path {
         summary.write(p)?;

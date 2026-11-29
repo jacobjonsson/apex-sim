@@ -24,6 +24,10 @@ output = "tracks/nurburgring_gp"
 bbox = [50.3225, 6.9320, 50.3391, 6.9521]
 raw = "raw/nurburgring_gp"
 
+# The ground's cover classes (APE-432): bare earth, long grass and scrub, in
+# the Eifel's meadows and woods.
+region = "temperate"
+
 # Ground and surface from Rhineland-Palatinate's DGM1 and DOM1 (1 m, from
 # LiDAR, flown 2025), 1 km GeoTIFF tiles on ETRS89 / UTM 32N found by name
 # in the LVermGeo's download folders and assembled by fetch. Heights above

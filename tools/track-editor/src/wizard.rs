@@ -19,6 +19,7 @@ static LAST_SEARCH: Mutex<Option<Instant>> = Mutex::new(None);
 pub const MARK: &str = "# Written by the track editor's import wizard";
 const MAX_TRIES: usize = 80;
 const MAX_CANDIDATES: usize = 12;
+const MEDITERRANEAN_SCRUB: f64 = 0.4;
 
 type Answer = Result<Response, Response>;
 
@@ -571,7 +572,7 @@ pub fn source_json(s: Source, lat: f64, lon: f64) -> Value {
 }
 
 fn photo_credit(s: Source) -> Option<String> {
-    s.photo().map(|p| p.credits().trim().trim_start_matches("Asphalt edges: ").to_string())
+    s.photo().map(|p| p.credits(&[]).trim().trim_start_matches("Asphalt edges: ").to_string())
 }
 
 fn sources(r: &Request) -> Answer {
@@ -763,6 +764,12 @@ pub fn recipe_text(i: &RecipeInput, s: Source, today: &str) -> Result<String, St
     t.push_str(&format!("name = {}\noutput = {}\n\n", q(name), q(&format!("tracks/{id}"))));
     t.push_str("# Area to fetch: [south, west, north, east], WGS84 degrees: the lap's ways\n# with some 150 m round them.\n");
     t.push_str(&format!("bbox = [{bs:.4}, {bw:.4}, {bn:.4}, {be:.4}]\nraw = {}\n\n", q(&format!("raw/{id}"))));
+    let region = ground_region(i, s);
+    t.push_str(&comment(&format!(
+        "The ground's cover classes (APE-432): {} (dunes, mediterranean or temperate; guessed from where the circuit is: change it if the photo shows otherwise).",
+        region.classes().names[..3].join(", ")
+    )));
+    t.push_str(&format!("region = {}\n\n", q(region.name())));
 
     t.push_str(&comment(&format!(
         "Ground{} from {} On {}; heights above {}. {}.",
@@ -949,6 +956,11 @@ pub fn far_box(i: &RecipeInput, s: Source, f: &FarInput) -> Result<[f64; 4], Str
     Ok(g)
 }
 
+fn ground_region(i: &RecipeInput, s: Source) -> apex_track::GroundRegion {
+    let [south, west, north, east] = i.bbox;
+    apex_track::GroundRegion::guess(0.5 * (south + north), 0.5 * (west + east), s == Source::Ahn4)
+}
+
 fn far_text(i: &RecipeInput, s: Source, f: &FarInput) -> Result<String, String> {
     let located = s.located(i.bbox);
     let g = far_box(i, s, f)?;
@@ -982,8 +994,14 @@ fn far_text(i: &RecipeInput, s: Source, f: &FarInput) -> Result<String, String> 
     if let Some(sea) = f.sea {
         t.push_str(&format!("# The sea's level where the square reaches it [m].\nsea = {sea:.1}\n"));
     }
-    t.push_str(&comment("What OpenStreetMap leaves unmapped here: the share of its fields under crops, and their width [m] (set from the region's farming)."));
-    t.push_str(&format!("unmapped = {{ arable = {arable:?}, field = {field:.1} }}\n\n"));
+    if ground_region(i, s) == apex_track::GroundRegion::Mediterranean {
+        let scrub = (1.0 - arable).min(MEDITERRANEAN_SCRUB);
+        t.push_str(&comment("What OpenStreetMap leaves unmapped here: the share of its fields under crops, their width [m] (set from the region's farming), and the share that is scrub (garrigue: the rough fields first)."));
+        t.push_str(&format!("unmapped = {{ arable = {arable:?}, field = {field:.1}, scrub = {scrub:?} }}\n\n"));
+    } else {
+        t.push_str(&comment("What OpenStreetMap leaves unmapped here: the share of its fields under crops, and their width [m] (set from the region's farming)."));
+        t.push_str(&format!("unmapped = {{ arable = {arable:?}, field = {field:.1} }}\n\n"));
+    }
     Ok(t)
 }
 

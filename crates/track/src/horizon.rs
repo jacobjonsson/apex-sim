@@ -50,6 +50,7 @@ pub struct Horizon {
     mean: f64,
     relief: f64,
     pub measured: Option<Measured>,
+    pub region: crate::GroundRegion,
 }
 
 pub const MEASURED_TAPER: f64 = 1000.0;
@@ -279,7 +280,7 @@ impl Horizon {
         let (lo, hi) = edge[1].iter().fold((f64::MAX, f64::MIN), |(lo, hi), &z| (lo.min(z), hi.max(z)));
         let relief = (0.8 * (hi - lo)).clamp(6.0, 45.0);
         let centre = [0.5 * (core[0] + core[2]), 0.5 * (core[1] + core[3])];
-        let mut h = Self { core, inner, centre, fields: Vec::new(), hedgerows: Vec::new(), trees: Vec::new(), edge, mean, relief, measured: None };
+        let mut h = Self { core, inner, centre, fields: Vec::new(), hedgerows: Vec::new(), trees: Vec::new(), edge, mean, relief, measured: None, region: scenery.region };
         match &scenery.far {
             Some(far) => {
                 let mut m = h.measure(far.clone(), &raw);

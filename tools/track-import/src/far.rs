@@ -748,11 +748,13 @@ fn find_water(i: &Inputs, report: &mut Vec<String>) -> (Vec<u8>, Raster) {
 pub struct Unmapped {
     pub arable: f64,
     pub field: f64,
+    #[serde(default)]
+    pub scrub: f64,
 }
 
 impl Default for Unmapped {
     fn default() -> Self {
-        Self { arable: 0.5, field: 300.0 }
+        Self { arable: 0.5, field: 300.0, scrub: 0.0 }
     }
 }
 
@@ -879,6 +881,8 @@ fn infer_unmapped(i: &Inputs, cells: &mut [u8], chm: &[f64], g: (f64, f64, f64, 
     let total: usize = fields.iter().map(|f| f.0).sum();
     let free = total - small - paddock - rough;
     let p = (unmapped.arable * total as f64 / free.max(1) as f64).clamp(0.0, 1.0);
+    let rough_scrub = if unmapped.scrub > 0.0 { rough } else { 0 };
+    let q = ((unmapped.scrub * total as f64 - rough_scrub as f64) / free.max(1) as f64).clamp(0.0, 1.0 - p);
     let uses: Vec<u8> = fields
         .iter()
         .zip(&sure)
@@ -886,17 +890,26 @@ fn infer_unmapped(i: &Inputs, cells: &mut [u8], chm: &[f64], g: (f64, f64, f64, 
         .map(|(k, (f, &grass))| {
             let h = f.3.wrapping_add(k as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
             let h = h ^ (h >> 32);
-            let land = if !grass && ((h & 0xFFFF_FFFF) as f64 / 4_294_967_296.0) < p { LandUse::Arable } else { LandUse::Pasture };
+            let draw = (h & 0xFFFF_FFFF) as f64 / 4_294_967_296.0;
+            let rough_field = f.1 as f64 > ROUGH_SHARE * f.0 as f64 && !(f.2 && f.0 < PADDOCK);
+            let land = if unmapped.scrub > 0.0 && (rough_field || (!grass && draw >= p && draw < p + q)) {
+                LandUse::Scrub
+            } else if !grass && draw < p {
+                LandUse::Arable
+            } else {
+                LandUse::Pasture
+            };
             land as u8 | (((h >> 40) & 0x0F) as u8) << 4
         })
         .collect();
     let mut inferred = vec![false; n_cells];
-    let mut arable = 0usize;
+    let (mut arable, mut scrub) = (0usize, 0usize);
     for k in 0..n_cells {
         if label[k] != u32::MAX {
             cells[k] = uses[label[k] as usize];
             inferred[k] = true;
             arable += usize::from(LandUse::from_code(cells[k]) == LandUse::Arable);
+            scrub += usize::from(LandUse::from_code(cells[k]) == LandUse::Scrub);
         }
     }
     let unmapped_cells = cells.iter().zip(&inferred).filter(|&(&c, &f)| f || LandUse::from_code(c) == LandUse::Unmapped).count();
@@ -908,13 +921,20 @@ fn infer_unmapped(i: &Inputs, cells: &mut [u8], chm: &[f64], g: (f64, f64, f64, 
         split,
         span,
         pc(arable),
-        pc(total - arable),
+        pc(total - arable - scrub),
         pc(small),
         pc(paddock),
         pc(rough),
         100.0 * unmapped.arable,
         pc(unmapped_cells - total)
     ));
+    if unmapped.scrub > 0.0 {
+        report.push(format!(
+            "  scrub: {:.0} % of the unmapped land (the region's {:.0} %: the rough fields first, then fields drawn after the crops), not grass",
+            pc(scrub),
+            100.0 * unmapped.scrub
+        ));
+    }
     inferred
 }
 
@@ -1477,7 +1497,7 @@ mod tests {
         let dtm = raster(cols, rows, |_, _| 20.0);
         let dsm = raster(cols, rows, |x, _| if (1500.0..1510.0).contains(&x) { 22.0 } else { 20.0 });
         let to_grid = |p: &(f64, f64)| (p.1, p.0);
-        let i = inputs(&dtm, &dsm, &to_grid, Unmapped { arable: 0.8, field: 300.0 });
+        let i = inputs(&dtm, &dsm, &to_grid, Unmapped { arable: 0.8, field: 300.0, scrub: 0.0 });
         let chm: Vec<f64> = (0..cols * rows).map(|k| f64::from(dsm.data[k] - dtm.data[k])).collect();
         let mut cells = vec![0u8; cols * rows];
         let mut chm = chm;
@@ -1503,5 +1523,30 @@ mod tests {
         let tones: std::collections::HashSet<u8> = cells.iter().map(|c| c >> 4).collect();
         assert!(tones.len() > 8, "{} tones", tones.len());
         assert!(report[0].starts_with("unmapped land: 100 %"), "{report:?}");
+    }
+
+    #[test]
+    fn unmapped_land_becomes_scrub_where_the_region_has_it() {
+        let (cols, rows) = (300, 300);
+        let dtm = raster(cols, rows, |_, _| 20.0);
+        let to_grid = |p: &(f64, f64)| (p.1, p.0);
+        let i = inputs(&dtm, &dtm, &to_grid, Unmapped { arable: 0.3, field: 150.0, scrub: 0.5 });
+        let mut chm = vec![0.0; cols * rows];
+        for r in 0..rows {
+            for c in 0..30 {
+                chm[r * cols + c] = 0.6;
+            }
+        }
+        for r in 0..rows {
+            chm[r * cols + 30] = 2.0;
+        }
+        let mut cells = vec![0u8; cols * rows];
+        let mut report = Vec::new();
+        infer_unmapped(&i, &mut cells, &chm, (0.0, 3000.0, 10.0, cols, rows), &mut report);
+        let count = |u: LandUse| cells.iter().filter(|&&c| LandUse::from_code(c) == u).count() as f64 / (cols * rows) as f64;
+        assert!(cells.chunks(cols).all(|row| row[..30].iter().all(|&c| LandUse::from_code(c) == LandUse::Scrub)), "the rough strip is scrub");
+        assert!((0.4..0.6).contains(&count(LandUse::Scrub)), "{:.2} scrub: {report:?}", count(LandUse::Scrub));
+        assert!((0.2..0.4).contains(&count(LandUse::Arable)), "{:.2} arable: {report:?}", count(LandUse::Arable));
+        assert!(report.iter().any(|l| l.contains("scrub:")), "{report:?}");
     }
 }

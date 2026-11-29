@@ -22,6 +22,10 @@ output = "tracks/magny_cours"
 bbox = [46.8577, 3.1580, 46.8698, 3.1712]
 raw = "raw/magny_cours"
 
+# The ground's cover classes (APE-432): bare earth, long grass and scrub, in
+# the Nievre's fields and woods.
+region = "temperate"
+
 # Ground and surface from IGN's LiDAR HD (0.5 m MNT and MNS), from the
 # Geoplateforme's WMS-R reprojected to WGS84 / UTM 31N, in tiles of 1 km
 # assembled by fetch. Heights above NGF-IGN69. Licence Ouverte Etalab 2.0.

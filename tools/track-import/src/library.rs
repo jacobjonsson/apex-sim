@@ -19,6 +19,7 @@ pub struct Sources {
     pub terrain: crate::terrain::Source,
     pub intensity_years: Vec<String>,
     pub photo: bool,
+    pub photo_years: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +50,7 @@ impl Entry {
             ));
         }
         if sources.photo {
-            credits.push_str(&crate::photo::Service::of(sources.terrain).credits());
+            credits.push_str(&crate::photo::Service::of(sources.terrain).credits(&sources.photo_years));
         }
         credits.push_str(" Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey");
         if let Some(note) = &info.note {
