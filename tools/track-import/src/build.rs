@@ -66,6 +66,10 @@ const EDGE_SIGMA: f64 = 15.0;
 const SHIFT_LIMIT: f64 = 3.0;
 const WIDTH_BELOW: f64 = 1.5;
 const WIDTH_ABOVE: f64 = 3.5;
+const WIDTH_BELOW_MEASURED: f64 = 3.5;
+const FLOOR_RUN: f64 = 25.0;
+const FLOOR_SHARE: f64 = 0.9;
+const FLOOR_EASE: f64 = 10.0;
 const CENTRE_SIGMA: f64 = 4.0;
 const FIT_INSET: f64 = 0.6;
 const ROBUST_ABOVE: f64 = 0.2;
@@ -126,6 +130,13 @@ impl Heightmap {
     pub fn bytes(&self) -> Vec<u8> {
         self.z.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
+
+    pub fn fade(&self, k: usize) -> f64 {
+        let (ix, iy) = (k % self.cols, k / self.cols);
+        let border = (ix.min(self.cols - 1 - ix) as f64).min(iy.min(self.rows - 1 - iy) as f64) * self.cell;
+        let t = (border / FADE).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
 }
 
 pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Raster, settings: &Settings) -> Result<Built, String> {
@@ -158,9 +169,9 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
             .collect();
         (second, shift, (base, base_lefts))
     };
-    let EdgePass { mut width, mut limits, measured_hits, hand, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, hits, sources, cuts, .. } = pass;
-    report.extend(straighten(&pts, &pass_base, &measured_hits, (typical, settings.start), (&mut shift, &mut width, &mut limits)));
-    let hand_weight = hand_edges(&pts, &lefts, &pass_base, (&measured_hits, &hand), typical, (&mut shift, &mut width, &mut limits));
+    let EdgePass { mut width, floor, mut limits, measured_hits, hand, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, hits, sources, cuts, .. } = pass;
+    report.extend(straighten(&pts, &pass_base, &measured_hits, (typical, &floor, settings.start), (&mut shift, &mut width, &mut limits)));
+    let hand_weight = hand_edges(&pts, &lefts, &pass_base, (&measured_hits, &hand), (typical, &floor), (&mut shift, &mut width, &mut limits));
     let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, (edges, &[]), &EdgeSource::NONE, &[], settings.width, n).ok().map(|g| g.found) };
     for (f, set) in forced.iter().zip(&forced_set) {
         report.push(format!("edge drawn by hand on the {}: {set} stations", if f.left { "left" } else { "right" }));
@@ -392,20 +403,16 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         .collect();
     let profile: Vec<[f64; PROFILE]> = profile.iter().step_by(KNOT_EVERY).copied().collect();
 
-    let mut z = Vec::with_capacity(cols * rows);
+    let mut heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z: vec![0; cols * rows] };
     for (k, h) in ground.iter().enumerate() {
-        let (ix, iy) = (k % cols, k / cols);
-        let border = (ix.min(cols - 1 - ix) as f64).min(iy.min(rows - 1 - iy) as f64) * cell;
-        let t = (border / FADE).clamp(0.0, 1.0);
-        let v = (h.map_or(0.0, |h| h - datum) * t * t * (3.0 - 2.0 * t) / HEIGHT_SCALE).round();
-        z.push(v.clamp(0.0, f64::from(i16::MAX)) as i16);
+        let v = (h.map_or(0.0, |h| h - datum) * heightmap.fade(k) / HEIGHT_SCALE).round();
+        heightmap.z[k] = v.clamp(0.0, f64::from(i16::MAX)) as i16;
     }
     let missing = ground.iter().filter(|h| h.is_none()).count();
     if missing > 0 {
         report.push(format!("ground: {missing} samples outside the LiDAR tile set to the lowest height"));
     }
     report.push(format!("ground {cols} x {rows} samples every {cell} m ({:.0} x {:.0} m), faded to z = 0 over the outer {FADE:.0} m", (cols - 1) as f64 * cell, (rows - 1) as f64 * cell));
-    let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
     let stations: Vec<[f64; 5]> = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
     let fits = FitColumns { rms: fit_rms, refit, despiked };
     let mut provenance = provenance(&centre, &lefts, start, &pass_base, (&hits, &sources), &shift, (&limits, &bent), fits);
@@ -596,6 +603,7 @@ fn nearest_edge(p: P, dir: P, edges: &[(P, P)]) -> Option<f64> {
 
 struct EdgePass {
     width: Vec<f64>,
+    floor: Vec<f64>,
     shift: Vec<f64>,
     limits: Vec<Limits>,
     measured_hits: Vec<[Option<f64>; 2]>,
@@ -891,12 +899,15 @@ fn edge_pass(base: &[P], lefts: &[P], (edges, caps): (&[(P, P)], &[Vec<P>]), int
             [None, None] => None,
         })
         .collect();
+    let photo_both: Vec<bool> = (0..n).map(|i| (0..2).all(|side| band[i][side] && !cut[i][side] && measured_hits[i][side].is_some())).collect();
+    let floor = width_floors(&photo_both, typical);
     let mut limits = vec![Limits::NONE; n];
     let width: Vec<f64> = smooth_closed(&fill_gaps(&width_raw, typical), EDGE_SIGMA / DS)
         .into_iter()
+        .zip(&floor)
         .zip(&mut limits)
-        .map(|(w, lim)| {
-            let held = w.clamp(typical - WIDTH_BELOW, typical + WIDTH_ABOVE);
+        .map(|((w, &low), lim)| {
+            let held = w.clamp(low, typical + WIDTH_ABOVE);
             if held < w {
                 lim.add(Limits::BAND_MAX);
             } else if held > w {
@@ -918,6 +929,7 @@ fn edge_pass(base: &[P], lefts: &[P], (edges, caps): (&[(P, P)], &[Vec<P>]), int
         .collect();
     Ok(EdgePass {
         width,
+        floor,
         shift,
         limits,
         measured_hits,
@@ -936,11 +948,24 @@ fn edge_pass(base: &[P], lefts: &[P], (edges, caps): (&[(P, P)], &[Vec<P>]), int
     })
 }
 
+fn width_floors(photo_both: &[bool], typical: f64) -> Vec<f64> {
+    let n = photo_both.len();
+    let reach = (FLOOR_RUN / DS).round() as isize;
+    let need = FLOOR_SHARE * (2 * reach + 1) as f64;
+    let lowered: Vec<f64> = (0..n)
+        .map(|i| {
+            let seen = (-reach..=reach).filter(|&k| photo_both[(i as isize + k).rem_euclid(n as isize) as usize]).count();
+            f64::from(u8::from(seen as f64 >= need))
+        })
+        .collect();
+    smooth_closed(&lowered, FLOOR_EASE / DS).into_iter().map(|x| typical - WIDTH_BELOW - (WIDTH_BELOW_MEASURED - WIDTH_BELOW) * x.clamp(0.0, 1.0)).collect()
+}
+
 const HAND_EASE: f64 = 15.0;
 const HAND_SIGMA: f64 = 2.0;
 const HAND_MIN_WIDTH: f64 = 4.0;
 
-fn hand_edges(pts: &[P], lefts: &[P], base: &(Vec<P>, Vec<P>), (measured, hand): (&[Sides], &[Sides]), typical: f64, (shift, width, limits): (&mut [f64], &mut [f64], &mut [Limits])) -> Vec<f64> {
+fn hand_edges(pts: &[P], lefts: &[P], base: &(Vec<P>, Vec<P>), (measured, hand): (&[Sides], &[Sides]), (typical, floor): (f64, &[f64]), (shift, width, limits): (&mut [f64], &mut [f64], &mut [Limits])) -> Vec<f64> {
     let n = pts.len();
     if hand.iter().all(|h| h[0].is_none() && h[1].is_none()) {
         return Vec::new();
@@ -972,13 +997,14 @@ fn hand_edges(pts: &[P], lefts: &[P], base: &(Vec<P>, Vec<P>), (measured, hand):
         let found: Vec<Option<f64>> = (0..n).map(|i| measured[i][side].map(|t| offset(i, side, t))).collect();
         smooth_closed(&fill_gaps(&found, 0.5 * typical), EDGE_SIGMA / DS)
     });
-    let (half_min, half_max) = (0.5 * (typical - WIDTH_BELOW), 0.5 * (typical + WIDTH_ABOVE));
+    let half_max = 0.5 * (typical + WIDTH_ABOVE);
     let mut out = vec![0.0; n];
     for i in 0..n {
         let a = weight[i][0].max(weight[i][1]);
         if a == 0.0 {
             continue;
         }
+        let half_min = 0.5 * floor[i];
         out[i] = a;
         if a >= 1.0 {
             limits[i] = limits[i].without(Limits::BAND_MAX).without(Limits::BAND_MIN).without(Limits::SHIFT);
@@ -1084,7 +1110,7 @@ fn robust_edge_line(samples: &[(f64, f64)]) -> Option<EdgeLine> {
     Some(EdgeLine { at, slope, kept: kept.len(), rms })
 }
 
-fn straighten(pts: &[P], base: &(Vec<P>, Vec<P>), measured: &[Sides], (typical, start): (f64, P), (shift, width, limits): (&mut [f64], &mut [f64], &mut [Limits])) -> Vec<String> {
+fn straighten(pts: &[P], base: &(Vec<P>, Vec<P>), measured: &[Sides], (typical, floor, start): (f64, &[f64], P), (shift, width, limits): (&mut [f64], &mut [f64], &mut [Limits])) -> Vec<String> {
     let n = pts.len();
     let first = (0..n).min_by(|&a, &b| dist(pts[a], start).total_cmp(&dist(pts[b], start))).unwrap_or(0);
     let lap_s = |i: usize| {
@@ -1122,7 +1148,7 @@ fn straighten(pts: &[P], base: &(Vec<P>, Vec<P>), measured: &[Sides], (typical, 
                     held.add(Limits::SHIFT);
                 }
                 let line_width = l_edge - r_edge;
-                let fit_width = line_width.clamp(typical - WIDTH_BELOW, typical + WIDTH_ABOVE);
+                let fit_width = line_width.clamp(floor[i], typical + WIDTH_ABOVE);
                 if fit_width != line_width {
                     held.add(if fit_width > line_width { Limits::BAND_MIN } else { Limits::BAND_MAX });
                 }
@@ -1791,7 +1817,7 @@ mod tests {
         let measured: Vec<[Option<f64>; 2]> = (0..n).map(|i| [Some(5.0), right_measured(i)]).collect();
         let drawn: Vec<[Option<f64>; 2]> = (0..n).map(|i| if (150..250).contains(&i) { hand } else { [None, None] }).collect();
         let (mut shift, mut width, mut limits) = (vec![0.0; n], vec![10.0; n], vec![Limits::NONE; n]);
-        let weight = hand_edges(&pts, &lefts, &base, (&measured, &drawn), 10.0, (&mut shift, &mut width, &mut limits));
+        let weight = hand_edges(&pts, &lefts, &base, (&measured, &drawn), (10.0, &vec![10.0 - WIDTH_BELOW; n]), (&mut shift, &mut width, &mut limits));
         (shift, width, limits, weight)
     }
 
@@ -1822,6 +1848,20 @@ mod tests {
         assert!((right - 0.5 * (10.0 - WIDTH_BELOW)).abs() < 1e-9, "{right}");
         assert!(limits[200].has(Limits::BAND_MIN) && limits[200].names() == "band_min");
         assert!((0.5 * width[160] - shift[160] - 5.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn the_width_floor_drops_only_along_a_run_measured_on_both_sides() {
+        let n = 600;
+        let both: Vec<bool> = (0..n).map(|i| (200..400).contains(&i) && i != 300 && i != 320).collect();
+        let floor = width_floors(&both, 11.0);
+        let (high, low) = (11.0 - WIDTH_BELOW, 11.0 - WIDTH_BELOW_MEASURED);
+        assert!((floor[300] - low).abs() < 1e-6 && (floor[250] - low).abs() < 1e-6, "{} {}", floor[300], floor[250]);
+        assert!((floor[100] - high).abs() < 1e-9 && (floor[500] - high).abs() < 1e-9);
+        assert!(floor[200] > low + 0.5 && floor[200] < high, "{}", floor[200]);
+        assert!(floor.windows(2).all(|w| (w[1] - w[0]).abs() < 0.2));
+        let sparse: Vec<bool> = (0..n).map(|i| i % 4 != 0).collect();
+        assert!(width_floors(&sparse, 11.0).iter().all(|&f| (f - high).abs() < 1e-9));
     }
 
     fn stadium_outline(straight: f64, r: f64) -> Vec<P> {
@@ -1858,7 +1898,7 @@ mod tests {
             .collect();
         let wave: Vec<f64> = (0..n).map(|i| if pts[i].1.abs() < 1e-6 { 0.8 * (pts[i].0 / 15.0).sin() } else { 0.5 }).collect();
         let (mut shift, mut width, mut limits) = (wave.clone(), vec![10.0; n], vec![Limits::NONE; n]);
-        let report = straighten(&pts, &(pts.clone(), lefts), &measured, (10.0, (250.0, 0.0)), (&mut shift, &mut width, &mut limits));
+        let report = straighten(&pts, &(pts.clone(), lefts), &measured, (10.0, &vec![10.0 - WIDTH_BELOW; n], (250.0, 0.0)), (&mut shift, &mut width, &mut limits));
         assert_eq!(report.len(), 2, "{report:?}");
         assert!(report[0].contains("edges fitted with straight lines"), "{report:?}");
         for i in (0..n).filter(|&i| on_straight(i)) {

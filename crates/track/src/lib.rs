@@ -2673,7 +2673,7 @@ mod tests {
         let t = Track::load(&data(), "tracks/zandvoort.toml").expect("track loads");
         assert!((t.length() - 4259.0).abs() < 25.0, "{} m", t.length());
         let (narrow, wide) = t.edge_offset_range();
-        assert!(narrow > 4.5 && wide < 7.5, "{narrow} .. {wide}");
+        assert!(narrow > 3.8 && wide < 7.5, "{narrow} .. {wide}");
         let crossings = t.close_approaches(2.0 * (wide + t.definition.kerb_width) + 4.0);
         assert!(crossings.is_empty(), "track overlaps itself: {crossings:?}");
         for st in t.stations().iter().skip(3).step_by(7) {
@@ -3155,6 +3155,6 @@ mod height_tests {
                 digest.bytes(&v.to_bits().to_le_bytes());
             }
         }
-        assert_eq!((paved, digest.finish()), (103_156, 13_079_617_365_987_809_239), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455); the kerbs beside the MSC and Rolex paved run-off meet it, not grass (up to 3.5 cm, five kerb-end points now on the run-off, two on a kerb, APE-364); the last bits of sin, exp and powf as the portable maths library rounds them (APE-487); the pit lane 42 m shorter, entering at s 4000 and trimmed to the gore's line, the rail and the lap's edge, and the edges on the run to the line on the painted lines (APE-488, APE-490); the pit lane from the pit wall's face beside the run to the line (APE-491); the photo edges measured against a kerb or line with dark ground beyond it, the S after Mastersbocht up to 2.8 m wider on the left (APE-384)");
+        assert_eq!((paved, digest.finish()), (102_132, 6_339_502_708_212_597_270), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455); the kerbs beside the MSC and Rolex paved run-off meet it, not grass (up to 3.5 cm, five kerb-end points now on the run-off, two on a kerb, APE-364); the last bits of sin, exp and powf as the portable maths library rounds them (APE-487); the pit lane 42 m shorter, entering at s 4000 and trimmed to the gore's line, the rail and the lap's edge, and the edges on the run to the line on the painted lines (APE-488, APE-490); the pit lane from the pit wall's face beside the run to the line (APE-491); the photo edges measured against a kerb or line with dark ground beyond it, the S after Mastersbocht up to 2.8 m wider on the left (APE-384); the asphalt down to 7.9 m wide where both edges are measured, 1-2 m narrower through Hunserug, Slotemakerbocht and Scheivlak (APE-493), the left edge on the painted line before the S after Mastersbocht (APE-492), no paved band of one sample at a gravel trap's end (APE-493)");
     }
 }

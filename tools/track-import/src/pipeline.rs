@@ -1,7 +1,7 @@
 use crate::apply::{self, Outcome};
 use crate::edits::{self, Edits};
 use crate::recipe::{BarrierSource, KerbSource, Recipe, RunoffSource, load_recipe};
-use crate::{barriers, build, cover, decks, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, provenance, runoff, scenery, stands};
+use crate::{barriers, build, cover, decks, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, ponds, provenance, runoff, scenery, stands};
 use apex_track::{Material, Track};
 
 use serde::Serialize;
@@ -288,6 +288,21 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
         println!("  {line}");
     }
 
+    let pond_dsm = if recipe.ponds { std::fs::read(raw.join(&recipe.dsm)).ok().map(|b| geotiff::Raster::read(&b)).transpose()? } else { None };
+    let ponds = match (&pond_dsm, recipe.ponds) {
+        (Some(dsm), true) => {
+            let mut found = found_ponds(dsm, &dtm, photo.as_ref(), &built, recipe.far.as_ref().and_then(|f| f.sea));
+            found.report.push(ponds::carve(&mut built.heightmap, built.origin, &found.ponds));
+            for line in &found.report {
+                println!("  {line}");
+            }
+            built.report.extend(found.report.iter().cloned());
+            found.ponds
+        }
+        (None, true) => return Err(format!("ponds = true: no surface model ({}; {})", recipe.dsm, fetch_hint(&recipe_path)).into()),
+        _ => Vec::new(),
+    };
+
     let recipe_out = data.join(&recipe.output);
     let stem = recipe_out.file_name().and_then(|s| s.to_str()).ok_or("bad output name")?.to_string();
     let (out, load_root, dir) = match &opts.out {
@@ -544,7 +559,8 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
             let stand_inputs = stands::Inputs { dtm: &dtm, dsm: &dsm, photo: photo.as_ref(), origin: (built.origin.0, built.origin.1), track };
             let mut stand_defs = recipe.stand.clone();
             apply::stands(&mut stand_defs, &edits.stands, &mut sum.edits);
-            let traced = stands::measure(&stand_inputs, &stand_defs);
+            let sun = stands::sun(&stand_inputs, &sc.buildings, &sc.trees, &stand_defs);
+            let traced = stands::measure(&stand_inputs, &stand_defs, sun.sun.as_ref());
             let (keep, replaced) = stands::replaced(&traced, &sc.buildings);
             let mapped_stands: Vec<(String, f64, f64)> = sc
                 .buildings
@@ -556,11 +572,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
             sc.buildings = keep.iter().map(|&k| all[k].clone()).collect();
             for (s, r) in traced.iter().zip(&replaced) {
                 let mut b = s.building.clone();
-                let from = match s.source {
-                    stands::Source::Dsm => format!("in the surface model, {:.1} m", b.height),
-                    stands::Source::Recipe => format!("not in the surface model (put up for the race): {:.1} m [est]", b.height),
-                    stands::Source::Rake => format!("not in the surface model (put up for the race): {:.1} m from its depth and rake [est]", b.height),
-                };
+                let from = s.source.note(b.height);
                 let gone = if r.is_empty() { String::new() } else { format!("; in place of {} mapped building(s)", r.len()) };
                 b.note = Some(format!("{} (traced on the 2024 photo): {from}{gone}", s.name));
                 sc.buildings.push(b);
@@ -575,7 +587,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                 );
             }
             std::fs::create_dir_all(&dir)?;
-            let mut stands_text = stands::text(&traced, &replaced, &mapped_stands);
+            let mut stands_text = stands::text(&traced, &replaced, &mapped_stands, &sun);
             if let Some((w, hh, rgb, [x0, y1])) = stands::overview(&stand_inputs, &traced, &sc.buildings) {
                 std::fs::write(dir.join("stands.png"), diagnostics::png(w, hh, &rgb))?;
                 let _ = writeln!(stands_text, "
@@ -610,7 +622,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
                     ),
                     None => None,
                 };
-                let c = cover::measure(p, (built.origin.0, built.origin.1), track, far_land.as_ref(), (h.origin, h.cell, h.cols, h.rows));
+                let c = cover::measure(p, (built.origin.0, built.origin.1), track, far_land.as_ref(), (h.origin, h.cell, h.cols, h.rows), &ponds);
                 for line in &c.report {
                     println!("  {line}");
                 }
@@ -622,6 +634,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
                 std::fs::write(dir.join("cover.png"), diagnostics::png(*w, *hh, rgb))?;
                 std::fs::write(dir.join("cover.txt"), c.report.join("\n") + "\n")?;
             }
+            text.push_str(&ponds::table(&ponds, built.origin));
             if let Some(file) = &far_ref {
                 let _ = writeln!(text, "\n# The far land round the track (APE-130), and where this track's frame is on it:");
                 let _ = writeln!(text, "# Easting and northing on {}, and height above {datum} [m].", grid.name());
@@ -740,6 +753,14 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
 }
 
 const EDITS_JOIN: &str = " and the hand edits in ";
+
+fn found_ponds(dsm: &geotiff::Raster, dtm: &geotiff::Raster, photo: Option<&geotiff::Photo>, built: &build::Built, sea: Option<f64>) -> ponds::Found {
+    let h = &built.heightmap;
+    let (ox, oy) = (built.origin.0, built.origin.1);
+    let extent = [h.origin.0 + ox, h.origin.1 + oy, h.origin.0 + ox + (h.cols - 1) as f64 * h.cell, h.origin.1 + oy + (h.rows - 1) as f64 * h.cell];
+    let keep_off: Vec<([f64; 2], f64)> = built.stations.iter().step_by(2).map(|st| ([st[0], st[1]], 0.5 * st[4] + ponds::TRACK_CLEARANCE)).collect();
+    ponds::find(&ponds::Inputs { dsm, dtm, photo, extent, sea, keep_off: &keep_off })
+}
 
 fn generated_by(source: &str) -> String {
     if source.contains(EDITS_JOIN) {

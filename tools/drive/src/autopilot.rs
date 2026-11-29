@@ -437,7 +437,7 @@ impl Autopilot {
     pub fn line_error(&self, track: &Track, loc: apex_track::Location) -> f64 {
         match &self.plan {
             Some(plan) => loc.offset - interp(&plan.line.offsets, loc.s / (track.length() / track.stations().len() as f64)),
-            None => loc.offset - self.offset,
+            None => loc.offset - on_asphalt(self.offset, track.stations()[loc.index].half_width),
         }
     }
 
@@ -480,7 +480,8 @@ impl Autopilot {
         let i = (s / ds).floor();
         let frac = s / ds - i;
         let (a, b) = (stations[i as usize % n], stations[(i as usize + 1) % n]);
-        let target = a.centre + (b.centre - a.centre) * frac + (a.left + (b.left - a.left) * frac) * self.offset;
+        let offset = on_asphalt(self.offset, a.half_width + (b.half_width - a.half_width) * frac);
+        let target = a.centre + (b.centre - a.centre) * frac + (a.left + (b.left - a.left) * frac) * offset;
         let to = car.pose().inverse_transform_point(target);
         let alpha = to.y.patan2(to.x);
         let p = &car.definition().params;
@@ -908,6 +909,13 @@ fn interp_dir(v: &[Vec3], u: f64) -> Vec3 {
     let f = u - i;
     let i = i as usize % n;
     (v[i] * (1.0 - f) + v[(i + 1) % n] * f).try_normalize().unwrap_or(v[i])
+}
+
+const INSIDE_THE_EDGE: f64 = 0.2;
+
+fn on_asphalt(offset: f64, half_width: f64) -> f64 {
+    let room = (half_width - INSIDE_THE_EDGE).max(0.0);
+    offset.clamp(-room, room)
 }
 
 #[cfg(test)]

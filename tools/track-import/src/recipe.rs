@@ -38,6 +38,8 @@ pub struct Recipe {
     #[serde(default)]
     pub bridges: bool,
     #[serde(default)]
+    pub ponds: bool,
+    #[serde(default)]
     pub kerbs: KerbSource,
     #[serde(default)]
     pub barriers: BarrierSource,

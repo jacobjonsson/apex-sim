@@ -1,4 +1,5 @@
 use crate::geotiff::Photo;
+use crate::ponds::{self, Pond};
 use apex_track::Track;
 use apex_track::far::{FarLand, LandUse};
 use std::fmt::Write as _;
@@ -15,6 +16,7 @@ pub enum Class {
     Paved = 3,
     Lawn = 4,
     Other = 5,
+    Water = 6,
 }
 
 const CLASSES: [Class; 5] = [Class::Sand, Class::Marram, Class::Scrub, Class::Paved, Class::Lawn];
@@ -62,11 +64,12 @@ enum From {
     Unsorted,
     FarLand,
     MownVerge,
+    Water,
 }
 
 const FILL_PASSES: usize = 12;
 
-pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&FarLand>, map: ((f64, f64), f64, usize, usize)) -> Cover {
+pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&FarLand>, map: ((f64, f64), f64, usize, usize), ponds: &[Pond]) -> Cover {
     let ((mx, my), mcell, mcols, mrows) = map;
     let step = (CELL / mcell).round().max(1.0) as usize;
     let cols = (mcols - 1) / step + 1;
@@ -79,6 +82,7 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
     let mut colour_sums = [[0u64; 3]; 5];
     let mut texel_class = vec![Class::Other; cols * rows];
     let strip = mown_strip(track, origin, cols, rows);
+    let wet = under_water(ponds, frame, origin, cols, rows);
     let mut by_use = [([0.0f64; 4], 0usize); 16];
     for r in 0..rows {
         for c in 0..cols {
@@ -86,6 +90,10 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
             let (x, y) = (origin.0 + c as f64 * CELL, origin.1 + r as f64 * CELL);
             if strip[k] {
                 from[k] = From::MownVerge;
+                continue;
+            }
+            if wet[k] {
+                from[k] = From::Water;
                 continue;
             }
             let mut counts = [0usize; 6];
@@ -154,7 +162,7 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
             }
         }
     }
-    let mut known: Vec<bool> = from.iter().map(|&f| f != From::Unsorted).collect();
+    let mut known: Vec<bool> = from.iter().map(|&f| !matches!(f, From::Unsorted | From::Water)).collect();
     for _ in 0..FILL_PASSES {
         let mut next = known.clone();
         for r in 0..rows {
@@ -169,7 +177,7 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
                     let (cc, rr) = (c as isize + dc, r as isize + dr);
                     if cc >= 0 && rr >= 0 && (cc as usize) < cols && (rr as usize) < rows {
                         let j = rr as usize * cols + cc as usize;
-                        if known[j] && from[j] != From::MownVerge {
+                        if known[j] && !matches!(from[j], From::MownVerge | From::Water) {
                             m += 1;
                             for q in 0..4 {
                                 sum[q] += u32::from(texels[j][q]);
@@ -187,11 +195,13 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
     }
     let count = |f: From| from.iter().filter(|&&g| g == f).count();
     let mut report = vec![format!(
-        "cover: {cols} x {rows} texels {CELL} m apart over the heightmap: {} from the photo, {} under shade or roofs there (filled from round about), {} beyond it from the far land, {} on the track's mown verge",
+        "cover: {cols} x {rows} texels {CELL} m apart over the heightmap: {} from the photo, {} under shade or roofs there (filled from round about), {} beyond it from the far land, {} on the track's mown verge, {} under the ponds' water ({:.3} km^2, their beds' cover from their banks)",
         count(From::Photo),
         count(From::Unsorted),
         count(From::FarLand),
-        count(From::MownVerge)
+        count(From::MownVerge),
+        count(From::Water),
+        count(From::Water) as f64 * CELL * CELL / 1e6
     )];
     let all: usize = totals.iter().sum();
     report.push(format!(
@@ -239,13 +249,28 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
             .join(", ")
     ));
     for (k, f) in from.iter().enumerate() {
-        if *f != From::Photo && *f != From::MownVerge {
+        if *f == From::Water {
+            texel_class[k] = Class::Water;
+        } else if *f != From::Photo && *f != From::MownVerge {
             let t = texels[k];
             texel_class[k] = if t.iter().all(|&v| v == 0) { Class::Lawn } else { CLASSES[(0..4).max_by_key(|&j| t[j]).unwrap_or(0)] };
         }
     }
     let image = picture(photo, frame, origin, cols, rows, &texel_class);
     Cover { origin, cols, rows, texels, report, image }
+}
+
+fn under_water(ponds: &[Pond], frame: (f64, f64), origin: (f64, f64), cols: usize, rows: usize) -> Vec<bool> {
+    let boxes: Vec<[f64; 4]> = ponds
+        .iter()
+        .map(|p| p.outline.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]))
+        .collect();
+    (0..cols * rows)
+        .map(|k| {
+            let (e, n) = (origin.0 + (k % cols) as f64 * CELL + frame.0, origin.1 + (k / cols) as f64 * CELL + frame.1);
+            ponds.iter().zip(&boxes).any(|(p, b)| e >= b[0] && e <= b[2] && n >= b[1] && n <= b[3] && ponds::contains(p, e, n))
+        })
+        .collect()
 }
 
 fn land_at(far: &FarLand, x: f64, y: f64) -> Option<LandUse> {
@@ -315,6 +340,7 @@ fn picture(photo: &Photo, frame: (f64, f64), origin: (f64, f64), cols: usize, ro
                 Class::Paved => [110, 110, 115],
                 Class::Lawn => [70, 160, 50],
                 Class::Other => [0, 0, 0],
+                Class::Water => [40, 80, 160],
             };
             let k = 3 * (row * w + cols + 4 + c);
             img[k..k + 3].copy_from_slice(&rgb);

@@ -93,6 +93,15 @@ pub struct SceneryFile {
     pub far: Option<crate::far::FarRef>,
     #[serde(default)]
     pub ground: Option<GroundRef>,
+    #[serde(default)]
+    pub pond: Vec<Pond>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pond {
+    pub level: f64,
+    pub outline: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -271,6 +280,7 @@ pub struct Scenery {
     pub measured_trees: bool,
     pub far: Option<std::sync::Arc<crate::far::FarLand>>,
     pub ground: Option<std::sync::Arc<GroundCover>>,
+    pub ponds: Vec<Pond>,
 }
 
 const BARRIER_STEP: f64 = 2.0;
@@ -432,6 +442,7 @@ impl Scenery {
             sc.barriers.extend(placed);
         }
 
+        sc.ponds = file.pond.iter().filter(|p| p.outline.len() >= 3 && p.level.is_finite()).cloned().collect();
         sc.gantry = place_gantry(track);
         sc.marshal_posts = place_marshal_posts(track, &near, &sc);
         sc.brake_boards = place_brake_boards(track, &near);
@@ -576,6 +587,49 @@ impl Blocked {
             x >= b[0] - margin && x <= b[2] + margin && y >= b[1] - margin && y <= b[3] + margin && (point_in_polygon(p, x, y) || distance_to_polygon(p, x, y) < margin)
         })
     }
+}
+
+pub fn simplify_ring(ring: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
+    let Some(&first) = ring.first() else { return Vec::new() };
+    let far = (0..ring.len()).max_by(|&a, &b| dist2(ring[a], first).total_cmp(&dist2(ring[b], first))).unwrap_or(0);
+    let mut out = simplify_line(&ring[..=far], tolerance);
+    let back: Vec<[f64; 2]> = ring[far..].iter().copied().chain([first]).collect();
+    out.extend(simplify_line(&back, tolerance).into_iter().skip(1));
+    out.pop();
+    out
+}
+
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+}
+
+fn simplify_line(p: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
+    if p.len() < 3 {
+        return p.to_vec();
+    }
+    let mut keep = vec![false; p.len()];
+    keep[0] = true;
+    keep[p.len() - 1] = true;
+    let mut stack = vec![(0, p.len() - 1)];
+    while let Some((a, b)) = stack.pop() {
+        let (pa, pb) = (p[a], p[b]);
+        let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
+        let len = dx.phypot(dy).max(1e-9);
+        let (mut worst, mut at) = (0.0, a);
+        for (k, q) in p.iter().enumerate().take(b).skip(a + 1) {
+            let d = ((q[0] - pa[0]) * dy - (q[1] - pa[1]) * dx).abs() / len;
+            if d > worst {
+                worst = d;
+                at = k;
+            }
+        }
+        if worst > tolerance {
+            keep[at] = true;
+            stack.push((a, at));
+            stack.push((at, b));
+        }
+    }
+    p.iter().zip(keep).filter(|(_, k)| *k).map(|(q, _)| *q).collect()
 }
 
 pub fn polygon_area(p: &[[f64; 2]]) -> f64 {
@@ -1559,8 +1613,14 @@ mod tests {
             trackside: TracksideSettings::default(),
             far: None,
             ground: None,
+            pond: vec![
+                Pond { level: 1.5, outline: vec![p(out(90.0)), p(out(90.0) + s.tangent * 20.0), p(out(110.0) + s.tangent * 20.0)] },
+                Pond { level: f64::NAN, outline: vec![p(out(90.0)), p(out(95.0)), p(out(99.0))] },
+                Pond { level: 1.5, outline: vec![p(out(90.0)), p(out(95.0))] },
+            ],
         };
         let sc = Scenery::build(&track, &file);
+        assert_eq!(sc.ponds, file.pond[..1]);
         check_clear_of_track(&track, &sc);
         let fences: Vec<&Barrier> = sc.barriers.iter().filter(|b| b.kind == BarrierKind::Fence).collect();
         assert_eq!(fences.len(), 2, "the fence across the track is cut in two");

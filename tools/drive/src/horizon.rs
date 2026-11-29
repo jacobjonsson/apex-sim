@@ -340,7 +340,7 @@ fn dune_mosaic(share: [f64; 4]) -> [f64; 3] {
     std::array::from_fn(|k| (0..4).map(|q| share[q] * DUNE_TONES[q][k]).sum())
 }
 
-const WATER: [f64; 3] = [0.018, 0.03, 0.032];
+pub(crate) const WATER: [f64; 3] = [0.018, 0.03, 0.032];
 
 fn lattice(lo: usize, hi: usize, step: usize) -> Vec<usize> {
     let mut v: Vec<usize> = (lo..hi).step_by(step).collect();
@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn procedural_far_land_meshes_are_unchanged() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let (file, want) = ("tracks/zandvoort.toml", [0x615c_aea0_b782_6ebdu64, 0x3ab5_a926_ce89_5f44, 0x9941_255d_0563_7a41]);
+        let (file, want) = ("tracks/zandvoort.toml", [0xde91_df3d_70bf_f030u64, 0xf998_125e_63e6_8151, 0xbe69_319a_7300_edd8]);
         let track = apex_track::Track::load(&data, file).unwrap();
         let mut scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
         scenery.far = None;
