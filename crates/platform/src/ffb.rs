@@ -708,9 +708,11 @@ mod tests {
             output_tap: streamer.take_producer(1),
             ..Default::default()
         };
+        const FRESH_TICKS: u64 = 300;
         let mut ffb = ForceFeedback::start_simulated(config, axis.clone(), Duration::from_micros(200)).unwrap();
+        let fresh_ticks = |s: FfbStats| s.ticks.saturating_sub(s.stale_ticks);
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(300) {
+        while fresh_ticks(ffb.stats()) < FRESH_TICKS && start.elapsed() < Duration::from_secs(20) {
             ffb.set_torque(0.3);
             thread::sleep(MS);
         }
@@ -738,8 +740,12 @@ mod tests {
         assert!(rows.windows(2).all(|w| w[1][t] > w[0][t]));
         let span = rows.last().unwrap()[t] - rows[0][t];
         assert!((span / (rows.len() - 1) as f64 - 1e-3).abs() < 0.5e-3, "mean tick {span}");
-        let fresh: Vec<_> = rows.iter().filter(|r| r[col("ffb_stale")] == 0.0).collect();
-        assert!(fresh.len() > 200, "{} fresh rows", fresh.len());
+        let (fresh, stale): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r[col("ffb_stale")] == 0.0);
+        assert_eq!(stale.len() as u64, stats.stale_ticks, "stale rows against the thread's stale ticks");
+        assert!(fresh.len() as u64 >= FRESH_TICKS, "{} fresh rows: {stats:?}", fresh.len());
+        for r in &stale {
+            assert_eq!(r[phys], 0.0, "{r:?}");
+        }
         for r in &fresh {
             assert!((r[phys] - 0.3 * 0.8).abs() < 1e-12, "{r:?}");
             assert!((r[wheel] - 205.0 / 450.0).abs() < 1e-12);
