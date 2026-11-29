@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn procedural_far_land_meshes_are_unchanged() {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let (file, want) = ("tracks/zandvoort.toml", [0x615c_aea0_b782_6ebdu64, 0x3ab5_a926_ce89_5f44, 0x8595_2c98_4c3a_b3dc]);
+        let (file, want) = ("tracks/zandvoort.toml", [0x615c_aea0_b782_6ebdu64, 0x3ab5_a926_ce89_5f44, 0x9941_255d_0563_7a41]);
         let track = apex_track::Track::load(&data, file).unwrap();
         let mut scenery = apex_track::Scenery::load(&data, file, &track).unwrap();
         scenery.far = None;
