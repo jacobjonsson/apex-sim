@@ -11,7 +11,7 @@ use apex_render::{GrainAxis, Material, Mesh, MeshId, MeshInstance, MeshTextures,
 #[cfg(windows)]
 use apex_render::{MeshPacker, PackedMeshes, Renderer, UploadedMeshTextures};
 use apex_vehicle::CarDefinition;
-use apex_vehicle::suspension::{CornerKinematics, LinkagePoints};
+use apex_vehicle::suspension::{CornerKinematics, LinkagePoints, SolvedLinkage};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 pub const RIM_RADIUS: f64 = 0.5 * 13.0 * 0.0254;
@@ -59,6 +59,7 @@ pub struct CarModel {
     pub tires: [TireShape; 2],
     pub radius: [f64; 2],
     kinematics: [CornerKinematics; 4],
+    pivots: [Option<[[Vec3; 2]; 2]>; 4],
     caster: f64,
     pub visual: Option<std::path::PathBuf>,
 }
@@ -86,6 +87,9 @@ impl CarModel {
                 def.rear_tire.loaded_radius(def.static_load(false)),
             ],
             kinematics: [kin(true, true), kin(true, false), kin(false, true), kin(false, false)],
+            pivots: [(true, true), (true, false), (false, true), (false, false)].map(|(front, left)| {
+                def.axle_geometry(front).hardpoints(front).ok().flatten().map(|h| h.chassis_pivots(left))
+            }),
             caster: p.steering.caster_deg.to_radians(),
             visual: def.visual_model.clone(),
         }
@@ -127,7 +131,17 @@ impl CarModel {
         (centre, steer * Quat::from_axis_angle(Vec3::X, -w.camber))
     }
 
+    fn solved(&self, corner: usize, w: &WheelState) -> Option<SolvedLinkage> {
+        let k = &self.kinematics[corner];
+        let rack = if corner < 2 { rack_for_steer(k, w.travel, w.steer) } else { 0.0 };
+        k.solved_linkage(w.travel, rack)
+    }
+
     fn ball_joints(&self, corner: usize, travel: f64) -> (Vec3, Vec3) {
+        if let Some(l) = self.kinematics[corner].solved_linkage(travel, 0.0) {
+            let d = self.design_patch(corner);
+            return (d + l.lower_ball_joint, d + l.upper_ball_joint);
+        }
         let lp = self.linkage(corner, travel);
         let d = self.design_patch(corner);
         let x = d.x + self.kinematics[corner].pose(travel).contact.x;
@@ -157,11 +171,17 @@ impl CarModel {
         let (spread_lower, spread_upper) = if front { (0.17, 0.13) } else { (0.20, 0.14) };
         let mut links = Fixed::new(Link { a: Vec3::ZERO, b: Vec3::ZERO, radius: 0.0, part: Part::Arm });
         let mut joints = Fixed::new((Vec3::ZERO, 0.0));
+        let solved = self.solved(corner, w);
+        let tie_rod = solved.map(|l| (d + l.tie_rod[0], d + l.tie_rod[1]));
         let mut link = |a: Vec3, b: Vec3, radius: f64, part: Part| links.push(Link { a, b, radius, part });
+        let spread = |inner: Vec3, dx: f64| [inner + Vec3::new(dx, 0.0, 0.0), inner - Vec3::new(dx, 0.0, 0.0)];
+        let pivots = match (&solved, self.pivots[corner]) {
+            (Some(_), Some(p)) => p.map(|arm| arm.map(|pivot| d + pivot)),
+            _ => [spread(lower_in, spread_lower), spread(upper_in, spread_upper)],
+        };
 
-        for (bj, inner, spread) in [(lbj, lower_in, spread_lower), (ubj, upper_in, spread_upper)] {
-            for dx in [-spread, spread] {
-                let pivot = inner + Vec3::new(dx, 0.0, 0.0);
+        for (bj, pivots) in [(lbj, pivots[0]), (ubj, pivots[1])] {
+            for pivot in pivots {
                 link(bj, pivot, 0.011, Part::Arm);
                 link(pivot, Vec3::new(pivot.x, s * 0.10, pivot.z), 0.014, Part::Frame);
                 joints.push((pivot, 0.018));
@@ -203,11 +223,13 @@ impl CarModel {
             link(b3, top, 0.006, Part::Rod);
             link(b3 + (top - b3) * 0.45, top, 0.02, Part::Damper);
 
-            let z = 0.19;
-            let arm_end = self.kingpin_at(corner, w.travel, z) + Quat::from_axis_angle(Vec3::Z, w.steer).rotate(Vec3::new(0.11, -s * 0.02, 0.0));
-            let shift = 0.11 * 0.5 * (wheels[0].steer.psin() + wheels[1].steer.psin());
-            link(self.kingpin_at(corner, w.travel, z), arm_end, 0.012, Part::Upright);
-            link(arm_end, Vec3::new(ax + 0.11, s * 0.20 + shift, z), 0.009, Part::Rod);
+            if tie_rod.is_none() {
+                let z = 0.19;
+                let arm_end = self.kingpin_at(corner, w.travel, z) + Quat::from_axis_angle(Vec3::Z, w.steer).rotate(Vec3::new(0.11, -s * 0.02, 0.0));
+                let shift = 0.11 * 0.5 * (wheels[0].steer.psin() + wheels[1].steer.psin());
+                link(self.kingpin_at(corner, w.travel, z), arm_end, 0.012, Part::Upright);
+                link(arm_end, Vec3::new(ax + 0.11, s * 0.20 + shift, z), 0.009, Part::Rod);
+            }
             (b3, top)
         } else {
             let top = Vec3::new(ax, s * 0.42, 0.47);
@@ -219,9 +241,17 @@ impl CarModel {
             link(inboard, centre, 0.016, Part::Shaft);
             joints.push((inboard, 0.035));
             joints.push((centre - out * 0.075, 0.035));
-            link(lbj + Vec3::new(-0.10, 0.0, 0.04), lower_in + Vec3::new(-0.20, 0.0, 0.04), 0.009, Part::Arm);
+            if tie_rod.is_none() {
+                link(lbj + Vec3::new(-0.10, 0.0, 0.04), lower_in + Vec3::new(-0.20, 0.0, 0.04), 0.009, Part::Arm);
+            }
             (mount, top)
         };
+        if let Some((inner, outer)) = tie_rod {
+            links.push(Link { a: self.kingpin_at(corner, w.travel, outer.z), b: outer, radius: 0.012, part: Part::Upright });
+            links.push(Link { a: outer, b: inner, radius: 0.009, part: Part::Rod });
+            joints.push((outer, 0.016));
+            joints.push((inner, 0.016));
+        }
         CornerParts { links, joints, spring }
     }
 
@@ -253,7 +283,7 @@ pub struct Link {
 }
 
 pub const CORNER_LINKS: usize = 18;
-pub const CORNER_JOINTS: usize = 9;
+pub const CORNER_JOINTS: usize = 11;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CornerParts {
@@ -314,6 +344,20 @@ fn rot2(a: V2, angle: f64) -> V2 {
     let (s, c) = angle.psin_cos();
     (a.0 * c - a.1 * s, a.0 * s + a.1 * c)
 }
+fn rack_for_steer(k: &CornerKinematics, travel: f64, steer: f64) -> f64 {
+    let mut rack = 0.0;
+    for _ in 0..4 {
+        let p = k.pose_with_rack(travel, rack);
+        if p.steer_per_rack.abs() < 1e-9 {
+            return rack;
+        }
+        rack = (rack + (steer - p.steer) / p.steer_per_rack).clamp(-MAX_RACK_TRAVEL, MAX_RACK_TRAVEL);
+    }
+    rack
+}
+
+const MAX_RACK_TRAVEL: f64 = 0.08;
+
 fn circles(c0: V2, r0: f64, c1: V2, r1: f64) -> Option<[V2; 2]> {
     let d = sub2(c1, c0);
     let dist = len2(d);
@@ -1554,6 +1598,36 @@ mod tests {
         };
         for travel in [0.04, -0.03] {
             assert!((rod(travel) - rod(0.0)).abs() < 1e-9, "pushrod {} -> {}", rod(0.0), rod(travel));
+        }
+    }
+
+    #[test]
+    fn the_arms_and_tie_rods_run_between_their_hardpoints() {
+        let m = model();
+        for i in 0..4 {
+            let at = |travel: f64, steer: f64| {
+                let mut w = [WheelState::default(); 4];
+                w[i].travel = travel;
+                w[i].steer = steer;
+                m.corner_parts(i, &w)
+            };
+            let arms = |p: &CornerParts| p.links.iter().filter(|l| l.part == Part::Arm).take(4).map(|l| (l.b - l.a).length()).collect::<Vec<_>>();
+            let tie_rod = |p: &CornerParts| *p.links.iter().rfind(|l| l.part == Part::Rod).unwrap();
+            let rest = at(0.0, 0.0);
+            let turn = if i < 2 { 0.15 } else { 0.0 };
+            for (travel, steer) in [(0.035, 0.0), (-0.03, 0.0), (0.0, turn), (0.02, -turn)] {
+                let p = at(travel, steer);
+                for (a, b) in arms(&rest).into_iter().zip(arms(&p)) {
+                    assert!((a - b).abs() < 1e-9, "corner {i}: an arm stretched {a} -> {b}");
+                }
+                let (r, t) = (tie_rod(&rest), tie_rod(&p));
+                assert!(((r.b - r.a).length() - (t.b - t.a).length()).abs() < 1e-9, "corner {i}: the tie rod stretched");
+                assert!((t.b.x - r.b.x).abs() < 1e-12 && (t.b.z - r.b.z).abs() < 1e-12, "corner {i}: the inner joint slides along the rack");
+            }
+            if i < 2 {
+                let (r, t) = (tie_rod(&rest), tie_rod(&at(0.0, 0.15)));
+                assert!((t.a - r.a).length() > 0.01 && (t.b.y - r.b.y).abs() > 0.005, "corner {i}: steering moves the rod and the rack");
+            }
         }
     }
 
