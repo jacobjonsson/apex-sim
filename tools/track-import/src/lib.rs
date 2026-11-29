@@ -27,6 +27,7 @@ pub mod profile;
 pub mod provenance;
 pub mod runoff;
 pub mod scenery;
+pub mod shadows;
 pub mod stands;
 pub mod terrain;
 pub mod zones;

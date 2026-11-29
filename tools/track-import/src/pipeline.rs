@@ -559,7 +559,8 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
             let stand_inputs = stands::Inputs { dtm: &dtm, dsm: &dsm, photo: photo.as_ref(), origin: (built.origin.0, built.origin.1), track };
             let mut stand_defs = recipe.stand.clone();
             apply::stands(&mut stand_defs, &edits.stands, &mut sum.edits);
-            let traced = stands::measure(&stand_inputs, &stand_defs);
+            let sun = stands::sun(&stand_inputs, &sc.buildings, &sc.trees, &stand_defs);
+            let traced = stands::measure(&stand_inputs, &stand_defs, sun.sun.as_ref());
             let (keep, replaced) = stands::replaced(&traced, &sc.buildings);
             let mapped_stands: Vec<(String, f64, f64)> = sc
                 .buildings
@@ -571,11 +572,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
             sc.buildings = keep.iter().map(|&k| all[k].clone()).collect();
             for (s, r) in traced.iter().zip(&replaced) {
                 let mut b = s.building.clone();
-                let from = match s.source {
-                    stands::Source::Dsm => format!("in the surface model, {:.1} m", b.height),
-                    stands::Source::Recipe => format!("not in the surface model (put up for the race): {:.1} m [est]", b.height),
-                    stands::Source::Rake => format!("not in the surface model (put up for the race): {:.1} m from its depth and rake [est]", b.height),
-                };
+                let from = s.source.note(b.height);
                 let gone = if r.is_empty() { String::new() } else { format!("; in place of {} mapped building(s)", r.len()) };
                 b.note = Some(format!("{} (traced on the 2024 photo): {from}{gone}", s.name));
                 sc.buildings.push(b);
@@ -590,7 +587,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
                 );
             }
             std::fs::create_dir_all(&dir)?;
-            let mut stands_text = stands::text(&traced, &replaced, &mapped_stands);
+            let mut stands_text = stands::text(&traced, &replaced, &mapped_stands, &sun);
             if let Some((w, hh, rgb, [x0, y1])) = stands::overview(&stand_inputs, &traced, &sc.buildings) {
                 std::fs::write(dir.join("stands.png"), diagnostics::png(w, hh, &rgb))?;
                 let _ = writeln!(stands_text, "

@@ -133,11 +133,15 @@ notes = [
 # 2024 photo (corners on RD New, metres): OpenStreetMap maps the main
 # grandstand only (Hoofdtribune, building=grandstand, 18.1 m in the DSM), and
 # the stands the photo shows were put up for the 2024 Grand Prix, after AHN4's
-# winter flights, so the DSM does not show them: their height is estimated
-# from their depth (tools/track-import/src/stands.rs: a temporary stand's
-# rake). Open: the photo shows their seats, which give their colour. The
-# hospitality buildings (kind = "block"): the photo's white roofs; their
-# heights estimated, two storeys (8 m) or a row of cabins (4 m). The photo
+# winter flights, so the DSM does not show them. Their height is measured
+# from their shadows on the photo where it can be read (APE-368,
+# tools/track-import/src/shadows.rs: the sun from the shadows of buildings
+# the DSM gives the height of; stands.txt lists measured against estimated);
+# elsewhere it is estimated from their depth (a temporary stand's rake).
+# Open: the photo shows their seats, which give their colour. The
+# hospitality buildings (kind = "block"): the photo's white roofs; the
+# heights below, two storeys (8 m) or a row of cabins (4 m), are estimates
+# used only where the shadow cannot be read. The photo
 # shows no stands at Hugenholtz's dune or at Scheivlak in 2024. stands.png
 # in out/track-import/zandvoort/ draws them on the photo with a 10 m grid in
 # the track frame, stands.txt lists them.
