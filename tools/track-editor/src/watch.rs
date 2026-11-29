@@ -566,6 +566,7 @@ mod tests {
             raw: None,
             has_raw: false,
             built: false,
+            previewed: false,
             epsg: None,
             country: None,
             layout: None,
