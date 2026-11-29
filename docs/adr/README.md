@@ -236,6 +236,7 @@ decision, change its record in the same commit.
 
 ### track
 
+- [A hairpin whose asphalt reaches past its centre fans its inside round one point, so it keeps its painted width](track/bends-fan-inside.md)
 - [A cross-section stops short of where it would meet a neighbouring one, so tight bends keep their width and inside run-off without folding](track/bends-fold-limits.md)
 - [The ground casts shadows through a coarse caster that never rises above the ground drawn](track/caster-ground-shadow-caster.md)
 - [Measured far land is a drawn-only grid file on its source's datum, shared by a venue's layouts](track/far-measured-far-land-format.md)
@@ -259,6 +260,8 @@ decision, change its record in the same commit.
 - [The edits' unsaved state is compared on their wire form with sorted keys](track-editor/edits-unsaved-fingerprint.md)
 - [The browser applies elevation edits with the importer's own maths](track-editor/elevation-browser-mirror.md)
 - [Findings run on plain station arrays, with thresholds tuned for tens of findings a track](track-editor/findings-detectors.md)
+- [A recorded lap is timed by crossings of the unwrapped lap distance, and its height judged after its own datum](track-editor/recorded-lap-check.md)
+- [The note watcher runs headless Claude Code with a dollar cap, a time limit and no way to apply](track-editor/watch-agent.md)
 - [The point index searches rings of cells with a bound that ends for any query point](track-editor/geometry-point-index.md)
 - [The editor's HTTP server is a small std::net server, one request per connection, on loopback only](track-editor/http-server.md)
 - [A job's files are its own, its summary decides its status, and its event goes out before its state](track-editor/jobs-runs.md)
@@ -356,4 +359,5 @@ decision, change its record in the same commit.
 - [The refs check reads both registries, so dropping a reference from the list does not hide a change to it](xtask/refs-registry-union.md)
 - [cargo xtask test runs the test binaries side by side, slowest first, the GPU tests in one lane](xtask/run_tests-parallel-binaries.md)
 - [Sensitivity is a central elasticity per parameter, with the lap ranked only when its response is a slope past a noise floor](xtask/sensitivity-method.md)
+- [Verify --perf previews the Nürburgring too, judged against the GPU budget only](xtask/verify-hills-step.md)
 - [Verify runs from an uncanonicalized root, checks references last, and reports the GPU budget rather than gating it](xtask/xtask-verify.md)

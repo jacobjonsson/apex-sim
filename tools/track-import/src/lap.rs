@@ -1,5 +1,6 @@
 use crate::osm::Way;
 use serde::Deserialize;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +26,8 @@ pub struct Leg {
     pub id: u64,
     pub name: String,
     pub reversed: bool,
+    pub from: u64,
+    pub to: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -81,26 +84,82 @@ pub fn find(ways: &[Way], start_node: u64, hint: &Hint) -> Result<Lap, String> {
             return Err(format!("way {}: no node ids (query Overpass with `out geom;`)", w.id));
         }
     }
+    for v in &hint.via {
+        if !ways.iter().any(|w| matches(w, v)) {
+            return Err(format!("layout hint: no way called {v:?} in the outline file"));
+        }
+    }
+    let whole = search(ways, start_node, hint)?;
+    if !whole.built.is_empty() {
+        return pick(whole.built, hint);
+    }
+    let pieces = split_at_junctions(ways, hint);
+    if pieces.len() > ways.len()
+        && let Ok(split) = search(&pieces, start_node, hint)
+        && !split.built.is_empty()
+    {
+        return pick(split.built, hint);
+    }
+    let first = whole.first;
+    Err(format!(
+        "no closed loop from start node {start_node} (way {} {}){}; {} loops ignoring the hint. Check the bbox covers the whole layout",
+        first.id,
+        name_of(first),
+        if hint.via.is_empty() { String::new() } else { format!(" through {:?}", hint.via) },
+        whole.loops
+    ))
+}
+
+struct Found<'a> {
+    first: &'a Way,
+    loops: usize,
+    built: Vec<Candidate>,
+}
+
+pub fn split_at_junctions(ways: &[Way], hint: &Hint) -> Vec<Way> {
+    let splits = |w: &Way| w.points.len() >= 2 && excluded(w, 0, hint).is_none();
+    let branches: HashSet<u64> = ways
+        .iter()
+        .filter(|w| splits(w) && hint.via.iter().any(|v| matches(w, v)))
+        .flat_map(|w| [w.nodes[0], *w.nodes.last().unwrap_or(&0)])
+        .collect();
+    let mut out = Vec::new();
+    for w in ways {
+        if !splits(w) {
+            out.push(w.clone());
+            continue;
+        }
+        let mut cut = 0;
+        for k in 1..w.nodes.len() - 1 {
+            if branches.contains(&w.nodes[k]) {
+                out.push(piece(w, cut, k));
+                cut = k;
+            }
+        }
+        out.push(piece(w, cut, w.nodes.len() - 1));
+    }
+    out
+}
+
+fn piece(w: &Way, from: usize, to: usize) -> Way {
+    Way { id: w.id, nodes: w.nodes[from..=to].to_vec(), points: w.points[from..=to].to_vec(), tags: w.tags.clone() }
+}
+
+fn search<'a>(ways: &'a [Way], start_node: u64, hint: &Hint) -> Result<Found<'a>, String> {
     let through: Vec<&Way> = ways.iter().filter(|w| w.nodes.contains(&start_node)).collect();
     let first = match through.as_slice() {
         [] => return Err(format!("start node {start_node} is on none of the outline's ways")),
         [w] => *w,
         many => *many.iter().find(|w| w.nodes.first() == Some(&start_node)).ok_or(format!("start node {start_node} is on several ways ({:?}) but starts none", many.iter().map(|w| w.id).collect::<Vec<_>>()))?,
     };
-    for v in &hint.via {
-        if !ways.iter().any(|w| matches(w, v)) {
-            return Err(format!("layout hint: no way called {v:?} in the outline file"));
-        }
-    }
     let usable: Vec<&Way> = ways.iter().filter(|w| w.points.len() >= 2 && excluded(w, first.id, hint).is_none()).collect();
     let goal = first.nodes[0];
     let mut loops: Vec<Vec<(usize, bool)>> = Vec::new();
+    let k0 = usable.iter().position(|w| std::ptr::eq(*w, first)).ok_or("start way not usable")?;
 
     if first.nodes.len() > 1 && first.nodes.first() == first.nodes.last() {
-        let k = usable.iter().position(|w| w.id == first.id).ok_or("start way not usable")?;
-        loops.push(vec![(k, false)]);
+        loops.push(vec![(k0, false)]);
     } else {
-        let k0 = usable.iter().position(|w| w.id == first.id).ok_or("start way not usable")?;
         let end = |(k, rev): (usize, bool)| if rev { usable[k].nodes[0] } else { *usable[k].nodes.last().unwrap_or(&0) };
         let begin = |(k, rev): (usize, bool)| if rev { *usable[k].nodes.last().unwrap_or(&0) } else { usable[k].nodes[0] };
         let mut path = vec![(k0, false)];
@@ -144,7 +203,7 @@ pub fn find(ways: &[Way], start_node: u64, hint: &Hint) -> Result<Lap, String> {
     }
 
     let build = |l: &[(usize, bool)]| -> (Vec<Leg>, Vec<(f64, f64)>) {
-        let mut legs = Vec::new();
+        let mut legs: Vec<Leg> = Vec::new();
         let mut points = Vec::new();
         for &(k, rev) in l {
             let w = usable[k];
@@ -156,12 +215,17 @@ pub fn find(ways: &[Way], start_node: u64, hint: &Hint) -> Result<Lap, String> {
                 p.pop();
             }
             points.extend(p);
-            legs.push(Leg { id: w.id, name: name_of(w), reversed: rev });
+            let (head, tail) = (w.nodes[0], *w.nodes.last().unwrap_or(&0));
+            let (from, to) = if rev { (tail, head) } else { (head, tail) };
+            match legs.last_mut() {
+                Some(g) if g.id == w.id && g.reversed == rev && g.to == from => g.to = to,
+                _ => legs.push(Leg { id: w.id, name: name_of(w), reversed: rev, from, to }),
+            }
         }
         (legs, points)
     };
     let length = |p: &[(f64, f64)]| (0..p.len()).map(|i| metres(p[i], p[(i + 1) % p.len()])).sum::<f64>();
-    let mut built: Vec<Candidate> = loops
+    let built: Vec<Candidate> = loops
         .iter()
         .map(|l| build(l))
         .filter(|(legs, _)| hint.via.iter().all(|v| legs.iter().any(|g| ways.iter().any(|w| w.id == g.id && matches(w, v)))))
@@ -170,15 +234,10 @@ pub fn find(ways: &[Way], start_node: u64, hint: &Hint) -> Result<Lap, String> {
             (legs, p, len)
         })
         .collect();
-    if built.is_empty() {
-        return Err(format!(
-            "no closed loop from start node {start_node} (way {} {}){}; {} loops ignoring the hint. Check the bbox covers the whole layout",
-            first.id,
-            name_of(first),
-            if hint.via.is_empty() { String::new() } else { format!(" through {:?}", hint.via) },
-            loops.len()
-        ));
-    }
+    Ok(Found { first, loops: loops.len(), built })
+}
+
+fn pick(mut built: Vec<Candidate>, hint: &Hint) -> Result<Lap, String> {
     built.sort_by(|a, b| a.2.total_cmp(&b.2));
     let candidates = built
         .iter()
@@ -286,5 +345,21 @@ mod tests {
         let ring = find(&ways, 8, &Hint::default()).unwrap();
         assert_eq!(ring.points.len(), 3);
         assert!((ring.length - (111.2 + 111.2 * 2f64.sqrt() + 111.2)).abs() < 1.0, "{}", ring.length);
+    }
+
+    #[test]
+    fn a_hint_through_a_chicane_cuts_the_straight_it_leaves() {
+        let text = r#"{"elements": [
+          {"type":"way","id":1,"nodes":[10,11,12,13,14],"tags":{"name":"Straight","highway":"raceway","oneway":"yes"},"geometry":[{"lat":0.0,"lon":0.0},{"lat":0.0,"lon":0.001},{"lat":0.0,"lon":0.002},{"lat":0.0,"lon":0.003},{"lat":0.0,"lon":0.004}]},
+          {"type":"way","id":2,"nodes":[11,20,13],"tags":{"name":"Chicane","highway":"raceway","oneway":"yes"},"geometry":[{"lat":0.0,"lon":0.001},{"lat":0.0005,"lon":0.002},{"lat":0.0,"lon":0.003}]},
+          {"type":"way","id":3,"nodes":[14,30,10],"tags":{"name":"Back","highway":"raceway","oneway":"yes"},"geometry":[{"lat":0.0,"lon":0.004},{"lat":-0.001,"lon":0.002},{"lat":0.0,"lon":0.0}]}
+        ]}"#;
+        let ways = parse(text).unwrap();
+        let plain = find(&ways, 30, &Hint::default()).unwrap();
+        assert_eq!(ids(&plain), [3, 1]);
+        let chicane = find(&ways, 30, &Hint { via: vec!["Chicane".into()], ..Hint::default() }).unwrap();
+        assert_eq!(chicane.legs.iter().map(|l| (l.id, l.from, l.to)).collect::<Vec<_>>(), [(3, 14, 10), (1, 10, 11), (2, 11, 13), (1, 13, 14)]);
+        assert_eq!(chicane.points, crate::osm::chain(&ways, &[3, 1, 2, 1]).unwrap());
+        assert!(chicane.length > plain.length);
     }
 }

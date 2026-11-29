@@ -42,6 +42,16 @@ z up, metres) and stand on the ground: the terrain, or the mesh where
 they are on the verge. Nothing is placed on another part of the lap's
 mesh, and no tree or building stands on the track mesh at all.
 
+**Judged from the nearest stretch.** Where two stretches of the lap are
+both within reach, a placed thing is judged against the stretch nearest
+it, the way the checks see it. A mapped grandstand faces the stretch
+nearest its centre unless its front would then turn its back on the
+stretch nearest the front, and turning it round fixes that (Magny-Cours,
+a stand about 59 m from two stretches). A marshal post is not placed
+where, seen from the stretch nearest it, a barrier stands beyond it: on a
+barrier's end, the ray from its own station can meet that barrier and the
+nearest station's miss it (the Nürburgring at s 1017).
+
 ## Consequences
 
 `check_clear_of_track` holds every library track to the ground rules.

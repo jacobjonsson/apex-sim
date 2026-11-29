@@ -1,5 +1,6 @@
 import { h, fill, num } from '../dom.js';
 import * as E from '../edits.js';
+import { viewer } from './diagnostics.js';
 
 export function notesPanel(app, el) {
   let showResolved = app.store.get('showResolved', true);
@@ -32,12 +33,20 @@ export function notesPanel(app, el) {
     const msgs = (n.thread || []).map((m) => {
       const mine = (m.author || '').toLowerCase() === me;
       const ids = Array.isArray(m.edits) ? m.edits : [];
-      return h('div', { class: `msg ${mine ? 'me' : 'agent'}` },
+      const pics = Array.isArray(m.pictures) ? m.pictures : [];
+      return h('div', { class: `msg ${mine ? 'me' : 'agent'}${m.author === 'watcher' ? ' watcher' : ''}` },
         h('div', { class: 'head' }, h('span', { class: 'who' }, m.author || '?'), h('span', { class: 'mono' }, when(m.time))),
         h('div', { class: 'text' }, linked(m.text)),
-        ids.length ? h('div', { class: 'head', style: { marginTop: '4px' } }, 'Edits:', ids.map((id) => h('button', { class: 'idlink', onclick: () => app.select(id, true) }, id))) : null);
+        ids.length ? h('div', { class: 'head', style: { marginTop: '4px' } }, 'Edits:', ids.map((id) => h('button', { class: 'idlink', onclick: () => app.select(id, true) }, id))) : null,
+        pics.length ? h('div', { class: 'head', style: { marginTop: '4px' } }, 'Pictures:', pics.map((p) => h('button', { class: 'idlink', title: p, onclick: () => viewer(app.api.pictureUrl(app.track.id, p), p) }, p.split('/').pop().replace(/\.png$/, '')))) : null);
     });
     const resolved = n.status === 'resolved';
+    const hold = async (on) => {
+      try {
+        await app.api.noteHold(app.track.id, n.id, on);
+        await app.loadNotes();
+      } catch (e) { app.error('Hold failed', e); }
+    };
     const box = h('textarea', { rows: 3, placeholder: 'Reply', oninput: (ev) => { draft = ev.target.value; } }, draft);
     const send = async (status) => {
       const text = box.value.trim();
@@ -53,8 +62,9 @@ export function notesPanel(app, el) {
       h('div', { class: 'toolrow' },
         h('span', { class: `dot st-${n.status}` }), h('b', { style: { flex: '1', minWidth: '0' } }, n.title || 'Note'),
         h('button', { class: 'small', onclick: () => app.zoomToNote(n) }, 'Go to'),
+        h('button', { class: `small${n.hold ? ' on' : ''}`, title: 'Held: track-editor watch leaves this note for a person or a session started by hand', onclick: () => hold(!n.hold) }, n.hold ? 'Held' : 'Hold'),
         h('button', { class: 'small', onclick: () => send(resolved ? 'open' : 'resolved') }, resolved ? 'Reopen' : 'Resolve')),
-      h('p', { class: 'muted mono', style: { fontSize: '11px' } }, `${n.id} · ${n.status} · s ${num(n.s, 0)} · E ${num(n.at && n.at[0], 1)} N ${num(n.at && n.at[1], 1)} · ${when(n.created)}`),
+      h('p', { class: 'muted mono', style: { fontSize: '11px' } }, `${n.id} · ${n.status}${n.hold ? ' · held' : ''} · s ${num(n.s, 0)} · E ${num(n.at && n.at[0], 1)} N ${num(n.at && n.at[1], 1)} · ${when(n.created)}`),
       h('div', { class: 'thread' }, msgs),
       box,
       h('div', { class: 'toolrow' },
@@ -87,7 +97,7 @@ export function notesPanel(app, el) {
       },
       h('span', { class: `dot st-${n.status}` }),
       h('span', null, n.title || (n.thread && n.thread[0] && n.thread[0].text) || n.id),
-      h('span', { class: 'mono muted' }, `s ${num(n.s, 0)} · ${(n.thread || []).length}`)))) : h('p', { class: 'muted' }, 'No notes. Pin one on the map where something is wrong; an agent answers in its thread.'),
+      h('span', { class: 'mono muted' }, `${n.hold ? 'held · ' : ''}s ${num(n.s, 0)} · ${(n.thread || []).length}`)))) : h('p', { class: 'muted' }, 'No notes. Pin one on the map where something is wrong; an agent answers in its thread.'),
       sel ? h('div', { style: { marginTop: '10px', borderTop: '1px solid var(--line)', paddingTop: '8px' } }, thread(sel)) : null,
     );
   }

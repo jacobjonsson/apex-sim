@@ -41,7 +41,7 @@ cargo run --release -p apex-track-editor -- serve      # http://127.0.0.1:8417
 ## Building and fetching: `track-editor build`, `track-editor fetch`
 
 ```bash
-track-editor build TRACK [--apply] [--out DIR] [--no-edits | --edits FILE] [--summary FILE]
+track-editor build TRACK [--apply] [--out DIR] [--far] [--no-edits | --edits FILE] [--summary FILE]
 track-editor fetch TRACK [--dry-run] [--force] [--far] [--yes]
 ```
 
@@ -57,7 +57,28 @@ track-editor fetch TRACK [--dry-run] [--force] [--far] [--yes]
   (or `--out DIR`) under their usual names, the far land is copied from
   `data/` (not rebuilt) so the scenery's `[far]` resolves, the diagnostics
   go to `diagnostics/` there, and `data/` and the library are not touched.
-  `Track::load(DIR, "<stem>.toml")` loads the result.
+  `--far` builds the far land into the preview from its inputs instead
+  (`far.png`, `far.txt` in its diagnostics), to see a far-land change
+  before it is applied. `Track::load(DIR, "<stem>.toml")` loads the
+  result, and `drive preview --track DIR/<stem>.toml` drives it.
+- The recipe's `region` (`dunes`, `mediterranean` or `temperate`; APE-432)
+  names the ground's cover classes: the photo's four classes are sorted
+  and drawn as the dunes' sand, marram grass and scrub, the Mediterranean's
+  stony ground, dry grass and garrigue, or the temperate bare earth, long
+  grass and scrub (with the paving). Without it the build guesses from
+  where the circuit is (AHN4: dunes; the Mediterranean's latitudes:
+  mediterranean; else temperate). It goes into the scenery's `[ground]`
+  table (none for the dunes), the renderer's tones and the far land's
+  heath and scrub follow it. Outside the dunes, run-off paint is left
+  unsorted and the far land beyond the photo takes the photo's own mix
+  per land use (its paving only where built on). `[far] unmapped`'s
+  `scrub` share turns unmapped land into scrub (the LiDAR's rough fields
+  first): the wizard writes 0.4 for a Mediterranean circuit.
+- For IGN's photo, `fetch` also downloads the BD ORTHO mosaic graph over
+  the photo's box (`photo_dates.json`, about 30 MB of outlines), and the
+  build names the years of the shots the lap lies under in the library's
+  credit (`photo dates: the lap under shots flown in 2026 (100 %)`); without
+  the file the credit names no year.
 - `build --apply` writes into `data/` as the sim loads it: the track and
   its companions, the far land (`.far`, `.far.toml`) when the recipe has a
   `[far]` and its inputs are fetched, and the track's entry in
@@ -127,10 +148,12 @@ carry on from there:
     from the measurement's centre, so a stray edge (a shadow, a paved
     strip) is still held as before. Over those 15 m the edges ease back
     into the measurement's.
-  - The hairpin cap (`fit_tight_bends`: the inside and a kerb's room
-    within 0.75 of the bend's radius, under `apex_track`'s 0.8, so the
-    track loads) still holds where hand edges set the width, because the
-    track would fold there. The inside gives way first, which moves the
+  - Where hand edges set the width of every station over the hairpin
+    cap and the track can fan the inside round the bend, the hand width
+    is kept ("width kept at ... the inside fans round the bend"). Else
+    the hairpin cap (`fit_tight_bends`: the inside and a kerb's room
+    within 0.85 of the bend's radius, so the track loads) still holds
+    where hand edges set the width, because the track would fold there. The inside gives way first, which moves the
     centre out and eases the bend, and the hand line is kept; only what
     is left after 4 such tries is capped on both sides. The report says
     where the inside gave way.
@@ -164,7 +187,9 @@ carry on from there:
 - `[[stand]]`: added to the recipe's `[[stand]]` list before the stands are
   traced.
 - `[pit_lane]`: `width` replaces the recipe's pit width, `points` replace
-  OpenStreetMap's pit-lane centreline (entry to exit), `inner` is a line
+  OpenStreetMap's pit-lane centreline (entry to exit; drawn with the
+  editor's **Pit lane** tool, or the only lane where OpenStreetMap maps
+  none, as at Paul Ricard), `inner` is a line
   (points in driving order, command line only) the lane's inner side stops
   at, such as the painted line that bounds the gore at a pit entry. The
   build itself narrows the lane to keep it inside mapped walls and guard
@@ -295,7 +320,7 @@ relative to the repository, with `/`.
 
 | Method and path | What |
 |---|---|
-| `GET /api/tracks` | `[TrackInfo]`: `id`, `name`, `file`, `recipe`, `raw`, `has_raw`, `built`, `epsg`, `country`, `layout`, `frozen` (a governed reference in `data/reference/`, the FF1600 envelope, pins its files: Zandvoort) |
+| `GET /api/tracks` | `[TrackInfo]`: `id`, `name`, `file`, `recipe`, `raw`, `has_raw`, `built`, `previewed` (a preview build is in `out/track-editor/<id>/preview/`: the editor opens a new track on it before it is applied), `epsg`, `country`, `layout`, `frozen` (a governed reference in `data/reference/`, the FF1600 envelope, pins its files: Zandvoort) |
 | `GET /api/track/{id}/geometry?build=` | the built track (below); `build=preview`: 204 when no preview is built |
 | `GET /api/track/{id}/layers` | `[{name, available}]`: which tile layers the track has data for |
 | `GET /api/track/{id}/tile/{layer}/{z}/{x}/{y}.png?build=` | a map tile (below) |
@@ -305,6 +330,11 @@ relative to the repository, with `/`.
 | `POST /api/track/{id}/notes` | `{at?: [E, N], s?, text, author?, title?}`: a new note (below) |
 | `POST /api/track/{id}/notes/{nid}/reply` | `{text, author?, edits?: [id], status?}` |
 | `POST /api/track/{id}/notes/{nid}/status` | `{status}`: `open`, `answered` or `resolved` |
+| `POST /api/track/{id}/notes/{nid}/hold` | `{hold}`: `true` keeps `track-editor watch` off the note |
+| `GET /api/track/{id}/picture?path=` | a PNG under `out/track-editor/<id>/` named by a message's `pictures` |
+| `GET /api/track/{id}/recorded` | the track's recorded laps (below) |
+| `POST /api/track/{id}/recorded?name=` | save one, the file as the body (below) |
+| `GET /api/track/{id}/recorded/{name}?build=` | check it on a build (below) |
 | `POST /api/track/{id}/build` | `{target: "preview" \| "apply", edits?: true, confirm?}`: a build job (below) |
 | `POST /api/track/{id}/lap` | `{build?: "current", laps?: 1}`: robot laps, a job (below) |
 | `GET /api/track/{id}/summary?target=preview\|apply\|lap` | `{path, mtime, summary}`: the last such build's summary JSON, by a job or `track-editor build` (kept across restarts); 204 with none yet |
@@ -568,6 +598,7 @@ id = "n1"
 at = [97520.40, 489611.25]        # easting, northing on the source grid [m]
 s = 312.4                         # lap distance on the build it was made on [m] (optional)
 status = "open"                   # open | answered | resolved
+hold = true                       # optional: track-editor watch leaves it
 created = "2026-11-18T21:04:05Z"
 title = "Kerb missing on the exit of Tarzan"
 
@@ -581,6 +612,7 @@ author = "agent"
 time = "2026-11-18T21:10:00Z"
 text = "Added k1 (raised, 1.2 m)."
 edits = ["k1"]                    # the edits it made or means
+pictures = ["out/track-editor/zandvoort/watch/n1-20261118T211000Z/k1.png"]   # optional: PNGs under out/
 ```
 
 A `Note` in JSON is the same: `{id, at, s, status, created, title,
@@ -590,7 +622,84 @@ current build (the nearest station; the centreline point at `s`). Its
 `title` defaults to the text's first line (80 characters). Ids are `n` and
 one more than the highest. A reply by `agent` to an open note makes it
 `answered`, a reply by anyone else to an answered note `open` again,
-unless `status` says otherwise; the new note's answer has `id`.
+unless `status` says otherwise; the new note's answer has `id`. The
+`watcher` (below) counts with `agent`: its messages never reopen a note.
+A note is *waiting* when it is open, not held and its last message is by
+neither `agent` nor `watcher`.
+
+### The watcher: `track-editor watch TRACK`
+
+`track-editor watch TRACK` (APE-426; `tools/track-editor/src/watch.rs`)
+polls the notes file every `--poll` seconds (5) and works each waiting
+note, the oldest first, one at a time: a lock file
+`out/track-editor/<id>/watch.lock` keeps a second watch off the track.
+Notes already waiting when it starts are left alone unless `--all`;
+`--once` works one note and stops; `--dry-run` prints the command for
+the next note and stops. For each note it:
+
+1. posts a `watcher` message: picked up, the command, the limits and the
+   log's path (`out/track-editor/<id>/watch/<nid>-<time>/agent.log`);
+2. runs the agent from the repository: `claude -p PROMPT
+   --max-budget-usd 5 --output-format json --allowedTools Read Glob Grep
+   "Edit(data/tracks/edits/**)" "Bash(cargo run --profile fast-release -p
+   apex-track-editor --:*)" ...`; the prompt names the note and the
+   track-editor skill and carries the thread. `--budget USD` is the cost
+   cap a note, `--timeout MIN` (30) stops it, `--command "PROGRAM ARG
+   ..."` replaces the command (`{prompt}`, `{track}`, `{note}`,
+   `{budget}`, `{log_dir}`, `{text}` are filled in; one word one
+   argument). The agent runs with `APEX_TRACK_EDITOR_NO_APPLY=1`, so
+   `build --apply` refuses;
+3. posts the trail as a second `watcher` message: how long it ran (exit
+   code, or stopped at the time limit), turns and cost from claude's JSON,
+   whether the agent replied, the edits it added, changed or removed (as
+   the message's `edits`), and when it built a preview the findings
+   current -> preview and the before/after pictures
+   (`preview/edits/all.png` and each changed edit's, copied beside the
+   log, as the message's `pictures`), the robot's best lap on the preview
+   against the current build when it ran laps, and a warning if the
+   track's files in `data/` changed.
+
+An agent that does not reply leaves the note open with the watcher's
+message last: it is not taken again until someone writes in it. **Hold**
+in the editor (or `note TRACK hold NID`) keeps a note for a person.
+
+### Recorded laps
+
+A real lap recorded with a GPS logger, a phone, a camera or exported
+telemetry is a check of the build that does not come from the data it
+was built from (APE-425; `tools/track-editor/src/recorded.rs`).
+
+- `GET recorded`: the track's lap files, `[{name, where, path, size}]`:
+  `where` is `out` for `out/track-editor/<id>/reference/` (a lap that
+  isn't ours to keep: the editor saves there) and `kept` for
+  `data/tracks/reference/<id>/` (one we may commit).
+- `POST recorded?name=LAP.gpx` with the file as the body (text): checks
+  it parses, saves it under `out/`, answers the list. A name is letters,
+  digits, `.`, `_`, `-`, ending `.gpx` or `.csv`.
+- `GET recorded/<name>?build=current|preview`: the check on that build:
+
+  ```text
+  { name, format: "GPX" | "CSV", track, build, length, fixes, duration, rate_hz,
+    near,                                            // fixes within 60 m of the centreline
+    laps: [{ lap, start, time, sectors: [s1, s2, s3], top_kmh, best }],
+    best, robot: { file, lap, time, sectors, valid } | null,   // the build's lap-<build>-summary.json, best valid lap
+    off: { judged, past_edge, past_1m, worst: { beyond, s, side, at }, stretches: [{ from, to, worst, s, side, at }] },
+    height: { fixes, datum, rms, worst, s, at } | null,
+    points: { x, y, s, kmh, beyond, near },          // track frame, at most 6000
+    stations: { lap, z, kmh } }                      // the best lap per station of the build (z in the track frame)
+  ```
+
+A GPX's `<trkpt lat lon>` with `<time>` (ISO 8601), optional `<ele>` and
+`<speed>` (also in extensions, `gpxtpx:speed`). A CSV's header names its
+columns (`,`, `;` or tab): `time` (seconds or ISO 8601), `lat`, `lon`,
+optional `ele`/`alt`/`height` [m] and `speed` [m/s] or `speed_kmh`.
+Each fix goes to the recipe's grid, the build's frame and the lap
+(`Track::locate`); a lap runs from one crossing of the start line to the
+next and sectors from the track's sector lines, each crossing timed
+between the two fixes either side. `beyond` is how far past the nearer
+asphalt edge (+ outside). The height compares each fix with the built
+surface under it; the mean difference is the recording's own datum and
+antenna height, so the rms and worst are after taking it off.
 
 ### Jobs
 
@@ -670,11 +779,22 @@ kept in the browser (`localStorage`) until **Start over**.
    type the published length to see the difference (and pick the nearest
    loop). It says whether the ways join, close, their length and which run
    backwards. **Place start line** puts the line where the lap is clicked
-   (else the tagged `raceway=start-finish` node). The recipe takes the
-   ways in order (`ways`, when each starts where the one before ends),
-   else a start node and a layout hint (`start_node`, `layout = { via,
-   avoid, pick }`; also offered by hand). The pit lane: found by the
-   importer, or none, and its width.
+   (else the tagged `raceway=start-finish` node). A way is cut where
+   another way leaves or joins it part-way (a grey dot), so a lap that
+   leaves a straight for a chicane and comes back to it (Paul Ricard's
+   Mistral chicane, APE-428) is clicked piece by piece; the list says
+   "part 2 of 5". The recipe takes the ways in order (`ways`: each
+   starts where the one before ends, or meets it further along, so a
+   way can be listed twice, left part-way and rejoined), else a start
+   node and a layout hint (`start_node`, `layout = { via, avoid, pick
+   }`; also offered by hand). In the hint mode the server finds the loop
+   the hint gives, as the build will (`GET /api/wizard/lap`), and draws
+   it dashed white with its length, the number of loops the hint
+   allows and whether it leaves a way part-way; **Use as ways in
+   order** picks its ways. The pit lane: found by the importer, or
+   none, and its width; when OpenStreetMap maps none it says so (every
+   library track needs one) and that the Build step offers the editor's
+   Pit lane tool (APE-430).
 3. **Sources**: the terrain sources whose region holds the start line,
    with their grid, cell, surface model, aerial photo, intensity, licence
    and credit, and what is missing; choose one (the first, the national
@@ -702,7 +822,11 @@ kept in the browser (`localStorage`) until **Start over**.
 6. **Build**: a preview build, then apply (asks first) through the build
    job above, each with its checks and links to its overlay, photo,
    close-ups, profile, scenery and report; **Open in editor** reloads the
-   editor on the new track.
+   editor on the new track. When OpenStreetMap maps no pit lane and the
+   edits file draws none, it says so before the build, and once a
+   preview is built **Draw the pit lane...** opens the preview in the
+   editor with the Pit lane tool (`#track=<id>&build=preview&tool=pit`):
+   draw it, save the edits, build the preview again.
 
 A new track's apply writes only its own files (`data/tracks/<id>.toml`,
 `.height`, `.scenery.toml`, `.ground`, the far land) and adds its library entry; other
@@ -726,6 +850,7 @@ and shows a failure with **Try again**. Every good answer is kept in
 |---|---|
 | `GET /api/wizard/search?q=` | circuits by name (below) |
 | `GET /api/wizard/raceways?bbox=s,w,n,e` | the raceway ways in a box and a suggested lap (below) |
+| `GET /api/wizard/lap?bbox=&start_node=&via=&avoid=&pick=` | the loop a start node and layout hint give (below) |
 | `GET /api/wizard/sources?lat=&lon=` | the terrain sources covering a point (below) |
 | `POST /api/wizard/recipe` | check and write a recipe (below) |
 | `POST /api/wizard/{id}/fetch-plan` | `track-editor fetch --dry-run` on the recipe, parsed (below) |
@@ -769,6 +894,19 @@ shortest (`from: "start_finish"`); without one, the longest and the
 shortest through each raceway way in turn (`"chain"`, from its second
 node; up to 80 ways or 4 s) and closed ways (`"closed_way"`), each set of
 ways once.
+
+**Lap** resolves a start node and a layout hint (`via` and `avoid`
+comma-separated names or way ids, `pick` `shortest` or `longest`) over
+the cached raceways of the box with `lap::find`, as a build does, and
+answers `{start_node, hint, length, names, ways: [{id, reversed, from,
+to}], partial, recipe_ways, points: [[lat, lon]], loops: [{length,
+names}]}`: `from` and `to` the nodes where the lap joins and leaves each
+way, `partial` true when it leaves one part-way, `recipe_ways` the same
+lap as `ways` for the recipe (null when a way is driven backwards). When
+no loop of whole ways passes the hint, `lap::find` cuts the ways where a
+`via` way leaves or joins them part-way and looks again. 422 with the
+importer's reason when there is no such loop. `track-editor new lap
+--bbox ... --start-node N --via ...` prints the same.
 
 **Sources** answers `{lat, lon, sources: [Source], others: [{id,
 region}], missing: [text]}`, the national sources first and the
@@ -874,8 +1012,10 @@ track-editor trace TRACK --side left|right --from S --to S (--line [--line-side 
     [--every 2] [--window 4] [--bridge 10] [--build current|preview] [--against ID] [--write ID [--note "..."]] [--edits FILE]
 track-editor notes TRACK [--all]
 track-editor note TRACK add (--at E,N | --s S[:OFFSET]) "text" [--author A] [--title T]
-track-editor note TRACK reply NID "text" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
-track-editor note TRACK resolve NID          # (reopen NID too)
+track-editor note TRACK reply NID "text" [--author agent] [--edits e1,e2] [--pictures out/a.png,...] [--status open|answered|resolved]
+track-editor note TRACK resolve NID          # (reopen NID, hold NID, release NID too)
+track-editor watch TRACK [--all] [--once] [--dry-run] [--budget 5] [--timeout 30] [--poll 5] [--command "PROGRAM ARG ..."]
+track-editor trace-check TRACK FILE [--build current|preview] [--save] [--json]
 track-editor edits TRACK
 track-editor profile TRACK [--from S --to S] [--every 10] [--build current|preview] [--against preview|current|TRACK|none]
 track-editor preview TRACK [--no-edits] [--log]
@@ -1028,7 +1168,10 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
 - `notes`: the notes not resolved (`--all`: every one), each with its
   place on the current build and its thread, and a picture 60 m round it
   in `out/track-editor/<id>/notes/<nid>.png`.
-- `note add|reply|resolve`: as the API (the author defaults to `agent`).
+- `note add|reply|resolve|reopen|hold|release`: as the API (the author
+  defaults to `agent`); `reply --pictures` names PNGs under `out/` for the
+  editor to show in the thread.
+- `watch`: the watcher (above).
 - `edits`: the edits file and one line an edit: id, kind (`whole` for
   `replace = "whole"`), side, the stretch of the current build it covers
   (s), point count, note; each elevation edit (what and mode, its points'
@@ -1059,6 +1202,18 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
   `out/track-editor/<id>/lap-<build>-summary.json`, one per build, so
   laps on the current build and the preview at once do not overwrite each
   other's.
+- `trace-check TRACK FILE [--build current|preview] [--save] [--json]`:
+  a recorded lap (above, a path or a saved file's name) against the
+  build: each lap's time, sectors and top speed, the robot's best lap on
+  the same build beside it and the difference, the share of fixes past an
+  edge and every stretch more than 0.5 m past with its s and grid point,
+  the height against the built surface. `--save` keeps the file in
+  `out/track-editor/<id>/reference/` for the editor's Laps tab.
+  `trace-check TRACK TRAJECTORY --write-gpx OUT.gpx [--rate 10]` writes a
+  GPX from a `drive replay FILE --headless --trajectory TRAJECTORY` (the
+  robot's lap replays are in `out/track-editor/<id>/laps/`): a synthetic
+  recording, which should come back with the robot's own times, nothing
+  off and a flat height.
 - `findings`: the findings (above), one line each: id, severity, kind,
   s, side, grid point, message; then the counts by kind. `--json` prints
   the API's answer.
@@ -1069,6 +1224,18 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
 
 ## Inspecting in the browser
 
+- **Laps** tab (APE-425): the track's recorded laps; **Add a lap file**
+  uploads a GPX or CSV (kept in `out/`). The chosen one is checked on the
+  build shown: its laps and sectors beside the robot's best and the
+  difference, how much of it runs past an edge (each stretch a click to
+  go there), its height against the build. On the map it is a line
+  coloured by speed (overlay "Recorded lap", blue slow to red fast over
+  its 5 to 95 % speeds); the profiles gain **Recorded height** (over the
+  build's, dashed, the datum taken off) and **Recorded speed** rows for
+  its best lap.
+- **Notes** tab: **Hold** on a note keeps `track-editor watch` off it
+  (held notes say so in the list); a message's **Pictures** open in the
+  viewer; the watcher's messages are drawn smaller.
 - **Findings** tab: the build's findings sorted by s, coloured by severity
   (blue info, amber warn, red fail), filtered by kind (the chips) and
   least severity. A click zooms the map to the stretch and pins its middle
@@ -1105,6 +1272,17 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
   the measured value there); switching the mode converts the values
   (set <-> shift against the current build), switching what starts them
   at the profile as it is.
+- **Pit lane** tool (I; its width in the tool bar, 10 m to start,
+  APE-430): click points along the lane's centre in driving order, from
+  where it leaves the lap to where it rejoins it, double-click or Enter to
+  finish (Backspace drops the last point, Esc cancels). The hint gives
+  the lap distance and offset under the cursor and where the lane leaves
+  the lap. It writes the edits file's `[pit_lane]` `points` and `width`
+  (replacing a lane drawn before and its `inner` line, keeping its note);
+  select it to move its points or change its width, and a preview build
+  shows it as the other edits do. The Edits tab's pit-lane row has
+  **Draw...** beside the width. A track with only a preview build (a new
+  one from the wizard) opens on its preview.
 - **3D** (top bar): the build's render mesh over the map (WebGL2), centred
   on the map's centre (the pinned station if any) looking along the lap;
   drag orbits, right-drag pans, the wheel zooms, + and - stretch the

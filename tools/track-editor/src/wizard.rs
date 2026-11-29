@@ -19,6 +19,7 @@ static LAST_SEARCH: Mutex<Option<Instant>> = Mutex::new(None);
 pub const MARK: &str = "# Written by the track editor's import wizard";
 const MAX_TRIES: usize = 80;
 const MAX_CANDIDATES: usize = 12;
+const MEDITERRANEAN_SCRUB: f64 = 0.4;
 
 type Answer = Result<Response, Response>;
 
@@ -33,6 +34,7 @@ pub fn route(server: &Arc<Server>, r: &Request) -> Option<Response> {
     let answer = match (r.method.as_str(), rest) {
         (_, ["search"]) if get => search(server, r),
         (_, ["raceways"]) if get => raceways(server, r),
+        (_, ["lap"]) if get => lap_route(server, r),
         (_, ["sources"]) if get => sources(r),
         ("POST", ["recipe"]) => post_recipe(server, r),
         ("POST", [id, "fetch-plan"]) => fetch_plan(server, id),
@@ -418,10 +420,77 @@ fn raceways(server: &Server, r: &Request) -> Answer {
     respond(raceways_in(&server.ws, bbox, r.param("refresh") == Some("1")))
 }
 
-pub fn raceways_in(ws: &Workspace, bbox: [f64; 4], refresh: bool) -> Result<Value, Failure> {
+fn raceways_text(ws: &Workspace, bbox: [f64; 4], refresh: bool) -> Result<(String, bool), Failure> {
     let key = format!("raceways-{:016x}.json", fnv(&format!("{:.5},{:.5},{:.5},{:.5}", bbox[0], bbox[1], bbox[2], bbox[3])));
     let query = raceways_query(bbox);
-    let (text, from_cache) = cached(ws, &key, refresh, || curl(fetch::OVERPASS, Some(&query), overpass_check), |t| overpass_check(t) == Attempt::Ok).map_err(failure(502))?;
+    cached(ws, &key, refresh, || curl(fetch::OVERPASS, Some(&query), overpass_check), |t| overpass_check(t) == Attempt::Ok).map_err(failure(502))
+}
+
+pub fn hint_from(via: Option<&str>, avoid: Option<&str>, pick: Option<&str>) -> Result<Hint, String> {
+    let list = |s: Option<&str>| s.unwrap_or("").split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect::<Vec<_>>();
+    let pick = match pick.unwrap_or("shortest") {
+        "shortest" | "" => Pick::Shortest,
+        "longest" => Pick::Longest,
+        p => return Err(format!("pick {p:?}: shortest or longest")),
+    };
+    Ok(Hint { via: list(via), avoid: list(avoid), pick })
+}
+
+pub fn recipe_ways(legs: &[lap::Leg]) -> Option<Vec<u64>> {
+    if legs.iter().any(|l| l.reversed) {
+        return None;
+    }
+    let mut ids: Vec<u64> = legs.iter().map(|l| l.id).collect();
+    ids.dedup();
+    if ids.len() > 1 && ids.first() == ids.last() {
+        ids.pop();
+    }
+    Some(ids)
+}
+
+fn whole_way(w: &Way, g: &lap::Leg) -> bool {
+    let (head, tail) = (w.nodes.first().copied(), w.nodes.last().copied());
+    let (from, to) = if g.reversed { (tail, head) } else { (head, tail) };
+    from == Some(g.from) && to == Some(g.to)
+}
+
+pub fn resolve_lap(text: &str, start_node: u64, hint: &Hint) -> Result<Value, String> {
+    let ways: Vec<Way> = osm::parse(text)?.into_iter().filter(|w| role(w) != "area").collect();
+    let l = lap::find(&ways, start_node, hint)?;
+    let mut names: Vec<&str> = Vec::new();
+    for g in &l.legs {
+        if names.last() != Some(&g.name.as_str()) {
+            names.push(&g.name);
+        }
+    }
+    Ok(json!({
+        "start_node": start_node,
+        "hint": { "via": hint.via, "avoid": hint.avoid, "pick": if hint.pick == Pick::Longest { "longest" } else { "shortest" } },
+        "length": (l.length * 10.0).round() / 10.0,
+        "names": names.join(", "),
+        "ways": l.legs.iter().map(|g| json!({ "id": g.id, "reversed": g.reversed, "from": g.from, "to": g.to })).collect::<Vec<_>>(),
+        "partial": l.legs.iter().any(|g| ways.iter().any(|w| w.id == g.id && !whole_way(w, g))),
+        "recipe_ways": recipe_ways(&l.legs),
+        "points": l.points.iter().map(|p| [p.0, p.1]).collect::<Vec<_>>(),
+        "loops": l.candidates.iter().map(|(len, n)| json!({ "length": (len * 10.0).round() / 10.0, "names": n })).collect::<Vec<_>>(),
+    }))
+}
+
+fn lap_route(server: &Server, r: &Request) -> Answer {
+    let bbox = parse_bbox(r.param("bbox").ok_or_else(|| bad("lap needs ?bbox=s,w,n,e"))?).map_err(bad)?;
+    let node: u64 = r.param("start_node").and_then(|s| s.trim().parse().ok()).ok_or_else(|| bad("lap needs ?start_node=ID"))?;
+    let hint = hint_from(r.param("via"), r.param("avoid"), r.param("pick")).map_err(bad)?;
+    respond(lap_in(&server.ws, bbox, node, &hint))
+}
+
+pub fn lap_in(ws: &Workspace, bbox: [f64; 4], start_node: u64, hint: &Hint) -> Result<Value, Failure> {
+    let (text, _) = raceways_text(ws, bbox, false)?;
+    resolve_lap(&text, start_node, hint).map_err(failure(422))
+}
+
+pub fn raceways_in(ws: &Workspace, bbox: [f64; 4], refresh: bool) -> Result<Value, Failure> {
+    let query = raceways_query(bbox);
+    let (text, from_cache) = raceways_text(ws, bbox, refresh)?;
     let mut v = raceways_json(&text).map_err(failure(502))?;
     v["bbox"] = json!(bbox);
     v["cached"] = json!(from_cache);
@@ -503,7 +572,7 @@ pub fn source_json(s: Source, lat: f64, lon: f64) -> Value {
 }
 
 fn photo_credit(s: Source) -> Option<String> {
-    s.photo().map(|p| p.credits().trim().trim_start_matches("Asphalt edges: ").to_string())
+    s.photo().map(|p| p.credits(&[]).trim().trim_start_matches("Asphalt edges: ").to_string())
 }
 
 fn sources(r: &Request) -> Answer {
@@ -695,6 +764,12 @@ pub fn recipe_text(i: &RecipeInput, s: Source, today: &str) -> Result<String, St
     t.push_str(&format!("name = {}\noutput = {}\n\n", q(name), q(&format!("tracks/{id}"))));
     t.push_str("# Area to fetch: [south, west, north, east], WGS84 degrees: the lap's ways\n# with some 150 m round them.\n");
     t.push_str(&format!("bbox = [{bs:.4}, {bw:.4}, {bn:.4}, {be:.4}]\nraw = {}\n\n", q(&format!("raw/{id}"))));
+    let region = ground_region(i, s);
+    t.push_str(&comment(&format!(
+        "The ground's cover classes (APE-432): {} (dunes, mediterranean or temperate; guessed from where the circuit is: change it if the photo shows otherwise).",
+        region.classes().names[..3].join(", ")
+    )));
+    t.push_str(&format!("region = {}\n\n", q(region.name())));
 
     t.push_str(&comment(&format!(
         "Ground{} from {} On {}; heights above {}. {}.",
@@ -881,6 +956,11 @@ pub fn far_box(i: &RecipeInput, s: Source, f: &FarInput) -> Result<[f64; 4], Str
     Ok(g)
 }
 
+fn ground_region(i: &RecipeInput, s: Source) -> apex_track::GroundRegion {
+    let [south, west, north, east] = i.bbox;
+    apex_track::GroundRegion::guess(0.5 * (south + north), 0.5 * (west + east), s == Source::Ahn4)
+}
+
 fn far_text(i: &RecipeInput, s: Source, f: &FarInput) -> Result<String, String> {
     let located = s.located(i.bbox);
     let g = far_box(i, s, f)?;
@@ -914,8 +994,14 @@ fn far_text(i: &RecipeInput, s: Source, f: &FarInput) -> Result<String, String> 
     if let Some(sea) = f.sea {
         t.push_str(&format!("# The sea's level where the square reaches it [m].\nsea = {sea:.1}\n"));
     }
-    t.push_str(&comment("What OpenStreetMap leaves unmapped here: the share of its fields under crops, and their width [m] (set from the region's farming)."));
-    t.push_str(&format!("unmapped = {{ arable = {arable:?}, field = {field:.1} }}\n\n"));
+    if ground_region(i, s) == apex_track::GroundRegion::Mediterranean {
+        let scrub = (1.0 - arable).min(MEDITERRANEAN_SCRUB);
+        t.push_str(&comment("What OpenStreetMap leaves unmapped here: the share of its fields under crops, their width [m] (set from the region's farming), and the share that is scrub (garrigue: the rough fields first)."));
+        t.push_str(&format!("unmapped = {{ arable = {arable:?}, field = {field:.1}, scrub = {scrub:?} }}\n\n"));
+    } else {
+        t.push_str(&comment("What OpenStreetMap leaves unmapped here: the share of its fields under crops, and their width [m] (set from the region's farming)."));
+        t.push_str(&format!("unmapped = {{ arable = {arable:?}, field = {field:.1} }}\n\n"));
+    }
     Ok(t)
 }
 
@@ -1090,6 +1176,9 @@ pub const NEW_USAGE: &str = "usage: track-editor new STEP ... (a new circuit, th
                                               for raceways in
   new raceways --bbox S,W,N,E [--refresh] [--json]   the raceway ways there (Overpass) and the suggested laps:
                                               each loop's ways in driving order, start node and recipe box
+  new lap --bbox S,W,N,E --start-node N [--via A,B] [--avoid C] [--pick longest] [--json]
+                                              the loop a start node and layout hint give (as the build
+                                              finds it), its length and ways, part-way ones too
   new sources --at LAT,LON [--json]          the terrain sources that cover a point, with their defaults
   new recipe ID --name N --layout L --country CC --bbox S,W,N,E --terrain SOURCE
       (--ways ID,ID,... [--start-node N | --start LAT,LON] | --start-node N [--via A,B] [--avoid C] [--pick longest])
@@ -1221,6 +1310,27 @@ pub fn cli(ws: &Workspace, args: &[String]) -> Result<(), String> {
                 outln!("note: {}", n.as_str().unwrap_or(""));
             }
             outln!("{}", v["source"].as_str().unwrap_or(""));
+            Ok(())
+        }
+        "lap" => {
+            a.only(&["--bbox", "--start-node", "--via", "--avoid", "--pick", "--json"])?;
+            let bbox = parse_bbox(a.get("--bbox").ok_or("lap needs --bbox S,W,N,E")?)?;
+            let node: u64 = a.get("--start-node").and_then(|s| s.parse().ok()).ok_or("lap needs --start-node ID")?;
+            let hint = hint_from(a.get("--via"), a.get("--avoid"), a.get("--pick"))?;
+            let v = lap_in(ws, bbox, node, &hint).map_err(from_failure)?;
+            if a.has("--json") {
+                outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                return Ok(());
+            }
+            outln!("lap from node {node}: {:.1} m, {} of {} loop(s) the hint allows{}", v["length"].as_f64().unwrap_or(0.0), v["hint"]["pick"].as_str().unwrap_or(""), v["loops"].as_array().map_or(0, Vec::len), if v["partial"] == true { ", leaving ways part-way" } else { "" });
+            outln!("  {}", v["names"].as_str().unwrap_or(""));
+            for w in v["ways"].as_array().into_iter().flatten() {
+                outln!("  way {} nodes {} -> {}{}", w["id"], w["from"], w["to"], if w["reversed"] == true { " (driven backwards)" } else { "" });
+            }
+            match v["recipe_ways"].as_array() {
+                Some(ids) => outln!("as ways: --ways {}", ids.iter().map(Value::to_string).collect::<Vec<_>>().join(",")),
+                None => outln!("as ways: no (a way is driven backwards); keep the start node and hint"),
+            }
             Ok(())
         }
         "sources" => {
@@ -1462,6 +1572,36 @@ mod tests {
         assert!(parse_bbox("51.36,0.25,51.35,0.27").is_err());
         assert!(parse_bbox("51,0,52,1").is_err());
         assert!(raceways_query([1.0, 2.0, 3.0, 4.0]).contains("node[\"raceway\"](1,2,3,4)"));
+    }
+
+    #[test]
+    fn paul_ricards_f1_layout_leaves_the_mistral_straight_part_way() {
+        let text = testdata("overpass_paul_ricard.json");
+        let ways = osm::parse(&text).unwrap();
+        let v = raceways_json(&text).unwrap();
+        let a = v["suggestion"]["lap"].clone();
+        assert!((a["length"].as_f64().unwrap() - 5770.0).abs() < 15.0, "{a}");
+        let length = |p: &[(f64, f64)]| (0..p.len()).map(|i| metres([p[i].0, p[i].1], [p[(i + 1) % p.len()].0, p[(i + 1) % p.len()].1])).sum::<f64>();
+        let f1: Vec<u64> = vec![
+            686705499, 1209342415, 790806550, 790806552, 686705508, 686705513, 686705515, 686705517, 1209342418, 686705519, 1568166487, 229454180, 686705519, 229454179, 1282557464, 1282552677, 686700676, 686700678, 686700682, 686700685, 686700689, 686700844, 686705495, 686705498,
+        ];
+        let by_ways = osm::chain(&ways, &f1).unwrap();
+        assert!((length(&by_ways) / 5842.0 - 1.0).abs() < 0.003, "{}", length(&by_ways));
+        let whole: Vec<u64> = f1.iter().copied().filter(|&w| w != 1568166487 && w != 229454180).collect::<Vec<_>>();
+        let mut whole = whole;
+        whole.dedup();
+        assert!((length(&osm::chain(&ways, &whole).unwrap()) - 5771.0).abs() < 1.0);
+
+        let via = ["1568166487", "229454180", "790806550", "790806552", "Double droite du Beausset", "229454179"];
+        let hint = Hint { via: via.iter().map(|s| s.to_string()).collect(), ..Hint::default() };
+        let c = lap::find(&ways, 2255501646, &hint).unwrap();
+        assert!((c.length - length(&by_ways)).abs() < 0.01, "{} {:?}", c.length, c.candidates);
+        let mistral: Vec<(u64, u64)> = c.legs.iter().filter(|l| l.id == 686705519).map(|l| (l.from, l.to)).collect();
+        assert_eq!(mistral, [(2378307888, 2380513759), (2380513739, 1710359723)]);
+        let r = resolve_lap(&text, 2255501646, &hint).unwrap();
+        assert_eq!(r["ways"].as_array().unwrap().len(), c.legs.len());
+        assert_eq!(r["recipe_ways"], json!(f1));
+        assert!(resolve_lap(&text, 2255501646, &Hint { via: vec!["Nowhere".into()], ..Hint::default() }).is_err());
     }
 
     fn brands() -> RecipeInput {

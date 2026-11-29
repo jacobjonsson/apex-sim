@@ -164,12 +164,20 @@ impl Service {
         }
     }
 
-    pub fn credits(self) -> String {
+    pub fn credits(self, years: &[u32]) -> String {
         match self {
             Self::Pdok => format!(" Asphalt edges: aerial photo Luchtfoto {YEAR} Ortho 8 cm RGB (c) Beeldmateriaal Nederland, via PDOK, CC BY 4.0."),
-            Self::Ign => " Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0.".into(),
+            Self::Ign => format!(" Asphalt edges: aerial photo IGN BD ORTHO{}, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0.", flown(years)),
             Self::Rlp => format!(" Asphalt edges: aerial photo DOP20 (2023), 20 cm RGB, {}.", crate::rlp::ATTRIBUTION),
         }
+    }
+}
+
+fn flown(years: &[u32]) -> String {
+    match years {
+        [] => String::new(),
+        [y] => format!(" {y}"),
+        [rest @ .., last] => format!(" {} and {last}", rest.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -215,7 +223,7 @@ pub const TUNING: EdgeTuning = EdgeTuning { asphalt_max: 12.0, brighter_factor: 
 
 pub const IGN_TUNING: EdgeTuning = TUNING;
 
-pub const RLP_TUNING: EdgeTuning = TUNING;
+pub const RLP_TUNING: EdgeTuning = EdgeTuning { asphalt_max: 12.0, brighter_factor: 1.0, brighter_by: 6.0 };
 
 
 pub fn asphaltness_ign([r, g, b]: [u8; 3]) -> f32 {
@@ -234,7 +242,8 @@ const IGN_CHROMA_SCALE: f32 = 0.5;
 impl Service {
     pub fn kerb_levels(self) -> crate::kerbs::Levels {
         match self {
-            Self::Pdok | Self::Ign => crate::kerbs::PDOK_LEVELS,
+            Self::Pdok => crate::kerbs::PDOK_LEVELS,
+            Self::Ign => crate::kerbs::IGN_LEVELS,
             Self::Rlp => crate::kerbs::RLP_LEVELS,
         }
     }
@@ -358,12 +367,25 @@ mod tests {
     }
 
     #[test]
+    fn rlp_asphalt_reads_low_and_its_borders_high() {
+        let band = Service::Rlp.asphaltness();
+        let t = Service::Rlp.tuning();
+        for asphalt in [[119, 122, 129], [124, 125, 130], [129, 129, 131], [116, 115, 123], [152, 153, 155], [150, 149, 154], [145, 146, 150]] {
+            assert!(f64::from(band(asphalt)) <= 1.0, "asphalt {asphalt:?}: {}", band(asphalt));
+        }
+        for border in [[114, 116, 105], [123, 125, 112], [110, 118, 97], [103, 112, 93], [148, 146, 133], [164, 160, 148], [221, 221, 221], [225, 223, 224]] {
+            assert!(f64::from(band(border)) >= t.brighter_by + 2.0, "border {border:?}: {}", band(border));
+        }
+    }
+
+    #[test]
     fn credits_name_the_year_and_licence() {
-        let pdok = Service::Pdok.credits();
+        let pdok = Service::Pdok.credits(&[]);
         assert!(pdok.contains("Luchtfoto 2024") && pdok.contains("CC BY 4.0"));
         assert_eq!((file_name(), file_name_for(terrain::Source::Ahn4)), ("photo_2024_orthoHR.tif".to_string(), "photo_2024_orthoHR.tif".to_string()));
-        let ign = Service::Ign.credits();
-        assert!(ign.contains("IGN BD ORTHO 2023") && ign.contains("Etalab 2.0"), "{ign}");
+        let ign = Service::Ign.credits(&[2023, 2026]);
+        assert!(ign.contains("IGN BD ORTHO 2023 and 2026, 20 cm") && ign.contains("Etalab 2.0"), "{ign}");
+        assert!(Service::Ign.credits(&[2023]).contains("BD ORTHO 2023, 20 cm") && Service::Ign.credits(&[]).contains("BD ORTHO, 20 cm"));
         assert_eq!(file_name_for(terrain::Source::IgnLidarHd), "photo_ORTHOIMAGERY.ORTHOPHOTOS.tif");
         assert_eq!((Service::of(terrain::Source::Ahn4), Service::of(terrain::Source::IgnLidarHd)), (Service::Pdok, Service::Ign));
     }

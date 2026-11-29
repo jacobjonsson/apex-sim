@@ -13,6 +13,7 @@ export const TOOLS = [
   { key: 'barrier-delete', label: 'Delete barrier', kb: 'D' },
   { key: 'stand', label: 'Stand', kb: 'S' },
   { key: 'start', label: 'Start line', kb: 'T' },
+  { key: 'pit', label: 'Pit lane', kb: 'I' },
   { key: 'elevation', label: 'Elevation', kb: 'Z' },
   null,
   { key: 'note', label: 'Note', kb: 'N' },
@@ -28,6 +29,7 @@ const HELP = {
   'barrier-delete': 'Click on a barrier to delete it (every barrier within 2 m of the point goes)',
   stand: 'Click the corners · double-click or Enter closes it · Esc cancels',
   start: 'Click on the lap where the start line goes',
+  pit: 'Click points along the pit lane\'s centre, in driving order: from where it leaves the lap to where it rejoins it · double-click or Enter finishes · Backspace drops the last · Esc cancels · it replaces a lane drawn before',
   elevation: 'Click on the Elevation or Bank row under the map (or on the lap) to add a point · in the profile drag a point up or down for its value, sideways along the lap · right-click removes it',
   note: 'Click on the map to pin a note',
 };
@@ -45,6 +47,7 @@ const DEFAULT_OPTS = {
   barrierKind: 'tyre_wall',
   standName: '', standKind: 'open', standHeight: 8, standRoof: false,
   elevWhat: 'height', elevMode: 'set', elevBlend: 30,
+  pitWidth: 10,
 };
 
 export class Tools {
@@ -119,6 +122,7 @@ export class Tools {
         if (o.runoffAction === 'set') parts.push(label('Surface', seg('runoffSurface', E.RUNOFF_SURFACES)), label('Depth', number('runoffDepth', { min: 1, max: 200, step: 0.5, title: 'Beyond the kerb\'s outer edge [m]' }), 'm'));
         break;
       case 'barrier': parts = [label('Kind', select('barrierKind', E.BARRIER_KINDS))]; break;
+      case 'pit': parts = [label('Width', number('pitWidth', { min: 3, max: 30, step: 0.5, title: 'The lane\'s asphalt width [m]' }), 'm')]; break;
       case 'elevation':
         parts = [
           label('What', seg('elevWhat', ['height', 'bank'])),
@@ -157,7 +161,7 @@ export class Tools {
     if (kind !== 'click') return false;
     switch (this.tool) {
       case 'select': this.selectAt(world, screen, ev); break;
-      case 'edge': case 'centreline': case 'barrier': case 'stand':
+      case 'edge': case 'centreline': case 'barrier': case 'stand': case 'pit':
         if (!this.draft) this.draft = { points: [] };
         this.draft.points.push(world);
         break;
@@ -341,6 +345,14 @@ export class Tools {
     if (kind === 'edge') fields = { side: o.side, points: pts };
     else if (kind === 'centreline') fields = { points: pts };
     else if (kind === 'barrier') fields = { action: 'add', kind: o.barrierKind, points: pts };
+    else if (kind === 'pit') {
+      this.draft = null;
+      const width = parseFloat(o.pitWidth);
+      this.app.change('draw the pit lane', (e) => { e.pit_lane = E.drawPitLane(e.pit_lane, pts, width); });
+      this.app.select('pit_lane');
+      this.setTool('select');
+      return;
+    }
     else if (kind === 'stand') {
       fields = { name: o.standName || 'Stand', kind: o.standKind, corners: pts };
       const ht = parseFloat(o.standHeight);
@@ -580,7 +592,7 @@ export class Tools {
       const pts = d.points.map((p) => map.toScreen(...p));
       if (this.cursor) pts.push(map.toScreen(...this.cursor));
       const col = this.tool === 'edge' ? (this.opts.side === 'left' ? C.left : C.right)
-        : this.tool === 'barrier' ? (C.barrier[this.opts.barrierKind] || '#fff') : this.tool === 'stand' ? C.grandstand : '#ffffff';
+        : this.tool === 'barrier' ? (C.barrier[this.opts.barrierKind] || '#fff') : this.tool === 'stand' ? C.grandstand : this.tool === 'pit' ? C.pit : '#ffffff';
       ctx.beginPath();
       pts.forEach((p, k) => (k ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])));
       if (this.tool === 'stand' && pts.length > 2) ctx.closePath();
@@ -627,6 +639,13 @@ export class Tools {
         text = `${side} edge · offset ${l ? signed(l.offset) : '–'} m`;
         if (l && (side === 'left') !== (l.offset >= 0)) { text += ` · cursor is ${l.offset >= 0 ? 'left' : 'right'} of the centreline`; colour = C.del; }
         if (this.draft) text += ` · ${this.draft.points.length} pts`;
+        break;
+      }
+      case 'pit': {
+        colour = C.pit;
+        const ends = this.draft ? this.draft.points.map((p) => locate(t, p[0], p[1])) : [];
+        text = `pit lane · lap s ${l ? l.s.toFixed(0) : '–'} · ${l ? `${Math.abs(l.offset).toFixed(1)} m ${l.offset >= 0 ? 'left' : 'right'} of the centreline` : '–'}`;
+        if (ends.length && ends[0]) text += ` · leaves the lap at s ${ends[0].s.toFixed(0)} · ${ends.length} pts`;
         break;
       }
       case 'kerb': case 'runoff': {

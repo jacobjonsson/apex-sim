@@ -52,5 +52,5 @@ trap's flat reaches 29-31 m from the centreline (was ~15 m); the paved
 surface is the same height everywhere, the kerbs' outer normals there
 move by up to 0.014. The importer's width cap (`build-tight-bends.md`)
 follows at 0.85 of the radius. A hairpin whose asphalt reaches past its
-centre of curvature still cannot be built at its painted width: that
-would need the inside fanned round the centre.
+centre of curvature is fanned round one point instead
+(`bends-fan-inside.md`, APE-479).

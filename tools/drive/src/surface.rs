@@ -110,10 +110,11 @@ pub fn ground_map(track: &Track, cover: Option<&GroundCover>) -> Option<GroundMa
             .collect();
         jobs.into_iter().flat_map(|j| j.join().expect("ground map thread panicked")).collect()
     });
-    let cover = cover.map_or_else(Vec::new, |c| {
+    let cover_bytes = cover.map_or_else(Vec::new, |c| {
         (0..rows).flat_map(|iy| (0..cols).map(move |ix| (ix, iy))).map(|(ix, iy)| c.at(origin.0 + ix as f64 * cell, origin.1 + iy as f64 * cell).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect()
     });
-    Some(GroundMap { origin: [origin.0 - 0.5 * cell, origin.1 - 0.5 * cell], cell, columns: cols, rows, texels, cover })
+    let cover_tones = cover.map_or(apex_render::DEFAULT_COVER_TONES, |c| c.region.cover_tones());
+    Some(GroundMap { origin: [origin.0 - 0.5 * cell, origin.1 - 0.5 * cell], cell, columns: cols, rows, texels, cover: cover_bytes, cover_tones })
 }
 
 pub fn track_maps(track: &Track, def: &apex_vehicle::CarDefinition, cover: Option<&GroundCover>) -> (Option<GroundMap>, TrackMap) {

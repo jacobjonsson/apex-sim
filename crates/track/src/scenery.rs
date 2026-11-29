@@ -112,6 +112,8 @@ pub struct GroundRef {
     pub cell: f64,
     pub cols: usize,
     pub rows: usize,
+    #[serde(default)]
+    pub region: crate::GroundRegion,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +123,7 @@ pub struct GroundCover {
     pub cols: usize,
     pub rows: usize,
     pub texels: Vec<[f32; 4]>,
+    pub region: crate::GroundRegion,
 }
 
 impl GroundCover {
@@ -130,7 +133,7 @@ impl GroundCover {
         }
         let q = |v: u8| f32::from(v) / 15.0;
         let texels = bytes.as_chunks::<2>().0.iter().map(|b| [q(b[0] & 15), q(b[0] >> 4), q(b[1] & 15), q(b[1] >> 4)]).collect();
-        Ok(Self { origin: r.origin, cell: r.cell, cols: r.cols, rows: r.rows, texels })
+        Ok(Self { origin: r.origin, cell: r.cell, cols: r.cols, rows: r.rows, texels, region: r.region })
     }
 
     pub fn at(&self, x: f64, y: f64) -> [f32; 4] {
@@ -281,6 +284,7 @@ pub struct Scenery {
     pub far: Option<std::sync::Arc<crate::far::FarLand>>,
     pub ground: Option<std::sync::Arc<GroundCover>>,
     pub ponds: Vec<Pond>,
+    pub region: crate::GroundRegion,
 }
 
 const BARRIER_STEP: f64 = 2.0;
@@ -443,6 +447,7 @@ impl Scenery {
         }
 
         sc.ponds = file.pond.iter().filter(|p| p.outline.len() >= 3 && p.level.is_finite()).cloned().collect();
+        sc.region = file.ground.as_ref().map_or_else(crate::GroundRegion::default, |g| g.region);
         sc.gantry = place_gantry(track);
         sc.marshal_posts = place_marshal_posts(track, &near, &sc);
         sc.brake_boards = place_brake_boards(track, &near);
@@ -760,8 +765,18 @@ fn grandstand_from_footprint(fp: &[[f64; 2]], near: &NearTrack, base: f64, heigh
     let (i, _) = near.nearest(c[0], c[1], 400.0)?;
     let st = near.track.stations()[i];
     let to_track = [st.centre.x - c[0], st.centre.y - c[1]];
-    let back = if v[0] * to_track[0] + v[1] * to_track[1] > 0.0 { [-v[0], -v[1]] } else { v };
-    let front = [c[0] - back[0] * h[1], c[1] - back[1] * h[1]];
+    let toward_centre = if v[0] * to_track[0] + v[1] * to_track[1] > 0.0 { [-v[0], -v[1]] } else { v };
+    let front_of = |back: [f64; 2]| [c[0] - back[0] * h[1], c[1] - back[1] * h[1]];
+    let faces_its_nearest = |back: [f64; 2]| {
+        let front = front_of(back);
+        near.nearest(front[0], front[1], 500.0).is_some_and(|(k, _)| {
+            let st = near.track.stations()[k];
+            (front[0] - st.centre.x) * back[0] + (front[1] - st.centre.y) * back[1] > 0.0
+        })
+    };
+    let turned = [-toward_centre[0], -toward_centre[1]];
+    let back = if !faces_its_nearest(toward_centre) && faces_its_nearest(turned) { turned } else { toward_centre };
+    let front = front_of(back);
     Some(Block {
         front: Vec3::new(front[0], front[1], base),
         along: Vec3::new(u[0], u[1], 0.0),
@@ -1249,7 +1264,12 @@ fn place_marshal_posts(track: &Track, near: &NearTrack, sc: &Scenery) -> Vec<Pla
             };
             let (x, y) = (t.centre.x + outward.x * o, t.centre.y + outward.y * o);
             let own = o - edge;
-            if track.material_at(Vec3::new(x, y, 1e6)) != crate::Material::Grass || near.clearance(x, y, own + 20.0) < own - 0.5 || blocked.hits(x, y, 2.0) {
+            let position = Vec3::new(x, y, t.centre.z);
+            if track.material_at(Vec3::new(x, y, 1e6)) != crate::Material::Grass
+                || near.clearance(x, y, own + 20.0) < own - 0.5
+                || blocked.hits(x, y, 2.0)
+                || in_front_of_a_barrier(track, near, &sc.barriers, position).is_some()
+            {
                 continue;
             }
             let facing = (t.left * -side.sign()).with_z(0.0).normalized();
@@ -1258,6 +1278,17 @@ fn place_marshal_posts(track: &Track, near: &NearTrack, sc: &Scenery) -> Vec<Pla
         }
     }
     out
+}
+
+fn in_front_of_a_barrier(track: &Track, near: &NearTrack, barriers: &[Barrier], position: Vec3) -> Option<(f64, f64)> {
+    let (i, _) = near.nearest(position.x, position.y, 500.0)?;
+    let st = track.stations()[i];
+    let side = if (position - st.centre).dot(st.left) > 0.0 { Side::Left } else { Side::Right };
+    let from = st.centre + st.left * (side.sign() * (st.half_width + track.kerb_strip(i)[side.index()]));
+    let to_post = (position - from).with_z(0.0);
+    let reach = to_post.length();
+    let first = first_solid_barrier(barriers, from, to_post.normalized(), reach + 30.0)?;
+    (first > reach).then_some((st.s, (position - st.centre).with_z(0.0).length()))
 }
 
 fn first_solid_barrier(barriers: &[Barrier], from: Vec3, dir: Vec3, reach: f64) -> Option<f64> {
@@ -1526,9 +1557,15 @@ mod tests {
 
     #[test]
     fn ground_cover_unpacks_and_blends() {
-        let r = GroundRef { file: "x".into(), origin: [10.0, 20.0], cell: 2.0, cols: 2, rows: 2 };
+        let r: GroundRef = toml::from_str("file = \"x\"
+origin = [10.0, 20.0]
+cell = 2.0
+cols = 2
+rows = 2
+region = \"mediterranean\"").unwrap();
         let bytes = [0x0F, 0x00, 0xF0, 0x00, 0x00, 0x0F, 0x00, 0xF0];
         let g = GroundCover::from_bytes(&r, &bytes).unwrap();
+        assert_eq!(g.region, crate::GroundRegion::Mediterranean);
         assert_eq!(g.at(10.0, 20.0), [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(g.at(12.0, 22.0), [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(g.at(11.0, 21.0), [0.25; 4]);
@@ -1627,6 +1664,7 @@ mod tests {
         };
         let sc = Scenery::build(&track, &file);
         assert_eq!(sc.ponds, file.pond[..1]);
+        assert_eq!(sc.region, crate::GroundRegion::Dunes);
         check_clear_of_track(&track, &sc);
         let fences: Vec<&Barrier> = sc.barriers.iter().filter(|b| b.kind == BarrierKind::Fence).collect();
         assert_eq!(fences.len(), 2, "the fence across the track is cut in two");
@@ -1711,19 +1749,7 @@ mod tests {
 
     fn posts_in_front_of_a_barrier(track: &Track, sc: &Scenery) -> Vec<(f64, f64)> {
         let near = NearTrack::new(track);
-        sc.marshal_posts
-            .iter()
-            .filter_map(|p| {
-                let (i, _) = near.nearest(p.position.x, p.position.y, 500.0)?;
-                let st = track.stations()[i];
-                let side = if (p.position - st.centre).dot(st.left) > 0.0 { Side::Left } else { Side::Right };
-                let from = st.centre + st.left * (side.sign() * (st.half_width + track.kerb_strip(i)[side.index()]));
-                let to_post = (p.position - from).with_z(0.0);
-                let reach = to_post.length();
-                let first = first_solid_barrier(&sc.barriers, from, to_post.normalized(), reach + 30.0)?;
-                (first > reach).then_some((st.s, (p.position - st.centre).with_z(0.0).length()))
-            })
-            .collect()
+        sc.marshal_posts.iter().filter_map(|p| in_front_of_a_barrier(track, &near, &sc.barriers, p.position)).collect()
     }
 
     #[test]

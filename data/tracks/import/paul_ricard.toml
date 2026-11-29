@@ -29,6 +29,10 @@ output = "tracks/paul_ricard"
 bbox = [43.2456, 5.7762, 43.2600, 5.8056]
 raw = "raw/paul_ricard"
 
+# The ground's cover classes (APE-432): stony ground, dry grass and garrigue,
+# on the Plateau du Camp's limestone.
+region = "mediterranean"
+
 # Ground and surface from IGN, LiDAR HD, 0.5 m MNT and MNS, via the
 # Geoplateforme, Licence Ouverte Etalab 2.0. On ETRS89 / UTM zone 31N
 # (EPSG:25831); heights above NGF-IGN69. Licence Ouverte / Open Licence 2.0
@@ -76,7 +80,7 @@ notes = [
     "",
     "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0.",
     "  IGN LiDAR HD (MNT, MNS) via the Geoplateforme under the Licence Ouverte Etalab 2.0 (credit: IGN).",
-    "Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0.",
+    "Asphalt edges: aerial photo IGN BD ORTHO, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0.",
     "Centreline (and track edges where nothing else shows them): (c) OpenStreetMap contributors, https://www.openstreetmap.org/copyright",
     "  This file and its .height file are derived from OpenStreetMap data and are",
     "  available under the Open Database License 1.0: https://opendatacommons.org/licenses/odbl/1-0/",
@@ -102,8 +106,10 @@ cell = 10.0
 output = "tracks/paul_ricard"
 dtm = "far_glo30_10m.tif"
 # What OpenStreetMap leaves unmapped here: small vineyards and fields
-# between the scrub.
-unmapped = { arable = 0.3, field = 150.0 }
+# between the scrub, and the garrigue itself (APE-432: the rough fields
+# first, then fields drawn after the crops), which OpenStreetMap maps only
+# in places.
+unmapped = { arable = 0.3, field = 150.0, scrub = 0.4 }
 
 # The entry in data/tracks/library.toml (written by the build).
 [library]

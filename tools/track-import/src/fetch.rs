@@ -1,4 +1,4 @@
-use crate::{geotiff, grid::Grid, osm, photo, profile, terrain};
+use crate::{geotiff, grid::Grid, osm, photo, photo_dates, profile, terrain};
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -53,6 +53,7 @@ pub enum Kind {
     Ranges { grid: Grid, area: [i32; 4] },
     Photo(Grid),
     PhotoTile,
+    PhotoDates,
 }
 
 #[derive(Debug, Clone)]
@@ -318,6 +319,18 @@ pub fn plan(src: &Sources) -> Vec<Download> {
             ),
             cap: None,
         });
+        if let (Some(url), Some(dir)) = (photo_dates::url(svc, g), path.parent()) {
+            p.push(Download {
+                what: "photo dates (IGN BD ORTHO's mosaic graph: the year each shot was flown, WFS GeoJSON)",
+                kind: Kind::PhotoDates,
+                path: dir.join(photo_dates::FILE),
+                url,
+                query: None,
+                estimate: 30_000_000,
+                area: format!("grid E {:.0}..{:.0}, N {:.0}..{:.0} (as the photo)", g[0], g[2], g[1], g[3]),
+                cap: None,
+            });
+        }
     }
     if src.terrain.dsm(g).is_none() {
         return p;
@@ -488,6 +501,10 @@ pub fn check(kind: Kind, bytes: &[u8]) -> Attempt {
             }
         },
         Kind::Profiles { .. } | Kind::Mosaic { .. } | Kind::Ranges { .. } | Kind::Photo(_) => Attempt::Ok,
+        Kind::PhotoDates => match photo_dates::parse(&String::from_utf8_lossy(bytes)) {
+            Ok(_) => Attempt::Ok,
+            Err(e) => Attempt::Retry(e),
+        },
         Kind::PhotoTile if bytes.starts_with(&[0xFF, 0xD8]) => Attempt::Ok,
         Kind::PhotoTile => {
             let head = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned();

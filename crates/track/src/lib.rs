@@ -1,6 +1,6 @@
 #![deny(clippy::disallowed_methods)]
 use apex_core::fmath::PortableMath;
-mod bends;
+pub mod bends;
 pub mod caster;
 pub mod checks;
 pub mod far;
@@ -9,6 +9,7 @@ pub mod horizon;
 mod min_time;
 mod nearest;
 pub mod racing_line;
+pub mod region;
 pub mod scenery;
 mod spline;
 mod terrain;
@@ -21,6 +22,7 @@ pub use library::{Selection, TrackEntry, TrackLibrary};
 pub use runoff::{Runoff, RunoffProfile};
 pub use min_time::Refinement;
 pub use racing_line::{AxleGrip, GripLimits, RacingLine, SpeedProfile};
+pub use region::GroundRegion;
 pub use scenery::Scenery;
 pub use terrain::{HEIGHTMAP_FADE, Terrain};
 pub use timing::{
@@ -608,6 +610,7 @@ const ACROSS_ABEAM: f64 = 0.5;
 const GROUND_EDGE_LIFT: f64 = 0.03;
 const GROUND_EDGE_STEP: f64 = 0.5;
 const GROUND_EDGE_PIECES: f64 = 8.0;
+const FAN_SNAP: f64 = 1e-9;
 
 
 fn digest_text(digest: &mut Fnv64, text: &str) {
@@ -783,16 +786,33 @@ impl Track {
         let own_reach: Vec<[f64; 2]> = (0..n)
             .map(|i| std::array::from_fn(|side| stations[i].half_width + kerb_strip[i][side] + runoff[i][side].map_or(VERGE_FLAT, |r| r.depth.max(VERGE_FLAT)) + verge_slope))
             .collect();
-        let inner_limit = bends::fold_limits(&stations, &own_reach, (4.0 * verge_reach.min(outer) / ds).ceil() as usize);
-        for (i, lim) in inner_limit.iter().enumerate() {
-            let tight = lim[0].min(lim[1]);
-            if tight < stations[i].half_width + kerb_strip[i][0].max(kerb_strip[i][1]) {
-                return invalid(format!(
-                    "bend at s = {:.0} m is too tight: its cross-sections cross {:.1} m out for a {:.1} m wide track",
+        let fold_window = (4.0 * verge_reach.min(outer) / ds).ceil() as usize;
+        let mut inner_limit = bends::fold_limits(&stations, &own_reach, fold_window);
+        let mut fan = vec![[None; 2]; n];
+        let mut verge_shut = vec![[false; 2]; n];
+        for side in 0..2 {
+            let kerb_end: Vec<f64> = (0..n).map(|i| stations[i].half_width + kerb_strip[i][side]).collect();
+            if (0..n).all(|i| inner_limit[i][side] >= kerb_end[i]) {
+                continue;
+            }
+            let plan = |v: Vec3| [v.x, v.y];
+            let centres: Vec<_> = stations.iter().map(|st| plan(st.centre)).collect();
+            let lefts: Vec<_> = stations.iter().map(|st| plan(st.left)).collect();
+            let sign = if side == 0 { -1.0 } else { 1.0 };
+            let fanned = bends::fan_inside(&centres, &lefts, &kerb_end, sign, fold_window).map_err(|i| {
+                TrackError::Invalid(format!(
+                    "bend at s = {:.0} m is too tight: its cross-sections cross {:.1} m out for a {:.1} m wide track, even fanned round the inside",
                     stations[i].s,
-                    tight / bends::FOLD_SHARE,
+                    inner_limit[i][side] / bends::FOLD_SHARE,
                     2.0 * stations[i].half_width
-                ));
+                ))
+            })?;
+            for (i, target) in fanned.into_iter().enumerate() {
+                if target.is_some() || inner_limit[i][side] < kerb_end[i] {
+                    inner_limit[i][side] = kerb_end[i];
+                    verge_shut[i][side] = true;
+                }
+                fan[i][side] = target;
             }
         }
         let mut neighbour_limit = neighbour_limits(&stations, ds, &kerb_strip, outer, verge_reach);
@@ -936,6 +956,7 @@ impl Track {
                     ring[k] = Vec3::new(a.x + (b.x - a.x) * x, a.y + (b.y - a.y) * x, 0.0);
                 }
             }
+            fan_round_the_inside(&mut ring[..ring_len], &st, std::array::from_fn(|side| half + kerb_strip[i % n][side]), fan[i % n]);
             nodes.extend(ring[..ring_len].iter().map(|&position| Node { position, s, normal: Vec3::Z, render_drop: 0.0 }));
         }
 
@@ -985,6 +1006,7 @@ impl Track {
                 }
             }
         }
+        shut_the_inside_verges(&mut nodes, ring_len, GROUND_NODES + 2 + band, &verge_shut, &terrain);
 
         let pit_base = nodes.len();
         if let Some(p) = &pit {
@@ -1322,8 +1344,14 @@ impl Track {
         let lap_s = |p: &PitStation| self.stations[p.lap_index].s;
         let line = st.windows(2).position(|w| lap_s(&w[0]) - lap_s(&w[1]) > 0.5 * self.length).map(|k| k + 1);
         let target = line.map_or(0.5 * pit.length(), |k| st[k].s + PIT_BOX_PAST_LINE);
-        let clear = |k: usize| { let i = st[k].lap_index; pit.near_edge(k) > self.stations[i].half_width + self.kerb_strip[i][0].max(self.kerb_strip[i][1]) + PIT_BOX_CLEAR };
-        let k = (line.unwrap_or(0)..st.len()).filter(|&k| clear(k)).min_by(|&a, &b| (st[a].s - target).abs().total_cmp(&(st[b].s - target).abs()))?;
+        let clearance = |k: usize| {
+            let i = st[k].lap_index;
+            pit.near_edge(k) - self.stations[i].half_width - self.kerb_strip[i][0].max(self.kerb_strip[i][1])
+        };
+        let after_line = line.unwrap_or(0)..st.len();
+        let clearest = after_line.clone().map(clearance).fold(f64::NEG_INFINITY, f64::max);
+        let needed = PIT_BOX_CLEAR.min(clearest).max(0.0);
+        let k = after_line.filter(|&k| clearance(k) >= needed && clearance(k) > 0.0).min_by(|&a, &b| (st[a].s - target).abs().total_cmp(&(st[b].s - target).abs()))?;
         let p = &st[k];
         let spot = p.centre + p.left * (pit.side() * (p.half_width - PIT_BOX_FROM_EDGE).max(0.0));
         Some((spot.x, spot.y, p.tangent.y.patan2(p.tangent.x)))
@@ -1614,6 +1642,41 @@ impl Surface for Track {
                 self.detailed_height(p, tri.material, self.felt_height(tri, w, p, flat), self.kerb_ridge(tri), || self.distance_on(tri, w))
             }
             None => self.detailed_height(p, Material::Grass, self.terrain.height(p.x, p.y), 0.0, || 0.0),
+        }
+    }
+}
+
+fn fan_round_the_inside(ring: &mut [Vec3], st: &Station, kerb_end: [f64; 2], fan: [Option<bends::Plan>; 2]) {
+    if fan.iter().all(Option::is_none) {
+        return;
+    }
+    let banked = banked_left_of(st);
+    let planar = banked.x.phypot(banked.y);
+    for p in ring {
+        let offset = (p.x - st.centre.x) * st.left.x + (p.y - st.centre.y) * st.left.y;
+        let side = usize::from(offset > 0.0);
+        let Some(target) = fan[side] else { continue };
+        let f = offset.abs() / (kerb_end[side] * planar);
+        if f >= 1.0 - FAN_SNAP {
+            (p.x, p.y) = (target[0], target[1]);
+        } else {
+            p.x = st.centre.x + (target[0] - st.centre.x) * f;
+            p.y = st.centre.y + (target[1] - st.centre.y) * f;
+        }
+    }
+}
+
+fn shut_the_inside_verges(nodes: &mut [Node], ring_len: usize, kerb_end: usize, shut: &[[bool; 2]], terrain: &Terrain) {
+    let n = shut.len();
+    let column = |side: usize| if side == 0 { 0..=kerb_end } else { ring_len - 1 - kerb_end..=ring_len - 1 };
+    for i in 0..=n {
+        for side in (0..2).filter(|&side| shut[i % n][side]) {
+            let edge = if side == 0 { kerb_end } else { ring_len - 1 - kerb_end };
+            let mut at = nodes[i * ring_len + edge].position;
+            at.z = terrain.height(at.x, at.y);
+            for k in column(side) {
+                nodes[i * ring_len + k].position = at;
+            }
         }
     }
 }
@@ -2519,11 +2582,11 @@ mod tests {
     }
 
     #[test]
-    fn too_tight_bend_is_rejected() {
+    fn a_hairpin_whose_legs_overlap_is_rejected() {
         let tight = r#"
             name = "hairpin"
             width = 12.0
-            points = [[0, 0, 0], [100, 0, 0], [104, 4, 0], [100, 8, 0], [0, 8, 0], [-4, 4, 0]]
+            points = [[0, 0, 0], [50, 0, 0], [100, 0, 0], [104, 4, 0], [100, 8, 0], [50, 8, 0], [0, 8, 0], [-4, 4, 0]]
         "#;
         assert!(matches!(Track::from_toml_str(tight), Err(TrackError::Invalid(_))));
     }

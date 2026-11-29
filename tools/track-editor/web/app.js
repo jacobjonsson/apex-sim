@@ -15,6 +15,7 @@ import { notesPanel } from './panels/notes.js';
 import { buildPanel } from './panels/build.js';
 import { diagnosticsPanel } from './panels/diagnostics.js';
 import { findingsPanel, drawFindings, findingAt } from './panels/findings.js';
+import { recordedPanel, drawRecorded } from './panels/recorded.js';
 import { Section } from './section.js';
 import { View3D } from './view3d.js';
 
@@ -104,6 +105,7 @@ const panels = {
   build: buildPanel(app, $('tab-build')),
   diagnostics: diagnosticsPanel(app, $('tab-diagnostics')),
   findings: findingsPanel(app, $('tab-findings')),
+  recorded: recordedPanel(app, $('tab-recorded')),
 };
 app.section = new Section(app);
 app.view3d = new View3D(app);
@@ -152,6 +154,7 @@ function drawMap(ctx, m) {
   m.screenTransform(ctx);
   drawLabels(ctx, m, t, show);
   app.tools.draw(ctx);
+  if (show.recorded) drawRecorded(ctx, m, app.recorded, t);
   if (show.findings) drawFindings(ctx, m, app.findings, t.origin, app.selectedFinding);
   app.section.drawOnMap(ctx, m);
   if (show.notes && app.notesAvailable) drawNotes(ctx, m, app.notes, t.origin, app.selectedNote);
@@ -349,12 +352,14 @@ async function init() {
     message(`Cannot list the tracks: ${e.message}`);
     return;
   }
-  fill($('track-picker'), app.tracks.map((t) => h('option', { value: t.id, disabled: !t.built }, `${t.name}${t.built ? '' : ' (not built)'}`)));
+  const opens = (t) => t.built || t.previewed;
+  fill($('track-picker'), app.tracks.map((t) => h('option', { value: t.id, disabled: !opens(t) }, `${t.name}${t.built ? '' : t.previewed ? ' (preview only)' : ' (not built)'}`)));
   const p = parseHash(location.hash);
-  const want = app.tracks.find((t) => t.id === p.track && t.built) || app.tracks.find((t) => t.built);
+  const want = app.tracks.find((t) => t.id === p.track && opens(t)) || app.tracks.find((t) => t.built);
   if (!want) { message('No built track. Build it first (track-editor build ID --apply, or the wizard).'); return; }
   if (p.build) app.build = p.build;
   await loadTrack(want.id, p);
+  if (p.extra.tool && app.track && app.track.id === want.id) app.tools.setTool(p.extra.tool);
   connectEvents(onEvent, (state) => {
     app.events = state;
     updateJobStatus();
@@ -384,18 +389,24 @@ async function loadTrack(id, hashView) {
   app.edits = E.normalize({}); app.editsMeta = null; app.notes = [];
   app.selected = null; app.selectedNote = null; app.pinned = null; app.cursor = null;
   app.findings = []; app.findingsBand = null; app.selectedFinding = null;
+  app.recorded = null;
   app.lastBuild = null; app.lastLap = null; app.activeJob = null;
   app.layerState = {};
   tiles.reset();
   message(`Loading ${app.track.name}…`);
   const layers = api.layers(id).catch((e) => e);
   try {
-    app.geo.current = prepareTrack(await api.geometry(id, 'current'));
+    if (app.track.built) app.geo.current = prepareTrack(await api.geometry(id, 'current'));
   } catch (e) {
     message(`${app.track.name}: ${e.message}`);
     return;
   }
   await loadPreview();
+  if (!app.track.built) {
+    if (!app.geo.preview) { message(`${app.track.name}: not built, and no preview build yet`); return; }
+    app.geo.current = app.geo.preview;
+    app.build = 'preview';
+  }
   if (app.build === 'preview' && !app.geo.preview) app.build = 'current';
   message(null);
   updateBuildToggle();
@@ -1027,7 +1038,7 @@ function help() {
     ['Map', [['Drag, Shift+drag', 'pan'], ['Wheel', 'zoom about the cursor'], ['+ / −', 'zoom in / out'], ['Arrows', 'pan'],
       ['F, Home', 'whole lap'], ['G', 'go to a lap distance'], ['P', 'current / preview build'], ['L', 'layers and overlays'], ['Click', 'pin a station (Inspect)'], ['X', 'cross-section at the cursor (arrows step 1 m when it has focus)']]],
     ['Tools', [['V', 'select'], ['E', 'draw an edge (Tab swaps the side)'], ['C', 'draw a centreline stretch'], ['K', 'kerb: set or delete'],
-      ['R', 'run-off: set or delete'], ['B', 'add a barrier'], ['D', 'delete a barrier'], ['S', 'trace a stand'], ['T', 'move the start line'], ['N', 'pin a note']]],
+      ['R', 'run-off: set or delete'], ['B', 'add a barrier'], ['D', 'delete a barrier'], ['S', 'trace a stand'], ['T', 'move the start line'], ['I', 'draw the pit lane'], ['N', 'pin a note']]],
     ['Drawing', [['Enter, double-click', 'finish a line'], ['Backspace', 'drop the last point'], ['Esc', 'cancel, back to select'],
       ['Alt+click', 'add a point to the selected line'], ['Right-click', 'remove a point'], ['Delete', 'remove the selected edit']]],
     ['File', [['Ctrl+Z, Ctrl+Y', 'undo, redo'], ['Ctrl+S', 'save the edits'], ['?', 'this list']]],
@@ -1071,7 +1082,7 @@ function onKey(ev) {
   if (app.tools.key(ev)) { ev.preventDefault(); return; }
   const t = app.primary;
   const k = ev.key;
-  const tool = { v: 'select', e: 'edge', c: 'centreline', k: 'kerb', r: 'runoff', b: 'barrier', d: 'barrier-delete', s: 'stand', t: 'start', z: 'elevation', n: 'note' }[k.toLowerCase()];
+  const tool = { v: 'select', e: 'edge', c: 'centreline', k: 'kerb', r: 'runoff', b: 'barrier', d: 'barrier-delete', s: 'stand', t: 'start', i: 'pit', z: 'elevation', n: 'note' }[k.toLowerCase()];
   if (tool) { app.tools.setTool(tool); ev.preventDefault(); return; }
   switch (k) {
     case 'f': case 'F': case 'Home': if (t) map.fit(t.bbox); break;

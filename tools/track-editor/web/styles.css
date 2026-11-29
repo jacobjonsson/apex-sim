@@ -204,6 +204,7 @@ table.kv th.num { text-align: right; }
 .msg { border: 1px solid var(--line); border-radius: 3px; padding: 5px 8px; background: var(--bg); }
 .msg.agent { border-left: 3px solid var(--c-agent); }
 .msg.me { border-left: 3px solid var(--fg-3); }
+.msg.watcher { border-left-color: var(--fg-3); opacity: 0.85; font-size: 11px; }
 .msg .head { display: flex; gap: 8px; font-size: 11px; color: var(--fg-3); margin-bottom: 2px; }
 .msg .head .who { color: var(--fg-2); font-weight: 600; }
 .msg.agent .head .who { color: var(--c-agent); }

@@ -149,14 +149,22 @@ command line.) Every picture is a PNG of at most 2000 px: Read it.
    times, track-limit offs (s) and the marshal's rescues (it uses the
    newest built `drive`, or builds one once). Compare with
    `te lap zandvoort --laps 3` on the current build. An off near your
-   edit, or a lap several tenths away, is worth a look.
+   edit, or a lap several tenths away, is worth a look. If the track has
+   a recorded lap (in `out/track-editor/<id>/reference/` or
+   `data/tracks/reference/<id>/`; the editor's Laps tab lists them), `te trace-check zandvoort LAP.gpx --build preview`
+   says whether a real car's line still stays on the asphalt there and
+   how the height compares, beside the robot's sectors.
 7. **Answer.** `te note zandvoort reply n3 "Moved the outside edge onto the
    white line from s 3680 to 3712 (e3, 33 stations); width there 12.1 ->
    13.4 m; robot laps unchanged (1:38.2)." --edits e3`. An agent's reply
    makes an open note `answered`; Jacob resolves it (or answers back,
    which opens it again). Do not resolve his notes yourself unless he asks.
    If he has the editor open, his browser shows the edits, the preview
-   and the reply as they land.
+   and the reply as they land. `--pictures out/...png,...` attaches
+   pictures he can open from the thread. When `track-editor watch`
+   started you (the prompt says so), work only that note, reply once, and
+   leave the trail to the watcher: it posts the edits, findings, laps and
+   the preview's pictures after you.
 
 ## Rules
 

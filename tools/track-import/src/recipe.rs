@@ -59,6 +59,14 @@ pub struct Recipe {
     #[serde(default)]
     pub stand: Vec<stands::Def>,
     pub far: Option<far::Recipe>,
+    pub region: Option<apex_track::GroundRegion>,
+}
+
+impl Recipe {
+    pub fn ground_region(&self) -> apex_track::GroundRegion {
+        let [south, west, north, east] = self.bbox;
+        self.region.unwrap_or_else(|| apex_track::GroundRegion::guess(0.5 * (south + north), 0.5 * (west + east), self.terrain == terrain::Source::Ahn4))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]

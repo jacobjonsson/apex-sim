@@ -122,7 +122,7 @@ struct Options {
     has_d3d12: bool,
 }
 
-const STEPS: [&str; 10] = ["comments", "clippy", "test", "build", "lap", "preview", "bench", "perf", "long", "envelope"];
+const STEPS: [&str; 11] = ["comments", "clippy", "test", "build", "lap", "preview", "bench", "perf", "hills", "long", "envelope"];
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
@@ -181,16 +181,18 @@ impl Options {
         let wanted = |s: &str| match &self.only {
             Some(only) => only.iter().any(|o| o == s),
             None if s == "envelope" => self.envelope,
-            None if self.quick => !matches!(s, "test" | "bench" | "perf" | "long") || (s == "long" && self.long),
+            None if self.quick => !matches!(s, "test" | "bench" | "perf" | "hills" | "long") || (s == "long" && self.long),
             None if s == "long" => self.long,
-            None => !matches!(s, "bench" | "perf") || self.perf,
+            None => !matches!(s, "bench" | "perf" | "hills") || self.perf,
         };
         STEPS.into_iter().filter(|s| wanted(s)).collect()
     }
 }
 
-const DRIVE_STEPS: [&str; 5] = ["lap", "preview", "bench", "perf", "long"];
-const GPU_STEPS: [&str; 3] = ["preview", "bench", "perf"];
+const DRIVE_STEPS: [&str; 6] = ["lap", "preview", "bench", "perf", "hills", "long"];
+const GPU_STEPS: [&str; 4] = ["preview", "bench", "perf", "hills"];
+const HILLY_TRACK: &str = "nurburgring_gp";
+const HILLS_SECONDS: &str = "10";
 const NEEDS_D3D12: &str = "needs Windows/D3D12";
 
 #[derive(Debug, Default)]
@@ -655,7 +657,7 @@ fn build(log: &str) -> (Outcome, Option<PathBuf>) {
 fn drive_args(args: &[&str], summary: &str, o: &Options) -> Vec<String> {
     let mut all: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     all.extend(["--summary".into(), summary.into()]);
-    if let Some(t) = &o.track {
+    if let Some(t) = o.track.as_ref().filter(|_| !args.contains(&"--track")) {
         all.extend(["--track".into(), t.clone()]);
     }
     all
@@ -842,6 +844,27 @@ fn drive_step(step: &'static str, exe: &Path, log: &str, o: &Options, runs: &mut
                 ..Outcome::default()
             }
         }
+        "hills" => {
+            let summary = format!("{OUT}/hills.json");
+            let args = ["preview", HILLS_SECONDS, "--track", HILLY_TRACK, "--volume", "0"];
+            let (ok, doc) = run_drive(exe, &args, &summary, log, o);
+            let pass = ok && doc.as_ref().is_some_and(|d| d["pass"] == true);
+            let numbers = doc.as_ref().map_or(json!({}), |d| preview_numbers(&d["preview"]));
+            let line = format!("{HILLY_TRACK}: {}", hills_line(&numbers));
+            Outcome {
+                name: step,
+                pass,
+                metrics: doc.as_ref().map_or_else(Vec::new, |d| render_metrics(&d["preview"])),
+                evidence: drive_evidence(doc.as_ref(), &summary),
+                rerun: Some(drive_rerun(&args, &summary, o)),
+                inputs: drive_inputs(doc.as_ref(), json!({ "seconds": HILLS_SECONDS.parse::<u32>().unwrap_or(0) })),
+                numbers,
+                line,
+                log: log.into(),
+                failure: (!pass).then(|| drive_failure(doc.as_ref(), log)),
+                ..Outcome::default()
+            }
+        }
         "long" => long_suite(exe, log),
         _ => Outcome::failed(step, log, "unknown step"),
     }
@@ -990,6 +1013,22 @@ fn preview_line(n: &Value) -> String {
     )
 }
 
+fn hills_line(n: &Value) -> String {
+    let passes = n["gpu_passes_ms"].as_object();
+    let pass_ms = |k: &str| passes.and_then(|p| p.get(k)).and_then(Value::as_f64).unwrap_or(f64::NAN);
+    format!(
+        "GPU p99 {:.2} ms, mirrors {:.3} ms, scene {:.3} ms (budget {})",
+        n["gpu_frame_p99_ms"].as_f64().unwrap_or(f64::NAN),
+        pass_ms("mirrors"),
+        pass_ms("scene"),
+        match n["budget_pass"].as_bool() {
+            Some(true) => "PASS",
+            Some(false) => "FAIL",
+            None => "n/a",
+        }
+    )
+}
+
 fn lap_numbers(d: &Value) -> Value {
     let session = d["sessions"].as_array().and_then(|s| s.last()).cloned().unwrap_or(Value::Null);
     let laps: Vec<Value> = session["laps"].as_array().map_or_else(Vec::new, |l| l.iter().map(|l| json!({ "lap": l["lap"], "time_s": l["time_s"].as_f64().map(|x| round(x, 3)), "valid": l["valid"] })).collect());
@@ -1052,7 +1091,7 @@ mod tests {
         assert_eq!(opts(&[]).unwrap().steps(), ["comments", "clippy", "test", "build", "lap", "preview"]);
         assert_eq!(opts(&["--long"]).unwrap().steps(), ["comments", "clippy", "test", "build", "lap", "preview", "long"]);
         assert_eq!(opts(&["--only", "long"]).unwrap().steps(), ["build", "long"]);
-        assert_eq!(opts(&["--perf"]).unwrap().steps(), ["comments", "clippy", "test", "build", "lap", "preview", "bench", "perf"]);
+        assert_eq!(opts(&["--perf"]).unwrap().steps(), ["comments", "clippy", "test", "build", "lap", "preview", "bench", "perf", "hills"]);
         assert_eq!(opts(&["--only", "perf,clippy"]).unwrap().steps(), ["clippy", "build", "perf"]);
         assert!(opts(&["--only", "drive"]).is_err());
         assert_eq!(opts(&["--quick"]).unwrap().steps(), ["comments", "clippy", "build", "lap", "preview"]);
@@ -1060,6 +1099,15 @@ mod tests {
         assert!(opts(&["--save-baseline"]).is_err());
         assert!(opts(&["--only", "perf", "--save-baseline"]).is_ok());
         assert!(opts(&["--track"]).is_err());
+    }
+
+    #[test]
+    fn the_hills_step_keeps_its_own_track() {
+        let o = opts(&["--only", "hills", "--track", "zandvoort"]).unwrap();
+        let args = drive_args(&["preview", HILLS_SECONDS, "--track", HILLY_TRACK], "s.json", &o);
+        assert_eq!(args.iter().filter(|a| *a == "--track").count(), 1);
+        assert!(args.contains(&HILLY_TRACK.to_string()));
+        assert!(drive_args(&["lap", "3"], "s.json", &o).ends_with(&["--track".to_string(), "zandvoort".to_string()]));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::geotiff::Photo;
 use crate::ponds::{self, Pond};
-use apex_track::Track;
+use apex_track::{GroundRegion, Track};
 use apex_track::far::{FarLand, LandUse};
 use std::fmt::Write as _;
 
@@ -20,7 +20,41 @@ pub enum Class {
 }
 
 const CLASSES: [Class; 5] = [Class::Sand, Class::Marram, Class::Scrub, Class::Paved, Class::Lawn];
-const NAMES: [&str; 5] = ["sand", "marram grass", "scrub", "paved", "lawn"];
+
+fn names(region: GroundRegion) -> [&'static str; 5] {
+    let n = region.classes().names;
+    [n[0], n[1], n[2], n[3], "lawn"]
+}
+
+pub fn class_in(region: GroundRegion, rgb: [u8; 3]) -> Class {
+    if region == GroundRegion::Dunes {
+        return class(rgb);
+    }
+    if painted(rgb) {
+        return Class::Other;
+    }
+    match class(rgb) {
+        Class::Marram if region == GroundRegion::Mediterranean && leafy(rgb) => Class::Scrub,
+        Class::Other if earthy(rgb) => Class::Sand,
+        c => c,
+    }
+}
+
+fn earthy([r, g, b]: [u8; 3]) -> bool {
+    let (ri, gi, bi) = (i32::from(r), i32::from(g), i32::from(b));
+    let y = crate::kerbs::luma([r, g, b]);
+    ri > gi && gi > bi && (90.0..=210.0).contains(&y) && f64::from(ri - bi) <= 0.55 * f64::from(ri)
+}
+
+fn painted([r, g, b]: [u8; 3]) -> bool {
+    let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+    (b >= r + 35 && b >= g + 10) || (r >= g + 30 && b + 8 >= g)
+}
+
+fn leafy([r, g, b]: [u8; 3]) -> bool {
+    let (ri, gi, bi) = (i32::from(r), i32::from(g), i32::from(b));
+    crate::kerbs::luma([r, g, b]) < 125.0 && gi >= ri && gi - bi >= 20
+}
 
 pub fn class([r, g, b]: [u8; 3]) -> Class {
     let (ri, gi, bi) = (i32::from(r), i32::from(g), i32::from(b));
@@ -69,7 +103,8 @@ enum From {
 
 const FILL_PASSES: usize = 12;
 
-pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&FarLand>, map: ((f64, f64), f64, usize, usize), ponds: &[Pond]) -> Cover {
+pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&FarLand>, map: ((f64, f64), f64, usize, usize), ponds: &[Pond], region: GroundRegion) -> Cover {
+    let names = names(region);
     let ((mx, my), mcell, mcols, mrows) = map;
     let step = (CELL / mcell).round().max(1.0) as usize;
     let cols = (mcols - 1) / step + 1;
@@ -103,7 +138,7 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
                     let (e, nn) = (x - 0.5 * CELL + (i as f64 + 0.5) * photo.pixel + frame.0, y - 0.5 * CELL + (j as f64 + 0.5) * photo.pixel + frame.1);
                     if let Some(p) = photo.at(e, nn) {
                         seen += 1;
-                        let q = class(p) as usize;
+                        let q = class_in(region, p) as usize;
                         counts[q] += 1;
                         if q < 5 {
                             for ch in 0..3 {
@@ -138,7 +173,7 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
     }
     let mean_cover = |u: LandUse| {
         let (sum, m) = by_use[u as usize];
-        (matches!(u, LandUse::Dune | LandUse::Scrub | LandUse::Sand) && m >= MIN_USE_TEXELS).then(|| sum.map(|v| (v / m as f64 * 15.0).round() as u8))
+        (measured_beyond(region, u) && m >= MIN_USE_TEXELS).then(|| unpaved_beyond(region, u, sum.map(|v| v / m as f64)).map(|v| (v * 15.0).round() as u8))
     };
     for r in 0..rows {
         for c in 0..cols {
@@ -206,33 +241,38 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
     let all: usize = totals.iter().sum();
     report.push(format!(
         "  the photo's pixels: {}, not sorted (shade, water, roofs, paint) {:.0} %",
-        CLASSES.iter().zip(NAMES).map(|(&k, name)| format!("{name} {:.1} %", 100.0 * totals[k as usize] as f64 / all.max(1) as f64)).collect::<Vec<_>>().join(", "),
+        CLASSES.iter().zip(names).map(|(&k, name)| format!("{name} {:.1} %", 100.0 * totals[k as usize] as f64 / all.max(1) as f64)).collect::<Vec<_>>().join(", "),
         100.0 * totals[5] as f64 / all.max(1) as f64
     ));
     let photo_texels: Vec<&[u8; 4]> = texels.iter().zip(&from).filter(|(_, f)| matches!(f, From::Photo | From::Unsorted)).map(|(t, _)| t).collect();
     let share = |q: usize| photo_texels.iter().map(|t| f64::from(t[q]) / 15.0).sum::<f64>();
     report.push(format!(
-        "  the photo's texels: {} (lawn the rest); {:.0} m^2 of bare sand",
-        NAMES[..4].iter().enumerate().map(|(q, name)| format!("{name} {:.1} %", 100.0 * share(q) / photo_texels.len().max(1) as f64)).collect::<Vec<_>>().join(", "),
-        share(0) * CELL * CELL
+        "  the photo's texels: {} (lawn the rest); {:.0} m^2 of {}",
+        names[..4].iter().enumerate().map(|(q, name)| format!("{name} {:.1} %", 100.0 * share(q) / photo_texels.len().max(1) as f64)).collect::<Vec<_>>().join(", "),
+        share(0) * CELL * CELL,
+        if names[0].starts_with("bare") { names[0].to_string() } else { format!("bare {}", names[0]) }
     ));
     let far_texels: Vec<&[u8; 4]> = texels.iter().zip(&from).filter(|(_, f)| **f == From::FarLand).map(|(t, _)| t).collect();
     let far_share = |q: usize| 100.0 * far_texels.iter().filter(|t| t[q] > 0).count() as f64 / far_texels.len().max(1) as f64;
     report.push(format!(
-        "  beyond the photo, from the far land: sand {:.1} %, marram grass {:.1} %, scrub {:.1} %, paved {:.1} % of its texels have some",
+        "  beyond the photo, from the far land: {} {:.1} %, {} {:.1} %, {} {:.1} %, {} {:.1} % of its texels have some",
+        names[0],
         far_share(0),
+        names[1],
         far_share(1),
+        names[2],
         far_share(2),
+        names[3],
         far_share(3)
     ));
-    for u in [LandUse::Dune, LandUse::Scrub, LandUse::Sand, LandUse::Pasture, LandUse::Wood, LandUse::Built, LandUse::Water, LandUse::Unmapped] {
+    for u in [LandUse::Dune, LandUse::Scrub, LandUse::Sand, LandUse::Pasture, LandUse::Arable, LandUse::Orchard, LandUse::Wood, LandUse::Built, LandUse::Bare, LandUse::Water, LandUse::Unmapped] {
         let (sum, m) = by_use[u as usize];
         if m > 0 {
             report.push(format!(
                 "  the photo on the far land's {u:?} ({:.2} km^2): {} (lawn the rest){}",
                 m as f64 * CELL * CELL / 1e6,
-                NAMES[..4].iter().zip(sum).map(|(name, v)| format!("{name} {:.0} %", 100.0 * v / m as f64)).collect::<Vec<_>>().join(", "),
-                if matches!(u, LandUse::Dune | LandUse::Scrub | LandUse::Sand) && m >= MIN_USE_TEXELS { "; beyond the photo, this" } else { "" }
+                names[..4].iter().zip(sum).map(|(name, v)| format!("{name} {:.0} %", 100.0 * v / m as f64)).collect::<Vec<_>>().join(", "),
+                if measured_beyond(region, u) && m >= MIN_USE_TEXELS { "; beyond the photo, this" } else { "" }
             ));
         }
     }
@@ -240,7 +280,7 @@ pub fn measure(photo: &Photo, frame: (f64, f64), track: &Track, far: Option<&Far
         "  the classes' mean colours in the photo (sRGB): {}",
         CLASSES
             .iter()
-            .zip(NAMES)
+            .zip(names)
             .map(|(&k, name)| {
                 let (s, m) = (colour_sums[k as usize], totals[k as usize].max(1) as u64);
                 format!("{name} [{}, {}, {}]", s[0] / m, s[1] / m, s[2] / m)
@@ -280,6 +320,21 @@ fn land_at(far: &FarLand, x: f64, y: f64) -> Option<LandUse> {
 
 const MIN_USE_TEXELS: usize = 500;
 
+fn unpaved_beyond(region: GroundRegion, u: LandUse, share: [f64; 4]) -> [f64; 4] {
+    if region == GroundRegion::Dunes || u == LandUse::Built || share[3] >= 1.0 {
+        return share;
+    }
+    let open = 1.0 - share[3];
+    [share[0] / open, share[1] / open, share[2] / open, 0.0]
+}
+
+fn measured_beyond(region: GroundRegion, u: LandUse) -> bool {
+    match region {
+        GroundRegion::Dunes => matches!(u, LandUse::Dune | LandUse::Scrub | LandUse::Sand),
+        GroundRegion::Mediterranean | GroundRegion::Temperate => !matches!(u, LandUse::Water | LandUse::Unmapped),
+    }
+}
+
 fn default_cover(u: LandUse) -> [u8; 4] {
     match u {
         LandUse::Sand => [10, 5, 0, 0],
@@ -315,11 +370,20 @@ pub fn bytes(c: &Cover) -> Vec<u8> {
     c.texels.iter().flat_map(|t| [t[0] | (t[1] << 4), t[2] | (t[3] << 4)]).collect()
 }
 
-pub fn table(c: &Cover, file: &str) -> String {
+pub fn table(c: &Cover, file: &str, region: GroundRegion) -> String {
     let mut t = String::new();
-    let _ = writeln!(t, "\n# The ground's cover measured in the 2024 aerial photo (APE-359): the dunes' sand, marram");
-    let _ = writeln!(t, "# grass and scrub, and the paving, on a grid over the photo (track-import's cover.rs).");
+    if region == GroundRegion::Dunes {
+        let _ = writeln!(t, "\n# The ground's cover measured in the 2024 aerial photo (APE-359): the dunes' sand, marram");
+        let _ = writeln!(t, "# grass and scrub, and the paving, on a grid over the photo (track-import's cover.rs).");
+    } else {
+        let n = region.classes().names;
+        let _ = writeln!(t, "\n# The ground's cover measured in the aerial photo (APE-359, APE-432), as the {} region's", region.name());
+        let _ = writeln!(t, "# classes: {}, {}, {} and {}, on a grid over the photo (track-import's cover.rs).", n[0], n[1], n[2], n[3]);
+    }
     let _ = writeln!(t, "[ground]\nfile = {file:?}\norigin = [{:.1}, {:.1}]\ncell = {CELL:.1}\ncols = {}\nrows = {}", c.origin.0, c.origin.1, c.cols, c.rows);
+    if region != GroundRegion::Dunes {
+        let _ = writeln!(t, "region = {:?}", region.name());
+    }
     t
 }
 
@@ -367,6 +431,47 @@ mod tests {
         assert_eq!(class([63, 71, 57]), Class::Scrub, "dark scrub");
         assert_eq!(class([101, 122, 81]), Class::Lawn, "a mown verge");
         assert_eq!(class([40, 50, 70]), Class::Other, "shade");
+    }
+
+    #[test]
+    fn sorts_other_regions_colours() {
+        for region in [GroundRegion::Mediterranean, GroundRegion::Temperate] {
+            for paint in [[107, 185, 223], [86, 120, 170], [206, 146, 141], [180, 144, 146], [190, 80, 85]] {
+                assert_eq!(class_in(region, paint), Class::Other, "{region:?}: run-off paint {paint:?}");
+            }
+            assert_eq!(class_in(region, [205, 190, 160]), Class::Sand, "{region:?}: pale stony ground");
+            assert_eq!(class_in(region, [168, 168, 161]), Class::Paved, "{region:?}: concrete");
+            assert_eq!(class_in(region, [160, 145, 100]), Class::Marram, "{region:?}: dry grass");
+            assert_eq!(class_in(region, [63, 71, 57]), Class::Scrub, "{region:?}: dark scrub");
+            assert_eq!(class_in(region, [170, 130, 100]), Class::Sand, "{region:?}: red soil is bare ground, not paint");
+            assert_eq!(class_in(region, [40, 50, 70]), Class::Other, "{region:?}: shade");
+            assert_eq!(class_in(region, [250, 250, 250]), Class::Other, "{region:?}: a white roof");
+        }
+        assert_eq!(class_in(GroundRegion::Mediterranean, [105, 112, 88]), Class::Scrub, "garrigue's grey-green bushes");
+        assert_eq!(class_in(GroundRegion::Temperate, [105, 112, 88]), Class::Marram, "long grass");
+        for rgb in [[107, 185, 223], [206, 146, 141], [121, 125, 105], [226, 218, 196], [63, 71, 57]] {
+            assert_eq!(class_in(GroundRegion::Dunes, rgb), class(rgb), "the dunes keep their own sorting");
+        }
+    }
+
+    #[test]
+    fn keeps_the_paving_off_the_far_land() {
+        let share = [0.1, 0.4, 0.1, 0.4];
+        let open = unpaved_beyond(GroundRegion::Mediterranean, LandUse::Pasture, share);
+        assert!((open[0] - 0.1 / 0.6).abs() < 1e-12 && open[3] == 0.0, "{open:?}");
+        assert_eq!(unpaved_beyond(GroundRegion::Mediterranean, LandUse::Built, share), share);
+        assert_eq!(unpaved_beyond(GroundRegion::Dunes, LandUse::Pasture, share), share);
+        assert!(measured_beyond(GroundRegion::Temperate, LandUse::Pasture) && !measured_beyond(GroundRegion::Dunes, LandUse::Pasture));
+    }
+
+    #[test]
+    fn writes_the_region_into_the_ground_table() {
+        let c = Cover { origin: (0.0, 0.0), cols: 1, rows: 1, texels: vec![[0; 4]], report: Vec::new(), image: (0, 0, Vec::new()) };
+        assert!(!table(&c, "x.ground", GroundRegion::Dunes).contains("region"));
+        let t = table(&c, "x.ground", GroundRegion::Mediterranean);
+        let parsed: toml::Value = toml::from_str(&t).unwrap();
+        assert_eq!(parsed["ground"]["region"].as_str(), Some("mediterranean"), "{t}");
+        assert!(t.contains("garrigue"));
     }
 
     #[test]
