@@ -310,7 +310,9 @@ long-run suite and `envelope --twice`, which CI does not.
   a short `drive bench` and three `preview 12` runs, their
   medians gated against this machine's baseline in
   `data/perf/baseline.toml` (FFB and physics p99, GPU ms per frame and
-  pass, fps, audio underruns). A timing over its tolerance while other
+  pass, fps, audio underruns). And a `preview 10` at the Nürburgring
+  (`hills`: far land of wooded hills), judged only against the GPU
+  budget per pass. A timing over its tolerance while other
   processes used over 15 % of the CPU (another session's cargo build)
   needs review, not a fail: rerun `--only bench,perf --perf` with
   nothing else running. So does one whose render thread was preempted
