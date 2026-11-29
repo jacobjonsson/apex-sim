@@ -1,5 +1,5 @@
 use apex_core::fmath::PortableMath;
-use crate::livery::{Livery, paint_material, tire_material};
+use crate::livery::{paint_material, suit_material, tire_material};
 use crate::skin::{self, Layout};
 use crate::visual::{MirrorFace, Shading};
 #[cfg(windows)]
@@ -34,7 +34,7 @@ const DARK: Material = Material::glossy([0.025, 0.025, 0.028], 0.75);
 const FRAME: Material = Material::metal([0.55, 0.56, 0.58], 0.35);
 const CASTING: Material = Material::metal([0.42, 0.42, 0.40], 0.55);
 const EXHAUST: Material = Material::metal([0.50, 0.42, 0.34], 0.45);
-const HELMET_PAINT: Material = Material::paint([0.85, 0.62, 0.05], 0.3);
+const KIT: Material = Material::carbon([0.03, 0.03, 0.035], 0.3);
 const VISOR: Material = Material::glossy([0.012, 0.012, 0.015], 0.04);
 const SUIT: Material = Material::glossy([0.10, 0.10, 0.12], 0.85);
 const SLEEVE_AND_GLOVE: Material = Material::glossy([1.0; 3], 0.8);
@@ -555,6 +555,8 @@ pub enum Panel {
     Cowl,
     CockpitSide,
     Sidepod,
+    Helmet,
+    Suit,
     Plain,
     Tire(usize),
 }
@@ -612,7 +614,7 @@ pub struct Parts {
     pub frame: Mesh,
     pub casting: Mesh,
     pub exhaust: Mesh,
-    pub helmet: Mesh,
+    pub kit: Mesh,
     pub visor: Mesh,
     pub suit: Mesh,
     pub lamp: Mesh,
@@ -637,7 +639,7 @@ impl Parts {
             ("frame", &self.frame),
             ("casting", &self.casting),
             ("exhaust", &self.exhaust),
-            ("helmet", &self.helmet),
+            ("kit", &self.kit),
             ("visor", &self.visor),
             ("suit", &self.suit),
             ("lamp", &self.lamp),
@@ -663,7 +665,7 @@ impl Parts {
             &self.frame,
             &self.casting,
             &self.exhaust,
-            &self.helmet,
+            &self.kit,
             &self.visor,
             &self.suit,
             &self.lamp,
@@ -673,7 +675,68 @@ impl Parts {
     }
 }
 
-const BODY_MATERIALS: [Material; 11] = [PAINT, DARK, FRAME, CASTING, EXHAUST, HELMET_PAINT, VISOR, SUIT, LAMP, GLASS, SEAT];
+const BODY_MATERIALS: [Material; 11] = [PAINT, DARK, FRAME, CASTING, EXHAUST, KIT, VISOR, SUIT, LAMP, GLASS, SEAT];
+
+const CHIN_BAR: f64 = 0.022;
+const VISOR_OPENING: [f64; 3] = [0.86, 0.13, 0.25];
+const VISOR_SEAL_RADIUS: f64 = 0.003;
+const PEAK_RADIUS: f64 = 0.0055;
+const PEAK_LIFT: f64 = 0.06;
+
+fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn in_visor_opening(n: [f64; 3]) -> bool {
+    let [a, z0, b] = VISOR_OPENING;
+    n[0] > 0.0 && (n[1] / a).powi(4) + ((n[2] - z0) / b).powi(4) < 1.0
+}
+
+fn helmet_shell(seg: Segments) -> Mesh {
+    let (hc, hr) = HELMET;
+    let rings = (seg.helmet / 2).max(2);
+    let profile: Vec<[f64; 2]> = (0..=rings)
+        .map(|i| {
+            let a = -FRAC_PI_2 + PI * i as f64 / rings as f64;
+            [if i == 0 || i == rings { 0.0 } else { hr * a.pcos() }, hr * a.psin()]
+        })
+        .collect();
+    let mut m = lathe_uv(&profile, seg.helmet, false).transformed(Quat::from_axis_angle(Vec3::Z, PI), Vec3::ZERO);
+    for v in &mut m.vertices {
+        let n = v.normal.map(f64::from);
+        let chin = CHIN_BAR * smoothstep(0.25, 0.8, n[0]) * smoothstep(-0.2, -0.55, n[2]);
+        v.position[0] += chin as f32;
+        v.uv[0] *= (TAU * hr) as f32;
+    }
+    m.transformed(Quat::IDENTITY, hc)
+}
+
+fn visor_edge(from: f64, to: f64, lift: f64, out: f64) -> Vec<Vec3> {
+    let (hc, hr) = HELMET;
+    let [a, z0, b] = VISOR_OPENING;
+    (0..=48)
+        .map(|k| {
+            let t = from + (to - from) * f64::from(k) / 48.0;
+            let (s, c) = t.psin_cos();
+            let (ny, nz) = (a * c.signum() * c.abs().sqrt(), z0 + lift + b * s.signum() * s.abs().sqrt());
+            let nx = (1.0 - ny * ny - nz * nz).max(0.04).sqrt();
+            hc + Vec3::new(nx, ny, nz).try_normalize().unwrap_or(Vec3::X) * (hr + out)
+        })
+        .collect()
+}
+
+fn driver_kit(seg: Segments) -> Mesh {
+    let mut kit = Mesh::new();
+    for y in [-1.0, 1.0] {
+        let yoke = [Vec3::new(-0.37, y * 0.095, 0.712), Vec3::new(-0.45, y * 0.115, 0.735), Vec3::new(-0.515, y * 0.075, 0.748), Vec3::new(-0.535, 0.0, 0.752)];
+        kit.append(&tube_path(&yoke, 0.016, seg.tube));
+    }
+    kit.append(&cuboid(Vec3::new(0.016, 0.10, 0.04)).transformed(Quat::from_axis_angle(Vec3::Y, 0.3), Vec3::new(-0.54, 0.0, 0.765)));
+    kit.append(&tube_path(&visor_edge(0.0, TAU, 0.0, 0.001), VISOR_SEAL_RADIUS, seg.tube.min(8)));
+    kit.append(&tube_path(&visor_edge(0.2 * PI, 0.8 * PI, PEAK_LIFT, PEAK_RADIUS), PEAK_RADIUS, seg.tube.min(8)));
+    kit
+}
 
 const VISOR_CENTRE: Vec3 = Vec3::new(-0.392, 0.0, 0.862);
 const VISOR_HALF: Vec3 = Vec3::new(0.128, 0.110, 0.05);
@@ -822,6 +885,8 @@ fn panel_meshes(model: &CarModel, seg: Segments) -> Vec<(Panel, Mesh)> {
     }
     plain.vertices.push(MeshVertex { uv: [0.0; 2], ..plain.vertices[0] });
     plain.vertices.push(MeshVertex { uv: [PLAIN_PATCH as f32; 2], ..plain.vertices[0] });
+    panels.push((Panel::Helmet, helmet_shell(seg)));
+    panels.push((Panel::Suit, body_loft(&DRIVER, 0.0, o)));
     panels.push((Panel::Plain, plain));
     for (axle, tire) in model.tires.iter().enumerate() {
         let mut m = tire_shape(tire, seg);
@@ -849,14 +914,16 @@ pub fn skin_textures(model: &CarModel, numbers: &[u32]) -> MeshTextures {
     crate::livery::car_textures(&layout, &kinds, &bake, &model.tires, numbers)
 }
 
-fn painted(model: &CarModel, seg: Segments) -> (Mesh, [Mesh; 2]) {
+fn painted(model: &CarModel, seg: Segments) -> (Mesh, [Mesh; 2], Mesh) {
     let layout = skin_layout(model);
     let mut paint = Mesh::new();
     let mut tires = [Mesh::new(), Mesh::new()];
+    let mut suit = Mesh::new();
     for (k, (panel, m)) in panel_meshes(model, seg).iter().enumerate() {
         let m = layout.map(k, m);
         match panel {
             Panel::Tire(axle) => tires[*axle] = m,
+            Panel::Suit => suit = m,
             Panel::Plain => {
                 let mut m = m;
                 m.vertices.truncate(m.vertices.len() - 2);
@@ -865,12 +932,12 @@ fn painted(model: &CarModel, seg: Segments) -> (Mesh, [Mesh; 2]) {
             _ => paint.append(&m),
         }
     }
-    (paint, tires)
+    (paint, tires, suit)
 }
 
 fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     let o = seg.outline;
-    let (paint, textured_tires) = painted(model, seg);
+    let (paint, textured_tires, suit) = painted(model, seg);
     let mut dark = Mesh::new();
     for y in [-1.0, 1.0] {
         let inlet = [sec(0.055, 0.085, 0.075, 0.295, 3.0), sec(0.07, 0.085, 0.075, 0.295, 3.0)];
@@ -915,16 +982,8 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     );
     exhaust.append(&tube(Vec3::new(rear_x - 0.45, -0.17, 0.30), Vec3::new(rear_x - 0.56, -0.165, 0.31), 0.036, seg.cylinder.min(16)));
 
-    let (hc, hr) = HELMET;
-    let mut helmet = sphere(hr, seg.helmet).transformed(Quat::IDENTITY, hc);
-    for v in &mut helmet.vertices {
-        let [nx, ny, nz] = v.normal;
-        if nx > 0.45 && (-0.12..0.38).contains(&nz) && ny.abs() < 0.85 {
-            v.color = [0.04, 0.04, 0.05];
-        }
-    }
+    let kit = driver_kit(seg);
     let visor = sphere(1.0, seg.helmet).scaled(VISOR_HALF).transformed(Quat::IDENTITY, VISOR_CENTRE);
-    let suit = body_loft(&DRIVER, 0.0, o);
     let mut glass = Mesh::new();
     for y in [-1.0, 1.0] {
         let (face, ..) = mirror_frame(y);
@@ -938,7 +997,7 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
         frame,
         casting,
         exhaust,
-        helmet,
+        kit,
         visor,
         suit,
         lamp,
@@ -1244,15 +1303,14 @@ impl CarMeshes {
         let pose = s.pose();
         let lift = Vec3::new(0.0, 0.0, -m.cg_height);
         let world = |p: Vec3| pose.transform_point(p + lift);
-        let livery = Livery::of(s.number);
         let layer = self.layer(s.number);
         for &(id, mat) in &ids.body {
             let mat = if mat == LAMP {
                 self.lamp()
             } else if mat == PAINT {
                 paint_material(layer)
-            } else if mat == HELMET_PAINT {
-                livery.helmet_material()
+            } else if mat == SUIT {
+                suit_material(layer)
             } else {
                 mat
             };
@@ -1665,7 +1723,7 @@ mod tests {
         assert!(material(Part::Arm).detail == Detail::Brushed && material(Part::Upright) == ARM);
         assert!(RIM.detail == Detail::Turned && RIM.detail_params[1] == GrainAxis::Y as u8 as f32);
         assert!(material(Part::Disc).detail == Detail::Turned && DISC.detail_params[1] == 0.0);
-        const { assert!(PAINT.clearcoat == 1.0 && HELMET_PAINT.clearcoat == 1.0) };
+        const { assert!(PAINT.clearcoat == 1.0 && matches!(KIT.detail, apex_render::Detail::Carbon)) };
         assert!(paint_material(0).clearcoat == 1.0 && paint_material(3).detail == Detail::Textured && paint_material(3).detail_params[0] == 3.0);
         assert!(SEAT.detail == Detail::Carbon && SEAT.clearcoat == 1.0 && SEAT.base_color[0] < 0.1);
         const { assert!(VISOR.roughness < 0.1 && VISOR.base_color[0] < 0.03 && VISOR.metallic == 0.0) };
@@ -1732,7 +1790,7 @@ mod tests {
             assert!(best.0 < 0.01, "no texel of part {part} within a centimetre of {p:?} ({:.3} m)", best.0);
             t.color[0][best.1]
         };
-        let livery = Livery::of(7);
+        let livery = crate::livery::Livery::of(7);
         let srgb = |c: [f32; 3]| c.map(|v| (255.0 * v.ppowf(1.0 / 2.2)) as i32);
         let near = |got: [u8; 4], want: [f32; 3]| (0..3).all(|i| (i32::from(got[i]) - srgb(want)[i]).abs() < 25);
         let nose_top = Vec3::new(1.6, 0.0, loft_top(&NOSE, 1.6, 0.0));
