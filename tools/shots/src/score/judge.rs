@@ -91,12 +91,28 @@ impl Calibration {
     }
 }
 
-pub fn calibrate(grader: &GradeFile, items: &[Sealed], categories: &[&str], policy: &Policy) -> Calibration {
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asked<'a> {
+    pub stills: Vec<&'a str>,
+    pub sequences: Vec<&'a str>,
+}
+
+impl<'a> Asked<'a> {
+    pub fn of(contract: &'a Contract) -> Asked<'a> {
+        Asked { stills: contract.names(false), sequences: contract.names(true) }
+    }
+
+    pub fn item(&self, sequence: bool) -> &[&'a str] {
+        if sequence { &self.sequences } else { &self.stills }
+    }
+}
+
+pub fn calibrate(grader: &GradeFile, items: &[Sealed], asked: &Asked, policy: &Policy) -> Calibration {
     let mut c = Calibration { grader: grader.grader.clone(), ..Calibration::default() };
     for item in items {
         let Origin::Calibration { perturbation, .. } = &item.origin else { continue };
         let kind = Kind::from_name(perturbation);
-        let vote = grader.item(&item.id).map(|g| unblind(g, item.base_side, categories, 0.0));
+        let vote = grader.item(&item.id).map(|g| unblind(g, item.base_side, asked.item(item.sequence), 0.0));
         match kind.and_then(Kind::category) {
             Some(expected) => {
                 c.failures += 1;
@@ -190,9 +206,9 @@ pub struct Judged {
 pub fn judge(out: &Path, contract: &Contract, key: &Key, graders: &[GradeFile], command: String) -> Judged {
     let started_utc = apex_evidence::utc_now();
     let policy = &contract.policy;
-    let categories: Vec<&str> = contract.for_stills().map(|c| c.name.as_str()).collect();
+    let asked = Asked::of(contract);
     let revision = apex_evidence::provenance::git(&["rev-parse", "HEAD"]);
-    let calibrations: Vec<Calibration> = graders.iter().map(|g| calibrate(g, &key.items, &categories, policy)).collect();
+    let calibrations: Vec<Calibration> = graders.iter().map(|g| calibrate(g, &key.items, &asked, policy)).collect();
     let counted: Vec<&GradeFile> = graders.iter().zip(&calibrations).filter(|(_, c)| c.calibrated).map(|(g, _)| g).collect();
     let mut checks = Vec::new();
     let mut md = format!("# Visual scoring: {} against {}\n\n", key.now, key.base);
@@ -240,7 +256,7 @@ pub fn judge(out: &Path, contract: &Contract, key: &Key, graders: &[GradeFile], 
         let about = Kind::from_name(perturbation).map_or("?", Kind::about);
         let calls: Vec<String> = graders
             .iter()
-            .map(|g| match g.item(&item.id).map(|i| unblind(i, item.base_side, &categories, 0.0)) {
+            .map(|g| match g.item(&item.id).map(|i| unblind(i, item.base_side, asked.item(item.sequence), 0.0)) {
                 None => "not graded".into(),
                 Some(v) if v.regress == 0 && v.improve == 0 => "no defect".into(),
                 Some(v) => v.line(),
@@ -251,27 +267,30 @@ pub fn judge(out: &Path, contract: &Contract, key: &Key, graders: &[GradeFile], 
     let _ = writeln!(md, "\n## Scenes\n\n| scene | pixels | deterministic | graders | status |\n|---|---|---|---|---|");
     let mut details_md = String::new();
     for scene in &key.scenes {
-        let mut check = Check::new(format!("score.scene.{}", scene.scene));
-        check.inputs = json!({ "scene": scene.scene, "pixels": scene.verdict });
+        let (family, what) = if scene.sequence { ("sequence", "sequence") } else { ("scene", "beauty") };
+        let mut check = Check::new(format!("score.{family}.{}", scene.scene));
+        check.inputs = json!({ "scene": scene.scene, "sequence": scene.sequence, "pixels": scene.verdict });
         if let Some(img) = &scene.image {
             check.evidence.push(Artifact::new("shot", img));
         }
         for f in &scene.deterministic_failures {
             check.assertions.push(Assertion { name: "deterministic".into(), pass: false, detail: f.clone() });
         }
-        let item = key.items.iter().find(|i| matches!(&i.origin, Origin::Fixture { scene: s } if *s == scene.scene));
+        let item = key.items.iter().find(|i| i.sequence == scene.sequence && matches!(&i.origin, Origin::Fixture { scene: s } if *s == scene.scene));
         let mut grader_line = "-".to_string();
         match item {
             None => {
                 check.summary = match scene.verdict.as_str() {
                     "missing" => format!("no current picture: {}", scene.deterministic_failures.join("; ")),
-                    v => format!("beauty {v}: nothing to grade"),
+                    v if !scene.deterministic_failures.is_empty() => format!("{what} {v}: {}", scene.deterministic_failures.join("; ")),
+                    v => format!("{what} {v}: nothing to grade"),
                 };
                 check.settle(!scene.deterministic_failures.is_empty());
             }
             Some(item) => {
-                let votes: Vec<(String, Option<Vote>)> = counted.iter().map(|g| (g.grader.clone(), g.item(&item.id).map(|i| unblind(i, item.base_side, &categories, policy.min_confidence)))).collect();
-                let uncounted: Vec<(String, Vote)> = graders.iter().filter(|g| !counted.iter().any(|c| c.grader == g.grader)).filter_map(|g| g.item(&item.id).map(|i| (g.grader.clone(), unblind(i, item.base_side, &categories, policy.min_confidence)))).collect();
+                let categories = asked.item(item.sequence);
+                let votes: Vec<(String, Option<Vote>)> = counted.iter().map(|g| (g.grader.clone(), g.item(&item.id).map(|i| unblind(i, item.base_side, categories, policy.min_confidence)))).collect();
+                let uncounted: Vec<(String, Vote)> = graders.iter().filter(|g| !counted.iter().any(|c| c.grader == g.grader)).filter_map(|g| g.item(&item.id).map(|i| (g.grader.clone(), unblind(i, item.base_side, categories, policy.min_confidence)))).collect();
                 let decision = decide(&votes, policy);
                 check.details = json!({
                     "item": item.id,
@@ -282,7 +301,7 @@ pub fn judge(out: &Path, contract: &Contract, key: &Key, graders: &[GradeFile], 
                     "reasons": decision.reasons,
                 });
                 grader_line = format!("{}: {}", decision.status.word().to_lowercase(), decision.reasons.join("; "));
-                let _ = writeln!(details_md, "\n### {} (item `{}`, base was {})\n", scene.scene, item.id, if item.base_side == Side::A { "A" } else { "B" });
+                let _ = writeln!(details_md, "\n### {}{} (item `{}`, base was {})\n", scene.scene, if scene.sequence { ", sequence" } else { "" }, item.id, if item.base_side == Side::A { "A" } else { "B" });
                 for (g, v) in &votes {
                     let _ = writeln!(details_md, "- {g}: {}", v.as_ref().map_or("not graded".into(), Vote::line));
                     for c in v.iter().flat_map(|v| &v.categories).filter(|c| !c.note.is_empty()) {
@@ -293,7 +312,7 @@ pub fn judge(out: &Path, contract: &Contract, key: &Key, graders: &[GradeFile], 
                     let _ = writeln!(details_md, "- {g} (not calibrated, not counted): {}", v.line());
                 }
                 if scene.deterministic_failures.is_empty() {
-                    check.summary = format!("beauty changed; graders: {grader_line}");
+                    check.summary = format!("{what} changed; graders: {grader_line}");
                     match decision.status {
                         Status::Fail => check.failure = Some(decision.reasons.join("; ")),
                         Status::NeedsReview => check.review = decision.reasons.clone(),
@@ -307,7 +326,7 @@ pub fn judge(out: &Path, contract: &Contract, key: &Key, graders: &[GradeFile], 
                 }
             }
         }
-        let _ = writeln!(md, "| {} | {} | {} | {} | {} |", scene.scene, scene.verdict, if scene.deterministic_failures.is_empty() { "ok".into() } else { scene.deterministic_failures.join("; ") }, grader_line, check.status.word());
+        let _ = writeln!(md, "| {}{} | {} | {} | {} | {} |", scene.scene, if scene.sequence { " (sequence)" } else { "" }, scene.verdict, if scene.deterministic_failures.is_empty() { "ok".into() } else { scene.deterministic_failures.join("; ") }, grader_line, check.status.word());
         check.rerun = Some(format!("cargo run --release -p apex-shots -- score judge {}", super::slash(out)));
         checks.push(check);
     }
@@ -394,7 +413,31 @@ mod tests {
     }
 
     fn sealed(id: &str, perturbation: &str, base_side: Side) -> Sealed {
-        Sealed { id: id.into(), origin: Origin::Calibration { scene: "s".into(), perturbation: perturbation.into() }, base_side, deterministic_failures: Vec::new() }
+        Sealed { id: id.into(), origin: Origin::Calibration { scene: "s".into(), perturbation: perturbation.into() }, base_side, sequence: perturbation.starts_with("temporal."), deterministic_failures: Vec::new() }
+    }
+
+    fn asked() -> Asked<'static> {
+        Asked { stills: CATS.to_vec(), sequences: vec!["temporal"] }
+    }
+
+    #[test]
+    fn a_sequence_is_asked_only_the_temporal_category() {
+        let items = vec![sealed("t1", "temporal.flicker", Side::A), sealed("t2", "temporal.ghost", Side::B), sealed("f1", "lighting.exposure", Side::A)];
+        let sees_motion = GradeFile {
+            grader: "motion".into(),
+            model: None,
+            items: vec![grade("t1", &[("temporal", Worse::B, 2, 0.9)]), grade("t2", &[("temporal", Worse::A, 2, 0.9)]), grade("f1", &[("lighting", Worse::B, 2, 0.9)])],
+        };
+        let c = calibrate(&sees_motion, &items, &asked(), &policy());
+        assert_eq!((c.caught, c.failures, c.right_category), (3, 3, 3));
+        let stills_only = GradeFile {
+            grader: "stills".into(),
+            model: None,
+            items: vec![grade("t1", &[("lighting", Worse::B, 2, 0.9)]), grade("t2", &[("artifacts", Worse::A, 2, 0.9)]), grade("f1", &[("lighting", Worse::B, 2, 0.9)])],
+        };
+        let c = calibrate(&stills_only, &items, &asked(), &policy());
+        assert_eq!(c.caught, 1, "a still's category on a sequence is not asked, so it catches nothing");
+        assert!(!c.calibrated);
     }
 
     #[test]
@@ -405,11 +448,11 @@ mod tests {
             model: None,
             items: vec![grade("f1", &[("lighting", Worse::B, 2, 0.9)]), grade("f2", &[("geometry", Worse::A, 1, 0.8)]), grade("c1", &[])],
         };
-        let c = calibrate(&sharp, &items, &CATS, &policy());
+        let c = calibrate(&sharp, &items, &asked(), &policy());
         assert_eq!((c.caught, c.failures, c.right_category, c.false_alarms, c.controls), (2, 2, 1, 0, 1));
         assert!(c.calibrated);
         let jumpy = GradeFile { grader: "jumpy".into(), model: None, items: vec![grade("f1", &[("lighting", Worse::A, 2, 0.9)]), grade("f2", &[("artifacts", Worse::A, 2, 0.9)]), grade("c1", &[("artifacts", Worse::A, 1, 0.5)])] };
-        let c = calibrate(&jumpy, &items, &CATS, &policy());
+        let c = calibrate(&jumpy, &items, &asked(), &policy());
         assert_eq!((c.caught, c.reversed, c.false_alarms), (1, 1, 1));
         assert!(!c.calibrated);
     }

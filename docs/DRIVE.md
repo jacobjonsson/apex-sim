@@ -74,7 +74,10 @@ This is `drive`'s manual (APE-443: it was the header of `tools/drive/src/main.rs
                              diagnostic buffers (`buffers`, all by
                              default: depth.png, normals, albedo,
                              material, shadow, occlusion, object; motion
-                             vectors are not available), and
+                             vectors are not available), a scene with a
+                             `sequence` also frame_00.png .. (frames in
+                             a row, the camera moving at a fixed clock,
+                             APE-496), and
                              out/fixtures/manifest.json (every setting,
                              the GPU, its vendor and device ids and
                              driver version, each file's SHA-256).

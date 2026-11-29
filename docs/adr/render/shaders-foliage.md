@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/render/src/shaders.hlsl` (`shade_foliage`, `vs_leaves`, `vs_leaves_shadow`, `ps_leaves`, `ps_leaves_shadow`, `leaf_cover`, `nearest_leaf`, `twig_hash`, `shade_twigs`, `shade_crown`, `ps_crown`, `haze_cover`, `vs_haze`, `ps_haze`, `hashed_mask`, `card_mask`, `haze_mask`)
-- Issues: APE-101, APE-129, APE-141, APE-142, APE-147, APE-151, APE-152, APE-157, APE-159
+- Issues: APE-101, APE-129, APE-141, APE-142, APE-147, APE-151, APE-152, APE-157, APE-159, APE-408
 
 ## Context
 
@@ -124,8 +124,33 @@ layered twigs added no density. So:
 Only where cover is fractional does the hash matter: a leaf's edge is as
 sharp as its cut.
 
+### The crowns' cuts are `precise`
+
+A crown maps its leaves from the world position (camera + view-relative,
+hundreds of metres at Zandvoort) over the leaf size (a few centimetres),
+so its leaf coordinates run to 10^4, where a float's last place is about
+a thousandth of a leaf. Every leaf edge is a contour of `cover` against
+the dither of `hashed_mask` (`floor(cover * samples + dither)`), and a
+thousandth of a leaf over the pixel's footprint moves enough of them
+across a sample's step. Left to the compiler, the rounding of that chain
+(a reciprocal for the divide, fused multiply-adds) changes with the
+build's flags: DXC's default against strict IEEE (`-Gis`) flipped
+samples on 1.5 % of the conifer shot's pixels by up to 217 of 255, the
+rest of the picture almost none (APE-408). So in `shade_crown`,
+`ps_crown`, `haze_mask` and `ps_haze` the values that reach a cut (the
+leaf coordinates and their footprint, the facet's axis test, the distance
+to the leaf, the rim, the cover, the hash cells) are `precise`: compiled
+to the same IEEE operations whatever the flags. Default against `-Gis`
+the conifer shot then differs in 0.07 % of its pixels, the trees shot in
+0.09 %, about what the overview shot does (0.05 %). Marking the cards'
+cuts (`leaf_cover`, `card_mask`) changed nothing: their coordinates are
+the card's own, under a few hundred.
+
 ## Consequences
 
 The mean covers (twigs 0.35, leaves 0.8) are shared by `leaf_cover`,
 `leaf_mean_cover` and `vs_leaves_shadow`; change them together. The
-shadow dither depends on the 3x3 PCF of `shadow-cascades.md`.
+shadow dither depends on the 3x3 PCF of `shadow-cascades.md`. A new cut
+fed by world coordinates over a small length needs the same `precise`
+marks, or it moves with the compiler's flags (`APEX_DXC_FLAGS=-Gis`
+against the default build shows it).

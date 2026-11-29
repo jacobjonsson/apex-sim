@@ -74,8 +74,13 @@ impl Contract {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(DEFAULT_PATH)
     }
 
-    pub fn for_stills(&self) -> impl Iterator<Item = &Category> {
-        self.categories.iter().filter(|c| c.applies == Applies::Stills)
+    pub fn asked(&self, sequence: bool) -> impl Iterator<Item = &Category> {
+        let applies = if sequence { Applies::Sequences } else { Applies::Stills };
+        self.categories.iter().filter(move |c| c.applies == applies)
+    }
+
+    pub fn names(&self, sequence: bool) -> Vec<&str> {
+        self.asked(sequence).map(|c| c.name.as_str()).collect()
     }
 
     pub fn grader(&self, name: &str) -> Result<&CommandGrader, String> {
@@ -95,7 +100,8 @@ mod tests {
         let c = Contract::load(&Contract::default_path()).unwrap();
         let names: Vec<&str> = c.categories.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["geometry", "materials", "lighting", "temporal", "artifacts"]);
-        assert_eq!(c.for_stills().count(), 4);
+        assert_eq!(c.names(false), ["geometry", "materials", "lighting", "artifacts"]);
+        assert_eq!(c.names(true), ["temporal"]);
         assert!(c.policy.min_graders >= 2, "agreement needs two graders");
         assert!(c.grader("claude-opus").is_ok() && c.grader("nobody").is_err());
     }

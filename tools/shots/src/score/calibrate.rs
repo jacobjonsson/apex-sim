@@ -42,12 +42,17 @@ pub enum Kind {
     BlackBlocks,
     Banding,
     Tear,
+    Jitter,
+    Flicker,
+    Ghost,
     Dither,
 }
 
 impl Kind {
     pub const FAILURES: [Kind; 8] = [Kind::Exposure, Kind::LostShadow, Kind::Tint, Kind::Shift, Kind::Fireflies, Kind::BlackBlocks, Kind::Banding, Kind::Tear];
     pub const CONTROLS: usize = 2;
+    pub const TEMPORAL: [Kind; 3] = [Kind::Jitter, Kind::Flicker, Kind::Ghost];
+    pub const SEQUENCE_CONTROLS: usize = 1;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -59,6 +64,9 @@ impl Kind {
             Kind::BlackBlocks => "artifacts.black_blocks",
             Kind::Banding => "artifacts.banding",
             Kind::Tear => "artifacts.tear",
+            Kind::Jitter => "temporal.jitter",
+            Kind::Flicker => "temporal.flicker",
+            Kind::Ghost => "temporal.ghost",
             Kind::Dither => "control.dither",
         }
     }
@@ -73,6 +81,9 @@ impl Kind {
             Kind::BlackBlocks => "a few black blocks, as a NaN spread by a blur leaves",
             Kind::Banding => "the top 40 % of the picture quantized to steps of 24 of 255",
             Kind::Tear => "a band of rows shifted sideways",
+            Kind::Jitter => "every frame after the first shifted by up to 2 pixels at random, as a camera or projection jitter leaves",
+            Kind::Flicker => "one object's pixels (the object buffer) brightened on every other frame",
+            Kind::Ghost => "each frame blended 45 % with the frame before it, a trail as a history without rejection leaves",
             Kind::Dither => "a control: 2 % of pixels moved by 1 of 255, invisible",
         }
     }
@@ -82,7 +93,7 @@ impl Kind {
     }
 
     pub fn from_name(name: &str) -> Option<Kind> {
-        Kind::FAILURES.into_iter().chain([Kind::Dither]).find(|k| k.name() == name)
+        Kind::FAILURES.into_iter().chain(Kind::TEMPORAL).chain([Kind::Dither]).find(|k| k.name() == name)
     }
 }
 
@@ -201,8 +212,76 @@ pub fn perturb(base: &Img, kind: Kind, buffers: Buffers, rng: &mut Rng) -> Img {
                 *v = if *v == 255 || (rng.coin() && *v > 0) { *v - 1 } else { *v + 1 };
             }
         }
+        Kind::Jitter | Kind::Flicker | Kind::Ghost => {}
     }
     out
+}
+
+const GHOST_HISTORY: f64 = 0.45;
+const FLICKER_GAIN: f64 = 1.45;
+const FLICKER_LIFT: u8 = 18;
+const JITTER_PX: usize = 2;
+
+fn shifted(f: &Img, dx: isize, dy: isize) -> Img {
+    let (w, h) = (f.width as isize, f.height as isize);
+    let mut out = f.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = ((x - dx).clamp(0, w - 1), (y - dy).clamp(0, h - 1));
+            out.px[(y * w + x) as usize] = f.px[(sy * w + sx) as usize];
+        }
+    }
+    out
+}
+
+fn jitter_step(rng: &mut Rng) -> (isize, isize) {
+    let span = 2 * JITTER_PX + 1;
+    loop {
+        let (dx, dy) = (rng.below(span) as isize - JITTER_PX as isize, rng.below(span) as isize - JITTER_PX as isize);
+        if (dx, dy) != (0, 0) {
+            return (dx, dy);
+        }
+    }
+}
+
+fn blend(now: &Img, history: &Img, keep: f64) -> Img {
+    let px = now.px.iter().zip(&history.px).map(|(p, q)| [0, 1, 2].map(|k| (f64::from(p[k]) * (1.0 - keep) + f64::from(q[k]) * keep).round() as u8)).collect();
+    Img { width: now.width, height: now.height, px }
+}
+
+pub fn perturb_sequence(frames: &[Img], kind: Kind, buffers: Buffers, rng: &mut Rng) -> Vec<Img> {
+    match kind {
+        Kind::Jitter => frames.iter().enumerate().map(|(k, f)| if k == 0 { f.clone() } else { let (dx, dy) = jitter_step(rng); shifted(f, dx, dy) }).collect(),
+        Kind::Flicker => {
+            let Some(first) = frames.first() else { return Vec::new() };
+            let mask = object_mask(buffers.object, first.width, first.height);
+            frames
+                .iter()
+                .enumerate()
+                .map(|(k, f)| {
+                    let mut out = f.clone();
+                    if k % 2 == 1 {
+                        for (p, _) in out.px.iter_mut().zip(&mask).filter(|(_, m)| **m) {
+                            *p = scale(*p, FLICKER_GAIN).map(|v| v.saturating_add(FLICKER_LIFT));
+                        }
+                    }
+                    out
+                })
+                .collect()
+        }
+        Kind::Ghost => {
+            let mut out: Vec<Img> = Vec::with_capacity(frames.len());
+            for f in frames {
+                let next = match out.last() {
+                    Some(history) => blend(f, history, GHOST_HISTORY),
+                    None => f.clone(),
+                };
+                out.push(next);
+            }
+            out
+        }
+        _ => frames.iter().map(|f| perturb(f, kind, buffers, rng)).collect(),
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +323,27 @@ mod tests {
         let m = fixtures_metrics(&beauty, &out);
         assert!(m.changed == 0.0 && m.max <= 2 && m.ssim > 0.999, "{m:?}");
         assert_eq!(Kind::Dither.category(), None);
+    }
+
+    #[test]
+    fn every_temporal_fault_moves_later_frames_and_the_control_hardly_does() {
+        let (beauty, object, _) = scene(160, 90);
+        let frames: Vec<Img> = (0..6).map(|k| shifted(&beauty, 3 * k as isize, 0)).collect();
+        let buffers = Buffers { object: Some(&object), shadow: None };
+        for kind in Kind::TEMPORAL {
+            assert_eq!(kind.category(), Some("temporal"), "{}", kind.name());
+            let out = perturb_sequence(&frames, kind, buffers, &mut Rng::new(5));
+            assert_eq!(out.len(), frames.len());
+            assert_eq!(out[0], frames[0], "{}: the first frame stays as it was", kind.name());
+            let worst = frames.iter().zip(&out).map(|(a, b)| fixtures_metrics(a, b)).fold((0.0f64, 0u8), |m, x| (m.0.max(x.changed), m.1.max(x.max)));
+            assert!(worst.0 > 0.002 && worst.1 >= 12, "{}: {worst:?}", kind.name());
+            assert_eq!(out, perturb_sequence(&frames, kind, buffers, &mut Rng::new(5)), "{} is seeded", kind.name());
+        }
+        let flicker = perturb_sequence(&frames, Kind::Flicker, buffers, &mut Rng::new(5));
+        assert!(flicker[2] == frames[2] && flicker[1] != frames[1] && flicker[1].at(10, 10) == frames[1].at(10, 10), "only the object, only every other frame");
+        let control = perturb_sequence(&frames, Kind::Dither, buffers, &mut Rng::new(5));
+        assert!(frames.iter().zip(&control).all(|(a, b)| fixtures_metrics(a, b).changed == 0.0));
+        assert_eq!(Kind::from_name("temporal.ghost"), Some(Kind::Ghost));
     }
 
     #[test]

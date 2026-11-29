@@ -7,12 +7,17 @@ use std::fmt::Write as _;
 pub const MIN_AREA: f64 = 150.0;
 const RIM_LOW: f64 = 0.2;
 const OUTLINE_TOLERANCE: f64 = 0.4;
+const SHORE_SMOOTHING: f64 = 1.5;
 pub const TRACK_CLEARANCE: f64 = 15.0;
 const PHOTO_STRIDE: usize = 3;
 const ABOVE_SEA: f64 = 0.5;
 const BED_SHORE: f64 = 0.2;
 const BED_SLOPE: f64 = 0.15;
 const BED_DEEPEST: f64 = 1.5;
+const SHORE_GRADE: f64 = 0.3;
+const BANK_GRADE: f64 = 0.2;
+const BANK_STEEPEST: f64 = 0.6;
+const BANK_REACH: f64 = 3.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pond {
@@ -212,11 +217,28 @@ fn outline(own: &[usize], label: &[u32], id: u32, g: &Crop) -> Vec<[f64; 2]> {
         }
     }
     let ring: Vec<[f64; 2]> = best.iter().map(|&v| g.vertex(v)).collect();
-    let mut ring = apex_track::scenery::simplify_ring(&ring, OUTLINE_TOLERANCE);
+    let mut ring = apex_track::scenery::simplify_ring(&smoothed(&ring, SHORE_SMOOTHING / g.px), OUTLINE_TOLERANCE);
     if apex_track::scenery::polygon_area(&ring) < 0.0 {
         ring.reverse();
     }
     ring
+}
+
+fn smoothed(ring: &[[f64; 2]], sigma_points: f64) -> Vec<[f64; 2]> {
+    let n = ring.len();
+    let reach = ((3.0 * sigma_points).ceil() as usize).min(n.saturating_sub(1) / 2);
+    let weights: Vec<f64> = (0..=reach).map(|k| (-0.5 * (k as f64 / sigma_points).powi(2)).exp()).collect();
+    let total = weights[0] + 2.0 * weights[1..].iter().sum::<f64>();
+    (0..n)
+        .map(|i| {
+            let mut p = [ring[i][0] * weights[0], ring[i][1] * weights[0]];
+            for (k, w) in weights.iter().enumerate().skip(1) {
+                let (a, b) = (ring[(i + k) % n], ring[(i + n - k) % n]);
+                p = [p[0] + w * (a[0] + b[0]), p[1] + w * (a[1] + b[1])];
+            }
+            [p[0] / total, p[1] / total]
+        })
+        .collect()
 }
 
 fn mean_colour(photo: &Photo, points: impl Iterator<Item = [f64; 2]>) -> Option<[u8; 3]> {
@@ -252,47 +274,85 @@ pub fn table(ponds: &[Pond], frame: (f64, f64, f64)) -> String {
 }
 
 pub fn carve(h: &mut Heightmap, frame: (f64, f64, f64), ponds: &[Pond]) -> String {
-    let (mut cells, mut deepest) = (0usize, 0.0f64);
-    for p in ponds {
-        let ring: Vec<[f64; 2]> = p.outline.iter().map(|q| [q[0] - frame.0, q[1] - frame.1]).collect();
-        let (lo, hi) = ring.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
+    let rings: Vec<Shore> = ponds.iter().map(|p| Shore::of(p, frame)).collect();
+    let (mut carved, mut deepest) = (0usize, 0.0f64);
+    let (mut lifted, mut lowered) = (Moved::default(), Moved::default());
+    for (own, shore) in rings.iter().enumerate() {
         let index = |v: f64, o: f64, n: usize| (((v - o) / h.cell).floor().max(0.0) as usize).min(n - 1);
-        let (c0, c1) = (index(lo[0], h.origin.0, h.cols), index(hi[0], h.origin.0, h.cols) + 1);
-        let (r0, r1) = (index(lo[1], h.origin.1, h.rows), index(hi[1], h.origin.1, h.rows) + 1);
-        let (w, n) = (c1.min(h.cols) - c0 + 2, r1.min(h.rows) - r0 + 2);
-        let sub = |a: usize, b: usize| (c0 + a).checked_sub(1).zip((r0 + b).checked_sub(1)).filter(|&(c, r)| c < h.cols && r < h.rows);
-        let wet: Vec<bool> = (0..w * n)
-            .map(|k| sub(k % w, k / w).is_some_and(|(c, r)| apex_track::scenery::point_in_polygon(&ring, h.origin.0 + c as f64 * h.cell, h.origin.1 + r as f64 * h.cell)))
-            .collect();
-        let shore = steps_to_dry(&wet, w, n);
-        for k in (0..w * n).filter(|&k| wet[k]) {
-            let Some((c, r)) = sub(k % w, k / w) else { continue };
-            let at = r * h.cols + c;
-            let depth = (BED_SHORE + BED_SLOPE * f64::from(shore[k]) * h.cell).min(BED_DEEPEST);
-            let bed = ((p.level - depth - frame.2) * h.fade(at) / HEIGHT_SCALE).round().clamp(0.0, f64::from(i16::MAX)) as i16;
-            if bed < h.z[at] {
-                h.z[at] = bed;
-                cells += 1;
-                deepest = deepest.max(depth);
+        let (c0, c1) = (index(shore.lo[0] - BANK_REACH, h.origin.0, h.cols), index(shore.hi[0] + BANK_REACH, h.origin.0, h.cols) + 1);
+        let (r0, r1) = (index(shore.lo[1] - BANK_REACH, h.origin.1, h.rows), index(shore.hi[1] + BANK_REACH, h.origin.1, h.rows) + 1);
+        for r in r0..r1.min(h.rows) {
+            for c in c0..c1.min(h.cols) {
+                let (x, y) = (h.origin.0 + c as f64 * h.cell, h.origin.1 + r as f64 * h.cell);
+                let away = shore.signed_distance(x, y);
+                let at = r * h.cols + c;
+                let quantise = |z: f64| ((z - frame.2) * h.fade(at) / HEIGHT_SCALE).round().clamp(0.0, f64::from(i16::MAX)) as i16;
+                if away < 0.0 {
+                    let depth = bed_depth(-away);
+                    let bed = quantise(shore.level - depth);
+                    if bed < h.z[at] {
+                        h.z[at] = bed;
+                        carved += 1;
+                        deepest = deepest.max(depth);
+                    }
+                } else if away <= BANK_REACH && !rings.iter().enumerate().any(|(k, o)| k != own && o.holds(x, y)) {
+                    let ground = f64::from(h.z[at]) * HEIGHT_SCALE / h.fade(at).max(1e-9) + frame.2;
+                    let bank = ground.clamp(shore.level + BANK_GRADE * away, shore.level + BANK_STEEPEST * away);
+                    let z = quantise(bank);
+                    if z != h.z[at] {
+                        let moved = if z > h.z[at] { &mut lifted } else { &mut lowered };
+                        moved.add((bank - ground).abs());
+                        h.z[at] = z;
+                    }
+                }
             }
         }
     }
-    format!("ponds: their beds carved into the ground at {cells} samples, {BED_SHORE} m under the water at the shore and {BED_SLOPE} m deeper a metre out, {deepest:.1} m at the most")
+    format!(
+        "ponds: their beds carved into the ground at {carved} samples, sloping {SHORE_GRADE} m per metre from the drawn shore to {BED_SHORE} m plus {BED_SLOPE} m per metre out, {deepest:.1} m at the most; the banks within {BANK_REACH} m of the shore held between {BANK_GRADE} and {BANK_STEEPEST} m per metre above the water: lifted at {} samples (by {:.2} m at the most), lowered at {} (by {:.2} m at the most)",
+        lifted.samples, lifted.most, lowered.samples, lowered.most
+    )
 }
 
-fn steps_to_dry(wet: &[bool], w: usize, n: usize) -> Vec<u32> {
-    let mut d: Vec<u32> = wet.iter().map(|&x| if x { u32::MAX } else { 0 }).collect();
-    let mut queue: std::collections::VecDeque<usize> = (0..w * n).filter(|&k| !wet[k]).collect();
-    while let Some(k) = queue.pop_front() {
-        let (c, r) = (k % w, k / w);
-        for (ok, j) in [(c > 0, k.wrapping_sub(1)), (c + 1 < w, k + 1), (r > 0, k.wrapping_sub(w)), (r + 1 < n, k + w)] {
-            if ok && d[j] == u32::MAX {
-                d[j] = d[k] + 1;
-                queue.push_back(j);
-            }
-        }
+#[derive(Default)]
+struct Moved {
+    samples: usize,
+    most: f64,
+}
+
+impl Moved {
+    fn add(&mut self, by: f64) {
+        self.samples += 1;
+        self.most = self.most.max(by);
     }
-    d
+}
+
+fn bed_depth(from_shore: f64) -> f64 {
+    (SHORE_GRADE * from_shore).min(BED_SHORE + BED_SLOPE * from_shore).min(BED_DEEPEST)
+}
+
+struct Shore {
+    ring: Vec<[f64; 2]>,
+    lo: [f64; 2],
+    hi: [f64; 2],
+    level: f64,
+}
+
+impl Shore {
+    fn of(p: &Pond, frame: (f64, f64, f64)) -> Self {
+        let ring: Vec<[f64; 2]> = apex_track::scenery::drawn_pond_outline(&p.outline).iter().map(|q| [q[0] - frame.0, q[1] - frame.1]).collect();
+        let (lo, hi) = ring.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
+        Shore { ring, lo, hi, level: p.level }
+    }
+
+    fn holds(&self, x: f64, y: f64) -> bool {
+        x >= self.lo[0] && x <= self.hi[0] && y >= self.lo[1] && y <= self.hi[1] && apex_track::scenery::point_in_polygon(&self.ring, x, y)
+    }
+
+    fn signed_distance(&self, x: f64, y: f64) -> f64 {
+        let d = apex_track::scenery::distance_to_polygon(&self.ring, x, y);
+        if self.holds(x, y) { -d } else { d }
+    }
 }
 
 #[cfg(test)]
@@ -317,7 +377,7 @@ mod tests {
         let p = &found.ponds[0];
         assert!((p.area - (1600.0 - 100.0) * 0.25).abs() < 1e-9, "{}", p.area);
         assert!(p.level > 2.29 && p.level < 2.5 && p.rim[0] <= p.level && p.level <= p.rim[2], "{:?}", p.rim);
-        assert!((apex_track::scenery::polygon_area(&p.outline) - p.area).abs() < 1.0, "{:?}", p.outline);
+        assert!((apex_track::scenery::polygon_area(&p.outline) - p.area).abs() < 0.05 * p.area, "{} {:?}", apex_track::scenery::polygon_area(&p.outline), p.outline);
         assert!(p.outline.len() >= 6 && p.outline.len() < 12, "{:?}", p.outline);
         assert!(contains(p, 1000.0 + 50.0 * 0.5, 2000.0 - 40.0 * 0.5));
         assert!(!contains(p, 1000.0 + 35.0 * 0.5, 2000.0 - 25.0 * 0.5));
@@ -339,6 +399,62 @@ mod tests {
         assert!((at(-60.0, -80.0) - 6.0).abs() < 1e-9 && (at(-94.0, -80.0) - 6.0).abs() < 1e-9);
         assert!((at(-80.0, -80.0) - (5.0 - BED_DEEPEST)).abs() < 0.011, "{}", at(-80.0, -80.0));
         assert!(at(-88.0, -80.0) > at(-84.0, -80.0) && at(-88.0, -80.0) < 5.0 - BED_SHORE + 0.011, "{} {}", at(-88.0, -80.0), at(-84.0, -80.0));
-        assert!(report.contains("at 100 samples"), "{report}");
+        assert!((at(-90.0, -80.0) - 5.0).abs() < 0.011, "the shore at the water's level: {}", at(-90.0, -80.0));
+        assert!(report.contains("carved into the ground at 81 samples") && report.contains("lowered at 40"), "{report}");
+    }
+
+    #[test]
+    fn a_staircase_shore_is_smoothed_to_its_line() {
+        let step = 4;
+        let mut ring = Vec::new();
+        for k in 0..10 {
+            for i in 0..step {
+                ring.push([f64::from(k * step + i) * 0.5, f64::from(k * step) * 0.5]);
+            }
+            for i in 0..step {
+                ring.push([f64::from((k + 1) * step) * 0.5, f64::from(k * step + i) * 0.5]);
+            }
+        }
+        ring.push([20.0, 20.0]);
+        ring.extend((1..80).map(|k| [20.0 - f64::from(k) * 0.25, 20.0]));
+        ring.extend((0..80).map(|k| [0.0, 20.0 - f64::from(k) * 0.25]));
+        let smooth = smoothed(&ring, SHORE_SMOOTHING / 0.5);
+        let on_the_stairs = |r: &[f64; 2]| r[0] > 4.0 && r[0] < 16.0 && r[1] < r[0] + 0.01 && r[1] > 3.0;
+        let spread = |v: Vec<f64>| (v.iter().copied().fold(f64::MIN, f64::max) - v.iter().copied().fold(f64::MAX, f64::min)) / 2f64.sqrt();
+        let raw = spread(ring.iter().filter(|r| on_the_stairs(r)).map(|r| r[0] - r[1]).collect());
+        let after = spread(smooth.iter().zip(&ring).filter(|(_, r)| on_the_stairs(r)).map(|(p, _)| p[0] - p[1]).collect());
+        assert!(raw > 1.0 && after < 0.15, "2 m steps: the shore {raw:.2} m either side of its line before, {after:.2} m after");
+    }
+
+    fn ground_at(h: &Heightmap, x: f64, y: f64) -> f64 {
+        let (fx, fy) = ((x - h.origin.0) / h.cell, (y - h.origin.1) / h.cell);
+        let (c, r) = (fx.floor() as usize, fy.floor() as usize);
+        let (tx, ty) = (fx - c as f64, fy - r as f64);
+        let z = |c: usize, r: usize| f64::from(h.z[r * h.cols + c]) * HEIGHT_SCALE;
+        (z(c, r) * (1.0 - tx) + z(c + 1, r) * tx) * (1.0 - ty) + (z(c, r + 1) * (1.0 - tx) + z(c + 1, r + 1) * tx) * ty
+    }
+
+    #[test]
+    fn the_shore_follows_the_drawn_outline_on_a_low_bank() {
+        let outline: Vec<[f64; 2]> = (0..96).map(|k| f64::from(k) * std::f64::consts::TAU / 96.0).map(|a| [120.3 + 21.7 * a.cos(), 119.1 + 16.4 * a.sin()]).collect();
+        let pond = Pond { outline, area: 1118.0, level: 5.0, rim: [5.0; 3], centre: [120.3, 119.1], colour: None };
+        let mut h = Heightmap { origin: (-300.0, -300.0), cell: 2.0, cols: 300, rows: 300, z: vec![505; 300 * 300] };
+        carve(&mut h, (100.0, 100.0, 0.0), std::slice::from_ref(&pond));
+        let shore = Shore::of(&pond, (100.0, 100.0, 0.0));
+        let n = shore.ring.len();
+        let mut worst = 0.0f64;
+        for i in 0..n {
+            let (a, b) = (shore.ring[i], shore.ring[(i + 1) % n]);
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let out = [(b[1] - a[1]) / len, -(b[0] - a[0]) / len];
+            for k in 0..8 {
+                let t = (f64::from(k) + 0.5) / 8.0;
+                let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+                let (wet, dry) = (ground_at(&h, p[0] - 0.5 * out[0], p[1] - 0.5 * out[1]), ground_at(&h, p[0] + 0.5 * out[0], p[1] + 0.5 * out[1]));
+                assert!(wet < pond.level && dry > pond.level, "at {p:?}: {wet:.3} m half a metre in, {dry:.3} m half a metre out, the water at {}", pond.level);
+                worst = worst.max((ground_at(&h, p[0], p[1]) - pond.level).abs());
+            }
+        }
+        assert!(worst < 0.12, "the ground on the drawn shore lies up to {worst:.3} m off the water's level");
     }
 }

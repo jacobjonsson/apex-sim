@@ -1,8 +1,8 @@
 # Visual fixtures are named scenes rendered with the car parked and the physics in lockstep, so two runs on one machine agree bit for bit
 
 - Status: accepted
-- Code: `tools/drive/src/fixtures.rs` (the spec), `tools/drive/src/app/fixtures.rs` (`shoot`, `place`, `track_camera`, the manifest); `data/visual/fixtures.toml`; `crates/render/src/lib.rs` (`AdapterInfo`, `driver_version`), `crates/render/src/d3d12.rs` (`Renderer::adapter_info`)
-- Issues: APE-339, APE-340
+- Code: `tools/drive/src/fixtures.rs` (the spec, `Sequence`), `tools/drive/src/app/fixtures.rs` (`shoot`, `plan`, `place`, `place_between`, `track_camera`, the manifest), `tools/drive/src/app/display.rs` (`Hold`); `data/visual/fixtures.toml`; `crates/render/src/lib.rs` (`AdapterInfo`, `driver_version`), `crates/render/src/d3d12.rs` (`Renderer::adapter_info`)
+- Issues: APE-339, APE-340, APE-496
 
 ## Context
 
@@ -46,6 +46,26 @@ difference is the renderer's.
   of the parked car, the picture first, so it is the same frame with or
   without them. `shots fixtures` compares two runs (ADR
   shots/fixtures-compare.md).
+- **Sequences** (APE-496). A scene with `sequence = { frames, dt,
+  speed | turn_deg_s }` also shoots `frames` beauty pictures in a row
+  (`frame_00.png` ..), for the scoring's temporal category. Only the
+  camera moves: a track camera and its target slide along the lap at
+  `speed`, an orbit camera turns round the car at `turn_deg_s`; the car
+  stays parked, so the frames stay deterministic by the same argument
+  as the stills. `dt` must be a whole number of the lockstep's 4 ms
+  frames, and each frame is taken on its own render frame (its shot is
+  due half a frame before it, so float rounding cannot move it). The
+  sequence starts after the stills, and **every render frame** from 8
+  before the first sequence frame to the last one draws from the moving
+  camera (`DisplayArgs::hold`, a view per render frame, looked up by
+  index in the render loop), not only the frames that are saved: what
+  keeps a history across frames (SSR's) sees the camera's real path, as
+  in play, instead of a jump from the default camera each time. The
+  moving track camera interpolates between the track's stations
+  (`place_between`); the stills keep `place`'s nearest station, so
+  adding a sequence changes no existing picture. The manifest lists the
+  frames as files (`buffer` `frame_NN`, their time and render frame),
+  so `--twice` and `shots fixtures` compare them like any buffer.
 
 ## Consequences
 
@@ -55,6 +75,10 @@ difference is the renderer's.
 - Across GPUs or drivers pictures will differ in rounding: compare a
   run against a reference from the same adapter and driver (the
   manifest says which), and judge differences with tolerances (APE-340).
-- A scene that needs motion (sparks, spray, motion blur) is not a
-  fixture yet: it would need a scripted, seeded drive instead of a
-  parked car.
+- The sequence `zandvoort_straight_pan` (8 frames 32 ms apart, 15 m/s,
+  1280x720) agrees bit for bit between two runs on this PC, all 16
+  images (4.9 s with the startup).
+- A scene that needs the car to move (sparks, spray, motion blur, the
+  wheels turning) is not a fixture yet: it would need a scripted,
+  seeded drive instead of a parked car. A sequence moves only the
+  camera.
