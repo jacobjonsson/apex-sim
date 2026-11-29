@@ -1,8 +1,8 @@
 # Kerbs are found in the aerial photo as paint beside white along the asphalt's edge
 
 - Status: accepted
-- Code: `tools/track-import/src/kerbs.rs` (`measure_with`, `Levels`, `PDOK_LEVELS`, `RLP_LEVELS`, `WINDOW`, `SHADE`, `MIN_SHADE`, `FLAT_FROM`, `FLAT_STRIPE`)
-- Issues: APE-354, APE-416, APE-455
+- Code: `tools/track-import/src/kerbs.rs` (`measure_with`, `Levels`, `PDOK_LEVELS`, `RLP_LEVELS`, `IGN_LEVELS`, `WINDOW`, `SHADE`, `MIN_SHADE`, `FLAT_FROM`, `FLAT_STRIPE`)
+- Issues: APE-354, APE-416, APE-455, APE-448
 
 ## Context
 
@@ -53,8 +53,20 @@ heights.
     (198, 191, 184) reads white but never as paint. The paint must also
     be 15 redder than green, so bare earth (red barely over green) is
     not: white 165 within 22, paint 140 and 22 over blue.
+  - IGN's BD ORTHO (Magny-Cours, Paul Ricard): the red stripes are pink,
+    as blue as they are red over green: measured over Jacob's 20 hand
+    kerbs at Magny-Cours, the reddish pixels' red 160-228 (10-90 %), 13-45
+    over blue and 15-48 over green (the found kerbs' means
+    (183..227, 143..189, 148..210)); their white 207 and up within 12
+    (median). The verges are straw-grey, (150, 140, 128) and paler, 2-22
+    redder than green. So the paint is told by red over green: white at
+    least 200 within 25, paint 160, 8 over blue and 20 over green. Over
+    the hand kerbs 17 % of pixels read as paint (PDOK's levels 1.7 %),
+    0.4 % of the verge beyond them.
 
 ## Consequences
 
-IGN's photo uses PDOK's levels and misses many of its paler kerbs. A new
-photo service needs its own levels read off `kerbs.png`.
+With its own levels the photo finds 1419 m of the 1966 m of kerbs at
+Magny-Cours that Jacob drew or the photo found before (340 m with PDOK's
+levels), and 154 m elsewhere. A new photo service needs its own levels
+read off `kerbs.png`.
