@@ -20,6 +20,7 @@ const COL = {
   bad: '#cf6a5f',
   start: '#ffffff',
   hover: '#f4f4f4',
+  hint: '#ffffff',
 };
 
 async function call(method, path, body) {
@@ -36,6 +37,7 @@ async function call(method, path, body) {
 const wapi = {
   search: (q) => call('GET', `/api/wizard/search?q=${encodeURIComponent(q)}`),
   raceways: (bbox, refresh) => call('GET', `/api/wizard/raceways?bbox=${bbox.join(',')}${refresh ? '&refresh=1' : ''}`),
+  lap: (bbox, q) => call('GET', `/api/wizard/lap?bbox=${bbox.join(',')}&start_node=${q.start_node}&via=${encodeURIComponent(q.via.join(','))}&avoid=${encodeURIComponent(q.avoid.join(','))}&pick=${q.pick}`),
   sources: (lat, lon) => call('GET', `/api/wizard/sources?lat=${lat}&lon=${lon}`),
   recipe: (body) => call('POST', '/api/wizard/recipe', body),
   plan: (id) => call('POST', `/api/wizard/${encodeURIComponent(id)}/fetch-plan`, {}),
@@ -55,7 +57,7 @@ function fresh() {
 }
 
 const S = Object.assign(fresh(), store.get('wizard', {}));
-const M = { results: null, raceways: null, ways: new Map(), sources: null, check: null, checkKey: null, busy: {}, err: {}, logs: {}, asked: {}, timers: {} };
+const M = { results: null, raceways: null, ways: new Map(), pieces: [], byWay: new Map(), parents: new Map(), hint: null, sources: null, check: null, checkKey: null, busy: {}, err: {}, logs: {}, asked: {}, timers: {} };
 const save = () => store.set('wizard', S);
 
 let root, body, stepsEl;
@@ -83,7 +85,7 @@ function init() {
   window.trackWizard = {
     open, close, state: S, mem: M, go,
     wayPoint: (id) => {
-      const w = M.ways.get(id);
+      const w = M.ways.get(String(id)) || (M.byWay.get(Number(id)) || [])[0];
       if (!w || !canvas) return null;
       const r = canvas.getBoundingClientRect();
       const m = midpoint(w.xy);
@@ -220,7 +222,7 @@ function pickPlace(p) {
     S.venue = p.name.replace(/^(circuit|autodromo|autódromo)\s+(de\s+|du\s+|of\s+)?/i, '').replace(/\s+(circuit|raceway)$/i, '') || p.name;
     S.country = p.country_code || '';
     S.id = '';
-    M.raceways = null; M.ways = new Map(); M.sources = null; M.check = null;
+    M.raceways = null; M.ways = new Map(); M.hint = null; M.sources = null; M.check = null;
   }
   save();
   go('lap');
@@ -229,20 +231,65 @@ function pickPlace(p) {
 const view = { cx: 0, cy: 0, scale: 1, proj: null, fitted: false };
 let canvas = null, hover = null, placing = false;
 
+const splitList = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
+
+function hintQuery() {
+  return { start_node: Number(S.hint.start_node) || (S.startNode != null ? Number(S.startNode) : 0), via: splitList(S.hint.via), avoid: splitList(S.hint.avoid), pick: S.hint.pick };
+}
+
+function hintKey() {
+  return JSON.stringify([S.box, hintQuery()]);
+}
+
+function hintAnswer() {
+  return M.hint && M.hint.key === hintKey() ? M.hint : null;
+}
+
+function resolveHint() {
+  if (S.mode !== 'hint' || !S.box || !M.raceways) return;
+  const key = hintKey();
+  if (M.hint && M.hint.key === key) return;
+  const q = hintQuery();
+  if (!q.start_node) { M.hint = { key, error: 'no start node' }; return; }
+  M.hint = { key, busy: true };
+  wapi.lap(S.box, q)
+    .then((data) => { if (M.hint && M.hint.key === key) M.hint = { key, data }; })
+    .catch((e) => { if (M.hint && M.hint.key === key) M.hint = { key, error: e.message }; })
+    .finally(() => { if (S.step === 'lap') refreshSide(); go2nav(); });
+}
+
+function routeOf(lap) {
+  const names = [];
+  for (const l of lap.legs) { const n = (M.ways.get(l.key ?? l.id) || {}).name; if (n && names[names.length - 1] !== n) names.push(n); }
+  return { points: lap.points, length: lap.length, closed: lap.closed, names: names.join(', ') };
+}
+
 function lapState() {
-  if (!M.ways.size || !S.order.length) {
-    if (!S.order.length) return null;
-  }
-  const lap = L.chainLap(M.ways, S.order);
   const startNode = S.startNode != null ? Number(S.startNode) : null;
-  let recipe = M.ways.size ? L.lapRecipe(lap, M.ways, { startNode, start: S.start }) : { error: 'the raceways are not loaded' };
-  if (S.mode === 'hint' && !recipe.error) {
-    const list = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
-    const node = Number(S.hint.start_node) || recipe.start_node || startNode;
-    recipe = { mode: 'hint', start_node: node, hint: { via: list(S.hint.via), avoid: list(S.hint.avoid), pick: S.hint.pick }, ...(S.start ? { start: S.start } : {}) };
-    if (!node) recipe.error = 'the layout hint needs a start node on the lap';
+  const lap = S.order.length ? L.chainLap(M.ways, S.order) : null;
+  if (S.mode === 'hint') {
+    const q = hintQuery();
+    const recipe = { mode: 'hint', start_node: q.start_node || null, hint: { via: q.via, avoid: q.avoid, pick: q.pick }, ...(S.start ? { start: S.start } : {}) };
+    const a = hintAnswer();
+    if (!q.start_node) recipe.error = 'the layout hint needs a start node on the lap';
+    else if (!M.raceways) recipe.error = 'the raceways are not loaded';
+    else if (!a || a.busy) recipe.error = 'finding the loop the layout hint gives…';
+    else if (a.error) recipe.error = `the layout hint: ${a.error}`;
+    const route = a && a.data ? { points: a.data.points, length: a.data.length, closed: true, names: a.data.names } : null;
+    return { lap, recipe, route, resolved: a && a.data ? a.data : null };
   }
-  return { lap, recipe };
+  if (!lap) return null;
+  const recipe = M.ways.size ? L.lapRecipe(lap, M.ways, { startNode, start: S.start }) : { error: 'the raceways are not loaded' };
+  return { lap, recipe, route: routeOf(lap), resolved: null };
+}
+
+function project() {
+  for (const w of M.raceways.ways) w.xy = w.points.map(([a, b]) => view.proj.toXY(a, b));
+  M.pieces = L.splitWays(M.raceways.ways);
+  M.byWay = L.piecesByWay(M.pieces);
+  M.parents = new Map(M.raceways.ways.map((w) => [w.id, w]));
+  M.ways = new Map(M.pieces.map((p) => [p.key, p]));
+  S.order = L.normalizeOrder(S.order, M.pieces, M.byWay);
 }
 
 async function loadRaceways(refresh) {
@@ -250,16 +297,17 @@ async function loadRaceways(refresh) {
   if (S.step === 'lap') lapPage();
   try {
     M.raceways = await wapi.raceways(S.box, refresh);
-    M.ways = new Map(M.raceways.ways.map((w) => [w.id, w]));
     const p = S.place;
     view.proj = L.projection(p.lat, p.lon);
-    for (const w of M.raceways.ways) w.xy = w.points.map(([a, b]) => view.proj.toXY(a, b));
+    project();
     view.fitted = false;
     const sug = M.raceways.suggestion;
     if (!S.order.length && sug.lap) {
-      S.order = L.candidateOrder(pickCandidate(sug.candidates));
+      S.order = L.candidateOrder(pickCandidate(sug.candidates), M.byWay);
       if (sug.start_finish) S.startNode = sug.start_finish.id;
     }
+    M.hint = null;
+    resolveHint();
     if (S.startNode == null && sug.start_finish) S.startNode = sug.start_finish.id;
     save();
   } catch (e) {
@@ -285,7 +333,8 @@ function lapPage() {
       h('i', { style: { background: COL.lap } }), h('span', null, 'lap (picked, in order)'),
       h('i', { style: { background: `repeating-linear-gradient(90deg, ${COL.suggest} 0 5px, transparent 5px 8px)` } }), h('span', null, 'suggested loop'),
       h('i', { style: { background: `repeating-linear-gradient(90deg, ${COL.pit} 0 5px, transparent 5px 8px)` } }), h('span', null, 'pit lane'),
-      h('i', { style: { background: COL.other } }), h('span', null, 'other raceway'),
+      h('i', { style: { background: COL.other } }), h('span', null, 'other raceway (dots: where it is cut)'),
+      S.mode === 'hint' ? [h('i', { style: { background: `repeating-linear-gradient(90deg, ${COL.hint} 0 4px, transparent 4px 8px)` } }), h('span', null, 'the layout hint\'s loop')] : null,
       h('i', { style: { background: COL.bad } }), h('span', null, 'does not join')),
     h('div', { class: 'floating credit' }, '© OpenStreetMap contributors (Overpass API)'),
     h('div', { class: 'floating tools' },
@@ -295,7 +344,8 @@ function lapPage() {
   fill(body, h('div', { class: 'wz-lap' }, wrap, side));
   bindMap(canvas);
   if (!M.raceways && !M.busy.raceways && !M.err.raceways && S.box) { loadRaceways(false); return; }
-  if (M.raceways && !view.proj) { view.proj = L.projection(S.place.lat, S.place.lon); for (const w of M.raceways.ways) w.xy = w.points.map(([a, b]) => view.proj.toXY(a, b)); }
+  if (M.raceways && !view.proj) { view.proj = L.projection(S.place.lat, S.place.lon); project(); }
+  resolveHint();
   requestAnimationFrame(draw);
 }
 
@@ -325,25 +375,26 @@ function lapSide() {
     h('div', { class: 'wz-row' },
       h('input', { type: 'number', step: '0.001', min: '0', value: S.expectedKm ?? '', placeholder: 'km', style: { width: '90px' }, oninput: (e) => { S.expectedKm = e.target.value; save(); refreshSide(); } }),
       h('span', { class: 'wz-muted' }, 'km, published (picks the nearest loop)'),
-      sug.candidates.length ? h('button', { class: 'small', onclick: () => { S.order = L.candidateOrder(pickCandidate(sug.candidates)); save(); lapPage(); } }, 'Pick nearest') : null),
+      sug.candidates.length ? h('button', { class: 'small', onclick: () => { S.order = L.candidateOrder(pickCandidate(sug.candidates), M.byWay); save(); lapPage(); } }, 'Pick nearest') : null),
 
     h('h3', null, `Loops found (${sug.candidates.length})`),
     h('div', { class: 'wz-cands' }, sug.candidates.map((c) => h('div', {
-      class: `wz-cand ${L.candidateOrder(c).join(',') === orderKey ? 'on' : ''}`,
+      class: `wz-cand ${L.candidateOrder(c, M.byWay).join(',') === orderKey ? 'on' : ''}`,
       title: `${c.names}\nfrom ${c.from === 'start_finish' ? 'the start/finish node' : 'the ways'}`,
-      onclick: () => { S.order = L.candidateOrder(c); if (c.from === 'start_finish') S.startNode = c.start_node; save(); lapPage(); },
+      onclick: () => { S.order = L.candidateOrder(c, M.byWay); if (c.from === 'start_finish') S.startNode = c.start_node; save(); lapPage(); },
     }, h('span', { class: 'num' }, `${(c.length / 1000).toFixed(3)} km`), h('span', { class: 'names' }, c.names)))),
 
     h('h3', null, 'Lap, in driving order'),
-    h('p', { class: 'wz-muted' }, 'Click ways on the map to add them at the end or take them out.'),
+    h('p', { class: 'wz-muted' }, 'Click ways on the map to add them at the end or take them out. A way is cut where another way leaves or joins it, so a lap can leave it part-way (a chicane off a straight).'),
     lap ? h('div', { class: 'wz-legs' }, lap.legs.map((g, k) => {
-      const w = M.ways.get(g.id);
-      return h('div', { class: `wz-leg ${lap.breaks.includes(k) ? 'break' : ''}`, onmouseenter: () => { hover = g.id; draw(); }, onmouseleave: () => { hover = null; draw(); } },
+      const w = M.ways.get(g.key);
+      const part = w && w.parts > 1 ? ` (part ${w.part} of ${w.parts})` : '';
+      return h('div', { class: `wz-leg ${lap.breaks.includes(k) ? 'break' : ''}`, onmouseenter: () => { hover = g.key; draw(); }, onmouseleave: () => { hover = null; draw(); } },
         h('span', { class: 'num' }, String(k + 1)),
-        h('span', { class: 'name', title: `way ${g.id}` }, w && w.name ? w.name : `way ${g.id}`),
+        h('span', { class: 'name', title: `way ${g.id}${part}` }, `${w && w.name ? w.name : `way ${g.id}`}${part}`),
         h('span', { class: 'num' }, w ? `${Math.round(L.polylineLength(w.points))} m` : '–'),
         h('span', { title: g.reversed ? 'driven against the way\'s direction' : '' }, g.reversed ? '↶' : ''),
-        h('button', { title: 'Take it out', onclick: () => { S.order = S.order.filter((x) => x !== g.id); save(); lapPage(); } }, '×'));
+        h('button', { title: 'Take it out', onclick: () => { S.order = S.order.filter((x) => x !== g.key); save(); lapPage(); } }, '×'));
     })) : h('p', { class: 'wz-muted' }, 'None picked.'),
     lap ? h('div', { class: 'wz-checks' },
       h('span', { class: 'k' }, 'Joined'), lap.chained ? yes(true) : h('span', { class: 'wz-fail' }, lap.missing.length ? `no: way ${lap.missing.join(', ')} not loaded` : `no: at ${lap.breaks.map((k) => `#${k + 1}`).join(', ')}`),
@@ -367,11 +418,12 @@ function lapSide() {
       h('label', null, 'Avoid'), h('input', { type: 'text', value: S.hint.avoid, placeholder: 'names or way ids', oninput: (e) => { S.hint.avoid = e.target.value; save(); }, onchange: refreshSide }),
       h('label', null, 'Pick'), h('select', { onchange: (e) => { S.hint.pick = e.target.value; save(); refreshSide(); } },
         ['shortest', 'longest'].map((p) => h('option', { value: p, selected: S.hint.pick === p }, `the ${p} such loop`)))) : null,
+    S.mode === 'hint' ? hintResult(st, exp) : null,
     st ? (st.recipe.error ? h('div', { class: 'wz-box fail' }, st.recipe.error)
       : h('pre', { class: 'wz-toml' }, recipeLapText(st.recipe))) : null,
 
     h('h3', null, 'Pit lane'),
-    h('p', { class: 'wz-muted' }, sug.pit.length ? `Mapped: ${sug.pit.map((id) => (M.ways.get(id) && M.ways.get(id).name) || id).join(', ')}.` : 'No pit-lane way is mapped here.'),
+    h('p', { class: 'wz-muted' }, sug.pit.length ? `Mapped: ${sug.pit.map((id) => (M.parents.get(id) && M.parents.get(id).name) || id).join(', ')}.` : 'No pit-lane way is mapped here.'),
     h('div', { class: 'wz-form' },
       h('label', null, 'Pit lane'), h('select', { onchange: (e) => { S.pit.mode = e.target.value; save(); } },
         h('option', { value: 'found', selected: S.pit.mode === 'found' }, 'found by the importer'),
@@ -384,10 +436,25 @@ function lapSide() {
 
 function prefillHint() {
   const st = lapState();
-  if (!st) return;
+  if (!st || !st.lap) return;
   const r = L.lapRecipe(st.lap, M.ways, { startNode: S.startNode != null ? Number(S.startNode) : null, start: S.start });
-  if (!S.hint.start_node) S.hint.start_node = String(r.start_node || S.startNode || (st.lap.legs[0] && M.ways.get(st.lap.legs[0].id).nodes[1]) || '');
-  if (!S.hint.via) S.hint.via = st.lap.legs.map((l) => l.id).join(', ');
+  if (!S.hint.start_node) S.hint.start_node = String(r.start_node || S.startNode || (st.lap.legs[0] && M.ways.get(st.lap.legs[0].key).nodes[1]) || '');
+  if (!S.hint.via) S.hint.via = L.recipeWays(st.lap.legs).join(', ');
+}
+
+function hintResult(st, exp) {
+  const a = hintAnswer();
+  if (!a || a.busy) return h('p', { class: 'wz-muted' }, 'Finding the loop the layout hint gives, as the build will…');
+  if (a.error) return null;
+  const d = a.data;
+  const lc = L.lengthCheck(d.length, exp);
+  const useWays = () => { S.order = L.candidateOrder({ ways: d.ways }, M.byWay); S.mode = 'auto'; save(); lapPage(); };
+  return h('div', { class: 'wz-box', style: { marginTop: '6px' } },
+    h('div', null, h('b', null, 'The loop it gives: '), h('span', { class: 'mono' }, `${(d.length / 1000).toFixed(3)} km`),
+      lc ? h('span', { class: lc.ok ? 'wz-ok' : 'wz-warn' }, ` (${lc.diff >= 0 ? '+' : '−'}${Math.abs(lc.diff * 100).toFixed(1)} % of ${exp.toFixed(3)})`) : null,
+      `, the ${d.hint.pick} of ${d.loops.length} loop${d.loops.length === 1 ? '' : 's'} the hint allows${d.partial ? ', leaving a way part-way' : ''}; dashed white on the map.`),
+    h('div', { class: 'wz-muted' }, d.names),
+    d.recipe_ways ? h('div', { class: 'wz-row', style: { marginTop: '4px' } }, h('button', { class: 'small', title: 'Pick these ways in order (the recipe then lists them)', onclick: useWays }, 'Use as ways in order')) : null);
 }
 
 function recipeLapText(r) {
@@ -406,6 +473,7 @@ function recipeLapText(r) {
 }
 
 function refreshSide() {
+  resolveHint();
   const side = body.querySelector('.wz-side');
   if (side) {
     const top = side.scrollTop;
@@ -444,8 +512,7 @@ function wayAt(sx, sy) {
   const r = canvas.getBoundingClientRect();
   const p = toWorld(sx, sy, r);
   let best = null, bd = 10 / view.scale;
-  for (const w of M.raceways.ways) {
-    if (w.role === 'area') continue;
+  for (const w of M.pieces) {
     const d = L.distanceToPolyline(w.xy, p);
     if (d < bd) { bd = d; best = w; }
   }
@@ -465,11 +532,11 @@ function bindMap(cv) {
       return;
     }
     const w = wayAt(e.clientX - r.left, e.clientY - r.top);
-    const id = w ? w.id : null;
+    const id = w ? w.key : null;
     const p = toWorld(e.clientX - r.left, e.clientY - r.top, r);
     const ll = view.proj ? view.proj.toLatLon(p[0], p[1]) : [0, 0];
     const ro = el('wz-readout');
-    if (ro) ro.textContent = `${ll[0].toFixed(5)}, ${ll[1].toFixed(5)}${w ? `\nway ${w.id}${w.name ? ` ${w.name}` : ''} · ${w.role}${w.oneway ? ' · one-way' : ''} · ${Math.round(L.polylineLength(w.points))} m` : ''}`;
+    if (ro) ro.textContent = `${ll[0].toFixed(5)}, ${ll[1].toFixed(5)}${w ? `\nway ${w.id}${w.parts > 1 ? ` part ${w.part} of ${w.parts}` : ''}${w.name ? ` ${w.name}` : ''} ·${w.role}${w.oneway ? ' · one-way' : ''} · ${Math.round(L.polylineLength(w.points))} m` : ''}`;
     if (id !== hover) { hover = id; draw(); }
   });
   cv.addEventListener('pointerup', (e) => {
@@ -480,7 +547,7 @@ function bindMap(cv) {
     const sx = e.clientX - r.left, sy = e.clientY - r.top;
     if (placing) { placeStart(sx, sy); return; }
     const w = wayAt(sx, sy);
-    if (w) { S.order = L.toggleWay(S.order, w.id); save(); refreshSide(); }
+    if (w) { S.order = L.toggleWay(S.order, w.key); save(); refreshSide(); }
   });
   cv.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -498,10 +565,10 @@ function bindMap(cv) {
 
 function placeStart(sx, sy) {
   const st = lapState();
-  if (!st || !st.lap.points.length) { placing = false; lapPage(); return; }
-  const xy = st.lap.points.map(([a, b]) => view.proj.toXY(a, b));
+  if (!st || !st.route || !st.route.points.length) { placing = false; lapPage(); return; }
+  const xy = st.route.points.map(([a, b]) => view.proj.toXY(a, b));
   const r = canvas.getBoundingClientRect();
-  const q = L.nearestOnPolyline(xy, toWorld(sx, sy, r), st.lap.closed);
+  const q = L.nearestOnPolyline(xy, toWorld(sx, sy, r), st.route.closed);
   if (!q || q.d * view.scale > 40) return;
   const ll = view.proj.toLatLon(q.point[0], q.point[1]);
   S.start = [Math.round(ll[0] * 1e6) / 1e6, Math.round(ll[1] * 1e6) / 1e6];
@@ -525,7 +592,7 @@ function draw() {
   const st = lapState();
   const sug = M.raceways.suggestion;
   const inLap = new Map(S.order.map((id, k) => [id, k]));
-  const sugIds = new Set(sug.lap ? L.candidateOrder(sug.lap) : []);
+  const sugIds = new Set(sug.lap ? L.candidateOrder(sug.lap, M.byWay) : []);
   const line = (pts, colour, width, dash = []) => {
     g.beginPath();
     pts.forEach((p, i) => { const [x, y] = toScreen(p, r); if (i) g.lineTo(x, y); else g.moveTo(x, y); });
@@ -539,18 +606,24 @@ function draw() {
     w.xy.forEach((p, i) => { const [x, y] = toScreen(p, r); if (i) g.lineTo(x, y); else g.moveTo(x, y); });
     g.fillStyle = COL.area; g.fill();
   }
-  for (const w of M.raceways.ways) {
-    if (w.role === 'area' || inLap.has(w.id)) continue;
+  for (const w of M.pieces) {
+    if (inLap.has(w.key)) continue;
     if (w.role === 'pit') line(w.xy, COL.pit, 2, [6, 4]);
-    else if (sugIds.has(w.id)) line(w.xy, COL.suggest, 2, [7, 5]);
+    else if (sugIds.has(w.key)) line(w.xy, COL.suggest, 2, [7, 5]);
     else line(w.xy, COL.other, 2);
   }
-  if (st) {
-    const broken = new Set(st.lap.breaks.map((k) => st.lap.legs[k].id));
+  for (const w of M.pieces) {
+    if (w.parts > 1 && w.part > 1) {
+      const [x, y] = toScreen(w.xy[0], r);
+      g.beginPath(); g.arc(x, y, 2.5, 0, 2 * Math.PI); g.fillStyle = COL.other; g.fill();
+    }
+  }
+  if (st && st.lap) {
+    const broken = new Set(st.lap.breaks.map((k) => st.lap.legs[k].key));
     st.lap.legs.forEach((leg, k) => {
-      const w = M.ways.get(leg.id);
+      const w = M.ways.get(leg.key);
       if (!w) return;
-      const col = broken.has(leg.id) ? COL.bad : COL.lap;
+      const col = broken.has(leg.key) ? COL.bad : COL.lap;
       line(w.xy, col, 4);
       const pts = leg.reversed ? [...w.xy].reverse() : w.xy;
       const mid = midpoint(pts);
@@ -574,10 +647,14 @@ function draw() {
     g.fillStyle = sf ? COL.start : '#9aa2ab'; g.fill();
     if (sf) { g.fillStyle = '#e8ebee'; g.font = '11px "IBM Plex Sans", sans-serif'; g.fillText('start/finish (tagged)', x + 8, y + 4); }
   }
-  if (S.start && st && st.lap.points.length > 1) {
-    const xy = st.lap.points.map(([a, b]) => view.proj.toXY(a, b));
+  if (st && st.resolved && st.resolved.points.length > 1) {
+    const xy = st.resolved.points.map(([a, b]) => view.proj.toXY(a, b));
+    line([...xy, xy[0]], COL.hint, 2, [4, 4]);
+  }
+  if (S.start && st && st.route && st.route.points.length > 1) {
+    const xy = st.route.points.map(([a, b]) => view.proj.toXY(a, b));
     const p = view.proj.toXY(S.start[0], S.start[1]);
-    const q = L.nearestOnPolyline(xy, p, st.lap.closed);
+    const q = L.nearestOnPolyline(xy, p, st.route.closed);
     if (q) {
       const a = xy[q.i], b = xy[(q.i + 1) % xy.length];
       const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
@@ -723,18 +800,17 @@ function startPoint(r) {
 function recipeBody(dryRun) {
   const st = lapState();
   const r = st.recipe;
+  const route = st.route || { points: [], length: 0, names: '' };
   const o = S.opts || {};
   const num = (v) => (v === '' || v == null || !Number.isFinite(Number(v)) ? undefined : Number(v));
   const pit = S.pit.mode === 'none' ? { none: true } : num(S.pit.width) ? { width: num(S.pit.width) } : undefined;
-  const names = [];
-  for (const l of st.lap.legs) { const n = (M.ways.get(l.id) || {}).name; if (n && names[names.length - 1] !== n) names.push(n); }
   return {
     id: S.id, name: S.name, venue: S.venue || undefined, layout: S.layout, country: S.country,
-    bbox: L.bboxAround(st.lap.points, 150), terrain: S.terrain,
+    bbox: L.bboxAround(route.points, 150), terrain: S.terrain,
     ways: r.ways, start_node: r.start_node, hint: r.hint, start: r.start,
     photo: !!o.photo, intensity: !!o.intensity, kerbs: o.kerbs, runoff_zones: o.runoff_zones, barriers: o.barriers,
     pit_lane: pit, width: num(o.width), despike: !!o.despike, grid_offset: num(o.grid_offset),
-    notes: S.notes || undefined, lap_names: names.join(', ') || undefined, lap_length: Math.round(st.lap.length),
+    notes: S.notes || undefined, lap_names: route.names || undefined, lap_length: Math.round(route.length),
     expected_length: num(S.expectedKm) ? num(S.expectedKm) * 1000 : undefined,
     far: o.far === false ? undefined : { size_km: num(o.far_km), arable: num(o.far_arable), field: num(o.far_field), centre: startPoint(r) || undefined, replace: !!S.replaceFar },
     overwrite: !!S.overwrite, dry_run: dryRun,

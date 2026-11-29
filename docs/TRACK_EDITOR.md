@@ -670,11 +670,20 @@ kept in the browser (`localStorage`) until **Start over**.
    type the published length to see the difference (and pick the nearest
    loop). It says whether the ways join, close, their length and which run
    backwards. **Place start line** puts the line where the lap is clicked
-   (else the tagged `raceway=start-finish` node). The recipe takes the
-   ways in order (`ways`, when each starts where the one before ends),
-   else a start node and a layout hint (`start_node`, `layout = { via,
-   avoid, pick }`; also offered by hand). The pit lane: found by the
-   importer, or none, and its width.
+   (else the tagged `raceway=start-finish` node). A way is cut where
+   another way leaves or joins it part-way (a grey dot), so a lap that
+   leaves a straight for a chicane and comes back to it (Paul Ricard's
+   Mistral chicane, APE-428) is clicked piece by piece; the list says
+   "part 2 of 5". The recipe takes the ways in order (`ways`: each
+   starts where the one before ends, or meets it further along, so a
+   way can be listed twice, left part-way and rejoined), else a start
+   node and a layout hint (`start_node`, `layout = { via, avoid, pick
+   }`; also offered by hand). In the hint mode the server finds the loop
+   the hint gives, as the build will (`GET /api/wizard/lap`), and draws
+   it dashed white with its length, the number of loops the hint
+   allows and whether it leaves a way part-way; **Use as ways in
+   order** picks its ways. The pit lane: found by the importer, or
+   none, and its width.
 3. **Sources**: the terrain sources whose region holds the start line,
    with their grid, cell, surface model, aerial photo, intensity, licence
    and credit, and what is missing; choose one (the first, the national
@@ -726,6 +735,7 @@ and shows a failure with **Try again**. Every good answer is kept in
 |---|---|
 | `GET /api/wizard/search?q=` | circuits by name (below) |
 | `GET /api/wizard/raceways?bbox=s,w,n,e` | the raceway ways in a box and a suggested lap (below) |
+| `GET /api/wizard/lap?bbox=&start_node=&via=&avoid=&pick=` | the loop a start node and layout hint give (below) |
 | `GET /api/wizard/sources?lat=&lon=` | the terrain sources covering a point (below) |
 | `POST /api/wizard/recipe` | check and write a recipe (below) |
 | `POST /api/wizard/{id}/fetch-plan` | `track-editor fetch --dry-run` on the recipe, parsed (below) |
@@ -769,6 +779,19 @@ shortest (`from: "start_finish"`); without one, the longest and the
 shortest through each raceway way in turn (`"chain"`, from its second
 node; up to 80 ways or 4 s) and closed ways (`"closed_way"`), each set of
 ways once.
+
+**Lap** resolves a start node and a layout hint (`via` and `avoid`
+comma-separated names or way ids, `pick` `shortest` or `longest`) over
+the cached raceways of the box with `lap::find`, as a build does, and
+answers `{start_node, hint, length, names, ways: [{id, reversed, from,
+to}], partial, recipe_ways, points: [[lat, lon]], loops: [{length,
+names}]}`: `from` and `to` the nodes where the lap joins and leaves each
+way, `partial` true when it leaves one part-way, `recipe_ways` the same
+lap as `ways` for the recipe (null when a way is driven backwards). When
+no loop of whole ways passes the hint, `lap::find` cuts the ways where a
+`via` way leaves or joins them part-way and looks again. 422 with the
+importer's reason when there is no such loop. `track-editor new lap
+--bbox ... --start-node N --via ...` prints the same.
 
 **Sources** answers `{lat, lon, sources: [Source], others: [{id,
 region}], missing: [text]}`, the national sources first and the

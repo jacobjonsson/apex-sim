@@ -32,10 +32,11 @@ export function chainLap(ways, order) {
   const get = (id) => (ways instanceof Map ? ways.get(id) : ways[id]);
   const out = { legs: [], chained: true, breaks: [], closed: false, length: 0, points: [], reversed: 0, against: [], missing: [] };
   const list = [];
+  const keys = [];
   for (const id of order) {
     const w = get(id);
     if (!w || !w.nodes || w.nodes.length < 2) out.missing.push(id);
-    else list.push(w);
+    else { list.push(w); keys.push(id); }
   }
   if (out.missing.length) out.chained = false;
   if (!list.length) { out.chained = false; return out; }
@@ -61,7 +62,7 @@ export function chainLap(ways, order) {
       out.reversed++;
       if (w.oneway) out.against.push(w.id);
     }
-    out.legs.push({ id: w.id, reversed: rev });
+    out.legs.push({ id: w.id, key: keys[k], reversed: rev, from: first(w, rev), to: last(w, rev) });
     const pts = rev ? [...w.points].reverse() : w.points;
     const closedWay = w.nodes.length > 2 && w.nodes[0] === w.nodes[w.nodes.length - 1];
     if (list.length === 1 && closedWay) out.points.push(...pts.slice(0, -1));
@@ -74,8 +75,68 @@ export function chainLap(ways, order) {
   return out;
 }
 
-export function candidateOrder(c) {
-  return (c && c.ways ? c.ways : []).map((w) => w.id);
+export function splitWays(ways) {
+  const lines = ways.filter((w) => w.role !== 'area' && w.nodes && w.nodes.length >= 2 && w.nodes.length === w.points.length);
+  const count = new Map();
+  for (const w of lines) for (const n of new Set(w.nodes)) count.set(n, (count.get(n) || 0) + 1);
+  const out = [];
+  for (const w of lines) {
+    const cuts = [0];
+    for (let k = 1; k < w.nodes.length - 1; k++) if (count.get(w.nodes[k]) > 1) cuts.push(k);
+    cuts.push(w.nodes.length - 1);
+    const parts = cuts.length - 1;
+    for (let p = 0; p < parts; p++) {
+      const a = cuts[p], b = cuts[p + 1] + 1;
+      out.push({
+        ...w,
+        key: parts > 1 ? `${w.id}/${p + 1}` : String(w.id),
+        part: parts > 1 ? p + 1 : 0,
+        parts,
+        nodes: w.nodes.slice(a, b),
+        points: w.points.slice(a, b),
+        ...(w.xy ? { xy: w.xy.slice(a, b) } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export function piecesByWay(pieces) {
+  const m = new Map();
+  for (const p of pieces) {
+    if (!m.has(p.id)) m.set(p.id, []);
+    m.get(p.id).push(p);
+  }
+  return m;
+}
+
+export function legKeys(byWay, leg) {
+  const list = byWay.get(leg.id) || [];
+  if (!list.length) return [String(leg.id)];
+  const ordered = leg.reversed ? [...list].reverse() : list;
+  const head = (p) => (leg.reversed ? p.nodes[p.nodes.length - 1] : p.nodes[0]);
+  const tail = (p) => (leg.reversed ? p.nodes[0] : p.nodes[p.nodes.length - 1]);
+  let a = 0, b = ordered.length - 1;
+  if (leg.from != null) { const i = ordered.findIndex((p) => head(p) === leg.from); if (i >= 0) a = i; }
+  if (leg.to != null) { const i = ordered.findIndex((p, k) => k >= a && tail(p) === leg.to); if (i >= 0) b = i; }
+  return ordered.slice(a, b + 1).map((p) => p.key);
+}
+
+export function candidateOrder(c, byWay = null) {
+  const ways = c && c.ways ? c.ways : [];
+  return byWay ? ways.flatMap((w) => legKeys(byWay, w)) : ways.map((w) => w.id);
+}
+
+export function normalizeOrder(order, pieces, byWay) {
+  const keys = new Set(pieces.map((p) => p.key));
+  return order.flatMap((k) => (keys.has(String(k)) ? [String(k)] : byWay.has(Number(k)) ? legKeys(byWay, { id: Number(k), reversed: false }) : [String(k)]));
+}
+
+export function recipeWays(legs) {
+  const ids = [];
+  for (const l of legs) if (ids[ids.length - 1] !== l.id) ids.push(l.id);
+  if (ids.length > 1 && ids[0] === ids[ids.length - 1]) ids.pop();
+  return ids;
 }
 
 export function lapRecipe(lap, ways, { startNode = null, start = null } = {}) {
@@ -83,21 +144,21 @@ export function lapRecipe(lap, ways, { startNode = null, start = null } = {}) {
   if (!lap.chained) return { error: `the ways do not join (at way ${lap.breaks.map((k) => lap.legs[k].id).join(', ')})` };
   if (!lap.closed) return { error: 'the lap is not closed: the last way must end where the first starts' };
   if (lap.against.length) return { error: `driven against one-way way ${lap.against.join(', ')}` };
-  const get = (id) => (ways instanceof Map ? ways.get(id) : ways[id]);
-  const onLap = startNode != null && lap.legs.some((l) => get(l.id).nodes.includes(startNode));
+  const get = (l) => { const k = l.key ?? l.id; return ways instanceof Map ? ways.get(k) : ways[k]; };
+  const onLap = startNode != null && lap.legs.some((l) => get(l).nodes.includes(startNode));
   if (lap.reversed === 0) {
-    const r = { mode: 'ways', ways: lap.legs.map((l) => l.id) };
+    const r = { mode: 'ways', ways: recipeWays(lap.legs) };
     if (start) r.start = start;
     else if (onLap) r.start_node = startNode;
     else return { error: 'place the start line (or tag a start/finish node)', ...r };
     return r;
   }
-  const fwd = lap.legs.find((l) => !l.reversed && (!onLap || get(l.id).nodes.includes(startNode)));
+  const fwd = lap.legs.find((l) => !l.reversed && (!onLap || get(l).nodes.includes(startNode)));
   const leg = fwd || lap.legs.find((l) => !l.reversed);
   if (!leg) return { error: 'the lap runs against every way it uses: the importer drives ways from their first node' };
-  const nodes = get(leg.id).nodes;
+  const nodes = get(leg).nodes;
   const node = onLap && nodes.includes(startNode) && nodes.indexOf(startNode) < nodes.length - 1 ? startNode : nodes[nodes.length > 2 ? 1 : 0];
-  const r = { mode: 'hint', start_node: node, hint: { via: lap.legs.map((l) => String(l.id)), avoid: [], pick: 'shortest' } };
+  const r = { mode: 'hint', start_node: node, hint: { via: recipeWays(lap.legs).map(String), avoid: [], pick: 'shortest' } };
   if (start) r.start = start;
   return r;
 }
