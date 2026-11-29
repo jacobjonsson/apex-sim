@@ -164,7 +164,9 @@ carry on from there:
 - `[[stand]]`: added to the recipe's `[[stand]]` list before the stands are
   traced.
 - `[pit_lane]`: `width` replaces the recipe's pit width, `points` replace
-  OpenStreetMap's pit-lane centreline (entry to exit), `inner` is a line
+  OpenStreetMap's pit-lane centreline (entry to exit; drawn with the
+  editor's **Pit lane** tool, or the only lane where OpenStreetMap maps
+  none, as at Paul Ricard), `inner` is a line
   (points in driving order, command line only) the lane's inner side stops
   at, such as the painted line that bounds the gore at a pit entry. The
   build itself narrows the lane to keep it inside mapped walls and guard
@@ -295,7 +297,7 @@ relative to the repository, with `/`.
 
 | Method and path | What |
 |---|---|
-| `GET /api/tracks` | `[TrackInfo]`: `id`, `name`, `file`, `recipe`, `raw`, `has_raw`, `built`, `epsg`, `country`, `layout`, `frozen` (a governed reference in `data/reference/`, the FF1600 envelope, pins its files: Zandvoort) |
+| `GET /api/tracks` | `[TrackInfo]`: `id`, `name`, `file`, `recipe`, `raw`, `has_raw`, `built`, `previewed` (a preview build is in `out/track-editor/<id>/preview/`: the editor opens a new track on it before it is applied), `epsg`, `country`, `layout`, `frozen` (a governed reference in `data/reference/`, the FF1600 envelope, pins its files: Zandvoort) |
 | `GET /api/track/{id}/geometry?build=` | the built track (below); `build=preview`: 204 when no preview is built |
 | `GET /api/track/{id}/layers` | `[{name, available}]`: which tile layers the track has data for |
 | `GET /api/track/{id}/tile/{layer}/{z}/{x}/{y}.png?build=` | a map tile (below) |
@@ -683,7 +685,9 @@ kept in the browser (`localStorage`) until **Start over**.
    it dashed white with its length, the number of loops the hint
    allows and whether it leaves a way part-way; **Use as ways in
    order** picks its ways. The pit lane: found by the importer, or
-   none, and its width.
+   none, and its width; when OpenStreetMap maps none it says so (every
+   library track needs one) and that the Build step offers the editor's
+   Pit lane tool (APE-430).
 3. **Sources**: the terrain sources whose region holds the start line,
    with their grid, cell, surface model, aerial photo, intensity, licence
    and credit, and what is missing; choose one (the first, the national
@@ -711,7 +715,11 @@ kept in the browser (`localStorage`) until **Start over**.
 6. **Build**: a preview build, then apply (asks first) through the build
    job above, each with its checks and links to its overlay, photo,
    close-ups, profile, scenery and report; **Open in editor** reloads the
-   editor on the new track.
+   editor on the new track. When OpenStreetMap maps no pit lane and the
+   edits file draws none, it says so before the build, and once a
+   preview is built **Draw the pit lane...** opens the preview in the
+   editor with the Pit lane tool (`#track=<id>&build=preview&tool=pit`):
+   draw it, save the edits, build the preview again.
 
 A new track's apply writes only its own files (`data/tracks/<id>.toml`,
 `.height`, `.scenery.toml`, `.ground`, the far land) and adds its library entry; other
@@ -1128,6 +1136,17 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
   the measured value there); switching the mode converts the values
   (set <-> shift against the current build), switching what starts them
   at the profile as it is.
+- **Pit lane** tool (I; its width in the tool bar, 10 m to start,
+  APE-430): click points along the lane's centre in driving order, from
+  where it leaves the lap to where it rejoins it, double-click or Enter to
+  finish (Backspace drops the last point, Esc cancels). The hint gives
+  the lap distance and offset under the cursor and where the lane leaves
+  the lap. It writes the edits file's `[pit_lane]` `points` and `width`
+  (replacing a lane drawn before and its `inner` line, keeping its note);
+  select it to move its points or change its width, and a preview build
+  shows it as the other edits do. The Edits tab's pit-lane row has
+  **Draw...** beside the width. A track with only a preview build (a new
+  one from the wizard) opens on its preview.
 - **3D** (top bar): the build's render mesh over the map (WebGL2), centred
   on the map's centre (the pinned station if any) looking along the lap;
   drag orbits, right-drag pans, the wheel zooms, + and - stretch the

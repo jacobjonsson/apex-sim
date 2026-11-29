@@ -2,8 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   normalize, toWire, fingerprint, ids, nextId, list, find, remove, add, handles, handlePoint, setHandlePoint,
-  minPoints, problems, describe, History, mentionedIds,
+  minPoints, problems, describe, History, mentionedIds, drawPitLane,
 } from '../edits.js';
+
+test('a pit lane drawn by hand replaces the line and keeps the note', () => {
+  const old = { note: 'from the photo', width: 11, inner: [[0, 0], [1, 1]] };
+  const drawn = drawPitLane(old, [[1, 2], [3, 4], [5, 6]], 9.5);
+  assert.deepEqual(drawn, { note: 'from the photo', width: 9.5, points: [[1, 2], [3, 4], [5, 6]] });
+  assert.deepEqual(drawPitLane(undefined, [[1, 2], [3, 4]], NaN), { points: [[1, 2], [3, 4]] });
+  const e = normalize({ pit_lane: drawn });
+  assert.deepEqual(problems(e), []);
+  assert.equal(handles('pit_lane', e.pit_lane).length, 3);
+});
 
 function sample() {
   return normalize({

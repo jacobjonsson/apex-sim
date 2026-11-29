@@ -306,6 +306,7 @@ async function loadRaceways(refresh) {
       S.order = L.candidateOrder(pickCandidate(sug.candidates), M.byWay);
       if (sug.start_finish) S.startNode = sug.start_finish.id;
     }
+    S.pitMapped = sug.pit.length;
     M.hint = null;
     resolveHint();
     if (S.startNode == null && sug.start_finish) S.startNode = sug.start_finish.id;
@@ -429,6 +430,7 @@ function lapSide() {
         h('option', { value: 'found', selected: S.pit.mode === 'found' }, 'found by the importer'),
         h('option', { value: 'none', selected: S.pit.mode === 'none' }, 'none')),
       h('label', null, 'Width'), h('input', { type: 'number', step: '0.1', value: S.pit.width, placeholder: 'm (measured or 10)', oninput: (e) => { S.pit.width = e.target.value; save(); } })),
+    !sug.pit.length && S.pit.mode !== 'none' ? h('div', { class: 'wz-box warn', style: { marginTop: '6px' } }, L.PIT_MISSING) : null,
 
     h('div', { class: 'wz-actions' }, h('span', { class: 'spacer' }), next('Next: terrain source', 'sources', !!(st && !st.recipe.error))),
   ];
@@ -1006,10 +1008,37 @@ function buildPage() {
       h('span', { class: 'spacer' }),
       h('button', { disabled: !(ap && ap.status === 'ok'), title: 'Reload the editor on the new track', onclick: () => openInEditor(id) }, 'Open in editor')),
     staleBox(),
+    pitBox(id, pv),
     errBox('build'),
     pv ? jobView('preview', pv) : null,
     ap ? jobView('apply', ap) : null,
   );
+}
+
+function pitBox(id, pv) {
+  if (!id || S.pitMapped !== 0 || S.pit.mode === 'none') return null;
+  const known = M.pitDrawn && M.pitDrawn.id === id ? M.pitDrawn : null;
+  if (!known) {
+    M.pitDrawn = { id, drawn: null };
+    api.edits(id)
+      .then((r) => { M.pitDrawn = { id, drawn: !!(r && r.edits && r.edits.pit_lane && r.edits.pit_lane.points) }; })
+      .catch(() => { M.pitDrawn = { id, drawn: false }; })
+      .finally(() => { if (S.step === 'build') buildPage(); });
+    return null;
+  }
+  if (known.drawn !== false) return null;
+  const previewed = !!(pv && pv.status === 'ok');
+  return h('div', { class: 'wz-box warn' },
+    h('div', null, L.PIT_MISSING),
+    h('div', { class: 'wz-row', style: { marginTop: '6px' } },
+      h('button', { class: 'small', disabled: !previewed, title: previewed ? 'Open the preview in the editor with the Pit lane tool' : 'Build a preview first', onclick: () => drawPitLane(id) }, 'Draw the pit lane…'),
+      h('span', { class: 'wz-muted' }, previewed ? 'then save the edits and build the preview again' : 'after a preview build')));
+}
+
+function drawPitLane(id) {
+  close();
+  location.hash = `track=${encodeURIComponent(id)}&build=preview&tool=pit`;
+  location.reload();
 }
 
 async function startBuild(id, target) {

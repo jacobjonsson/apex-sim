@@ -14,6 +14,13 @@ export const KIND = Object.fromEntries(KINDS.map((k) => [k.key, k]));
 
 export const KERB_KINDS = ['raised', 'flat'];
 export const RUNOFF_SURFACES = ['gravel', 'asphalt'];
+export function drawPitLane(old, points, width) {
+  const out = { ...(old || {}), points };
+  delete out.inner;
+  if (Number.isFinite(width)) out.width = width;
+  return out;
+}
+
 export const BARRIER_KINDS = ['guard_rail', 'tyre_wall', 'wall', 'pit_wall', 'catch_fence', 'fence'];
 export const STAND_KINDS = ['open', 'block'];
 export const KERB_WIDTH = [0.3, 4.0];

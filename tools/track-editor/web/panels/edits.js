@@ -177,7 +177,8 @@ export function editsPanel(app, el) {
         if (!Number.isFinite(v)) return;
         app.change('pit lane width', (e) => { e.pit_lane = { width: v }; });
         app.select('pit_lane');
-      } }, 'Set'));
+      } }, 'Set'),
+      h('button', { class: 'small', title: 'Draw the lane on the map (I)', onclick: () => app.tools.setTool('pit') }, 'Draw…'));
   }
 
   return { render };

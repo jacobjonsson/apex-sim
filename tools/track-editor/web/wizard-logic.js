@@ -243,3 +243,5 @@ export function hostsOf(files) {
   }
   return [...m.values()];
 }
+
+export const PIT_MISSING = 'OpenStreetMap maps no pit lane here, and every library track needs one. After a preview build, draw it in the editor with the Pit lane tool (I): its centre from where it leaves the lap to where it rejoins it, and its width. Or choose none.';
