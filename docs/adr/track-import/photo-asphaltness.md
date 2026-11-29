@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `tools/track-import/src/photo.rs` (`asphaltness`, `asphaltness_ign`, `TUNING`, `IGN_TUNING`, `RLP_TUNING`, `LAYER`, `WARM_FLOOR`, `IGN_BRIGHT_FROM`)
-- Issues: APE-316, APE-416
+- Issues: APE-316, APE-416, APE-448, APE-433
 
 ## Context
 
@@ -46,6 +46,16 @@ photos. France and Rhineland-Palatinate have photos too. The edge search
 
 Rhineland-Palatinate's DOP20 (summer 2023 at the Nurburgring: green
 verges, sand-coloured gravel, red and white kerbs, bright lines) is as
-saturated as PDOK's and takes its band and levels. Each new photo
+saturated as PDOK's and takes its band. Its levels were measured along
+the Nurburgring's lap: the asphalt's level 0 (95 %; its pixels blue-grey,
+(115..175, 118..175, 126..177)), green verges 3 (5 %), 8 (10 %), 13
+(median). They keep PDOK's numbers in a constant of their own: a step of
+4 or 5 finds 4 to 7 % more edge sides, but the straights' fitted edges
+scatter more (rms 0.18 to 0.60 m on the long straight).
+
+Paul Ricard's asphalt is pale and varies along the lap: in IGN's band
+it reads 0 to 26 (5-95 %, median 10), above the usual 12 on two thirds
+of the lap. There the edge search takes the lap's own level instead
+(`build-intensity-edges.md`). Each new photo
 service needs its band looked at (`photo_band.png`, `photo_closeups.png`)
 before its levels are set.

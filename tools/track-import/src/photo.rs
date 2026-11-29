@@ -215,7 +215,7 @@ pub const TUNING: EdgeTuning = EdgeTuning { asphalt_max: 12.0, brighter_factor: 
 
 pub const IGN_TUNING: EdgeTuning = TUNING;
 
-pub const RLP_TUNING: EdgeTuning = TUNING;
+pub const RLP_TUNING: EdgeTuning = EdgeTuning { asphalt_max: 12.0, brighter_factor: 1.0, brighter_by: 6.0 };
 
 
 pub fn asphaltness_ign([r, g, b]: [u8; 3]) -> f32 {
@@ -234,7 +234,8 @@ const IGN_CHROMA_SCALE: f32 = 0.5;
 impl Service {
     pub fn kerb_levels(self) -> crate::kerbs::Levels {
         match self {
-            Self::Pdok | Self::Ign => crate::kerbs::PDOK_LEVELS,
+            Self::Pdok => crate::kerbs::PDOK_LEVELS,
+            Self::Ign => crate::kerbs::IGN_LEVELS,
             Self::Rlp => crate::kerbs::RLP_LEVELS,
         }
     }
@@ -354,6 +355,18 @@ mod tests {
                 let e = intensity_edge((x, 10.0), (0.0, 1.0), &src).unwrap();
                 assert!((e - 5.3).abs() < 0.2, "line {line}, x {x}: edge at {e}");
             }
+        }
+    }
+
+    #[test]
+    fn rlp_asphalt_reads_low_and_its_borders_high() {
+        let band = Service::Rlp.asphaltness();
+        let t = Service::Rlp.tuning();
+        for asphalt in [[119, 122, 129], [124, 125, 130], [129, 129, 131], [116, 115, 123], [152, 153, 155], [150, 149, 154], [145, 146, 150]] {
+            assert!(f64::from(band(asphalt)) <= 1.0, "asphalt {asphalt:?}: {}", band(asphalt));
+        }
+        for border in [[114, 116, 105], [123, 125, 112], [110, 118, 97], [103, 112, 93], [148, 146, 133], [164, 160, 148], [221, 221, 221], [225, 223, 224]] {
+            assert!(f64::from(band(border)) >= t.brighter_by + 2.0, "border {border:?}: {}", band(border));
         }
     }
 

@@ -335,7 +335,8 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     let kerb_edits = edits.kerbs.iter().any(|e| e.enabled);
     let runoff_edits = edits.runoff.iter().any(|e| e.enabled);
     if recipe.kerbs == KerbSource::Photo {
-        let (Ok(track), Some(p)) = (&loaded, &photo) else { return Err("kerbs = \"photo\": the track did not load, or there is no photo".into()) };
+        let track = loaded.as_ref().map_err(|e| format!("kerbs = \"photo\": the track did not load: {e}"))?;
+        let Some(p) = &photo else { return Err("kerbs = \"photo\": there is no photo".into()) };
         let mut measured = kerbs::measure_with(track, p, origin, &names, photo::Service::of(recipe.terrain).kerb_levels());
         apply::kerbs(&mut measured.kerbs, &edits.kerbs, track, origin, &mut sum.edits);
         let rule = track.kerbs().to_vec();
