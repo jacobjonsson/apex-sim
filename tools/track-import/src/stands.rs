@@ -33,7 +33,9 @@ const MIN_RAYS: usize = 5;
 const MIN_READ_SHARE: f64 = 0.25;
 const QUARTILE_SPAN: f64 = 0.15;
 const QUARTILE_FLOOR: f64 = 2.0;
+const OUTLINE_SEEK: f64 = 6.0;
 const STAND_HEIGHTS: [f64; 2] = [8.0, 25.0];
+const MIN_RAKE: f64 = 0.3;
 const BLOCK_HEIGHTS: [f64; 2] = [2.5, 20.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -211,7 +213,7 @@ fn cast(i: &Inputs, photo: &Photo, sun: &Sun, d: &Def, fp: &[[f64; 2]], others: 
     let grid_fp: Vec<[f64; 2]> = fp.iter().map(|p| [p[0] + i.origin.0, p[1] + i.origin.1]).collect();
     let reach = sun.per_metre * TALLEST + 2.0;
     let (rays, heights) = match d.kind {
-        Kind::Block => run(&g, sun, &Caster { footprint: &grid_fp, others, front: 0.0, share: |_| 1.0, reach }),
+        Kind::Block => run(&g, sun, &Caster { footprint: &grid_fp, others, front: 0.0, share: |_| 1.0, reach, seek: 0.0 }),
         Kind::Grandstand => {
             let Some((c, axis, half)) = apex_track::scenery::min_area_rect(&grid_fp) else {
                 return (Vec::new(), None, Some("no footprint".into()));
@@ -226,11 +228,12 @@ fn cast(i: &Inputs, photo: &Photo, sun: &Sun, d: &Def, fp: &[[f64; 2]], others: 
                 let u = (p[0] - c[0]) * towards_track[0] + (p[1] - c[1]) * towards_track[1];
                 ((half_depth - u) / (2.0 * half_depth)).clamp(0.0, 1.0)
             };
-            run(&g, sun, &Caster { footprint: &grid_fp, others, front: FRONT, share, reach })
+            run(&g, sun, &Caster { footprint: &grid_fp, others, front: FRONT, share, reach, seek: OUTLINE_SEEK })
         }
     };
     let s = shadows::spread(&heights);
     let edges = rays.iter().filter(|r| r.why != Why::NoEdge).count();
+    let depth = apex_track::scenery::min_area_rect(fp).map_or(0.0, |(_, _, h)| 2.0 * h[0].min(h[1]));
     let range = if d.kind == Kind::Block { BLOCK_HEIGHTS } else { STAND_HEIGHTS };
     let unread = match s {
         None if rays.is_empty() => Some("no ray crosses it".to_string()),
@@ -238,10 +241,15 @@ fn cast(i: &Inputs, photo: &Photo, sun: &Sun, d: &Def, fp: &[[f64; 2]], others: 
         Some(s) if s.count < MIN_RAYS => Some(format!("{} rays read, fewer than {MIN_RAYS}: {}", s.count, why_counts(&rays))),
         Some(s) if (s.count as f64) < MIN_READ_SHARE * edges as f64 => Some(format!("only {} of {edges} shadow edges read: {}", s.count, why_counts(&rays))),
         Some(s) if s.high - s.low > (QUARTILE_SPAN * s.median).max(QUARTILE_FLOOR) => Some(format!("rays disagree: quartiles {:.1}..{:.1} m", s.low, s.high)),
-        Some(s) if !(range[0]..=range[1]).contains(&s.median) => Some(format!("{:.1} m is outside {:.0}..{:.0} m", s.median, range[0], range[1])),
+        Some(s) if d.kind == Kind::Grandstand && implied_rake(s.median, depth) < MIN_RAKE => Some(format!("{:.1} m over its {depth:.1} m depth is a rake of {:.2} m a metre, shallower than seating ({MIN_RAKE})", s.median, implied_rake(s.median, depth))),
+        Some(s) if !(range[0]..=range[1]).contains(&s.median) => Some(format!("{:.1} m is outside {:.1}..{:.1} m", s.median, range[0], range[1])),
         Some(_) => None,
     };
     (rays, s, unread)
+}
+
+fn implied_rake(height: f64, depth: f64) -> f64 {
+    (height - FRONT - BACK_RAIL) / depth.max(1.0)
 }
 
 fn run<F: Fn([f64; 2]) -> f64>(g: &Ground, sun: &Sun, c: &Caster<F>) -> (Vec<Ray>, Vec<f64>) {
@@ -313,7 +321,7 @@ pub fn sun(i: &Inputs, buildings: &[FoundBuilding], trees: &[[f64; 4]], traced: 
                 return Vec::new();
             }
             let grid_fp: Vec<[f64; 2]> = fp.iter().map(|p| [p[0] + i.origin.0, p[1] + i.origin.1]).collect();
-            let (rays, _) = run(&g, &first, &Caster { footprint: &grid_fp, others: &[], front: 0.0, share: |_| 1.0, reach });
+            let (rays, _) = run(&g, &first, &Caster { footprint: &grid_fp, others: &[], front: 0.0, share: |_| 1.0, reach, seek: 0.0 });
             rays.iter().filter(|r| r.why == Why::Read).filter_map(|r| r.to.map(|to| (r.from, (to[0] - r.from[0]).hypot(to[1] - r.from[1])))).collect()
         })
         .collect();
@@ -537,11 +545,16 @@ fn shadow_text(t: &mut String, stands: &[Stand], sun: &SunFit) {
             let _ = writeln!(t, "  the sun: not found; the stands keep their estimates");
         }
     }
-    let _ = writeln!(t, "\nHeights from the shadows (rays 1 m apart along the stand in the sun's direction, each from where it leaves the footprint to where the shade ends on the photo; a stand's top a plane from its 2 m front row to its back, so its height is the back's; blocks flat-roofed). Estimated, measured (median, quartiles, rays read of all), used:");
+    let _ = writeln!(t, "\nHeights from the shadows (rays 1 m apart along the stand in the sun's direction, each from the footprint's back edge as the photo shows it (a stand's: the lit top's edge into the shade, sought up to {OUTLINE_SEEK:.0} m either side of the traced edge; a block's: its traced edge) to where the shade ends on the photo; a stand's top a plane from its {FRONT:.0} m front row to its back, so its height is the back's; blocks flat-roofed). Estimated, measured (median, quartiles, rays read of all), the photo's back edge past the traced one (median), the rake the measured height means, used:");
     for s in stands.iter().filter(|s| s.source != Source::Dsm) {
         let measured = s.shadow.map_or("     -                ".to_string(), |m| format!("{:>5.1} m ({:>4.1}..{:>4.1}) {:>3}/{:<3}", m.median, m.low, m.high, m.count, s.rays.len()));
+        let shift = shadows::spread(&s.rays.iter().filter(|r| r.why == Why::Read).filter_map(|r| r.shift).collect::<Vec<_>>()).map_or("      ".to_string(), |m| format!("{:>+5.1} m", m.median));
+        let rake = match (s.building.kind, s.shadow) {
+            (BuildingKind::Grandstand, Some(m)) => format!("rake {:>4.2}", implied_rake(m.median, s.size[0])),
+            _ => "         ".to_string(),
+        };
         let why = s.unread.as_ref().map_or(String::new(), |u| format!("  not used: {u}"));
-        let _ = writeln!(t, "  {:<48} {:>5.1} m {:<13} {measured}  {:>5.1} m {}{why}", s.name, s.estimate.0, s.estimate.1.short(), s.building.height, s.source.short());
+        let _ = writeln!(t, "  {:<48} {:>5.1} m {:<13} {measured}  edge {shift}  {rake}  {:>5.1} m {}{why}", s.name, s.estimate.0, s.estimate.1.short(), s.building.height, s.source.short());
     }
     let _ = writeln!(t, "stands.png draws each ray: yellow where read, orange where left out (its end magenta), a red dot where no shadow edge was found.");
 }

@@ -300,6 +300,7 @@ pub struct Ray {
     pub from: [f64; 2],
     pub to: Option<[f64; 2]>,
     pub height: Option<f64>,
+    pub shift: Option<f64>,
     pub why: Why,
 }
 
@@ -309,6 +310,7 @@ pub struct Caster<'a, F: Fn([f64; 2]) -> f64> {
     pub front: f64,
     pub share: F,
     pub reach: f64,
+    pub seek: f64,
 }
 
 pub fn rays<F: Fn([f64; 2]) -> f64>(g: &Ground, sun: &Sun, c: &Caster<F>) -> Vec<Ray> {
@@ -328,28 +330,63 @@ pub fn rays<F: Fn([f64; 2]) -> f64>(g: &Ground, sun: &Sun, c: &Caster<F>) -> Vec
     out
 }
 
+pub fn top_edges(photo: &Photo, from: [f64; 2], dir: [f64; 2], seek: f64) -> Vec<f64> {
+    if seek <= 0.0 {
+        return vec![0.0];
+    }
+    let w = (EDGE_WINDOW / STEP).round() as usize;
+    let n = (2.0 * seek / STEP).round() as usize + 2 * w;
+    let first = -seek - EDGE_WINDOW;
+    let Some(profile) = (0..=n).map(|i| photo.at(from[0] + dir[0] * (first + i as f64 * STEP), from[1] + dir[1] * (first + i as f64 * STEP)).map(luma)).collect::<Option<Vec<f64>>>() else {
+        return Vec::new();
+    };
+    let mean = |a: usize, b: usize| profile[a..b].iter().sum::<f64>() / (b - a) as f64;
+    let contrast = |i: usize| {
+        let (lit, dark) = (mean(i - w, i), mean(i, i + w));
+        (dark <= SHADE_LUMA).then(|| lit / dark.max(1.0)).filter(|&r| r >= LIT_OVER_SHADE)
+    };
+    let mut found: Vec<f64> = Vec::new();
+    let mut run: Option<(usize, f64)> = None;
+    for i in w..=n - w {
+        match (contrast(i), run) {
+            (Some(r), Some((_, best))) if r <= best => {}
+            (Some(r), _) => run = Some((i, r)),
+            (None, Some((j, _))) => {
+                found.push(first + j as f64 * STEP);
+                run = None;
+            }
+            (None, None) => {}
+        }
+    }
+    found.extend(run.map(|(j, _)| first + j as f64 * STEP));
+    found.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+    found
+}
+
 fn ray<F: Fn([f64; 2]) -> f64>(g: &Ground, sun: &Sun, c: &Caster<F>, o: [f64; 2], d: [f64; 2]) -> Option<Ray> {
     let (entry, exit) = crossing(c.footprint, o, d)?;
     let at = |s: f64| [o[0] + d[0] * s, o[1] + d[1] * s];
-    let from = at(exit);
-    let Some(end) = shadow_end(g.photo, from, d, c.reach) else {
-        return Some(Ray { from, to: None, height: None, why: Why::NoEdge });
+    let read = top_edges(g.photo, at(exit), d, c.seek).into_iter().find_map(|shift| Some((exit + shift, shadow_end(g.photo, at(exit + shift), d, c.reach)?)));
+    let Some((back, end)) = read else {
+        return Some(Ray { from: at(exit), to: None, height: None, shift: None, why: Why::NoEdge });
     };
-    let to = at(exit + end);
+    let from = at(back);
+    let shift = Some(back - exit);
+    let to = at(back + end);
     let mut t = START;
     while t <= end + PAST_END {
-        let p = at(exit + t);
+        let p = at(back + t);
         if g.above_ground(p).is_some_and(|h| h > OBSTACLE) {
-            return Some(Ray { from, to: Some(to), height: None, why: Why::Obstacle });
+            return Some(Ray { from, to: Some(to), height: None, shift, why: Why::Obstacle });
         }
         if c.others.iter().any(|o| apex_track::scenery::point_in_polygon(o, p[0], p[1])) {
-            return Some(Ray { from, to: Some(to), height: None, why: Why::OnAnother });
+            return Some(Ray { from, to: Some(to), height: None, shift, why: Why::OnAnother });
         }
         t += OBSTACLE_STEP;
     }
     let drop = g.dtm.sample(from[0], from[1])? - g.dtm.sample(to[0], to[1])?;
     let k = sun.per_metre;
-    let ends = [(entry - exit, (c.share)(at(entry))), (0.0, (c.share)(at(exit)))];
+    let ends = [(entry - back, (c.share)(at(entry))), (0.0, (c.share)(at(exit)))];
     let (height, share) = ends
         .iter()
         .filter(|e| e.1 > 1e-3)
@@ -357,9 +394,9 @@ fn ray<F: Fn([f64; 2]) -> f64>(g: &Ground, sun: &Sun, c: &Caster<F>, o: [f64; 2]
         .min_by(|a, b| a.0.total_cmp(&b.0))?;
     let front_row = k * (c.front + drop);
     if share < BACK_SHARE || end < front_row + PAST_FRONT_ROW {
-        return Some(Ray { from, to: Some(to), height: None, why: Why::FrontRow });
+        return Some(Ray { from, to: Some(to), height: None, shift, why: Why::FrontRow });
     }
-    Some(Ray { from, to: Some(to), height: Some(height), why: Why::Read })
+    Some(Ray { from, to: Some(to), height: Some(height), shift, why: Why::Read })
 }
 
 fn crossing(fp: &[[f64; 2]], o: [f64; 2], d: [f64; 2]) -> Option<(f64, f64)> {
@@ -472,7 +509,7 @@ mod tests {
         let dtm = raster(|_, _| 3.0);
         let p = photo(&sun, &BOX, |_| height);
         let g = Ground { dtm: &dtm, dsm: &dtm, photo: &p };
-        let c = Caster { footprint: &BOX, others: &[], front: 0.0, share: |_| 1.0, reach: 40.0 };
+        let c = Caster { footprint: &BOX, others: &[], front: 0.0, share: |_| 1.0, reach: 40.0, seek: 0.0 };
         let r = rays(&g, &sun, &c);
         let h: Vec<f64> = r.iter().filter_map(|r| r.height).collect();
         let s = spread(&h).expect("rays read");
@@ -490,16 +527,39 @@ mod tests {
         let dtm = raster(|_, _| 3.0);
         let p = photo(&sun, &BOX, top);
         let g = Ground { dtm: &dtm, dsm: &dtm, photo: &p };
-        let c = Caster { footprint: &BOX, others: &[], front, share: |q| 1.0 - share(q), reach: 40.0 };
+        let c = Caster { footprint: &BOX, others: &[], front, share: |q| 1.0 - share(q), reach: 40.0, seek: 0.0 };
         let h: Vec<f64> = rays(&g, &sun, &c).iter().filter_map(|r| r.height).collect();
         let s = spread(&h).expect("rays read");
         assert!((s.median - back).abs() < 0.4, "median {:.2} m, drawn {back} m", s.median);
 
-        let facing_the_sun = Caster { footprint: &BOX, others: &[], front, share: |q| share(q), reach: 40.0 };
+        let facing_the_sun = Caster { footprint: &BOX, others: &[], front, share: |q| share(q), reach: 40.0, seek: 0.0 };
         let p2 = photo(&sun, &BOX, |q| front + (back - front) * share(q));
         let g2 = Ground { dtm: &dtm, dsm: &dtm, photo: &p2 };
         let r2 = rays(&g2, &sun, &facing_the_sun);
         assert!(r2.iter().all(|r| r.height.is_none()), "a stand whose back faces the sun casts only its front row's shadow past it");
+    }
+
+    #[test]
+    fn a_traced_outline_off_the_photo_s_edge_is_read_from_the_edge_the_photo_shows() {
+        let sun = Sun { bearing: 90.0, per_metre: 1.4 };
+        let height = 8.0;
+        let dtm = raster(|_, _| 3.0);
+        let p = photo(&sun, &BOX, |_| height);
+        let g = Ground { dtm: &dtm, dsm: &dtm, photo: &p };
+        for (shift, label) in [(-3.0, "into the shade"), (3.0, "short of the top's edge")] {
+            let traced: Vec<[f64; 2]> = vec![[1040.0 + shift, 1940.0], [1060.0, 1940.0], [1060.0, 1980.0], [1040.0 + shift, 1980.0]];
+            let read = |seek: f64| {
+                let c = Caster { footprint: &traced, others: &[], front: 0.0, share: |_| 1.0, reach: 40.0, seek };
+                let r = rays(&g, &sun, &c);
+                (spread(&r.iter().filter_map(|r| r.height).collect::<Vec<_>>()), spread(&r.iter().filter(|r| r.why == Why::Read).filter_map(|r| r.shift).collect::<Vec<_>>()))
+            };
+            let (h, s) = read(6.0);
+            let (h, s) = (h.expect("rays read"), s.expect("shifts"));
+            assert!((h.median - height).abs() < 0.3, "traced {label}: median {:.2} m, drawn {height} m", h.median);
+            assert!((s.median - shift).abs() < 0.3, "traced {label}: edge {:+.2} m past the trace, drawn {shift:+.1}", s.median);
+            let unsought = read(0.0).0.map(|h| h.median);
+            assert!(unsought.is_none_or(|m| (m - height).abs() > 1.0), "traced {label}: without seeking it reads {unsought:?}");
+        }
     }
 
     #[test]
@@ -509,7 +569,7 @@ mod tests {
         let p = photo(&sun, &BOX, |_| 10.0);
         let g = Ground { dtm: &dtm, dsm: &dtm, photo: &p };
         let other = vec![vec![[1025.0, 1930.0], [1032.0, 1930.0], [1032.0, 1990.0], [1025.0, 1990.0]]];
-        let c = Caster { footprint: &BOX, others: &other, front: 0.0, share: |_| 1.0, reach: 40.0 };
+        let c = Caster { footprint: &BOX, others: &other, front: 0.0, share: |_| 1.0, reach: 40.0, seek: 0.0 };
         let r = rays(&g, &sun, &c);
         assert!(!r.is_empty() && r.iter().all(|r| r.why == Why::OnAnother), "{:?}", r.iter().map(|r| r.why).collect::<Vec<_>>());
     }
