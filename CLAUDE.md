@@ -102,7 +102,14 @@ We track the project in Linear, team **APE**
     OUT [--noise BASE/twice]` compares two runs: per image identical,
     within noise or changed, base | now | heat map, mask, PSNR, SSIM,
     and the suspected render pass; `cargo xtask ab main fixtures` does
-    both sides
+    both sides. `apex-shots -- score BASE NOW OUT [--noise BASE/twice]
+    [--grader NAME]...` judges the pictures that changed: blind A/B
+    pairs mixed with calibration pairs of known faults in
+    `OUT/packet/`, graded by two or more graders (`claude -p` command
+    graders in `data/visual/scoring.toml`, or `score prepare`, then your
+    subagents write `OUT/grades/NAME.json`, then `score judge OUT`);
+    disagreement or low confidence needs review, a deterministic
+    failure fails whatever the votes (docs/VISUAL_SCORING.md)
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `cargo run --release -p apex-drive -- scenario NAME|all|list

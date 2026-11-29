@@ -1,6 +1,6 @@
 [package]
 name = "apex-shots"
-description = "Headless screenshot tool: crop and zoom, side by side, diff heat maps and contact sheets of PNGs."
+description = "Headless screenshot tool: crop and zoom, side by side, diff heat maps and contact sheets of PNGs, fixture comparison and blind, calibrated visual scoring."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,11 @@ name = "shots"
 path = "src/main.rs"
 
 [dependencies]
+apex-evidence.workspace = true
 apex-render.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

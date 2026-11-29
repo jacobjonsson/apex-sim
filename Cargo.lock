@@ -111,8 +111,11 @@ dependencies = [
 name = "apex-shots"
 version = "0.1.0"
 dependencies = [
+ "apex-evidence",
  "apex-render",
+ "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

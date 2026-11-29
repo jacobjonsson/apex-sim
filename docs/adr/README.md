@@ -209,6 +209,7 @@ decision, change its record in the same commit.
 
 - [shots writes its PNGs with its own compressing encoder](shots/encode-compressing-png.md)
 - [Fixture runs are compared image by image against the base's own rerun, and a scene's suspected pass is the earliest buffer that changed](shots/fixtures-compare.md)
+- [Changed fixture pictures are judged by blind, calibrated graders, and no vote overrides a deterministic failure](shots/score-blind-calibrated-graders.md)
 - [shots holds its output to 2,000 px on the long side](shots/shots-output-size.md)
 
 ### telemetry-plot

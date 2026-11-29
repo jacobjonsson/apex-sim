@@ -133,3 +133,10 @@ path = "data/props/cases"
 format = "scenario_specs"
 kind = "baseline"
 about = "cases a property campaign once failed, rerun by cargo test (APE-334)"
+
+[[reference]]
+id = "visual_scoring"
+path = "data/visual/scoring.toml"
+format = "file"
+kind = "policy"
+about = "the visual scoring contract: categories, calibration and agreement policy, deterministic limits, command graders (APE-341; docs/VISUAL_SCORING.md)"

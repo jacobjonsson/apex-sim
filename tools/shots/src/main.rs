@@ -2,6 +2,7 @@ mod encode;
 mod fixtures;
 mod font;
 mod image;
+mod score;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -66,7 +67,13 @@ held to 2,000 px, what an agent sees unshrunk (`--max N` changes it,
 used is printed.";
 
 fn usage() -> String {
-    USAGE.to_string()
+    let (commands, notes) = USAGE.split_once("
+
+R is").unwrap_or((USAGE, ""));
+    format!("{commands}
+{}
+
+R is{notes}", score::USAGE)
 }
 
 #[derive(Debug, Default)]
@@ -118,6 +125,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let (cmd, rest) = args.split_first().ok_or("no command")?;
+    if cmd == "score" {
+        let code = score::cli(rest)?;
+        if code != 0 {
+            std::process::exit(i32::from(code));
+        }
+        return Ok(());
+    }
     let a = parse(rest)?;
     let max_side = a.max_side.unwrap_or(DEFAULT_MAX_SIDE);
     let paths = |n: usize, what: &str| -> Result<(), String> {
@@ -153,7 +167,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 n => Err(format!("{n} image(s) changed beyond the noise (see {})", a.paths[2].join("report.md").display())),
             }
         }
-        other => Err(format!("unknown command {other:?}: crop, side, diff, sheet or fixtures (see --help)")),
+        other => Err(format!("unknown command {other:?}: crop, side, diff, sheet, fixtures or score (see --help)")),
     }
 }
 
@@ -331,6 +345,9 @@ mod tests {
     fn usage_lists_every_command() {
         assert!(usage().starts_with("Screenshot tool"));
         assert!(usage().contains("shots sheet DIR OUT"));
+        assert!(usage().contains("shots score judge OUT") && usage().contains("
+
+R is x,y,w,h"));
     }
 
     #[test]

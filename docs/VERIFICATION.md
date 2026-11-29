@@ -16,6 +16,7 @@ Every validator writes a report in one JSON schema,
 | `drive scenario ...` | `out/scenario/result.json` (or beside `--trace`) |
 | `props run ...` | `out/props/result.json` (docs/PROPERTIES.md) |
 | `track-editor report TRACK` | `out/track-editor/<id>/report/result.json` (docs/TRACK_EDITOR.md, Diagnostic report) |
+| `shots score BASE NOW OUT` | `OUT/result.json` (docs/VISUAL_SCORING.md) |
 
 One reader handles all of them:
 
@@ -148,6 +149,7 @@ What verification judges against is listed in
 | `scenario_specs` | `data/scenarios/` (each spec's `[[assert]]` bands, docs/SCENARIOS.md) | mixed (each assertion's `source`) |
 | `invariant_limits` | `crates/vehicle/src/invariants.rs` (`Limits`) | policy |
 | `property_tolerances` | `tools/props/src/lib.rs` (`PROPERTIES`: assumptions, tolerances) | policy |
+| `visual_scoring` | `data/visual/scoring.toml` | policy |
 | `kept_property_cases` | `data/props/cases/` | baseline |
 | `ff1600_provenance` | `data/provenance/ff1600_placeholder.toml` (APE-370) | mixed (reg, pub, inf, est, model per parameter) |
 | `ff1600_lap_bands` | `data/targets/ff1600.toml` (APE-351, lap-time bands per track) | mixed (each band's basis) |

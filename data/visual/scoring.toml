@@ -1,0 +1,84 @@
+# The visual scoring contract (APE-341; tools/shots/src/score/,
+# docs/VISUAL_SCORING.md). `shots score` hands the fixture pictures that
+# changed past the noise to independent graders (models, or a person)
+# as blind A / B pairs, mixed with calibration pairs whose answer is
+# known, and judges their grades by the policy below.
+#
+# Governed (data/verify/references.toml, id visual_scoring): a branch
+# that edits it needs review.
+
+[policy]
+# A grader's votes count only when it caught at least this share of the
+# calibration's known failures (the worse side named, severity >= 1)...
+calibration_min_caught = 0.8
+# ...and called no more than this share of the controls (pairs that
+# differ by less than a person can see) a defect of severity >= 1.
+calibration_max_false_alarms = 0.0
+# Fewer calibrated graders than this and nothing can pass: one grader
+# cannot be checked for agreement.
+min_graders = 2
+# A call (any category with severity >= 1, or an item's overall call)
+# made with less confidence than this needs review.
+min_confidence = 0.6
+# Every calibrated grader naming the current picture worse at this
+# severity or more fails the item; below it (severity 1) needs review.
+fail_severity = 2
+# Graders whose worst severities for one item differ by this much or
+# more disagree, even when they name the same side.
+disagree_severity = 2
+
+# The deterministic checks, run before any grader. A failure here is a
+# fail whatever the graders say.
+[deterministic]
+# The current picture is blank: its luma spans less than this (of 255)
+# while the base's does not.
+blank_luma_span = 4.0
+# Pure black pixels (0, 0, 0: what a NaN or a missing draw leaves)
+# grow by more than this share of the picture.
+black_pixel_growth = 0.005
+
+# What each grader judges, per pair and category: which side is worse
+# (a, b or neither), how badly (0 none, 1 minor: visible on a close
+# look, 2 clear: a person would notice, 3 severe: broken), and how
+# sure it is (0..1).
+[[category]]
+name = "geometry"
+question = "Is any shape wrong: objects missing, moved, misaligned, stretched or cut off; seams, holes, z-fighting, wrong silhouettes?"
+applies = "stills"
+
+[[category]]
+name = "materials"
+question = "Are surfaces wrong: colour, texture, roughness or shine, reflections, wetness; a surface tinted, flattened, blurred or swapped?"
+applies = "stills"
+
+[[category]]
+name = "lighting"
+question = "Is the light wrong: exposure, sun or sky light, shadows missing, misplaced or too dark or light, ambient occlusion, fog?"
+applies = "stills"
+
+[[category]]
+name = "temporal"
+question = "Does the picture flicker, swim, ghost, smear or pop from frame to frame?"
+applies = "sequences"
+
+[[category]]
+name = "artifacts"
+question = "Are there rendering faults: black or white specks (fireflies, NaNs), blocks, banding, tearing, noise, aliasing, stray lines or colours?"
+applies = "stills"
+
+# Command graders, run by `shots score grade OUT --grader NAME` (or
+# `shots score BASE NOW OUT --grader NAME`). Each runs in the packet
+# directory with {packet}, {grades} (the file it should write) and
+# {prompt} replaced; when it writes no file, the JSON in its standard
+# output is taken.
+[[grader]]
+name = "claude-opus"
+command = ["claude", "-p", "{prompt}", "--model", "claude-opus-5-5", "--allowedTools", "Read", "--add-dir", "{packet}"]
+
+[[grader]]
+name = "claude-sonnet"
+command = ["claude", "-p", "{prompt}", "--model", "claude-sonnet-5-5", "--allowedTools", "Read", "--add-dir", "{packet}"]
+
+[[grader]]
+name = "claude-haiku"
+command = ["claude", "-p", "{prompt}", "--model", "claude-haiku-5-5", "--allowedTools", "Read", "--add-dir", "{packet}"]
