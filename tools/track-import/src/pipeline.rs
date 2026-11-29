@@ -291,7 +291,7 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     let pond_dsm = if recipe.ponds { std::fs::read(raw.join(&recipe.dsm)).ok().map(|b| geotiff::Raster::read(&b)).transpose()? } else { None };
     let ponds = match (&pond_dsm, recipe.ponds) {
         (Some(dsm), true) => {
-            let mut found = found_ponds(dsm, &dtm, photo.as_ref(), &built, recipe.far.as_ref().and_then(|f| f.sea));
+            let mut found = found_ponds(dsm, &dtm, photo.as_ref(), &built, pit_lane.as_ref(), recipe.far.as_ref().and_then(|f| f.sea));
             found.report.push(ponds::carve(&mut built.heightmap, built.origin, &found.ponds));
             for line in &found.report {
                 println!("  {line}");
@@ -754,11 +754,13 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
 
 const EDITS_JOIN: &str = " and the hand edits in ";
 
-fn found_ponds(dsm: &geotiff::Raster, dtm: &geotiff::Raster, photo: Option<&geotiff::Photo>, built: &build::Built, sea: Option<f64>) -> ponds::Found {
+fn found_ponds(dsm: &geotiff::Raster, dtm: &geotiff::Raster, photo: Option<&geotiff::Photo>, built: &build::Built, pit: Option<&pit::Built>, sea: Option<f64>) -> ponds::Found {
     let h = &built.heightmap;
     let (ox, oy) = (built.origin.0, built.origin.1);
     let extent = [h.origin.0 + ox, h.origin.1 + oy, h.origin.0 + ox + (h.cols - 1) as f64 * h.cell, h.origin.1 + oy + (h.rows - 1) as f64 * h.cell];
-    let keep_off: Vec<([f64; 2], f64)> = built.stations.iter().step_by(2).map(|st| ([st[0], st[1]], 0.5 * st[4] + ponds::TRACK_CLEARANCE)).collect();
+    let lap = built.stations.iter().step_by(2).map(|st| ([st[0], st[1]], 0.5 * st[4] + ponds::TRACK_CLEARANCE));
+    let lane = pit.into_iter().flat_map(|p| p.centre.iter().zip(&p.half).step_by(2).map(|(c, half)| ([c.0, c.1], half + ponds::TRACK_CLEARANCE)));
+    let keep_off: Vec<([f64; 2], f64)> = lap.chain(lane).collect();
     ponds::find(&ponds::Inputs { dsm, dtm, photo, extent, sea, keep_off: &keep_off })
 }
 
