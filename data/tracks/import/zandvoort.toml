@@ -69,6 +69,13 @@ despike = true
 # strip beside the asphalt where there is no kerb.
 kerbs = "photo"
 
+# Dune ponds (APE-367): AHN4 has no surface over water, so the surface
+# model's gaps of 150 m^2 or more inside the ground, clear of the track,
+# are ponds (tools/track-import/src/ponds.rs). Each is drawn as water at
+# the low fifth of the ground round it, its bed carved below that in the
+# heightmap, and left out of the photo's ground cover.
+ponds = true
+
 # Barriers (APE-357): OpenStreetMap's barrier ways checked against the AHN4
 # surface model (present, moved onto it, or missing), and the ones it shows
 # that are not mapped (the pit wall, the walls at Tarzan and Arie

@@ -130,6 +130,13 @@ impl Heightmap {
     pub fn bytes(&self) -> Vec<u8> {
         self.z.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
+
+    pub fn fade(&self, k: usize) -> f64 {
+        let (ix, iy) = (k % self.cols, k / self.cols);
+        let border = (ix.min(self.cols - 1 - ix) as f64).min(iy.min(self.rows - 1 - iy) as f64) * self.cell;
+        let t = (border / FADE).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
 }
 
 pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Raster, settings: &Settings) -> Result<Built, String> {
@@ -396,20 +403,16 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
         .collect();
     let profile: Vec<[f64; PROFILE]> = profile.iter().step_by(KNOT_EVERY).copied().collect();
 
-    let mut z = Vec::with_capacity(cols * rows);
+    let mut heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z: vec![0; cols * rows] };
     for (k, h) in ground.iter().enumerate() {
-        let (ix, iy) = (k % cols, k / cols);
-        let border = (ix.min(cols - 1 - ix) as f64).min(iy.min(rows - 1 - iy) as f64) * cell;
-        let t = (border / FADE).clamp(0.0, 1.0);
-        let v = (h.map_or(0.0, |h| h - datum) * t * t * (3.0 - 2.0 * t) / HEIGHT_SCALE).round();
-        z.push(v.clamp(0.0, f64::from(i16::MAX)) as i16);
+        let v = (h.map_or(0.0, |h| h - datum) * heightmap.fade(k) / HEIGHT_SCALE).round();
+        heightmap.z[k] = v.clamp(0.0, f64::from(i16::MAX)) as i16;
     }
     let missing = ground.iter().filter(|h| h.is_none()).count();
     if missing > 0 {
         report.push(format!("ground: {missing} samples outside the LiDAR tile set to the lowest height"));
     }
     report.push(format!("ground {cols} x {rows} samples every {cell} m ({:.0} x {:.0} m), faded to z = 0 over the outer {FADE:.0} m", (cols - 1) as f64 * cell, (rows - 1) as f64 * cell));
-    let heightmap = Heightmap { origin: (e0 - origin.0, n0 - origin.1), cell, cols, rows, z };
     let stations: Vec<[f64; 5]> = (0..m).map(|j| [centre[j].0, centre[j].1, height[j], bank[j], width[j]]).collect();
     let fits = FitColumns { rms: fit_rms, refit, despiked };
     let mut provenance = provenance(&centre, &lefts, start, &pass_base, (&hits, &sources), &shift, (&limits, &bent), fits);

@@ -4,7 +4,7 @@ use apex_render::mesh::{Mesh, cuboid, lathe, sphere, tube};
 use apex_render::{Camera, Detail, Material, MeshId, MeshInstance, MeshVertex, StaticMesh};
 use apex_track::Track;
 use apex_track::horizon::Horizon;
-use apex_track::scenery::{Barrier, BarrierKind, Block, BrakeBoard, Building, Gantry, Pits, Placement, Scenery, Tree};
+use apex_track::scenery::{Barrier, BarrierKind, Block, BrakeBoard, Building, Gantry, Pits, Placement, Pond, Scenery, Tree};
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 
@@ -207,6 +207,9 @@ impl SceneryMeshes {
         }
         for stand in &scenery.grandstands {
             add_grandstand(&mut b, stand);
+        }
+        for pond in &scenery.ponds {
+            add_pond(&mut b, pond);
         }
         if let Some(p) = &scenery.pits {
             add_pits(&mut b, p);
@@ -658,6 +661,20 @@ fn prism(footprint: &[[f64; 2]], z0: f64, z1: f64, wall: [f32; 3], roof: [f32; 3
         }
     }
     m
+}
+
+fn add_pond(b: &mut Batches, pond: &Pond) {
+    let n = pond.outline.len() as f64;
+    let centre = pond.outline.iter().fold(Vec3::new(0.0, 0.0, pond.level), |a, p| a + Vec3::new(p[0] / n, p[1] / n, 0.0));
+    let colour = crate::horizon::WATER.map(|c| c as f32);
+    let mut m = Mesh::new();
+    for p in &pond.outline {
+        push(&mut m, Vec3::new(p[0], p[1], pond.level), Vec3::Z, colour);
+    }
+    for t in triangulate(&pond.outline) {
+        m.indices.extend(t.map(|k| k as u32));
+    }
+    b.add(Look::Water, Range::All, centre, &m);
 }
 
 fn add_building(b: &mut Batches, building: &Building) {

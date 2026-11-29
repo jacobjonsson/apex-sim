@@ -340,7 +340,7 @@ fn dune_mosaic(share: [f64; 4]) -> [f64; 3] {
     std::array::from_fn(|k| (0..4).map(|q| share[q] * DUNE_TONES[q][k]).sum())
 }
 
-const WATER: [f64; 3] = [0.018, 0.03, 0.032];
+pub(crate) const WATER: [f64; 3] = [0.018, 0.03, 0.032];
 
 fn lattice(lo: usize, hi: usize, step: usize) -> Vec<usize> {
     let mut v: Vec<usize> = (lo..hi).step_by(step).collect();

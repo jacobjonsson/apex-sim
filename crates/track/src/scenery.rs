@@ -93,6 +93,15 @@ pub struct SceneryFile {
     pub far: Option<crate::far::FarRef>,
     #[serde(default)]
     pub ground: Option<GroundRef>,
+    #[serde(default)]
+    pub pond: Vec<Pond>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pond {
+    pub level: f64,
+    pub outline: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -271,6 +280,7 @@ pub struct Scenery {
     pub measured_trees: bool,
     pub far: Option<std::sync::Arc<crate::far::FarLand>>,
     pub ground: Option<std::sync::Arc<GroundCover>>,
+    pub ponds: Vec<Pond>,
 }
 
 const BARRIER_STEP: f64 = 2.0;
@@ -432,6 +442,7 @@ impl Scenery {
             sc.barriers.extend(placed);
         }
 
+        sc.ponds = file.pond.iter().filter(|p| p.outline.len() >= 3 && p.level.is_finite()).cloned().collect();
         sc.gantry = place_gantry(track);
         sc.marshal_posts = place_marshal_posts(track, &near, &sc);
         sc.brake_boards = place_brake_boards(track, &near);
@@ -1559,8 +1570,14 @@ mod tests {
             trackside: TracksideSettings::default(),
             far: None,
             ground: None,
+            pond: vec![
+                Pond { level: 1.5, outline: vec![p(out(90.0)), p(out(90.0) + s.tangent * 20.0), p(out(110.0) + s.tangent * 20.0)] },
+                Pond { level: f64::NAN, outline: vec![p(out(90.0)), p(out(95.0)), p(out(99.0))] },
+                Pond { level: 1.5, outline: vec![p(out(90.0)), p(out(95.0))] },
+            ],
         };
         let sc = Scenery::build(&track, &file);
+        assert_eq!(sc.ponds, file.pond[..1]);
         check_clear_of_track(&track, &sc);
         let fences: Vec<&Barrier> = sc.barriers.iter().filter(|b| b.kind == BarrierKind::Fence).collect();
         assert_eq!(fences.len(), 2, "the fence across the track is cut in two");

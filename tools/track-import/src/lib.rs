@@ -22,6 +22,7 @@ pub mod osm;
 pub mod photo;
 pub mod pipeline;
 pub mod pit;
+pub mod ponds;
 pub mod profile;
 pub mod provenance;
 pub mod runoff;

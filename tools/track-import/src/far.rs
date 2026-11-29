@@ -183,7 +183,7 @@ fn fill(cells: &mut [u8], cols: usize, rows: usize, west: f64, north: f64, cell:
     }
 }
 
-fn simplify(p: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
+pub(crate) fn simplify(p: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
     if p.len() < 3 {
         return p.to_vec();
     }
@@ -648,7 +648,7 @@ const DRY: u8 = 0;
 const LAKE: u8 = 1;
 const SEA: u8 = 2;
 
-fn components(mask: &[bool], cols: usize, rows: usize) -> (Vec<u32>, Vec<(usize, bool)>) {
+pub(crate) fn components(mask: &[bool], cols: usize, rows: usize) -> (Vec<u32>, Vec<(usize, bool)>) {
     let mut label = vec![u32::MAX; mask.len()];
     let mut runs = Vec::new();
     let mut stack = Vec::new();

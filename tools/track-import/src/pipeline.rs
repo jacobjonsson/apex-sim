@@ -1,7 +1,7 @@
 use crate::apply::{self, Outcome};
 use crate::edits::{self, Edits};
 use crate::recipe::{BarrierSource, KerbSource, Recipe, RunoffSource, load_recipe};
-use crate::{barriers, build, cover, decks, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, provenance, runoff, scenery, stands};
+use crate::{barriers, build, cover, decks, diagnostics, far, fetch, geotiff, grid, kerbs, lap, library, osm, photo, pit, ponds, provenance, runoff, scenery, stands};
 use apex_track::{Material, Track};
 
 use serde::Serialize;
@@ -287,6 +287,21 @@ fn build_track(opts: &BuildOptions, sum: &mut Summary) -> Result<(), Box<dyn std
     for line in &built.report {
         println!("  {line}");
     }
+
+    let pond_dsm = if recipe.ponds { std::fs::read(raw.join(&recipe.dsm)).ok().map(|b| geotiff::Raster::read(&b)).transpose()? } else { None };
+    let ponds = match (&pond_dsm, recipe.ponds) {
+        (Some(dsm), true) => {
+            let mut found = found_ponds(dsm, &dtm, photo.as_ref(), &built, recipe.far.as_ref().and_then(|f| f.sea));
+            found.report.push(ponds::carve(&mut built.heightmap, built.origin, &found.ponds));
+            for line in &found.report {
+                println!("  {line}");
+            }
+            built.report.extend(found.report.iter().cloned());
+            found.ponds
+        }
+        (None, true) => return Err(format!("ponds = true: no surface model ({}; {})", recipe.dsm, fetch_hint(&recipe_path)).into()),
+        _ => Vec::new(),
+    };
 
     let recipe_out = data.join(&recipe.output);
     let stem = recipe_out.file_name().and_then(|s| s.to_str()).ok_or("bad output name")?.to_string();
@@ -610,7 +625,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
                     ),
                     None => None,
                 };
-                let c = cover::measure(p, (built.origin.0, built.origin.1), track, far_land.as_ref(), (h.origin, h.cell, h.cols, h.rows));
+                let c = cover::measure(p, (built.origin.0, built.origin.1), track, far_land.as_ref(), (h.origin, h.cell, h.cols, h.rows), &ponds);
                 for line in &c.report {
                     println!("  {line}");
                 }
@@ -622,6 +637,7 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
                 std::fs::write(dir.join("cover.png"), diagnostics::png(*w, *hh, rgb))?;
                 std::fs::write(dir.join("cover.txt"), c.report.join("\n") + "\n")?;
             }
+            text.push_str(&ponds::table(&ponds, built.origin));
             if let Some(file) = &far_ref {
                 let _ = writeln!(text, "\n# The far land round the track (APE-130), and where this track's frame is on it:");
                 let _ = writeln!(text, "# Easting and northing on {}, and height above {datum} [m].", grid.name());
@@ -740,6 +756,14 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
 }
 
 const EDITS_JOIN: &str = " and the hand edits in ";
+
+fn found_ponds(dsm: &geotiff::Raster, dtm: &geotiff::Raster, photo: Option<&geotiff::Photo>, built: &build::Built, sea: Option<f64>) -> ponds::Found {
+    let h = &built.heightmap;
+    let (ox, oy) = (built.origin.0, built.origin.1);
+    let extent = [h.origin.0 + ox, h.origin.1 + oy, h.origin.0 + ox + (h.cols - 1) as f64 * h.cell, h.origin.1 + oy + (h.rows - 1) as f64 * h.cell];
+    let keep_off: Vec<([f64; 2], f64)> = built.stations.iter().step_by(2).map(|st| ([st[0], st[1]], 0.5 * st[4] + ponds::TRACK_CLEARANCE)).collect();
+    ponds::find(&ponds::Inputs { dsm, dtm, photo, extent, sea, keep_off: &keep_off })
+}
 
 fn generated_by(source: &str) -> String {
     if source.contains(EDITS_JOIN) {
