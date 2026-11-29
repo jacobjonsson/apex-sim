@@ -87,10 +87,21 @@ the suspect is `frames` (a history, a clock or the camera's path).
 a camera low on the main straight's verge at 15 m/s past the
 grandstand's poles, the guardrail posts and the catch fence.
 
+`roll = { speed, steer_deg, run_up }` in a sequence rolls the car
+(APE-499): right after the stills (the car parked) it is set going at
+`speed` m/s, the steering wheel at `steer_deg`, its throttle and brake
+holding that speed, for `run_up` seconds (2 by default) before the
+first warm-up frame, so spray, dust and turning wheels are under way.
+An orbit camera rides along. The inputs are scripted, so `--twice`
+agrees bit for bit. `ff1600_wet_rolling` (30 m/s on the wet main
+straight, from behind on the left: spray, mist, the rain light, rain)
+and `ff1600_dusk_rolling` (25 m/s at dusk, side on: the wheels in low
+light) are the first. The renderer has no motion blur to shoot.
+
 In `shots score` a sequence whose frames changed past the noise is one
 item, asked only `temporal`. Per item: `a.png` and `b.png` (each side's
 frames as a labelled grid), `frames/a_00.png` .. and `frames/b_00.png`
-.. (full size), `a_steps.png` and `b_steps.png` (heat maps of what moved
+.. (at most 960 px wide), `a_steps.png` and `b_steps.png` (heat maps of what moved
 from each frame to the next within one side), `diff.png` (A against B,
 frame by frame) and `zoom.png` (the changed area of every frame, A above
 B, when small enough). The deterministic checks run on every frame: one

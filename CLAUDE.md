@@ -94,7 +94,7 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- fixtures NAME|all|list
     [--twice] [--out DIR]`: the visual regression fixtures
     (`data/visual/fixtures.toml`): the FF1600 and Zandvoort scenes at a
-    fixed camera, clock, weather, settings and size, the car parked,
+    fixed camera, clock, weather, settings and size, the car parked (or rolling in a sequence),
     to `out/fixtures/<name>/` (the picture and its diagnostic buffers:
     depth, normals, albedo, material, shadow, occlusion, object) with
     `manifest.json` (settings, GPU and driver, SHA-256 per file);

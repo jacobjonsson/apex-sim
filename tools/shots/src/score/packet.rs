@@ -14,6 +14,7 @@ const HEAT_FULL: u8 = 64;
 const ZOOM_PAD: usize = 24;
 const ZOOM_MAX_AREA: f64 = 0.4;
 const STRIP_COLUMNS: usize = 4;
+const FRAME_MAX_WIDTH: usize = 960;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -151,11 +152,16 @@ fn frame_file(side: &str, k: usize) -> String {
     format!("frames/{side}_{k:02}.png")
 }
 
+fn frame_to_step_through(f: &Img) -> Img {
+    let shrink = f.width.div_ceil(FRAME_MAX_WIDTH).max(1);
+    f.resize(f.width / shrink, f.height / shrink)
+}
+
 fn write_sequence(dir: &Path, a: &[Img], b: &[Img]) -> Result<(), String> {
     for (side, frames) in [("a", a), ("b", b)] {
         let label = side.to_uppercase();
         for (k, f) in frames.iter().enumerate() {
-            f.save(&dir.join(frame_file(side, k)))?;
+            frame_to_step_through(f).save(&dir.join(frame_file(side, k)))?;
         }
         let tiles: Vec<(Img, String)> = frames.iter().enumerate().map(|(k, f)| (f.clone(), format!("{label} frame {}", k + 1))).collect();
         grid(&tiles, STRIP_COLUMNS, 1.0, 2000).0.save(&dir.join(format!("{side}.png")))?;
@@ -380,7 +386,7 @@ pub fn instructions(contract: &Contract, ids: &[String], sequence_ids: &[String]
             "\n## Sequences\n\n\
              For each sequence, `items/<id>/a.png` and `b.png` are A's and B's frames in order, left to right \
              and row by row (labelled); `frames/a_00.png`, `frames/a_01.png` .. and `frames/b_00.png` .. are \
-             the same frames at full size: step through them in order. `a_steps.png` and `b_steps.png` are \
+             the same frames, larger (at most 960 px wide; `zoom.png` has the changed area at full size): step through them in order. `a_steps.png` and `b_steps.png` are \
              heat maps of what moved from each frame to the next within one side. The camera moves, so edges \
              move in both; look for what moves in one and not the other: a patch that brightens and darkens \
              in turn, edges that shake, a trail or a double image behind what moves, detail that crawls or \
@@ -441,5 +447,17 @@ mod tests {
         holes.fill(Rect { x: 5, y: 5, w: 4, h: 4 }, [0, 0, 0]);
         assert!(deterministic_failures(&base, &holes, &rules)[0].starts_with("pure black pixels"));
         assert!(deterministic_failures(&base, &Img::new(41, 30, [1, 1, 1]), &rules)[0].starts_with("size changed"));
+    }
+
+    #[test]
+    fn a_sequence_packet_steps_through_frames_no_wider_than_960_px() {
+        let sizes = |w: usize, h: usize| {
+            let f = frame_to_step_through(&Img::new(w, h, [90, 90, 90]));
+            (f.width, f.height)
+        };
+        assert_eq!(sizes(1280, 720), (640, 360));
+        assert_eq!(sizes(1600, 900), (800, 450));
+        assert_eq!(sizes(960, 540), (960, 540));
+        assert_eq!(sizes(96, 64), (96, 64));
     }
 }

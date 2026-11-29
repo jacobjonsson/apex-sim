@@ -48,6 +48,33 @@ pub(crate) struct Sequence {
     pub(crate) speed: f64,
     #[serde(default)]
     pub(crate) turn_deg_s: f64,
+    #[serde(default)]
+    pub(crate) roll: Option<Roll>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Roll {
+    pub(crate) speed: f64,
+    #[serde(default)]
+    pub(crate) steer_deg: f64,
+    #[serde(default = "default_run_up")]
+    pub(crate) run_up: f64,
+}
+
+impl Roll {
+    fn check(&self) -> Result<(), &'static str> {
+        if !(self.speed > 0.0 && self.speed <= 80.0) {
+            return Err("a roll's speed over 0 and at most 80 m/s");
+        }
+        if !(self.steer_deg.is_finite() && self.steer_deg.abs() <= 180.0) {
+            return Err("a roll's steer_deg within 180 deg");
+        }
+        if !(0.0..=10.0).contains(&self.run_up) {
+            return Err("a roll's run_up 0 .. 10 s");
+        }
+        Ok(())
+    }
 }
 
 impl Sequence {
@@ -71,7 +98,7 @@ impl Sequence {
         if self.turn_deg_s != 0.0 && !matches!(camera, Camera::Orbit { .. }) {
             return Err("a sequence's turn_deg_s turns an orbit camera round the car: only with kind = \"orbit\"");
         }
-        Ok(())
+        self.roll.as_ref().map_or(Ok(()), Roll::check)
     }
 }
 
@@ -177,6 +204,10 @@ fn default_settle() -> f64 {
 
 fn default_buffers() -> Vec<String> {
     apex_render::Diagnostic::ALL.iter().map(|d| d.name().to_string()).collect()
+}
+
+fn default_run_up() -> f64 {
+    2.0
 }
 
 fn default_look_height() -> f64 {
@@ -322,7 +353,10 @@ pub(crate) fn list_text(scenes: &[Scene]) -> String {
             Camera::Cockpit => "cockpit".to_string(),
             Camera::Track { s, .. } => format!("track camera at s {s:.0}"),
         };
-        let sequence = s.sequence.map_or(String::new(), |q| format!(", {} frames {:.0} ms apart", q.frames, q.dt * 1e3));
+        let sequence = s.sequence.map_or(String::new(), |q| {
+            let rolling = q.roll.map_or(String::new(), |r| format!(", the car rolling at {:.0} m/s", r.speed));
+            format!(", {} frames {:.0} ms apart{rolling}", q.frames, q.dt * 1e3)
+        });
         t.push_str(&format!(
             "{:<22} {} at s {:.0}, {camera}{sequence}, {} {}, {} quality, {}x{}: {}\n",
             s.name, s.track, s.at.s, s.clock.date, s.clock.time, s.settings.quality, s.size[0], s.size[1], s.about
@@ -349,6 +383,9 @@ mod tests {
         assert!(scenes.iter().any(|s| s.weather.rain > 0.0 || s.weather.wetness > 0.0), "a wet scene");
         assert!(scenes.iter().all(|s| s.track == "zandvoort" && s.settings.textures == "none"));
         assert!(scenes.iter().any(|s| s.sequence.is_some_and(|q| q.speed != 0.0)), "a moving sequence for the temporal category");
+        let rolling: Vec<&Scene> = scenes.iter().filter(|s| s.sequence.is_some_and(|q| q.roll.is_some())).collect();
+        assert!(rolling.iter().any(|s| s.weather.wetness > 0.0), "the car rolling in the wet, throwing spray");
+        assert!(rolling.iter().any(|s| s.weather.wetness == 0.0), "the car rolling on a dry track");
     }
 
     #[test]
@@ -357,7 +394,7 @@ mod tests {
         let track = "{ kind = \"track\", s = 20, offset = 5, height = 2, look_s = 30 }";
         let orbit = "{ kind = \"orbit\", bearing_deg = 30, distance = 4, height = 1 }";
         let s = &parse(&scene(track, "{ frames = 6, dt = 0.032, speed = 10 }"), "t").unwrap()[0];
-        assert_eq!(s.sequence, Some(Sequence { frames: 6, dt: 0.032, speed: 10.0, turn_deg_s: 0.0 }));
+        assert_eq!(s.sequence, Some(Sequence { frames: 6, dt: 0.032, speed: 10.0, turn_deg_s: 0.0, roll: None }));
         assert!(parse(&scene(orbit, "{ frames = 6, dt = 0.032, turn_deg_s = 20 }"), "t").is_ok());
         assert!(parse(&scene(orbit, "{ frames = 6, dt = 0.032, speed = 10 }"), "t").unwrap_err().contains("track camera"));
         assert!(parse(&scene(track, "{ frames = 6, dt = 0.032, turn_deg_s = 5 }"), "t").unwrap_err().contains("orbit camera"));
@@ -365,6 +402,24 @@ mod tests {
         assert!(parse(&scene(track, "{ frames = 6, dt = 0 }"), "t").is_err());
         assert!(parse(&scene(track, "{ frames = 6, dt = 0.03, blur = 1 }"), "t").is_err());
         assert_eq!(Sequence::frame_name(3), "frame_03");
+    }
+
+    #[test]
+    fn a_sequence_can_roll_the_car() {
+        let scene = |sequence: &str| format!("[[scene]]
+name = \"q\"
+about = \"x\"
+at = {{ s = 10 }}
+camera = {{ kind = \"orbit\", bearing_deg = 160, distance = 6, height = 1 }}
+sequence = {sequence}
+");
+        let s = &parse(&scene("{ frames = 6, dt = 0.032, roll = { speed = 25 } }"), "t").unwrap()[0];
+        assert_eq!(s.sequence.and_then(|q| q.roll), Some(Roll { speed: 25.0, steer_deg: 0.0, run_up: 2.0 }));
+        assert!(parse(&scene("{ frames = 6, dt = 0.032, roll = { speed = 25, steer_deg = -12, run_up = 0.5 } }"), "t").is_ok());
+        for bad in ["{ speed = 0 }", "{ speed = 90 }", "{ speed = 20, steer_deg = 200 }", "{ speed = 20, run_up = -1 }", "{ speed = 20, throttle = 1 }"] {
+            assert!(parse(&scene(&format!("{{ frames = 6, dt = 0.032, roll = {bad} }}")), "t").is_err(), "{bad}");
+        }
+        assert!(list_text(std::slice::from_ref(s)).contains("the car rolling at 25 m/s"));
     }
 
     #[test]

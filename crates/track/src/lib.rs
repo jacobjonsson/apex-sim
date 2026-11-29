@@ -961,24 +961,25 @@ impl Track {
             let st = &stations[i % n];
             for (side, (flat_end, outer)) in verge_nodes(ring_len).into_iter().enumerate() {
                 let edge_node = nodes[i * ring_len + flat_end].position;
-                let edge = edge_node.z;
                 let k = i * ring_len + outer;
                 let p = nodes[k].position;
                 let reach = if pit_shaped[i % n][side] { 1.0 } else { ((p.x - edge_node.x).phypot(p.y - edge_node.y) / VERGE_SLOPE_MIN_WIDTH).min(1.0) };
                 slope_short[i][side] = reach < 1.0;
+                let edge = edge_node.z + (terrain.height(edge_node.x, edge_node.y) - edge_node.z) * (1.0 - reach);
+                nodes[i * ring_len + flat_end].position.z = edge;
                 let ground = terrain.height(p.x, p.y);
                 nodes[k].position.z = if pit_shaped[i % n][side] {
                     let beyond = (p - st.centre).dot(st.left).abs() - st.half_width;
                     let t = (beyond / PIT_BLEND).clamp(0.0, 1.0);
                     edge + (ground - edge) * t * t * (3.0 - 2.0 * t)
                 } else {
-                    edge + (ground - edge) * reach
+                    ground
                 };
                 let outer_z = nodes[k].position.z;
                 for m in 1..=GROUND_NODES {
                     let k = i * ring_len + if side == 0 { outer + m } else { outer - m };
                     let p = nodes[k].position;
-                    let target = if pit_shaped[i % n][side] { outer_z } else { edge + (terrain.height(p.x, p.y) - edge) * reach };
+                    let target = if pit_shaped[i % n][side] { outer_z } else { terrain.height(p.x, p.y) };
                     let x = 1.0 - m as f64 / GROUND_STRIPS as f64;
                     nodes[k].position.z = edge + (target - edge) * x;
                 }
@@ -3098,6 +3099,18 @@ mod library_pit_tests {
             assert!(walled as f64 > 0.25 * pit.length(), "{}: pit wall beside {walled} stations of a {:.0} m lane", t.id, pit.length());
         }
     }
+
+    #[test]
+    fn library_verges_meet_the_terrain() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let lib = TrackLibrary::load(&data).expect("library");
+        for t in &lib.tracks {
+            let track = Track::load(&data, &t.file).unwrap();
+            let worst = track.verge_edge_steps().into_iter().max_by(|a, b| a.step.total_cmp(&b.step)).expect("verge edges");
+            eprintln!("{}: the verge's outer edge {:.4} m off the terrain at most (s {:.0})", t.id, worst.step, track.stations()[worst.index].s);
+            assert!(worst.step < crate::checks::TERRAIN_STEP.warn, "{}: the verge's outer edge stands {:.3} m off the terrain at s {:.0}", t.id, worst.step, track.stations()[worst.index].s);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3155,6 +3168,6 @@ mod height_tests {
                 digest.bytes(&v.to_bits().to_le_bytes());
             }
         }
-        assert_eq!((paved, digest.finish()), (102_132, 18_035_662_186_950_973_394), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455); the kerbs beside the MSC and Rolex paved run-off meet it, not grass (up to 3.5 cm, five kerb-end points now on the run-off, two on a kerb, APE-364); the last bits of sin, exp and powf as the portable maths library rounds them (APE-487); the pit lane 42 m shorter, entering at s 4000 and trimmed to the gore's line, the rail and the lap's edge, and the edges on the run to the line on the painted lines (APE-488, APE-490); the pit lane from the pit wall's face beside the run to the line (APE-491); the photo edges measured against a kerb or line with dark ground beyond it, the S after Mastersbocht up to 2.8 m wider on the left (APE-384); the asphalt down to 7.9 m wide where both edges are measured, 1-2 m narrower through Hunserug, Slotemakerbocht and Scheivlak (APE-493), the left edge on the painted line before the S after Mastersbocht (APE-492), no paved band of one sample at a gravel trap's end (APE-493); the pit exit's normals beside the pond after Tarzan by up to 0.004 where its bank is graded to the water (APE-494)");
+        assert_eq!((paved, digest.finish()), (102_132, 13_689_700_252_072_053_614), "the asphalt, kerbs and pit lane must feel as high as they did before APE-475 but at Mastersbocht's kerb end beside its paved band (up to 1.5 cm, one point now on the kerb, APE-363); the kerbs' outer normals move by up to 0.1 where a deeper verge meets them (APE-423 at Hans Ernst, APE-363 where run-off zones meet); Arie Luyendykbocht's outside edge ends at its wall (APE-411); the kerbs as measured frame-free in the photo (APE-455); the kerbs beside the MSC and Rolex paved run-off meet it, not grass (up to 3.5 cm, five kerb-end points now on the run-off, two on a kerb, APE-364); the last bits of sin, exp and powf as the portable maths library rounds them (APE-487); the pit lane 42 m shorter, entering at s 4000 and trimmed to the gore's line, the rail and the lap's edge, and the edges on the run to the line on the painted lines (APE-488, APE-490); the pit lane from the pit wall's face beside the run to the line (APE-491); the photo edges measured against a kerb or line with dark ground beyond it, the S after Mastersbocht up to 2.8 m wider on the left (APE-384); the asphalt down to 7.9 m wide where both edges are measured, 1-2 m narrower through Hunserug, Slotemakerbocht and Scheivlak (APE-493), the left edge on the painted line before the S after Mastersbocht (APE-492), no paved band of one sample at a gravel trap's end (APE-493); no pond 3.5 m off the pit exit after Tarzan, where the photo shows a white roof (APE-494, APE-498)");
     }
 }
