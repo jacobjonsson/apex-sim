@@ -961,24 +961,25 @@ impl Track {
             let st = &stations[i % n];
             for (side, (flat_end, outer)) in verge_nodes(ring_len).into_iter().enumerate() {
                 let edge_node = nodes[i * ring_len + flat_end].position;
-                let edge = edge_node.z;
                 let k = i * ring_len + outer;
                 let p = nodes[k].position;
                 let reach = if pit_shaped[i % n][side] { 1.0 } else { ((p.x - edge_node.x).phypot(p.y - edge_node.y) / VERGE_SLOPE_MIN_WIDTH).min(1.0) };
                 slope_short[i][side] = reach < 1.0;
+                let edge = edge_node.z + (terrain.height(edge_node.x, edge_node.y) - edge_node.z) * (1.0 - reach);
+                nodes[i * ring_len + flat_end].position.z = edge;
                 let ground = terrain.height(p.x, p.y);
                 nodes[k].position.z = if pit_shaped[i % n][side] {
                     let beyond = (p - st.centre).dot(st.left).abs() - st.half_width;
                     let t = (beyond / PIT_BLEND).clamp(0.0, 1.0);
                     edge + (ground - edge) * t * t * (3.0 - 2.0 * t)
                 } else {
-                    edge + (ground - edge) * reach
+                    ground
                 };
                 let outer_z = nodes[k].position.z;
                 for m in 1..=GROUND_NODES {
                     let k = i * ring_len + if side == 0 { outer + m } else { outer - m };
                     let p = nodes[k].position;
-                    let target = if pit_shaped[i % n][side] { outer_z } else { edge + (terrain.height(p.x, p.y) - edge) * reach };
+                    let target = if pit_shaped[i % n][side] { outer_z } else { terrain.height(p.x, p.y) };
                     let x = 1.0 - m as f64 / GROUND_STRIPS as f64;
                     nodes[k].position.z = edge + (target - edge) * x;
                 }
@@ -3096,6 +3097,18 @@ mod library_pit_tests {
             assert!(worst < 0.03, "{}: the pit lane steps {worst:.3} m", t.id);
             let walled = (0..track.stations().len()).filter(|&i| track.pit_wall_offset(i).iter().any(Option::is_some)).count();
             assert!(walled as f64 > 0.25 * pit.length(), "{}: pit wall beside {walled} stations of a {:.0} m lane", t.id, pit.length());
+        }
+    }
+
+    #[test]
+    fn library_verges_meet_the_terrain() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let lib = TrackLibrary::load(&data).expect("library");
+        for t in &lib.tracks {
+            let track = Track::load(&data, &t.file).unwrap();
+            let worst = track.verge_edge_steps().into_iter().max_by(|a, b| a.step.total_cmp(&b.step)).expect("verge edges");
+            eprintln!("{}: the verge's outer edge {:.4} m off the terrain at most (s {:.0})", t.id, worst.step, track.stations()[worst.index].s);
+            assert!(worst.step < crate::checks::TERRAIN_STEP.warn, "{}: the verge's outer edge stands {:.3} m off the terrain at s {:.0}", t.id, worst.step, track.stations()[worst.index].s);
         }
     }
 }
