@@ -27,6 +27,7 @@ cbuffer Frame : register(b1)
     float4 layer_mean[5];
     float4 track_params;
     float4 ground_params;
+    float4 cover_tones[3];
     float4 ap_rayleigh;
     float4 ap_mie;
     float4 sun_flat;
@@ -725,9 +726,6 @@ bool of_kinds(uint left, uint kind, uint set)
 }
 
 static const float MOW_WIDTH = 1.6;
-static const float3 DUNE_SAND = float3(0.26, 0.235, 0.175);
-static const float3 DUNE_MARRAM = float3(0.095, 0.095, 0.05);
-static const float3 DUNE_SCRUB = float3(0.03, 0.04, 0.016);
 static const float3 GROUND_PAVED = float3(0.09, 0.09, 0.088);
 static const float MOW_STRENGTH = 0.2;
 static const float2 MOW_LAWN = float2(0.927, 0.375);
@@ -843,7 +841,7 @@ float4 shade_surface(uint kinds, uint kind, float3 col, float roughness, float2 
         }
         float4 mean = layer_mean[LAYER_GRASS];
         float3 tint = lerp(float3(1.15, 1.02, 0.72), float3(0.88, 1.03, 0.98), m.z) * lerp(0.82, 1.12, m.w);
-        float3 tone = plants > 1e-3 ? (col * lawn + DUNE_MARRAM * cover.g + DUNE_SCRUB * cover.b) / plants : col;
+        float3 tone = plants > 1e-3 ? (col * lawn + cover_tones[1].rgb * cover.g + cover_tones[2].rgb * cover.b) / plants : col;
         g.albedo = tone * g.albedo / mean.rgb * tint;
         if (of_kinds(kinds, kind, KIND(DETAIL_TERRAIN)))
             g.albedo *= lerp(1.0, mowing(track, f.p, wpos, m.y), plants > 1e-3 ? lawn / plants : 1.0);
@@ -868,14 +866,14 @@ float4 shade_surface(uint kinds, uint kind, float3 col, float roughness, float2 
             [branch] if (soil > 0.0)
             {
                 Texel s = layer_at(LAYER_SOIL, f, m.z, 1.0);
-                s.albedo = lerp(s.albedo, DUNE_SAND * s.albedo / layer_mean[LAYER_SOIL].rgb, dune) * lerp(0.8, 1.1, m.w);
+                s.albedo = lerp(s.albedo, cover_tones[0].rgb * s.albedo / layer_mean[LAYER_SOIL].rgb, dune) * lerp(0.8, 1.1, m.w);
                 t = mix_texel(t, s, soil);
             }
             float bare = cover.r + cover.a;
             [branch] if (bare > 0.004)
             {
                 Texel sd = layer_at(LAYER_SOIL, f, m.z, 1.0);
-                sd.albedo = DUNE_SAND * sd.albedo / layer_mean[LAYER_SOIL].rgb * lerp(0.9, 1.08, m.w);
+                sd.albedo = cover_tones[0].rgb * sd.albedo / layer_mean[LAYER_SOIL].rgb * lerp(0.9, 1.08, m.w);
                 [branch] if (cover.a > 0.004)
                 {
                     Texel pv = layer_at(LAYER_CONCRETE, f, m.x, 1.0);

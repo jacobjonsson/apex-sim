@@ -78,6 +78,6 @@ country = "FR"
 location = [43.25119, 5.79306]
 true_north_deg = -1.91
 time_zone = "Europe/Paris"
-credits = "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0. Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; pit lane drawn by hand from the aerial photo."
+credits = "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0. Asphalt edges: aerial photo IGN BD ORTHO 2026, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; pit lane drawn by hand from the aerial photo."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Licence Ouverte / Open Licence 2.0 (Etalab; IGN). Aerial photo: Licence Ouverte / Open Licence 2.0 (Etalab; IGN)."
 robot_lap = [151.32, 152.32] # measured 2:31.822 (APE-485, the refinement keeps no bump harder to steer; 2:30.787 at APE-459)

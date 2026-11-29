@@ -41,7 +41,7 @@ cargo run --release -p apex-track-editor -- serve      # http://127.0.0.1:8417
 ## Building and fetching: `track-editor build`, `track-editor fetch`
 
 ```bash
-track-editor build TRACK [--apply] [--out DIR] [--no-edits | --edits FILE] [--summary FILE]
+track-editor build TRACK [--apply] [--out DIR] [--far] [--no-edits | --edits FILE] [--summary FILE]
 track-editor fetch TRACK [--dry-run] [--force] [--far] [--yes]
 ```
 
@@ -57,7 +57,28 @@ track-editor fetch TRACK [--dry-run] [--force] [--far] [--yes]
   (or `--out DIR`) under their usual names, the far land is copied from
   `data/` (not rebuilt) so the scenery's `[far]` resolves, the diagnostics
   go to `diagnostics/` there, and `data/` and the library are not touched.
-  `Track::load(DIR, "<stem>.toml")` loads the result.
+  `--far` builds the far land into the preview from its inputs instead
+  (`far.png`, `far.txt` in its diagnostics), to see a far-land change
+  before it is applied. `Track::load(DIR, "<stem>.toml")` loads the
+  result, and `drive preview --track DIR/<stem>.toml` drives it.
+- The recipe's `region` (`dunes`, `mediterranean` or `temperate`; APE-432)
+  names the ground's cover classes: the photo's four classes are sorted
+  and drawn as the dunes' sand, marram grass and scrub, the Mediterranean's
+  stony ground, dry grass and garrigue, or the temperate bare earth, long
+  grass and scrub (with the paving). Without it the build guesses from
+  where the circuit is (AHN4: dunes; the Mediterranean's latitudes:
+  mediterranean; else temperate). It goes into the scenery's `[ground]`
+  table (none for the dunes), the renderer's tones and the far land's
+  heath and scrub follow it. Outside the dunes, run-off paint is left
+  unsorted and the far land beyond the photo takes the photo's own mix
+  per land use (its paving only where built on). `[far] unmapped`'s
+  `scrub` share turns unmapped land into scrub (the LiDAR's rough fields
+  first): the wizard writes 0.4 for a Mediterranean circuit.
+- For IGN's photo, `fetch` also downloads the BD ORTHO mosaic graph over
+  the photo's box (`photo_dates.json`, about 30 MB of outlines), and the
+  build names the years of the shots the lap lies under in the library's
+  credit (`photo dates: the lap under shots flown in 2026 (100 %)`); without
+  the file the credit names no year.
 - `build --apply` writes into `data/` as the sim loads it: the track and
   its companions, the far land (`.far`, `.far.toml`) when the recipe has a
   `[far]` and its inputs are fetched, and the track's entry in

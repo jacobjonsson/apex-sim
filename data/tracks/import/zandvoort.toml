@@ -24,6 +24,9 @@ output = "tracks/zandvoort"
 bbox = [52.3820, 4.5340, 52.3960, 4.5570]
 raw = "raw/zandvoort"
 
+# The ground's cover classes (APE-432): the dunes' sand, marram grass and scrub.
+region = "dunes"
+
 # Ground and surface from AHN4 (Actueel Hoogtebestand Nederland, flown
 # 2020-2022), 0.5 m, from PDOK's coverage service on RD New, in tiles of
 # at most 2 km assembled by fetch; the ground's gaps (under buildings and

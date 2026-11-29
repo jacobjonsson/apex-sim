@@ -299,7 +299,10 @@ pub struct GroundMap {
     pub rows: usize,
     pub texels: Vec<[u8; 4]>,
     pub cover: Vec<[u8; 4]>,
+    pub cover_tones: [[f32; 3]; 3],
 }
+
+pub const DEFAULT_COVER_TONES: [[f32; 3]; 3] = [[0.26, 0.235, 0.175], [0.095, 0.095, 0.05], [0.03, 0.04, 0.016]];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Decal {

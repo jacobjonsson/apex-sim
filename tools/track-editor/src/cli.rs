@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repository; docs/TRACK_EDITOR.md)
   serve [--port 8417] [--web DIR]             the editor at http://127.0.0.1:8417 (local only)
-  build TRACK [--apply] [--out DIR] [--no-edits | --edits FILE] [--summary FILE]
+  build TRACK [--apply] [--out DIR] [--far] [--no-edits | --edits FILE] [--summary FILE]
                                               build a track from its recipe: a preview into
-                                              out/track-editor/<id>/preview/ (or DIR); --apply into data/
+                                              out/track-editor/<id>/preview/ (or DIR; --far: its far land too); --apply into data/
                                               with the far land and the library entry (only with Jacob's OK)
   fetch TRACK [--dry-run] [--force] [--far] [--yes]   download a recipe's inputs (only with Jacob's OK;
                                               --dry-run lists them)
