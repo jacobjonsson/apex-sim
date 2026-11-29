@@ -183,7 +183,7 @@ fn fill(cells: &mut [u8], cols: usize, rows: usize, west: f64, north: f64, cell:
     }
 }
 
-pub(crate) fn simplify(p: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
+fn simplify(p: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
     if p.len() < 3 {
         return p.to_vec();
     }

@@ -589,6 +589,49 @@ impl Blocked {
     }
 }
 
+pub fn simplify_ring(ring: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
+    let Some(&first) = ring.first() else { return Vec::new() };
+    let far = (0..ring.len()).max_by(|&a, &b| dist2(ring[a], first).total_cmp(&dist2(ring[b], first))).unwrap_or(0);
+    let mut out = simplify_line(&ring[..=far], tolerance);
+    let back: Vec<[f64; 2]> = ring[far..].iter().copied().chain([first]).collect();
+    out.extend(simplify_line(&back, tolerance).into_iter().skip(1));
+    out.pop();
+    out
+}
+
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+}
+
+fn simplify_line(p: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
+    if p.len() < 3 {
+        return p.to_vec();
+    }
+    let mut keep = vec![false; p.len()];
+    keep[0] = true;
+    keep[p.len() - 1] = true;
+    let mut stack = vec![(0, p.len() - 1)];
+    while let Some((a, b)) = stack.pop() {
+        let (pa, pb) = (p[a], p[b]);
+        let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
+        let len = dx.phypot(dy).max(1e-9);
+        let (mut worst, mut at) = (0.0, a);
+        for (k, q) in p.iter().enumerate().take(b).skip(a + 1) {
+            let d = ((q[0] - pa[0]) * dy - (q[1] - pa[1]) * dx).abs() / len;
+            if d > worst {
+                worst = d;
+                at = k;
+            }
+        }
+        if worst > tolerance {
+            keep[at] = true;
+            stack.push((a, at));
+            stack.push((at, b));
+        }
+    }
+    p.iter().zip(keep).filter(|(_, k)| *k).map(|(q, _)| *q).collect()
+}
+
 pub fn polygon_area(p: &[[f64; 2]]) -> f64 {
     let n = p.len();
     0.5 * (0..n).map(|i| p[i][0] * p[(i + 1) % n][1] - p[(i + 1) % n][0] * p[i][1]).sum::<f64>()

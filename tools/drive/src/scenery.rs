@@ -208,9 +208,7 @@ impl SceneryMeshes {
         for stand in &scenery.grandstands {
             add_grandstand(&mut b, stand);
         }
-        for pond in &scenery.ponds {
-            add_pond(&mut b, pond);
-        }
+        add_ponds(&mut b, &scenery.ponds);
         if let Some(p) = &scenery.pits {
             add_pits(&mut b, p);
         }
@@ -663,18 +661,28 @@ fn prism(footprint: &[[f64; 2]], z0: f64, z1: f64, wall: [f32; 3], roof: [f32; 3
     m
 }
 
-fn add_pond(b: &mut Batches, pond: &Pond) {
-    let n = pond.outline.len() as f64;
-    let centre = pond.outline.iter().fold(Vec3::new(0.0, 0.0, pond.level), |a, p| a + Vec3::new(p[0] / n, p[1] / n, 0.0));
+const POND_DRAWN_TOLERANCE: f64 = 1.0;
+
+fn add_ponds(b: &mut Batches, ponds: &[Pond]) {
+    if ponds.is_empty() {
+        return;
+    }
     let colour = crate::horizon::WATER.map(|c| c as f32);
     let mut m = Mesh::new();
-    for p in &pond.outline {
-        push(&mut m, Vec3::new(p[0], p[1], pond.level), Vec3::Z, colour);
+    let mut centre = Vec3::ZERO;
+    for pond in ponds {
+        let base = m.vertices.len() as u32;
+        let outline = apex_track::scenery::simplify_ring(&pond.outline, POND_DRAWN_TOLERANCE);
+        for p in &outline {
+            let at = Vec3::new(p[0], p[1], pond.level);
+            centre += at;
+            push(&mut m, at, Vec3::Z, colour);
+        }
+        for t in triangulate(&outline) {
+            m.indices.extend(t.map(|k| base + k as u32));
+        }
     }
-    for t in triangulate(&pond.outline) {
-        m.indices.extend(t.map(|k| k as u32));
-    }
-    b.add(Look::Water, Range::All, centre, &m);
+    b.add(Look::Water, Range::All, centre * (1.0 / m.vertices.len() as f64), &m);
 }
 
 fn add_building(b: &mut Batches, building: &Building) {

@@ -1,4 +1,4 @@
-use crate::far::{components, simplify};
+use crate::far::components;
 use crate::build::{HEIGHT_SCALE, Heightmap};
 use crate::geotiff::{Photo, Raster};
 use std::collections::HashMap;
@@ -212,25 +212,11 @@ fn outline(own: &[usize], label: &[u32], id: u32, g: &Crop) -> Vec<[f64; 2]> {
         }
     }
     let ring: Vec<[f64; 2]> = best.iter().map(|&v| g.vertex(v)).collect();
-    let mut ring = simplify_ring(&ring);
+    let mut ring = apex_track::scenery::simplify_ring(&ring, OUTLINE_TOLERANCE);
     if apex_track::scenery::polygon_area(&ring) < 0.0 {
         ring.reverse();
     }
     ring
-}
-
-fn simplify_ring(ring: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let Some(&first) = ring.first() else { return Vec::new() };
-    let far = (0..ring.len()).max_by(|&a, &b| dist2(ring[a], first).total_cmp(&dist2(ring[b], first))).unwrap_or(0);
-    let mut out = simplify(&ring[..=far], OUTLINE_TOLERANCE);
-    let back: Vec<[f64; 2]> = ring[far..].iter().copied().chain([first]).collect();
-    out.extend(simplify(&back, OUTLINE_TOLERANCE).into_iter().skip(1));
-    out.pop();
-    out
-}
-
-fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
-    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
 }
 
 fn mean_colour(photo: &Photo, points: impl Iterator<Item = [f64; 2]>) -> Option<[u8; 3]> {
