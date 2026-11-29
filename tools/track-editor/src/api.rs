@@ -197,9 +197,26 @@ impl Server {
             (_, ["diagnostics", file]) if get => self.diagnostic_file(t, build()?, file),
             (_, ["findings"]) if get => crate::findings::findings(&self.ws, t, build()?).map(|v| Response::json(&v)).map_err(not_found),
             (_, ["section"]) if get => crate::section::route(self, &e, r).map(|v| Response::json(&v)).map_err(bad),
+            (_, ["recorded"]) if get => Ok(Response::json(&crate::recorded::list(&self.ws, &t.id))),
+            ("POST", ["recorded"]) => self.save_recorded(t, r),
+            (_, ["recorded", name]) if get => self.check_recorded(t, name, build()?),
             (_, ["mesh"]) if get => crate::mesh::mesh(self, &e, build()?).map(|b| Response::bytes(200, "application/octet-stream", b)).map_err(not_found),
             _ => Err(not_found("not found")),
         }
+    }
+
+    fn save_recorded(&self, t: &TrackInfo, r: &Request) -> Answer {
+        let name = r.param("name").ok_or_else(|| bad("POST recorded?name=LAP.gpx with the file as the body"))?;
+        let text = std::str::from_utf8(&r.body).map_err(|_| bad("a recorded lap is a text file (GPX or CSV)"))?;
+        crate::recorded::save(&self.ws, &t.id, name, text).map_err(bad)?;
+        Ok(Response::json(&crate::recorded::list(&self.ws, &t.id)))
+    }
+
+    fn check_recorded(&self, t: &TrackInfo, name: &str, build: Build) -> Answer {
+        let path = crate::recorded::find(&self.ws, &t.id, name).ok_or_else(|| not_found(format!("no recorded lap {name:?} for {}", t.id)))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| Response::error(500, &format!("{}: {e}", path.display())))?;
+        let b = Built::load(&self.ws, t, build).map_err(not_found)?;
+        crate::recorded::check(&self.ws, t, &b, name, &text).map(|v| Response::json(&v)).map_err(bad)
     }
 
     fn layers(&self, e: &Entry) -> Value {

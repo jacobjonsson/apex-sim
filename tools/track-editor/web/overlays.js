@@ -17,6 +17,7 @@ export const OVERLAYS = [
   { key: 'edits', label: 'Edits', colour: ['#f0f0f0'], on: true },
   { key: 'notes', label: 'Notes', colour: [C.note.open, C.note.answered, C.note.resolved], on: true },
   { key: 'findings', label: 'Findings (info, warn, fail)', colour: ['#7f9fc4', '#d9aa3c', '#e06a5f'], on: true },
+  { key: 'recorded', label: 'Recorded lap (slow, fast)', colour: ['#5b7fb8', '#e06a5f'], on: true },
 ];
 
 function cached(t, name, tol, build) {

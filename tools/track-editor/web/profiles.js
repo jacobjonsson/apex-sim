@@ -2,6 +2,7 @@ import { stationAtS, widthDifference, radiusText, sOfGrid } from './geometry.js'
 import { C, num, signed } from './dom.js';
 import * as E from './edits.js';
 import * as Ev from './elevation.js';
+import { profileRows } from './recorded-logic.js';
 
 const GUTTER_L = 132;
 const GUTTER_R = 54;
@@ -56,7 +57,7 @@ export class Profiles {
     const cur = this.app.geo.current, prev = this.app.geo.preview;
     const live = t === cur ? this.app.elevation() : null;
     const key = `${t.build}:${t.n}:${cur ? cur.n : 0}:${prev ? prev.n : 0}:${JSON.stringify(this.app.edits.elevation || [])}`;
-    if (this.cache && this.cache.key === key && this.cache.t === t && this.cache.findings === this.app.findingsBand) return this.cache;
+    if (this.cache && this.cache.key === key && this.cache.t === t && this.cache.findings === this.app.findingsBand && this.cache.recorded === this.app.recorded) return this.cache;
     const width = new Float64Array(t.n), curv = new Float64Array(t.n);
     for (let i = 0; i < t.n; i++) { width[i] = 2 * t.half_width[i]; curv[i] = t.curvature[i] * 1000; }
     const other = !live && cur && prev ? (t === cur ? prev : cur) : null;
@@ -85,6 +86,7 @@ export class Profiles {
       const diff = t === prev ? widthDifference(prev, cur).map((v) => -v) : widthDifference(cur, prev);
       rows.push({ key: 'dw', label: 'Width, preview − current', unit: 'm', data: diff, d: 2, zero: true, diverging: true });
     }
+    rows.push(...profileRows(this.app.recorded, t));
     const bands = [
       { label: 'Kerb left', codes: t.kerb_left, colours: [null, C.raised, C.flat] },
       { label: 'Kerb right', codes: t.kerb_right, colours: [null, C.raised, C.flat] },
@@ -93,7 +95,7 @@ export class Profiles {
     ];
     const fb = this.app.findingsBand;
     if (fb && fb.length === t.n) bands.push({ label: 'Findings', codes: fb, colours: [null, '#7f9fc4', '#d9aa3c', '#e06a5f'] });
-    this.cache = { key, t, rows, bands, findings: fb };
+    this.cache = { key, t, rows, bands, findings: fb, recorded: this.app.recorded };
     return this.cache;
   }
 

@@ -15,6 +15,7 @@ import { notesPanel } from './panels/notes.js';
 import { buildPanel } from './panels/build.js';
 import { diagnosticsPanel } from './panels/diagnostics.js';
 import { findingsPanel, drawFindings, findingAt } from './panels/findings.js';
+import { recordedPanel, drawRecorded } from './panels/recorded.js';
 import { Section } from './section.js';
 import { View3D } from './view3d.js';
 
@@ -104,6 +105,7 @@ const panels = {
   build: buildPanel(app, $('tab-build')),
   diagnostics: diagnosticsPanel(app, $('tab-diagnostics')),
   findings: findingsPanel(app, $('tab-findings')),
+  recorded: recordedPanel(app, $('tab-recorded')),
 };
 app.section = new Section(app);
 app.view3d = new View3D(app);
@@ -152,6 +154,7 @@ function drawMap(ctx, m) {
   m.screenTransform(ctx);
   drawLabels(ctx, m, t, show);
   app.tools.draw(ctx);
+  if (show.recorded) drawRecorded(ctx, m, app.recorded, t);
   if (show.findings) drawFindings(ctx, m, app.findings, t.origin, app.selectedFinding);
   app.section.drawOnMap(ctx, m);
   if (show.notes && app.notesAvailable) drawNotes(ctx, m, app.notes, t.origin, app.selectedNote);
@@ -384,6 +387,7 @@ async function loadTrack(id, hashView) {
   app.edits = E.normalize({}); app.editsMeta = null; app.notes = [];
   app.selected = null; app.selectedNote = null; app.pinned = null; app.cursor = null;
   app.findings = []; app.findingsBand = null; app.selectedFinding = null;
+  app.recorded = null;
   app.lastBuild = null; app.lastLap = null; app.activeJob = null;
   app.layerState = {};
   tiles.reset();

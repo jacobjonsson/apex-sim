@@ -592,6 +592,44 @@ one more than the highest. A reply by `agent` to an open note makes it
 `answered`, a reply by anyone else to an answered note `open` again,
 unless `status` says otherwise; the new note's answer has `id`.
 
+### Recorded laps
+
+A real lap recorded with a GPS logger, a phone, a camera or exported
+telemetry is a check of the build that does not come from the data it
+was built from (APE-425; `tools/track-editor/src/recorded.rs`).
+
+- `GET recorded`: the track's lap files, `[{name, where, path, size}]`:
+  `where` is `out` for `out/track-editor/<id>/reference/` (a lap that
+  isn't ours to keep: the editor saves there) and `kept` for
+  `data/tracks/reference/<id>/` (one we may commit).
+- `POST recorded?name=LAP.gpx` with the file as the body (text): checks
+  it parses, saves it under `out/`, answers the list. A name is letters,
+  digits, `.`, `_`, `-`, ending `.gpx` or `.csv`.
+- `GET recorded/<name>?build=current|preview`: the check on that build:
+
+  ```text
+  { name, format: "GPX" | "CSV", track, build, length, fixes, duration, rate_hz,
+    near,                                            // fixes within 60 m of the centreline
+    laps: [{ lap, start, time, sectors: [s1, s2, s3], top_kmh, best }],
+    best, robot: { file, lap, time, sectors, valid } | null,   // the build's lap-<build>-summary.json, best valid lap
+    off: { judged, past_edge, past_1m, worst: { beyond, s, side, at }, stretches: [{ from, to, worst, s, side, at }] },
+    height: { fixes, datum, rms, worst, s, at } | null,
+    points: { x, y, s, kmh, beyond, near },          // track frame, at most 6000
+    stations: { lap, z, kmh } }                      // the best lap per station of the build (z in the track frame)
+  ```
+
+A GPX's `<trkpt lat lon>` with `<time>` (ISO 8601), optional `<ele>` and
+`<speed>` (also in extensions, `gpxtpx:speed`). A CSV's header names its
+columns (`,`, `;` or tab): `time` (seconds or ISO 8601), `lat`, `lon`,
+optional `ele`/`alt`/`height` [m] and `speed` [m/s] or `speed_kmh`.
+Each fix goes to the recipe's grid, the build's frame and the lap
+(`Track::locate`); a lap runs from one crossing of the start line to the
+next and sectors from the track's sector lines, each crossing timed
+between the two fixes either side. `beyond` is how far past the nearer
+asphalt edge (+ outside). The height compares each fix with the built
+surface under it; the mean difference is the recording's own datum and
+antenna height, so the rms and worst are after taking it off.
+
 ### Jobs
 
 A job runs a child process from the repository's root, one at a time per
@@ -1059,6 +1097,18 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
   `out/track-editor/<id>/lap-<build>-summary.json`, one per build, so
   laps on the current build and the preview at once do not overwrite each
   other's.
+- `trace-check TRACK FILE [--build current|preview] [--save] [--json]`:
+  a recorded lap (above, a path or a saved file's name) against the
+  build: each lap's time, sectors and top speed, the robot's best lap on
+  the same build beside it and the difference, the share of fixes past an
+  edge and every stretch more than 0.5 m past with its s and grid point,
+  the height against the built surface. `--save` keeps the file in
+  `out/track-editor/<id>/reference/` for the editor's Laps tab.
+  `trace-check TRACK TRAJECTORY --write-gpx OUT.gpx [--rate 10]` writes a
+  GPX from a `drive replay FILE --headless --trajectory TRAJECTORY` (the
+  robot's lap replays are in `out/track-editor/<id>/laps/`): a synthetic
+  recording, which should come back with the robot's own times, nothing
+  off and a flat height.
 - `findings`: the findings (above), one line each: id, severity, kind,
   s, side, grid point, message; then the counts by kind. `--json` prints
   the API's answer.
@@ -1069,6 +1119,15 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
 
 ## Inspecting in the browser
 
+- **Laps** tab (APE-425): the track's recorded laps; **Add a lap file**
+  uploads a GPX or CSV (kept in `out/`). The chosen one is checked on the
+  build shown: its laps and sectors beside the robot's best and the
+  difference, how much of it runs past an edge (each stretch a click to
+  go there), its height against the build. On the map it is a line
+  coloured by speed (overlay "Recorded lap", blue slow to red fast over
+  its 5 to 95 % speeds); the profiles gain **Recorded height** (over the
+  build's, dashed, the datum taken off) and **Recorded speed** rows for
+  its best lap.
 - **Findings** tab: the build's findings sorted by s, coloured by severity
   (blue info, amber warn, red fail), filtered by kind (the chips) and
   least severity. A click zooms the map to the stretch and pins its middle

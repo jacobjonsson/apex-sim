@@ -56,9 +56,15 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
                                               nonmanifold, inverted, folds, cracks, islands, slivers,
                                               width / bank / grade jumps, render against collision heights,
                                               each with its severity, s and grid E,N (APE-342)
+  trace-check TRACK FILE [--build current|preview] [--save] [--json]
+                                              a recorded lap (GPX, or CSV with time, lat, lon and optional
+                                              height and speed) against the build: lap and sector times beside
+                                              the robot's, how far it runs off the asphalt, its height (APE-425);
+                                              --save keeps it in out/track-editor/<id>/reference/ for the editor
+  trace-check TRACK TRAJECTORY --write-gpx OUT.gpx [--rate 10]   a GPX from a drive trajectory (a synthetic recording)
   help                                        this text";
 
-pub const COMMANDS: [&str; 14] = ["validate", "geometry", "render", "notes", "note", "edits", "preview", "lap", "at", "where", "kerbs", "section", "trace", "profile"];
+pub const COMMANDS: [&str; 15] = ["trace-check", "validate", "geometry", "render", "notes", "note", "edits", "preview", "lap", "at", "where", "kerbs", "section", "trace", "profile"];
 
 pub struct Args {
     flags: Vec<(String, Option<String>)>,
@@ -88,6 +94,7 @@ const SWITCHES: &[&str] = &[
     "--replace-far",
     "--overwrite",
     "--list",
+    "--save",
 ];
 
 impl Args {
@@ -183,6 +190,7 @@ pub fn run(server: Server, all: &[String]) -> Result<(), String> {
         "section" => crate::section::cli(&server, &e, &a),
         "trace" => crate::trace::cli(&server, &e, &a),
         "profile" => crate::elevation::profile_cmd(&server, &e, &a),
+        "trace-check" => crate::recorded::cli(&server, &e, &a),
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }
 }

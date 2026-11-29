@@ -22,6 +22,7 @@ mod mesh;
 mod notes;
 mod rasters;
 mod recipe_merge;
+mod recorded;
 mod render;
 mod report;
 mod section;

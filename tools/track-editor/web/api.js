@@ -9,14 +9,14 @@ export class ApiError extends Error {
   }
 }
 
-async function call(method, path, body, signal) {
+async function call(method, path, body, signal, raw) {
   let res;
   try {
     res = await fetch(path, {
       method,
       signal,
-      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      headers: raw !== undefined ? { 'Content-Type': 'text/plain' } : body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: raw !== undefined ? raw : body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
     if (e.name === 'AbortError') throw e;
@@ -54,6 +54,9 @@ export const api = {
   job: (jid) => call('GET', `/api/jobs/${encodeURIComponent(jid)}`),
   diagnostics: (id, build) => call('GET', `${t(id)}/diagnostics?build=${build}`),
   diagnosticUrl: (id, file, build) => `${t(id)}/diagnostics/${file.split('/').map(encodeURIComponent).join('/')}?build=${build}`,
+  recorded: (id) => call('GET', `${t(id)}/recorded`),
+  saveRecorded: (id, name, text) => call('POST', `${t(id)}/recorded?name=${encodeURIComponent(name)}`, undefined, undefined, text),
+  checkRecorded: (id, name, build) => call('GET', `${t(id)}/recorded/${encodeURIComponent(name)}?build=${build}`),
   findings: (id, build) => call('GET', `${t(id)}/findings?build=${build}`),
   section: (id, build, s, half) => call('GET', `${t(id)}/section?build=${build}&s=${s.toFixed(2)}&half=${half}`),
   diagnosticText: (id, file, build) => call('GET', `${t(id)}/diagnostics/${file.split('/').map(encodeURIComponent).join('/')}?build=${build}`),
