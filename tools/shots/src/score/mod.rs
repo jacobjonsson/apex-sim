@@ -50,9 +50,11 @@ pub const USAGE: &str = "\
       docs/VISUAL_SCORING.md): the deterministic comparison first (shots
       fixtures; a blank picture, NaN-black pixels, a size change or a
       missing scene fail whatever any grader says), then each beauty
-      picture that changed past the noise, mixed with calibration pairs
-      of known failures and controls, as blind A / B pairs in
-      OUT/packet/ (README.md tells a grader what to do); the named
+      picture and each sequence (frame_NN.png, asked the temporal
+      category) that changed past the noise, mixed with calibration
+      pairs of known failures and controls (temporal ones on the
+      sequences), as blind A / B items in OUT/packet/ (README.md tells
+      a grader what to do); the named
       command graders (data/visual/scoring.toml) grade it, then judge.
       Disagreement, low confidence, too few calibrated graders or a
       minor regression need review; exits 0 pass, 1 fail, 3 needs review
@@ -119,7 +121,13 @@ pub fn cli(args: &[String]) -> Result<u8, String> {
         };
         let key = packet::prepare(&o)?;
         let real = key.items.iter().filter(|i| matches!(i.origin, packet::Origin::Fixture { .. })).count();
-        println!("score: {} scenes, {real} changed past the noise, {} pairs to grade in {}", key.scenes.len(), key.items.len(), packet::packet_dir(out).join("README.md").display());
+        let sequences = key.items.iter().filter(|i| i.sequence).count();
+        println!(
+            "score: {} scenes and sequences, {real} changed past the noise, {} items to grade ({sequences} of them sequences) in {}",
+            key.scenes.len(),
+            key.items.len(),
+            packet::packet_dir(out).join("README.md").display()
+        );
         Ok::<_, String>(())
     };
     let grade = |out: &Path| {
@@ -209,10 +217,10 @@ mod tests {
                 let now_side = if item.base_side == Side::A { Worse::B } else { Worse::A };
                 let (cat, sev) = match &item.origin {
                     Origin::Calibration { perturbation, .. } => (calibrate::Kind::from_name(perturbation).and_then(calibrate::Kind::category), 2),
-                    Origin::Fixture { .. } => (Some("lighting"), fixture_regress),
+                    Origin::Fixture { .. } => (Some(if item.sequence { "temporal" } else { "lighting" }), fixture_regress),
                 };
                 let categories: BTreeMap<String, Call> = contract
-                    .for_stills()
+                    .asked(item.sequence)
                     .map(|c| {
                         let hit = cat == Some(c.name.as_str()) && sev > 0;
                         (c.name.clone(), Call { worse: if hit { now_side } else { Worse::Neither }, severity: if hit { sev } else { 0 }, confidence: 0.9, note: String::new() })
@@ -275,6 +283,90 @@ mod tests {
         let r = judge::judge(&out, &contract, &key, &[oracle(&key, "one", &contract, 0), blind], "test".into()).report;
         assert_eq!(r.checks.iter().find(|c| c.id == "score.calibration.blind").unwrap().status, Status::NeedsReview, "a grader that sees nothing is not calibrated");
         assert_eq!(r.checks.iter().find(|c| c.id == "score.scene.darker").unwrap().status, Status::NeedsReview, "one calibrated grader is too few");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn moving(w: usize, h: usize, k: usize) -> Img {
+        let mut img = Img::new(w, h, [0, 0, 0]);
+        for (i, p) in img.px.iter_mut().enumerate() {
+            let (x, y) = (i % w + 3 * k, i / w);
+            let stripe = if (x / 6) % 2 == 0 { 40 } else { 0 };
+            *p = [(60 + stripe + (x * 90 / w) % 90) as u8, (70 + y * 100 / h) as u8, (150 - stripe) as u8];
+        }
+        img
+    }
+
+    fn write_sequence_run(dir: &Path, scenes: &[(&str, &Img, &[Img])]) {
+        let mut list = Vec::new();
+        for (scene, still, frames) in scenes {
+            let mut files = Vec::new();
+            let named = std::iter::once(("beauty".to_string(), *still)).chain(frames.iter().enumerate().map(|(k, f)| (format!("frame_{k:02}"), f)));
+            for (buffer, img) in named {
+                let path = dir.join(scene).join(format!("{buffer}.png"));
+                img.save(&path).unwrap();
+                let (hash, _) = apex_evidence::sha256::of_file(&path).unwrap();
+                files.push(json!({ "buffer": buffer, "file": format!("{buffer}.png"), "sha256": hash }));
+            }
+            list.push(json!({ "name": scene, "files": files }));
+        }
+        std::fs::write(dir.join("manifest.json"), serde_json::to_string(&json!({ "adapter": { "name": "test", "driver": "1" }, "scenes": list })).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_changed_sequence_is_graded_for_temporal_faults_and_calibrated_with_them() {
+        let root = std::env::temp_dir().join(format!("apex-shots-score-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (base, now, out) = (root.join("base"), root.join("now"), root.join("out"));
+        let still = picture(96, 64, 4);
+        let frames: Vec<Img> = (0..6).map(|k| moving(96, 64, k)).collect();
+        let mut flicker = frames.clone();
+        for f in flicker.iter_mut().skip(1).step_by(2) {
+            f.fill(Rect { x: 30, y: 20, w: 20, h: 16 }, [250, 250, 250]);
+        }
+        let mut holes = frames.clone();
+        holes[2].fill(Rect { x: 10, y: 10, w: 30, h: 20 }, [0, 0, 0]);
+        write_sequence_run(&base, &[("pan", &still, &frames), ("nan", &still, &frames)]);
+        write_sequence_run(&now, &[("pan", &still, &flicker), ("nan", &still, &holes)]);
+        let contract_path = Contract::default_path();
+        let contract = Contract::load(&contract_path).unwrap();
+        let o = packet::Options { base: &base, now: &now, out: &out, noise: None, seed: 11, contract_path: &contract_path, calibrate: true };
+        let key = packet::prepare(&o).unwrap();
+        let sequences = key.items.iter().filter(|i| i.sequence).count();
+        assert_eq!(sequences, 2 + calibrate::Kind::TEMPORAL.len() + calibrate::Kind::SEQUENCE_CONTROLS);
+        assert_eq!(key.items.len(), sequences + calibrate::Kind::FAILURES.len() + calibrate::Kind::CONTROLS);
+        for kind in calibrate::Kind::TEMPORAL {
+            assert!(key.items.iter().any(|i| i.sequence && matches!(&i.origin, Origin::Calibration { perturbation, .. } if perturbation == kind.name())), "{}", kind.name());
+        }
+        let readme = std::fs::read_to_string(out.join("packet/README.md")).unwrap();
+        assert!(readme.contains("**temporal**") && readme.contains("## Sequences"), "{readme}");
+        assert!(!readme.contains("pan") && !readme.contains("calibration.") && !readme.contains("base"), "the packet must not leak the key");
+        let item = key.items.iter().find(|i| i.sequence).unwrap();
+        for f in ["a.png", "b.png", "a_steps.png", "b_steps.png", "diff.png", "frames/a_00.png", "frames/b_05.png"] {
+            assert!(out.join("packet/items").join(&item.id).join(f).exists(), "{f}");
+        }
+        let listing: serde_json::Value = read_json(&out.join("packet/items.json")).unwrap();
+        let entry = listing["items"].as_array().unwrap().iter().find(|e| e["id"] == item.id.as_str()).unwrap();
+        assert_eq!((entry["kind"].as_str(), entry["categories"].clone()), (Some("sequence"), json!(["temporal"])));
+        let nan = key.scenes.iter().find(|s| s.sequence && s.scene == "nan").unwrap();
+        assert!(nan.deterministic_failures[0].starts_with("frame_02: pure black pixels"), "{:?}", nan.deterministic_failures);
+        assert!(key.scenes.iter().any(|s| !s.sequence && s.scene == "pan" && s.verdict == "identical"));
+
+        let status = |r: &apex_evidence::Report, id: &str| r.checks.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("{id}")).status;
+        let calm = [oracle(&key, "one", &contract, 0), oracle(&key, "two", &contract, 0)];
+        let r = judge::judge(&out, &contract, &key, &calm, "test".into()).report;
+        assert_eq!(status(&r, "score.calibration.one"), Status::Pass);
+        assert_eq!(status(&r, "score.sequence.pan"), Status::Pass);
+        assert_eq!(status(&r, "score.scene.pan"), Status::Pass);
+        assert_eq!(status(&r, "score.sequence.nan"), Status::Fail, "no vote overrides a deterministic failure in one frame");
+        let flickers = [oracle(&key, "one", &contract, 2), oracle(&key, "two", &contract, 3)];
+        let r = judge::judge(&out, &contract, &key, &flickers, "test".into()).report;
+        assert_eq!(status(&r, "score.sequence.pan"), Status::Fail, "both graders see the flicker");
+
+        let mut stills_only = oracle(&key, "stills", &contract, 0);
+        stills_only.items.iter_mut().filter(|g| key.items.iter().any(|i| i.id == g.id && i.sequence)).for_each(|g| g.categories.values_mut().for_each(|c| *c = Call { worse: Worse::Neither, severity: 0, confidence: 0.9, note: String::new() }));
+        let r = judge::judge(&out, &contract, &key, &[oracle(&key, "one", &contract, 0), stills_only], "test".into()).report;
+        assert_eq!(status(&r, "score.calibration.stills"), Status::NeedsReview, "a grader blind to motion misses the temporal faults");
 
         std::fs::remove_dir_all(&root).ok();
     }

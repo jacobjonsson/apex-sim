@@ -18,6 +18,13 @@
 #          surfaces, the same on every machine), auto_exposure
 # size:    width, height in pixels; settle: seconds of physics before the
 #          shot (the car sinks onto its springs)
+# sequence: frames in a row for the temporal category (APE-496), shot
+#          after the stills as frame_00.png ..: frames (2 .. 24), dt (s
+#          between them, a whole number of the repeatable clock's 4 ms
+#          frames), speed (m/s: a track camera and its target move along
+#          the lap) or turn_deg_s (an orbit camera turns round the car).
+#          Every render frame from 8 before the first to the last uses
+#          the moving camera, so the renderer's history is the camera's.
 
 [[scene]]
 name = "ff1600_front34"
@@ -82,3 +89,11 @@ name = "zandvoort_pit_exit"
 about = "the pit lane rejoining the lap after Tarzan (APE-476): the lane's asphalt meeting the lap's edge line"
 at = { s = 520 }
 camera = { kind = "track", s = 480, offset = -15, height = 4.5, look_s = 440, look_offset = -6, look_height = 0.0, fov_deg = 50 }
+
+[[scene]]
+name = "zandvoort_straight_pan"
+about = "a sequence: a camera low on the main straight's verge moving along it at 15 m/s, past the grandstand's thin poles, the guardrail posts and the catch fence, 8 frames 32 ms apart, for flicker, shimmer and swimming"
+at = { s = 4200 }
+camera = { kind = "track", s = 4120, offset = 9, height = 1.5, look_s = 4160, look_offset = -2, look_height = 1.0, fov_deg = 50 }
+size = [1280, 720]
+sequence = { frames = 8, dt = 0.032, speed = 15 }

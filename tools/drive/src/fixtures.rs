@@ -33,6 +33,46 @@ pub(crate) struct Scene {
     pub(crate) settle: f64,
     #[serde(default = "default_buffers")]
     pub(crate) buffers: Vec<String>,
+    #[serde(default)]
+    pub(crate) sequence: Option<Sequence>,
+}
+
+pub(crate) const MAX_SEQUENCE_FRAMES: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Sequence {
+    pub(crate) frames: usize,
+    pub(crate) dt: f64,
+    #[serde(default)]
+    pub(crate) speed: f64,
+    #[serde(default)]
+    pub(crate) turn_deg_s: f64,
+}
+
+impl Sequence {
+    pub(crate) fn frame_name(k: usize) -> String {
+        format!("frame_{k:02}")
+    }
+
+    fn check(&self, camera: &Camera) -> Result<(), &'static str> {
+        if !(2..=MAX_SEQUENCE_FRAMES).contains(&self.frames) {
+            return Err("a sequence of 2 .. 24 frames");
+        }
+        if !(self.dt > 0.0 && self.dt <= 0.5) {
+            return Err("a sequence's dt over 0 and at most 0.5 s");
+        }
+        if !self.speed.is_finite() || self.speed.abs() > 100.0 || !self.turn_deg_s.is_finite() || self.turn_deg_s.abs() > 360.0 {
+            return Err("a sequence's speed within 100 m/s and turn_deg_s within 360 deg/s");
+        }
+        if self.speed != 0.0 && !matches!(camera, Camera::Track { .. }) {
+            return Err("a sequence's speed moves a track camera along the lap: only with kind = \"track\"");
+        }
+        if self.turn_deg_s != 0.0 && !matches!(camera, Camera::Orbit { .. }) {
+            return Err("a sequence's turn_deg_s turns an orbit camera round the car: only with kind = \"orbit\"");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -206,6 +246,9 @@ impl Scene {
         {
             return bad("fov_deg 1 .. 120");
         }
+        if let Some(q) = &self.sequence {
+            q.check(&self.camera).or_else(bad)?;
+        }
         Ok(())
     }
 }
@@ -279,8 +322,9 @@ pub(crate) fn list_text(scenes: &[Scene]) -> String {
             Camera::Cockpit => "cockpit".to_string(),
             Camera::Track { s, .. } => format!("track camera at s {s:.0}"),
         };
+        let sequence = s.sequence.map_or(String::new(), |q| format!(", {} frames {:.0} ms apart", q.frames, q.dt * 1e3));
         t.push_str(&format!(
-            "{:<22} {} at s {:.0}, {camera}, {} {}, {} quality, {}x{}: {}\n",
+            "{:<22} {} at s {:.0}, {camera}{sequence}, {} {}, {} quality, {}x{}: {}\n",
             s.name, s.track, s.at.s, s.clock.date, s.clock.time, s.settings.quality, s.size[0], s.size[1], s.about
         ));
     }
@@ -304,6 +348,23 @@ mod tests {
         assert!(scenes.iter().any(|s| matches!(s.camera, Camera::Track { .. })), "a view of Zandvoort");
         assert!(scenes.iter().any(|s| s.weather.rain > 0.0 || s.weather.wetness > 0.0), "a wet scene");
         assert!(scenes.iter().all(|s| s.track == "zandvoort" && s.settings.textures == "none"));
+        assert!(scenes.iter().any(|s| s.sequence.is_some_and(|q| q.speed != 0.0)), "a moving sequence for the temporal category");
+    }
+
+    #[test]
+    fn a_sequence_moves_only_the_camera_it_can() {
+        let scene = |camera: &str, sequence: &str| format!("[[scene]]\nname = \"q\"\nabout = \"x\"\nat = {{ s = 10 }}\ncamera = {camera}\nsequence = {sequence}\n");
+        let track = "{ kind = \"track\", s = 20, offset = 5, height = 2, look_s = 30 }";
+        let orbit = "{ kind = \"orbit\", bearing_deg = 30, distance = 4, height = 1 }";
+        let s = &parse(&scene(track, "{ frames = 6, dt = 0.032, speed = 10 }"), "t").unwrap()[0];
+        assert_eq!(s.sequence, Some(Sequence { frames: 6, dt: 0.032, speed: 10.0, turn_deg_s: 0.0 }));
+        assert!(parse(&scene(orbit, "{ frames = 6, dt = 0.032, turn_deg_s = 20 }"), "t").is_ok());
+        assert!(parse(&scene(orbit, "{ frames = 6, dt = 0.032, speed = 10 }"), "t").unwrap_err().contains("track camera"));
+        assert!(parse(&scene(track, "{ frames = 6, dt = 0.032, turn_deg_s = 5 }"), "t").unwrap_err().contains("orbit camera"));
+        assert!(parse(&scene(track, "{ frames = 1, dt = 0.032 }"), "t").is_err());
+        assert!(parse(&scene(track, "{ frames = 6, dt = 0 }"), "t").is_err());
+        assert!(parse(&scene(track, "{ frames = 6, dt = 0.03, blur = 1 }"), "t").is_err());
+        assert_eq!(Sequence::frame_name(3), "frame_03");
     }
 
     #[test]

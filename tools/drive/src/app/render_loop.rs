@@ -482,6 +482,7 @@ pub(crate) fn render_loop(
         let finished = physics_thread.is_finished()
             || lockstep.is_some_and(|total| lockstep_steps(frame, fps) >= total)
             || recorder.as_ref().is_some_and(|r| r.past(elapsed));
+        let held = args.hold.view(frame);
         frame += 1;
         if let Some(w) = wanted {
             shared.want_steps(w);
@@ -611,8 +612,9 @@ pub(crate) fn render_loop(
         if capture {
             renderer.request_capture();
         }
-        let screens = frame_screens(triple, pending_shot.map(|s| s.view), f64::from(w) / 3.0 / f64::from(h));
-        if let Some(c) = pending_shot.and_then(|s| s.view.camera(&shape, &snap, fov, renderer.sun(), head_pose)) {
+        let view = pending_shot.map(|s| s.view).or(held);
+        let screens = frame_screens(triple, view, f64::from(w) / 3.0 / f64::from(h));
+        if let Some(c) = view.and_then(|v| v.camera(&shape, &snap, fov, renderer.sun(), head_pose)) {
             camera = c;
         }
         if let Some(&Shot { view: ShotView::Scenery(name), .. }) = pending_shot
@@ -630,7 +632,6 @@ pub(crate) fn render_loop(
         }
         wheel_effects.update(venue.track.as_deref(), wetness, &snap, &camera);
 
-        let view = pending_shot.map(|s| s.view);
         let visor = view.map_or(!chase, |v| v.visor() || (matches!(v, ShotView::Live) && !chase));
         let moving = view.is_none_or(|v| v.moves_with_the_car());
         profile_scope!("render submit");

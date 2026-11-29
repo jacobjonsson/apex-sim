@@ -38,6 +38,20 @@ pub(crate) struct DisplayArgs {
     pub(crate) textures: Option<String>,
     pub(crate) repeatable: bool,
     pub(crate) record: super::record::Record,
+    pub(crate) hold: Hold,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Hold {
+    pub(crate) from_frame: u64,
+    pub(crate) views: Vec<ShotView>,
+}
+
+impl Hold {
+    pub(crate) fn view(&self, frame: u64) -> Option<ShotView> {
+        let i = usize::try_from(frame.checked_sub(self.from_frame)?).ok()?;
+        self.views.get(i).copied()
+    }
 }
 
 pub(crate) struct Shot {
