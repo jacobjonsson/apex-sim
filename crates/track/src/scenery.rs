@@ -765,8 +765,18 @@ fn grandstand_from_footprint(fp: &[[f64; 2]], near: &NearTrack, base: f64, heigh
     let (i, _) = near.nearest(c[0], c[1], 400.0)?;
     let st = near.track.stations()[i];
     let to_track = [st.centre.x - c[0], st.centre.y - c[1]];
-    let back = if v[0] * to_track[0] + v[1] * to_track[1] > 0.0 { [-v[0], -v[1]] } else { v };
-    let front = [c[0] - back[0] * h[1], c[1] - back[1] * h[1]];
+    let toward_centre = if v[0] * to_track[0] + v[1] * to_track[1] > 0.0 { [-v[0], -v[1]] } else { v };
+    let front_of = |back: [f64; 2]| [c[0] - back[0] * h[1], c[1] - back[1] * h[1]];
+    let faces_its_nearest = |back: [f64; 2]| {
+        let front = front_of(back);
+        near.nearest(front[0], front[1], 500.0).is_some_and(|(k, _)| {
+            let st = near.track.stations()[k];
+            (front[0] - st.centre.x) * back[0] + (front[1] - st.centre.y) * back[1] > 0.0
+        })
+    };
+    let turned = [-toward_centre[0], -toward_centre[1]];
+    let back = if !faces_its_nearest(toward_centre) && faces_its_nearest(turned) { turned } else { toward_centre };
+    let front = front_of(back);
     Some(Block {
         front: Vec3::new(front[0], front[1], base),
         along: Vec3::new(u[0], u[1], 0.0),
@@ -1254,7 +1264,12 @@ fn place_marshal_posts(track: &Track, near: &NearTrack, sc: &Scenery) -> Vec<Pla
             };
             let (x, y) = (t.centre.x + outward.x * o, t.centre.y + outward.y * o);
             let own = o - edge;
-            if track.material_at(Vec3::new(x, y, 1e6)) != crate::Material::Grass || near.clearance(x, y, own + 20.0) < own - 0.5 || blocked.hits(x, y, 2.0) {
+            let position = Vec3::new(x, y, t.centre.z);
+            if track.material_at(Vec3::new(x, y, 1e6)) != crate::Material::Grass
+                || near.clearance(x, y, own + 20.0) < own - 0.5
+                || blocked.hits(x, y, 2.0)
+                || in_front_of_a_barrier(track, near, &sc.barriers, position).is_some()
+            {
                 continue;
             }
             let facing = (t.left * -side.sign()).with_z(0.0).normalized();
@@ -1263,6 +1278,17 @@ fn place_marshal_posts(track: &Track, near: &NearTrack, sc: &Scenery) -> Vec<Pla
         }
     }
     out
+}
+
+fn in_front_of_a_barrier(track: &Track, near: &NearTrack, barriers: &[Barrier], position: Vec3) -> Option<(f64, f64)> {
+    let (i, _) = near.nearest(position.x, position.y, 500.0)?;
+    let st = track.stations()[i];
+    let side = if (position - st.centre).dot(st.left) > 0.0 { Side::Left } else { Side::Right };
+    let from = st.centre + st.left * (side.sign() * (st.half_width + track.kerb_strip(i)[side.index()]));
+    let to_post = (position - from).with_z(0.0);
+    let reach = to_post.length();
+    let first = first_solid_barrier(barriers, from, to_post.normalized(), reach + 30.0)?;
+    (first > reach).then_some((st.s, (position - st.centre).with_z(0.0).length()))
 }
 
 fn first_solid_barrier(barriers: &[Barrier], from: Vec3, dir: Vec3, reach: f64) -> Option<f64> {
@@ -1723,19 +1749,7 @@ region = \"mediterranean\"").unwrap();
 
     fn posts_in_front_of_a_barrier(track: &Track, sc: &Scenery) -> Vec<(f64, f64)> {
         let near = NearTrack::new(track);
-        sc.marshal_posts
-            .iter()
-            .filter_map(|p| {
-                let (i, _) = near.nearest(p.position.x, p.position.y, 500.0)?;
-                let st = track.stations()[i];
-                let side = if (p.position - st.centre).dot(st.left) > 0.0 { Side::Left } else { Side::Right };
-                let from = st.centre + st.left * (side.sign() * (st.half_width + track.kerb_strip(i)[side.index()]));
-                let to_post = (p.position - from).with_z(0.0);
-                let reach = to_post.length();
-                let first = first_solid_barrier(&sc.barriers, from, to_post.normalized(), reach + 30.0)?;
-                (first > reach).then_some((st.s, (p.position - st.centre).with_z(0.0).length()))
-            })
-            .collect()
+        sc.marshal_posts.iter().filter_map(|p| in_front_of_a_barrier(track, &near, &sc.barriers, p.position)).collect()
     }
 
     #[test]

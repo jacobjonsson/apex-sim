@@ -42,9 +42,13 @@ depth ramps: the rows' crossings did not nest.
   each column and no row needs its own crossing.
 - **No verge where there is no room.** On a fanned station, or one
   whose fold limit falls inside its kerb, the inside verge is shut onto
-  the kerb's outer node, and all nodes at one crossing take the mean of
-  their kerbs' heights, so the triangles there have no area instead of
-  standing on end.
+  the kerb's outer node, and that node is set on the terrain, as a verge
+  cut short lifts its flat end onto it (APE-489): the kerb's outer edge
+  is then the mesh's edge, and it meets the ground without a step (it
+  stood up to 0.144 m off at T1 when it kept the kerb's height). All
+  nodes at one crossing share a point, so they share its terrain height,
+  and the triangles there have no area instead of standing on end. The
+  kerb leans over its width by the difference, up to 0.15 m at T1.
 - **The importer keeps hand widths that fan.** Where every station over
   the radius cap is set by hand edges and both sides fan with
   `BEND_ROOM` for the kerb, the width is kept and reported; otherwise

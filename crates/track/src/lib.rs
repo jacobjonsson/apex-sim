@@ -1006,7 +1006,7 @@ impl Track {
                 }
             }
         }
-        shut_the_inside_verges(&mut nodes, ring_len, GROUND_NODES + 2 + band, &verge_shut, &fan);
+        shut_the_inside_verges(&mut nodes, ring_len, GROUND_NODES + 2 + band, &verge_shut, &terrain);
 
         let pit_base = nodes.len();
         if let Some(p) = &pit {
@@ -1344,8 +1344,14 @@ impl Track {
         let lap_s = |p: &PitStation| self.stations[p.lap_index].s;
         let line = st.windows(2).position(|w| lap_s(&w[0]) - lap_s(&w[1]) > 0.5 * self.length).map(|k| k + 1);
         let target = line.map_or(0.5 * pit.length(), |k| st[k].s + PIT_BOX_PAST_LINE);
-        let clear = |k: usize| { let i = st[k].lap_index; pit.near_edge(k) > self.stations[i].half_width + self.kerb_strip[i][0].max(self.kerb_strip[i][1]) + PIT_BOX_CLEAR };
-        let k = (line.unwrap_or(0)..st.len()).filter(|&k| clear(k)).min_by(|&a, &b| (st[a].s - target).abs().total_cmp(&(st[b].s - target).abs()))?;
+        let clearance = |k: usize| {
+            let i = st[k].lap_index;
+            pit.near_edge(k) - self.stations[i].half_width - self.kerb_strip[i][0].max(self.kerb_strip[i][1])
+        };
+        let after_line = line.unwrap_or(0)..st.len();
+        let clearest = after_line.clone().map(clearance).fold(f64::NEG_INFINITY, f64::max);
+        let needed = PIT_BOX_CLEAR.min(clearest).max(0.0);
+        let k = after_line.filter(|&k| clearance(k) >= needed && clearance(k) > 0.0).min_by(|&a, &b| (st[a].s - target).abs().total_cmp(&(st[b].s - target).abs()))?;
         let p = &st[k];
         let spot = p.centre + p.left * (pit.side() * (p.half_width - PIT_BOX_FROM_EDGE).max(0.0));
         Some((spot.x, spot.y, p.tangent.y.patan2(p.tangent.x)))
@@ -1660,33 +1666,17 @@ fn fan_round_the_inside(ring: &mut [Vec3], st: &Station, kerb_end: [f64; 2], fan
     }
 }
 
-fn shut_the_inside_verges(nodes: &mut [Node], ring_len: usize, kerb_end: usize, shut: &[[bool; 2]], fan: &[[Option<bends::Plan>; 2]]) {
+fn shut_the_inside_verges(nodes: &mut [Node], ring_len: usize, kerb_end: usize, shut: &[[bool; 2]], terrain: &Terrain) {
     let n = shut.len();
-    let column = |side: usize| if side == 0 { (kerb_end, 0..kerb_end) } else { (ring_len - 1 - kerb_end, ring_len - kerb_end..ring_len) };
+    let column = |side: usize| if side == 0 { 0..=kerb_end } else { ring_len - 1 - kerb_end..=ring_len - 1 };
     for i in 0..=n {
         for side in (0..2).filter(|&side| shut[i % n][side]) {
-            let (edge, verge) = column(side);
-            let at = nodes[i * ring_len + edge].position;
-            for k in verge {
+            let edge = if side == 0 { kerb_end } else { ring_len - 1 - kerb_end };
+            let mut at = nodes[i * ring_len + edge].position;
+            at.z = terrain.height(at.x, at.y);
+            for k in column(side) {
                 nodes[i * ring_len + k].position = at;
             }
-        }
-    }
-    let mut meets: std::collections::BTreeMap<(usize, u64, u64), (f64, Vec<usize>)> = std::collections::BTreeMap::new();
-    for i in 0..=n {
-        for (side, target) in fan[i % n].iter().enumerate() {
-            let Some(target) = target else { continue };
-            let (edge, verge) = column(side);
-            let meet = meets.entry((side, target[0].to_bits(), target[1].to_bits())).or_default();
-            meet.0 += nodes[i * ring_len + edge].position.z;
-            meet.1.extend(verge.chain([edge]).map(|k| i * ring_len + k));
-        }
-    }
-    for (z, at) in meets.into_values() {
-        let columns = at.len() / (kerb_end + 1);
-        let z = z / columns as f64;
-        for k in at {
-            nodes[k].position.z = z;
         }
     }
 }
