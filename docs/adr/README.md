@@ -259,6 +259,8 @@ decision, change its record in the same commit.
 - [The edits' unsaved state is compared on their wire form with sorted keys](track-editor/edits-unsaved-fingerprint.md)
 - [The browser applies elevation edits with the importer's own maths](track-editor/elevation-browser-mirror.md)
 - [Findings run on plain station arrays, with thresholds tuned for tens of findings a track](track-editor/findings-detectors.md)
+- [A recorded lap is timed by crossings of the unwrapped lap distance, and its height judged after its own datum](track-editor/recorded-lap-check.md)
+- [The note watcher runs headless Claude Code with a dollar cap, a time limit and no way to apply](track-editor/watch-agent.md)
 - [The point index searches rings of cells with a bound that ends for any query point](track-editor/geometry-point-index.md)
 - [The editor's HTTP server is a small std::net server, one request per connection, on loopback only](track-editor/http-server.md)
 - [A job's files are its own, its summary decides its status, and its event goes out before its state](track-editor/jobs-runs.md)

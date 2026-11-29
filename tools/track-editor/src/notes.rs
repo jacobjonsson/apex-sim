@@ -38,6 +38,8 @@ pub struct Message {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,6 +50,8 @@ pub struct Note {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s: Option<f64>,
     pub status: Status,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
     pub created: String,
     pub title: String,
     #[serde(default)]
@@ -112,25 +116,34 @@ impl Notes {
             at,
             s,
             status: Status::Open,
+            hold: false,
             created: time.clone(),
             title,
-            thread: vec![Message { author: author.into(), time, text: text.into(), edits: Vec::new() }],
+            thread: vec![Message { author: author.into(), time, text: text.into(), edits: Vec::new(), pictures: Vec::new() }],
         });
         Ok(id)
     }
 
     pub fn reply(&mut self, id: &str, text: &str, author: &str, edits: Vec<String>, status: Option<Status>) -> Result<(), String> {
-        check_text(text, author)?;
-        if let Some(e) = edits.iter().find(|e| e.is_empty() || !e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        self.post(id, Message { author: author.into(), time: now_iso(), text: text.into(), edits, pictures: Vec::new() }, status)
+    }
+
+    pub fn post(&mut self, id: &str, m: Message, status: Option<Status>) -> Result<(), String> {
+        check_text(&m.text, &m.author)?;
+        if let Some(e) = m.edits.iter().find(|e| e.is_empty() || !e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
             return Err(format!("edit id {e:?}: use letters, digits, - and _"));
         }
+        if let Some(p) = m.pictures.iter().find(|p| !picture_path_ok(p)) {
+            return Err(format!("picture {p:?}: a .png under out/, relative to the repository, with / between folders"));
+        }
+        let author = m.author.clone();
         let note = self.get_mut(id)?;
-        note.thread.push(Message { author: author.into(), time: now_iso(), text: text.into(), edits });
+        note.thread.push(m);
         if let Some(s) = status {
             note.status = s;
         } else if author == "agent" && note.status == Status::Open {
             note.status = Status::Answered;
-        } else if author != "agent" && note.status == Status::Answered {
+        } else if !AGENTS.contains(&author.as_str()) && note.status == Status::Answered {
             note.status = Status::Open;
         }
         Ok(())
@@ -139,6 +152,15 @@ impl Notes {
     pub fn set_status(&mut self, id: &str, status: Status) -> Result<(), String> {
         self.get_mut(id)?.status = status;
         Ok(())
+    }
+
+    pub fn set_hold(&mut self, id: &str, hold: bool) -> Result<(), String> {
+        self.get_mut(id)?.hold = hold;
+        Ok(())
+    }
+
+    pub fn waiting(&self) -> impl Iterator<Item = &Note> {
+        self.notes.iter().filter(|n| n.waiting())
     }
 
     pub fn to_toml(&self) -> String {
@@ -153,6 +175,9 @@ impl Notes {
                 let _ = writeln!(t, "s = {s:.1}");
             }
             let _ = writeln!(t, "status = {}", quote(n.status.name()));
+            if n.hold {
+                let _ = writeln!(t, "hold = true");
+            }
             let _ = writeln!(t, "created = {}", quote(&n.created));
             let _ = writeln!(t, "title = {}", quote(&n.title));
             for m in &n.thread {
@@ -163,10 +188,25 @@ impl Notes {
                 if !m.edits.is_empty() {
                     let _ = writeln!(t, "edits = [{}]", m.edits.iter().map(|e| quote(e)).collect::<Vec<_>>().join(", "));
                 }
+                if !m.pictures.is_empty() {
+                    let _ = writeln!(t, "pictures = [{}]", m.pictures.iter().map(|p| quote(p)).collect::<Vec<_>>().join(", "));
+                }
             }
         }
         t
     }
+}
+
+pub const AGENTS: [&str; 2] = ["agent", "watcher"];
+
+impl Note {
+    pub fn waiting(&self) -> bool {
+        self.status == Status::Open && !self.hold && self.thread.last().is_some_and(|m| !AGENTS.contains(&m.author.as_str()))
+    }
+}
+
+pub fn picture_path_ok(p: &str) -> bool {
+    p.starts_with("out/") && p.ends_with(".png") && !p.contains('\\') && !p.split('/').any(|c| c.is_empty() || c == "." || c == "..")
 }
 
 fn check_text(text: &str, author: &str) -> Result<(), String> {
@@ -238,6 +278,32 @@ mod tests {
         assert!(n.add([0.0, 0.0], None, "  ", "jacob", None).is_err());
         assert!(Notes::parse("[[note]]\nid = \"n1\"\nat = [0.0, 0.0]\nstatus = \"open\"\ncreated = \"\"\ntitle = \"\"\n[[note]]\nid = \"n1\"\nat = [0.0, 0.0]\nstatus = \"open\"\ncreated = \"\"\ntitle = \"\"\n").unwrap_err().contains("twice"));
         assert!(Status::parse("closed").is_err());
+    }
+
+    #[test]
+    fn held_notes_and_pictures_round_trip_and_the_watcher_never_reopens() {
+        let mut n = Notes::default();
+        n.add([1.0, 2.0], None, "edge off", "jacob", None).unwrap();
+        assert!(n.notes[0].waiting());
+        n.set_hold("n1", true).unwrap();
+        assert!(!n.notes[0].waiting());
+        let pic = Message { author: "watcher".into(), time: "t".into(), text: "trail".into(), edits: vec!["e1".into()], pictures: vec!["out/track-editor/z/watch/n1-x/all.png".into()] };
+        n.post("n1", pic, None).unwrap();
+        let back = Notes::parse(&n.to_toml()).unwrap();
+        assert_eq!(back, n, "{}", n.to_toml());
+        assert!(back.notes[0].hold);
+        n.set_hold("n1", false).unwrap();
+        assert!(!n.notes[0].waiting(), "the watcher spoke last");
+        n.reply("n1", "Done.", "agent", vec![], None).unwrap();
+        assert_eq!(n.notes[0].status, Status::Answered);
+        n.reply("n1", "trail", "watcher", vec![], None).unwrap();
+        assert_eq!(n.notes[0].status, Status::Answered, "the watcher's trail does not reopen it");
+        let bad = Message { author: "agent".into(), time: "t".into(), text: "x".into(), edits: vec![], pictures: vec!["../secret.png".into()] };
+        assert!(n.post("n1", bad, None).unwrap_err().contains("picture"));
+        for p in ["out/a/../b.png", "data/x.png", "out/x.jpg", "out\\x.png", "out//x.png"] {
+            assert!(!picture_path_ok(p), "{p}");
+        }
+        assert!(!Notes::parse("[[note]]\nid = \"n1\"\nat = [0.0, 0.0]\nstatus = \"open\"\ncreated = \"\"\ntitle = \"\"\n").unwrap().notes[0].hold);
     }
 
     #[test]

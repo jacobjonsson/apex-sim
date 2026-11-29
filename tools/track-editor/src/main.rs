@@ -22,6 +22,7 @@ mod mesh;
 mod notes;
 mod rasters;
 mod recipe_merge;
+mod recorded;
 mod render;
 mod report;
 mod section;
@@ -30,6 +31,7 @@ mod strip;
 mod tiles;
 mod trace;
 mod util;
+mod watch;
 mod wizard;
 mod workspace;
 
@@ -83,6 +85,7 @@ fn run() -> Result<(), String> {
         Some("sheet") => sheet::run(api::Server::new(ws, web), &args[1..]),
         Some("findings") => findings::cli(&api::Server::new(ws, web), &args[1..]),
         Some("report") => report::cli(&api::Server::new(ws, web), &args[1..]),
+        Some("watch") => watch::cli(&ws, &args[1..]),
         _ => cli::run(api::Server::new(ws, web), &args),
     }
 }

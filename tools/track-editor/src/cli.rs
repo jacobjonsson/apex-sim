@@ -36,8 +36,8 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
       [--build current|preview] [--compare] OUT.png      a picture of the map, as the browser draws it
   notes TRACK [--all]                         the notes not resolved, with a picture of each
   note TRACK add (--at E,N | --s S[:OFFSET]) \"text\" [--author A] [--title T]
-  note TRACK reply NID \"text\" [--author agent] [--edits e1,e2] [--status open|answered|resolved]
-  note TRACK resolve NID | note TRACK reopen NID
+  note TRACK reply NID \"text\" [--author agent] [--edits e1,e2] [--pictures out/a.png,...] [--status open|answered|resolved]
+  note TRACK resolve NID | note TRACK reopen NID | note TRACK hold NID | note TRACK release NID
   edits TRACK                                 the edits file, one line an edit
   profile TRACK [--from S --to S] [--every 10] [--build current|preview] [--against preview|current|TRACK|none]
                                               height (in the terrain's datum), bank and grade along the lap,
@@ -56,9 +56,19 @@ pub const USAGE: &str = "usage: track-editor COMMAND ... (run from the repositor
                                               nonmanifold, inverted, folds, cracks, islands, slivers,
                                               width / bank / grade jumps, render against collision heights,
                                               each with its severity, s and grid E,N (APE-342)
+  trace-check TRACK FILE [--build current|preview] [--save] [--json]
+                                              a recorded lap (GPX, or CSV with time, lat, lon and optional
+                                              height and speed) against the build: lap and sector times beside
+                                              the robot's, how far it runs off the asphalt, its height (APE-425);
+                                              --save keeps it in out/track-editor/<id>/reference/ for the editor
+  trace-check TRACK TRAJECTORY --write-gpx OUT.gpx [--rate 10]   a GPX from a drive trajectory (a synthetic recording)
+  watch TRACK [--all] [--once] [--dry-run] [--budget 5] [--timeout 30] [--poll 5] [--command \"PROGRAM ARG ...\"]
+                                              work each new open note with an agent (claude -p and the
+                                              track-editor skill), one at a time; posts the trail, edit ids
+                                              and before/after pictures to the note; never applies (APE-426)
   help                                        this text";
 
-pub const COMMANDS: [&str; 14] = ["validate", "geometry", "render", "notes", "note", "edits", "preview", "lap", "at", "where", "kerbs", "section", "trace", "profile"];
+pub const COMMANDS: [&str; 15] = ["trace-check", "validate", "geometry", "render", "notes", "note", "edits", "preview", "lap", "at", "where", "kerbs", "section", "trace", "profile"];
 
 pub struct Args {
     flags: Vec<(String, Option<String>)>,
@@ -88,6 +98,7 @@ const SWITCHES: &[&str] = &[
     "--replace-far",
     "--overwrite",
     "--list",
+    "--save",
 ];
 
 impl Args {
@@ -183,6 +194,7 @@ pub fn run(server: Server, all: &[String]) -> Result<(), String> {
         "section" => crate::section::cli(&server, &e, &a),
         "trace" => crate::trace::cli(&server, &e, &a),
         "profile" => crate::elevation::profile_cmd(&server, &e, &a),
+        "trace-check" => crate::recorded::cli(&server, &e, &a),
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }
 }
@@ -322,7 +334,7 @@ fn notes_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
     let main = Built::load(&server.ws, &e.info, Build::Current).ok();
     let dir = server.ws.editor_dir(&e.info.id).join("notes");
     for n in shown {
-        outln!("\n{} [{}] {}", n.id, n.status.name(), n.title);
+        outln!("\n{} [{}{}] {}", n.id, n.status.name(), if n.hold { ", held" } else { "" }, n.title);
         outln!("  at E {:.2} N {:.2}{}", n.at[0], n.at[1], n.s.map_or(String::new(), |s| format!(", s {s:.1} m (when made)")));
         if let Some(b) = &main {
             let o = b.origin();
@@ -332,7 +344,8 @@ fn notes_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
         }
         for m in &n.thread {
             let edits = if m.edits.is_empty() { String::new() } else { format!(" [edits {}]", m.edits.join(", ")) };
-            outln!("  {} {}: {}{edits}", m.time, m.author, m.text.replace('\n', "\n    "));
+            let pictures = if m.pictures.is_empty() { String::new() } else { format!(" [pictures {}]", m.pictures.join(", ")) };
+            outln!("  {} {}: {}{edits}{pictures}", m.time, m.author, m.text.replace('\n', "\n    "));
         }
         if let Some(b) = &main {
             let out = dir.join(format!("{}.png", n.id));
@@ -367,12 +380,13 @@ fn note_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
             outln!("{id} at E {:.2} N {:.2}{}", at[0], at[1], s.map_or(String::new(), |s| format!(", s {s:.1}")));
         }
         "reply" => {
-            a.only(&["--author", "--edits", "--status"])?;
+            a.only(&["--author", "--edits", "--status", "--pictures"])?;
             let nid = a.positional.get(2).ok_or("note reply needs the note's id")?;
             let text = a.positional.get(3).ok_or("note reply needs the text")?;
-            let edits: Vec<String> = a.get("--edits").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+            let list = |k: &str| -> Vec<String> { a.get(k).map(|s| s.split(',').map(|x| x.trim().replace('\\', "/")).filter(|x| !x.is_empty()).collect()).unwrap_or_default() };
             let status = a.get("--status").map(Status::parse).transpose()?;
-            notes.reply(nid, text, a.get("--author").unwrap_or("agent"), edits, status)?;
+            let author = a.get("--author").unwrap_or("agent").to_string();
+            notes.post(nid, crate::notes::Message { author, time: crate::util::now_iso(), text: text.clone(), edits: list("--edits"), pictures: list("--pictures") }, status)?;
             notes.save(&path)?;
             outln!("{nid}: {}", notes.get(nid).map_or("", |n| n.status.name()));
         }
@@ -383,7 +397,14 @@ fn note_cmd(server: &Server, e: &Entry, a: &Args) -> Result<(), String> {
             notes.save(&path)?;
             outln!("{nid}: {}", if sub == "resolve" { "resolved" } else { "open" });
         }
-        other => return Err(format!("note {other:?}: add, reply, resolve or reopen\n{USAGE}")),
+        "hold" | "release" => {
+            a.only(&[])?;
+            let nid = a.positional.get(2).ok_or("which note?")?;
+            notes.set_hold(nid, sub == "hold")?;
+            notes.save(&path)?;
+            outln!("{nid}: {}", if sub == "hold" { "held: track-editor watch leaves it" } else { "released: track-editor watch may take it" });
+        }
+        other => return Err(format!("note {other:?}: add, reply, resolve, reopen, hold or release\n{USAGE}")),
     }
     Ok(())
 }

@@ -59,6 +59,9 @@ pub fn build(ws: &Workspace, args: &[String]) -> Result<(), String> {
     }
     a.only(&["--apply", "--out", "--no-edits", "--edits", "--summary"]).map_err(|e| format!("{}\n{BUILD_USAGE}", e.lines().next().unwrap_or("")))?;
     let [track] = a.positional.as_slice() else { return Err(format!("build needs one TRACK\n{BUILD_USAGE}")) };
+    if a.has("--apply") && crate::watch::apply_forbidden() {
+        return Err(format!("--apply is refused here ({} is set: an agent started by track-editor watch never writes data/); preview, and ask Jacob to apply", crate::watch::NO_APPLY));
+    }
     if a.has("--apply") && a.get("--out").is_some() {
         return Err(format!("--apply builds into data/, --out into DIR: one or the other\n{BUILD_USAGE}"));
     }

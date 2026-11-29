@@ -190,6 +190,8 @@ impl Server {
             ("POST", ["notes"]) => self.add_note(t, r),
             ("POST", ["notes", nid, "reply"]) => self.reply_note(t, nid, r),
             ("POST", ["notes", nid, "status"]) => self.note_status(t, nid, r),
+            ("POST", ["notes", nid, "hold"]) => self.note_hold(t, nid, r),
+            (_, ["picture"]) if get => self.picture(t, r),
             ("POST", ["build"]) => self.start_build(t, r),
             ("POST", ["lap"]) => self.start_lap(t, r),
             (_, ["summary"]) if get => self.summary(t, r),
@@ -197,9 +199,26 @@ impl Server {
             (_, ["diagnostics", file]) if get => self.diagnostic_file(t, build()?, file),
             (_, ["findings"]) if get => crate::findings::findings(&self.ws, t, build()?).map(|v| Response::json(&v)).map_err(not_found),
             (_, ["section"]) if get => crate::section::route(self, &e, r).map(|v| Response::json(&v)).map_err(bad),
+            (_, ["recorded"]) if get => Ok(Response::json(&crate::recorded::list(&self.ws, &t.id))),
+            ("POST", ["recorded"]) => self.save_recorded(t, r),
+            (_, ["recorded", name]) if get => self.check_recorded(t, name, build()?),
             (_, ["mesh"]) if get => crate::mesh::mesh(self, &e, build()?).map(|b| Response::bytes(200, "application/octet-stream", b)).map_err(not_found),
             _ => Err(not_found("not found")),
         }
+    }
+
+    fn save_recorded(&self, t: &TrackInfo, r: &Request) -> Answer {
+        let name = r.param("name").ok_or_else(|| bad("POST recorded?name=LAP.gpx with the file as the body"))?;
+        let text = std::str::from_utf8(&r.body).map_err(|_| bad("a recorded lap is a text file (GPX or CSV)"))?;
+        crate::recorded::save(&self.ws, &t.id, name, text).map_err(bad)?;
+        Ok(Response::json(&crate::recorded::list(&self.ws, &t.id)))
+    }
+
+    fn check_recorded(&self, t: &TrackInfo, name: &str, build: Build) -> Answer {
+        let path = crate::recorded::find(&self.ws, &t.id, name).ok_or_else(|| not_found(format!("no recorded lap {name:?} for {}", t.id)))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| Response::error(500, &format!("{}: {e}", path.display())))?;
+        let b = Built::load(&self.ws, t, build).map_err(not_found)?;
+        crate::recorded::check(&self.ws, t, &b, name, &text).map(|v| Response::json(&v)).map_err(bad)
     }
 
     fn layers(&self, e: &Entry) -> Value {
@@ -320,6 +339,22 @@ impl Server {
         let b: Value = r.json()?;
         let status = Status::parse(b["status"].as_str().ok_or_else(|| bad("the body needs `status`"))?).map_err(bad)?;
         self.change_notes(t, |n| n.set_status(nid, status).map(|()| None))
+    }
+
+    fn note_hold(&self, t: &TrackInfo, nid: &str, r: &Request) -> Answer {
+        let b: Value = r.json()?;
+        let hold = b["hold"].as_bool().ok_or_else(|| bad("the body needs `hold`: true or false"))?;
+        self.change_notes(t, |n| n.set_hold(nid, hold).map(|()| None))
+    }
+
+    fn picture(&self, t: &TrackInfo, r: &Request) -> Answer {
+        let rel = r.param("path").ok_or_else(|| bad("picture?path=out/track-editor/<id>/....png"))?;
+        let own = format!("{}/", self.ws.rel(&self.ws.editor_dir(&t.id)));
+        if !crate::notes::picture_path_ok(rel) || !rel.starts_with(&own) {
+            return Err(bad(format!("{rel:?}: a .png under {own}")));
+        }
+        let path = self.ws.root().join(rel);
+        std::fs::read(&path).map(|b| Response::bytes(200, "image/png", b)).map_err(|_| not_found(format!("no {rel}")))
     }
 
     pub fn build_spec(&self, t: &TrackInfo, target: Target, edits: bool) -> Result<Spec, String> {
