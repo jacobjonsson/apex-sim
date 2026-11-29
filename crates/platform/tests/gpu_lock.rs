@@ -1,12 +1,12 @@
 #![cfg(windows)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use apex_platform::gpu_lock::{DriveLive, Names, acquire_with, drive_live_with};
+use apex_platform::gpu_lock::{DriveLive, GpuLock, Names, acquire_with, drive_live_with};
 
 const CHILD_ENV: &str = "APEX_GPU_LOCK_TEST_CHILD";
 const NAME_ENV: &str = "APEX_GPU_LOCK_TEST_NAME";
@@ -27,6 +27,13 @@ fn child() {
     let names = names_from_env();
     let ready = || println!("ready");
     match what.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["hold", "until-told"] => {
+            let lock = acquire_with(&names, "test child", None).unwrap();
+            ready();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            drop(lock);
+        }
         ["hold", ms] => {
             let lock = acquire_with(&names, "test child", None).unwrap();
             ready();
@@ -49,6 +56,7 @@ fn spawn_child(names: &Names, what: &str) -> Child {
         .args(["child", "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, what)
         .env(NAME_ENV, base)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -66,37 +74,63 @@ fn spawn_child(names: &Names, what: &str) -> Child {
     child
 }
 
+const HOLD_AFTER_ASKED: Duration = Duration::from_millis(400);
+const ASK_TO_WAIT_SLACK: Duration = Duration::from_millis(250);
+
+fn sleep_until(deadline: Instant) {
+    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+}
+
+fn assert_waited_for_the_release(lock: &GpuLock, asked: Instant, released: Instant, got: Instant) {
+    let waited = lock.waited();
+    assert!(got >= released, "took the lock before its holder let go");
+    assert!(waited <= got.duration_since(asked), "waited {waited:?}, longer than the {:?} from asking to getting it", got.duration_since(asked));
+    let hold_left = released.saturating_duration_since(asked);
+    assert!(waited + ASK_TO_WAIT_SLACK >= hold_left, "waited {waited:?} for a holder that let go {hold_left:?} after it asked");
+    assert_eq!(lock.summary(), format!("gpu lock: waited {:.1} s for the GPU", waited.as_secs_f64()));
+}
+
 #[test]
 fn a_second_thread_waits_for_the_first() {
     let names = names("threads");
     let (held_tx, held_rx) = mpsc::channel();
+    let (asked_tx, asked_rx) = mpsc::channel::<Instant>();
     let holder = {
         let names = names.clone();
         thread::spawn(move || {
             let lock = acquire_with(&names, "first", None).unwrap();
             held_tx.send(()).unwrap();
-            thread::sleep(Duration::from_millis(400));
+            sleep_until(asked_rx.recv().unwrap() + HOLD_AFTER_ASKED);
             let released = Instant::now();
             drop(lock);
             released
         })
     };
     held_rx.recv().unwrap();
+    let asked = Instant::now();
+    asked_tx.send(asked).unwrap();
     let second = acquire_with(&names, "second", None).unwrap();
     let got = Instant::now();
     let released = holder.join().unwrap();
-    assert!(got >= released, "the second took the lock before the first let go");
-    assert!(second.waited() >= Duration::from_millis(300), "waited only {:?}", second.waited());
-    assert!(second.summary().starts_with("gpu lock: waited 0."), "{}", second.summary());
+    assert_waited_for_the_release(&second, asked, released, got);
 }
 
 #[test]
 fn a_second_process_waits_for_the_first() {
     let names = names("processes");
-    let mut child = spawn_child(&names, "hold 800");
-    let t0 = Instant::now();
+    let mut child = spawn_child(&names, "hold until-told");
+    let mut stdin = child.stdin.take().unwrap();
+    let asked = Instant::now();
+    let teller = thread::spawn(move || {
+        sleep_until(asked + HOLD_AFTER_ASKED);
+        let told = Instant::now();
+        writeln!(stdin, "release").unwrap();
+        told
+    });
     let lock = acquire_with(&names, "parent", Some(Duration::from_secs(30))).unwrap();
-    assert!(t0.elapsed() >= Duration::from_millis(500), "took the child's lock after {:?}", t0.elapsed());
+    let got = Instant::now();
+    let told = teller.join().unwrap();
+    assert_waited_for_the_release(&lock, asked, told, got);
     assert!(!lock.took_over_abandoned());
     drop(lock);
     assert!(child.wait().unwrap().success());
