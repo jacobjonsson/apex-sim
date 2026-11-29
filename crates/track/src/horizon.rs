@@ -927,7 +927,7 @@ mod tests {
 
     #[test]
     fn procedural_far_land_is_unchanged() {
-        let (file, want) = ("tracks/zandvoort.toml", 0x29848b2bbd4c6bddu64);
+        let (file, want) = ("tracks/zandvoort.toml", 0x11209f7d72c189ddu64);
         let (track, scenery) = load_procedural(file);
         let h = Horizon::build(&track, &scenery);
         let got = procedural_digest(&h);

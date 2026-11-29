@@ -542,7 +542,7 @@ fn zone(track: &Track, runs_out: &[[Option<Run>; 2]], side: usize, (a, b): (isiz
     let varies = |p: &[[f64; 2]]| p.iter().map(|q| q[1]).fold(f64::INFINITY, f64::min) + PROFILE_EVEN < p.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max);
     let profile = if varies(&profile) { profile } else { Vec::new() };
     let band = if surface == RunoffSurface::Gravel { along(&|_, r| Some(r.band)) } else { Vec::new() };
-    let band = if band.iter().any(|q| q[1] >= BAND_MIN) { band } else { Vec::new() };
+    let band = kept_band(band);
     let mut sorted = depths;
     sorted.sort_by(f64::total_cmp);
     let q = |f: f64| sorted.get(((sorted.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(0.0);
@@ -808,9 +808,20 @@ pub fn outlines(track: &Track, origin: (f64, f64)) -> Vec<crate::diagnostics::Ou
     out
 }
 
+
+fn kept_band(band: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    if band.windows(2).any(|w| w[0][1] >= BAND_MIN && w[1][1] >= BAND_MIN) { band } else { Vec::new() }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_band_needs_two_samples_in_a_row() {
+        assert!(kept_band(vec![[0.0, 8.5], [4.0, 0.0], [8.0, 0.0]]).is_empty());
+        assert!(kept_band(vec![[0.0, 2.0], [4.0, 0.5], [8.0, 2.0]]).is_empty());
+        assert_eq!(kept_band(vec![[0.0, 2.0], [4.0, 1.5], [8.0, 0.0]]).len(), 3);
+    }
 
     #[test]
     fn tells_gravel_from_paving_and_grass() {
