@@ -589,6 +589,12 @@ impl Blocked {
     }
 }
 
+pub const POND_DRAWN_TOLERANCE: f64 = 1.0;
+
+pub fn drawn_pond_outline(outline: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    simplify_ring(outline, POND_DRAWN_TOLERANCE)
+}
+
 pub fn simplify_ring(ring: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
     let Some(&first) = ring.first() else { return Vec::new() };
     let far = (0..ring.len()).max_by(|&a, &b| dist2(ring[a], first).total_cmp(&dist2(ring[b], first))).unwrap_or(0);
@@ -651,7 +657,7 @@ pub fn point_in_polygon(p: &[[f64; 2]], x: f64, y: f64) -> bool {
     inside
 }
 
-fn distance_to_polygon(p: &[[f64; 2]], x: f64, y: f64) -> f64 {
+pub fn distance_to_polygon(p: &[[f64; 2]], x: f64, y: f64) -> f64 {
     let n = p.len();
     (0..n)
         .map(|i| {

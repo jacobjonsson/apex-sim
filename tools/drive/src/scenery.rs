@@ -661,8 +661,6 @@ fn prism(footprint: &[[f64; 2]], z0: f64, z1: f64, wall: [f32; 3], roof: [f32; 3
     m
 }
 
-const POND_DRAWN_TOLERANCE: f64 = 1.0;
-
 fn add_ponds(b: &mut Batches, ponds: &[Pond]) {
     if ponds.is_empty() {
         return;
@@ -672,7 +670,7 @@ fn add_ponds(b: &mut Batches, ponds: &[Pond]) {
     let mut centre = Vec3::ZERO;
     for pond in ponds {
         let base = m.vertices.len() as u32;
-        let outline = apex_track::scenery::simplify_ring(&pond.outline, POND_DRAWN_TOLERANCE);
+        let outline = apex_track::scenery::drawn_pond_outline(&pond.outline);
         for p in &outline {
             let at = Vec3::new(p[0], p[1], pond.level);
             centre += at;
