@@ -356,4 +356,5 @@ decision, change its record in the same commit.
 - [The refs check reads both registries, so dropping a reference from the list does not hide a change to it](xtask/refs-registry-union.md)
 - [cargo xtask test runs the test binaries side by side, slowest first, the GPU tests in one lane](xtask/run_tests-parallel-binaries.md)
 - [Sensitivity is a central elasticity per parameter, with the lap ranked only when its response is a slope past a noise floor](xtask/sensitivity-method.md)
+- [Verify --perf previews the Nürburgring too, judged against the GPU budget only](xtask/verify-hills-step.md)
 - [Verify runs from an uncanonicalized root, checks references last, and reports the GPU budget rather than gating it](xtask/xtask-verify.md)
