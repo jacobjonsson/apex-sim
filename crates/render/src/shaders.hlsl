@@ -1193,13 +1193,13 @@ float4 shade_crown(float3 col, float roughness, float3 wpos, float3 ng, float3 p
     bool needles = uv.y > 0.5;
     float size = max(surface.w * (needles ? 0.8 : 1.0), 0.02);
     float clump = noise3(p * 2.0);
-    float3 a = abs(cross(ddx(wpos), ddy(wpos)));
-    float ragged = (clump - 0.5) * 0.5 * max(a.x, max(a.y, a.z));
+    precise float3 a = abs(cross(ddx(wpos), ddy(wpos)));
+    precise float ragged = (clump - 0.5) * 0.5 * max(a.x, max(a.y, a.z));
     bool top = a.z + ragged > max(a.x, a.y);
     bool side_x = a.x + ragged > a.y;
-    float2 q = (top ? p.xy : (side_x ? p.yz + 17.0 * size : p.xz + 41.0 * size)) / size;
-    float fw = max(length(fwidth(q)), 1e-4);
-    float cover = 1.0;
+    precise float2 q = (top ? p.xy : (side_x ? p.yz + 17.0 * size : p.xz + 41.0 * size)) / size;
+    precise float fw = max(length(fwidth(q)), 1e-4);
+    precise float cover = 1.0;
     cut = float3(cover, clump, 1.0);
     [branch] if (bark)
         return shade(col, roughness, 0.0, 0.0, float3(0.0, 0.0, 0.0), wpos, ng);
@@ -1207,7 +1207,7 @@ float4 shade_crown(float3 col, float roughness, float3 wpos, float3 ng, float3 p
     float2 leaf = float2(0.5, 0.5);
     [branch] if (far_weight < 1.0)
     {
-        float d = nearest_leaf(q, needles, true, 1.0, 0.0, leaf);
+        precise float d = nearest_leaf(q, needles, true, 1.0, 0.0, leaf);
         cover = lerp(saturate(0.5 - d / fw), 1.0, far_weight);
         cut = float3(cover, clump, lerp(leaf.x, 1.0, far_weight));
         leaf = lerp(leaf, float2(0.5, 0.5), far_weight);
@@ -1327,10 +1327,10 @@ float haze_cover(float3 ng, float3 v, float3 p, float footprint, float kind, flo
 
 uint haze_mask(float cover, float3 p, float footprint)
 {
-    float level = floor(log2(max(0.5 * footprint, 1.0 / 4096.0)));
-    float cell = exp2(level);
-    float wrap = 1000.0 / cell;
-    float3 c = floor(p / cell);
+    precise float level = floor(log2(max(0.5 * footprint, 1.0 / 4096.0)));
+    precise float cell = exp2(level);
+    precise float wrap = 1000.0 / cell;
+    precise float3 c = floor(p / cell);
     c.xy -= wrap * floor(c.xy / wrap);
     uint3 u = (uint3)(int3)c;
     return hashed_mask(cover, pcg(u.x + pcg(u.y + pcg(u.z + pcg((uint)(int)level + 64u)))));
@@ -1376,11 +1376,11 @@ float4 ps_haze(PSHazeIn i, out uint coverage : SV_Coverage) : SV_Target
 {
     if (diagnosing())
         discard;
-    float3 p = i.wpos + float3(camera.xy, camera.z);
-    float footprint = length(fwidth(p));
+    precise float3 p = i.wpos + float3(camera.xy, camera.z);
+    precise float footprint = length(fwidth(p));
     float3 v = -i.wpos / max(length(i.wpos), 1e-6);
     float clumps;
-    float cover = haze_cover(normalize(i.nrm), v, p, footprint, i.uv.y, i.coarse, clumps);
+    precise float cover = haze_cover(normalize(i.nrm), v, p, footprint, i.uv.y, i.coarse, clumps);
     coverage = haze_mask(cover, p, footprint);
     if (coverage == 0)
         discard;
@@ -1392,15 +1392,15 @@ float4 ps_haze(PSHazeIn i, out uint coverage : SV_Coverage) : SV_Target
 float4 ps_crown(PSIn i, out uint coverage : SV_Coverage) : SV_Target
 {
     float3 ng = normalize(i.nrm);
-    float3 cut;
-    float3 p = i.wpos + float3(camera.xy, camera.z);
+    precise float3 cut;
+    precise float3 p = i.wpos + float3(camera.xy, camera.z);
     float4 c = shade_crown(base.rgb * i.col, base.w, i.wpos, ng, p, i.uv, cut);
     float3 v = -i.wpos / max(length(i.wpos), 1e-6);
-    float edge = 1.0 - abs(dot(ng, v)) + 0.3 * (cut.y - 0.5);
-    float rim = smoothstep(0.3, 0.4, edge);
-    float thin = 0.7 * smoothstep(0.4, 0.7, edge);
-    float cover = max(cut.x * step(thin, cut.z), 1.0 - rim);
-    float footprint = length(fwidth(i.wpos));
+    precise float edge = 1.0 - abs(dot(ng, v)) + 0.3 * (cut.y - 0.5);
+    precise float rim = smoothstep(0.3, 0.4, edge);
+    precise float thin = 0.7 * smoothstep(0.4, 0.7, edge);
+    precise float cover = max(cut.x * step(thin, cut.z), 1.0 - rim);
+    precise float footprint = length(fwidth(i.wpos));
     coverage = (1u << MSAA_SAMPLES) - 1u;
     [branch] if (cover < 1.0)
         coverage = haze_mask(cover, p, footprint);
