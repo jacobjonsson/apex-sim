@@ -1,5 +1,5 @@
 use apex_core::fmath::PortableMath;
-use crate::fixtures::{Action, Batch, Camera, Scene, Sequence};
+use crate::fixtures::{Action, Batch, Camera, Roll, Scene, Sequence};
 use crate::quality::Quality;
 use crate::scene::Snapshot;
 use apex_core::math::{Quat, Vec3};
@@ -16,12 +16,14 @@ use super::AnyResult;
 use super::config::render_only_config;
 use super::display::{DisplayArgs, Hold, Shot, ShotView};
 use super::render_loop::{RenderReport, render_loop};
-use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, Shared, handoffs, repeatable_steps};
+use super::shared::{PHYSICS_HZ, REPEATABLE_FPS, REPEATABLE_FRAME_STEPS, Shared, handoffs, repeatable_steps};
 use super::venue::{TireStart, Venue};
 
 pub(crate) const MANIFEST: &str = "manifest.json";
 const SPARE_FRAMES: f64 = 4.0;
 const WARMUP_FRAMES: u64 = 8;
+const ROLL_THROTTLE_PER_M_S: f64 = 0.5;
+const ROLL_BRAKE_PER_M_S: f64 = 0.2;
 
 pub(crate) fn command(action: &Action) -> AnyResult<()> {
     match action {
@@ -145,7 +147,8 @@ fn scene_json(scene: &Scene, dir: &Path, r: &RenderReport, plan: &Plan) -> AnyRe
         files.push(json!({ "buffer": buffer, "what": what, "file": name, "sha256": apex_evidence::sha256::of_bytes(&bytes), "bytes": bytes.len(), "sequence_frame": k, "t_s": f.t, "render_frame": f.frame }));
     }
     let sequence = scene.sequence.map(|q| {
-        json!({ "frames": q.frames, "dt_s": q.dt, "speed_m_s": q.speed, "turn_deg_s": q.turn_deg_s, "render_frames_apart": plan.every, "warmup_frames": WARMUP_FRAMES, "first_t_s": plan.frames.first().map(|f| f.t) })
+        let roll = q.roll.map(|r| json!({ "speed_m_s": r.speed, "steer_deg": r.steer_deg, "run_up_s": r.run_up, "from_step": plan.roll.map(|(step, _)| step) }));
+        json!({ "frames": q.frames, "dt_s": q.dt, "speed_m_s": q.speed, "turn_deg_s": q.turn_deg_s, "roll": roll, "render_frames_apart": plan.every, "warmup_frames": WARMUP_FRAMES, "first_t_s": plan.frames.first().map(|f| f.t) })
     });
     let unavailable: Vec<Value> = apex_render::Diagnostic::UNAVAILABLE.iter().map(|(b, why)| json!({ "buffer": b, "why": why })).collect();
     Ok(json!({
@@ -265,6 +268,17 @@ pub(crate) struct Plan {
     pub(crate) seconds: f64,
     pub(crate) frames: Vec<FrameAt>,
     pub(crate) every: u64,
+    pub(crate) roll: Option<(u64, Roll)>,
+}
+
+fn controls(parked: &Controls, roll: Option<(u64, Roll)>, step: u64, forward: f64) -> Controls {
+    match roll {
+        Some((from, r)) if step >= from => {
+            let short = r.speed - forward;
+            Controls { steering_wheel_angle: r.steer_deg.to_radians(), throttle: (ROLL_THROTTLE_PER_M_S * short).clamp(0.0, 1.0), brake: (-ROLL_BRAKE_PER_M_S * short).clamp(0.0, 1.0), clutch: None }
+        }
+        _ => *parked,
+    }
 }
 
 fn frame_time() -> f64 {
@@ -287,10 +301,13 @@ pub(crate) fn plan(scene: &Scene, track: &Track, dir: &Path) -> AnyResult<Plan> 
         .map(|&d| Shot { at: scene.settle, until: scene.settle, min_steer: 0.0, path: dir.join(format!("{}.png", d.name())), view: still_view, wheel_left: false, diagnostic: d })
         .collect();
     let mut seconds = scene.settle + (diagnostics.len() as f64 + SPARE_FRAMES) / f64::from(REPEATABLE_FPS);
-    let Some(q) = &scene.sequence else { return Ok(Plan { shots, hold: Hold::default(), seconds, frames: Vec::new(), every: 0 }) };
+    let Some(q) = &scene.sequence else { return Ok(Plan { shots, hold: Hold::default(), seconds, frames: Vec::new(), every: 0, roll: None }) };
     let ft = frame_time();
     let every = render_frames_apart(q)?;
-    let first = (scene.settle / ft).ceil() as u64 + diagnostics.len() as u64 + 1 + WARMUP_FRAMES;
+    let after_stills = (scene.settle / ft).ceil() as u64 + diagnostics.len() as u64 + 1;
+    let run_up = q.roll.map_or(0, |r| (r.run_up / ft).round() as u64);
+    let roll = q.roll.map(|r| (after_stills * REPEATABLE_FRAME_STEPS, r));
+    let first = after_stills + run_up + WARMUP_FRAMES;
     let from = first - WARMUP_FRAMES;
     let last = first + (q.frames as u64 - 1) * every;
     let views: Vec<ShotView> = (from..=last).map(|f| gliding_view(&moved(scene.camera, q, (f as f64 - first as f64) * ft), track)).collect();
@@ -303,7 +320,7 @@ pub(crate) fn plan(scene: &Scene, track: &Track, dir: &Path) -> AnyResult<Plan> 
         frames.push(FrameAt { frame: f, t: f as f64 * ft });
     }
     seconds = seconds.max((last as f64 + SPARE_FRAMES) * ft);
-    Ok(Plan { shots, hold: Hold { from_frame: from, views }, seconds, frames, every })
+    Ok(Plan { shots, hold: Hold { from_frame: from, views }, seconds, frames, every, roll })
 }
 
 fn shoot(scene: &Scene, dir: &Path) -> AnyResult<(RenderReport, Plan)> {
@@ -315,7 +332,7 @@ fn shoot(scene: &Scene, dir: &Path) -> AnyResult<(RenderReport, Plan)> {
     let display = DisplayArgs { hold: std::mem::take(&mut plan.hold), ..display_args(scene, dir)? };
     let (spot, yaw) = place(&track, scene.at.s, scene.at.offset);
     let steer = scene.at.steer_deg.to_radians();
-    let seconds = plan.seconds;
+    let (seconds, roll) = (plan.seconds, plan.roll);
     let shared = Arc::new(Shared::default());
     let (mut to_render, from_physics) = handoffs();
     let physics = {
@@ -323,7 +340,8 @@ fn shoot(scene: &Scene, dir: &Path) -> AnyResult<(RenderReport, Plan)> {
         thread::Builder::new().name("physics".into()).spawn(move || -> AnyResult<()> {
             let mut car = venue.new_car();
             car.place(spot.x, spot.y, yaw);
-            let c = Controls { steering_wheel_angle: steer, throttle: 0.0, brake: 1.0, clutch: None };
+            let parked = Controls { steering_wheel_angle: steer, throttle: 0.0, brake: 1.0, clutch: None };
+            let mut c = parked;
             let mut out = CarOutput::default();
             let mut snap = Snapshot::of(&car, &out, &c, 0.0, &Snapshot::default());
             to_render.snapshot.publish(&snap);
@@ -335,6 +353,12 @@ fn shoot(scene: &Scene, dir: &Path) -> AnyResult<(RenderReport, Plan)> {
             while !shared.stop.load(Ordering::SeqCst) && steps < total {
                 let Some(wanted) = shared.wanted_steps(steps) else { break };
                 while steps < wanted.min(total) {
+                    if let Some((from, r)) = roll
+                        && from == steps
+                    {
+                        car.set_speed(r.speed);
+                    }
+                    c = controls(&parked, roll, steps, car.body_velocity().x);
                     out = car.step(&c, dt);
                     steps += 1;
                 }
@@ -407,6 +431,21 @@ mod tests {
         }
         assert!(p.hold.view(p.hold.from_frame - 1).is_none() && p.hold.view(p.frames.last().unwrap().frame + 1).is_none());
         assert!(render_frames_apart(&Sequence { dt: 0.03, ..q }).is_err(), "30 ms is not a whole number of 4 ms frames");
+        assert!(p.roll.is_none(), "the car stays parked unless the sequence rolls it");
+        let rolling = scenes.iter().find(|s| s.sequence.is_some_and(|q| q.roll.is_some())).unwrap();
+        let r = rolling.sequence.and_then(|q| q.roll).unwrap();
+        let p = plan(rolling, &track, Path::new("x")).unwrap();
+        let (from, _) = p.roll.unwrap();
+        let stills = rolling.diagnostics().unwrap().len();
+        assert!(p.shots[..stills].iter().all(|s| s.at < from as f64 / f64::from(PHYSICS_HZ)), "the stills are of the car parked");
+        let run_up = (p.hold.from_frame * REPEATABLE_FRAME_STEPS - from) as f64 / f64::from(PHYSICS_HZ);
+        assert!((run_up - r.run_up).abs() < 1e-9, "{run_up} s of run-up");
+        let parked = Controls { steering_wheel_angle: 0.1, throttle: 0.0, brake: 1.0, clutch: None };
+        assert_eq!(controls(&parked, p.roll, from - 1, 0.0), parked);
+        let slow = controls(&parked, p.roll, from, r.speed - 1.0);
+        assert!(slow.throttle > 0.0 && slow.brake == 0.0 && slow.steering_wheel_angle == r.steer_deg.to_radians());
+        let fast = controls(&parked, p.roll, from + 10, r.speed + 1.0);
+        assert!(fast.throttle == 0.0 && fast.brake > 0.0);
         let still = scenes.iter().find(|s| s.sequence.is_none()).unwrap();
         let p = plan(still, &track, Path::new("x")).unwrap();
         assert!(p.frames.is_empty() && p.hold.views.is_empty());

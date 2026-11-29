@@ -25,6 +25,12 @@
 #          the lap) or turn_deg_s (an orbit camera turns round the car).
 #          Every render frame from 8 before the first to the last uses
 #          the moving camera, so the renderer's history is the camera's.
+#          roll = { speed, steer_deg, run_up } sets the car rolling right
+#          after the stills: at speed (m/s), the steering wheel at
+#          steer_deg, its throttle and brake holding that speed, for
+#          run_up seconds (2 by default) before the first warm-up frame,
+#          so its spray, dust and wheels are under way; an orbit camera
+#          rides along with it.
 
 [[scene]]
 name = "ff1600_front34"
@@ -97,3 +103,23 @@ at = { s = 4200 }
 camera = { kind = "track", s = 4120, offset = 9, height = 1.5, look_s = 4160, look_offset = -2, look_height = 1.0, fov_deg = 50 }
 size = [1280, 720]
 sequence = { frames = 8, dt = 0.032, speed = 15 }
+
+[[scene]]
+name = "ff1600_wet_rolling"
+about = "a sequence: the FF1600 rolling at 30 m/s down the wet main straight, seen from behind on the left riding along: spray and mist off the tires, the turning wheels, the rain light, rain streaks, 8 frames 32 ms apart, for flicker, ghosting and spray that pops"
+at = { s = 3980 }
+camera = { kind = "orbit", bearing_deg = 155, distance = 7.0, height = 1.4, target = [-0.8, 0.0, 0.0] }
+weather = { clouds = 0.9, visibility_km = 8, rain = 0.6, wetness = 0.8 }
+size = [1280, 720]
+sequence = { frames = 8, dt = 0.032, roll = { speed = 30 } }
+
+[[scene]]
+name = "ff1600_dusk_rolling"
+about = "a sequence: the FF1600 rolling at 25 m/s down the dry main straight at dusk, the sun down and the car lit by the sky alone, seen side on riding along: the turning wheels and their spokes in low light, the guardrail streaming past, 8 frames 32 ms apart, for wheel aliasing, noise and ghosting in the dark"
+at = { s = 3980 }
+camera = { kind = "orbit", bearing_deg = 75, distance = 5.5, height = 0.6, target = [0.0, 0.0, -0.1] }
+clock = { date = "08-20", time = "21:00" }
+weather = { clouds = 0.3 }
+settings = { auto_exposure = true }
+size = [1280, 720]
+sequence = { frames = 8, dt = 0.032, roll = { speed = 25 } }
