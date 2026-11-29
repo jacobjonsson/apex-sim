@@ -1181,8 +1181,10 @@ pub(crate) fn intensity_edge(p: P, dir: P, source: &EdgeSource) -> Option<f64> {
     }
     let bright = (t.brighter_factor * level).max(level + t.brighter_by);
     let step = (6..prof.len() - 16).find(|&k| prof[k..k + 5].iter().all(|&v| v > bright))?;
-    let half = 0.5 * (level + median(&prof[step + 6..step + 16]));
-    let mut j = step;
+    let beyond = median(&prof[step + 6..step + 16]);
+    let (start, top) = if beyond > bright { (step, beyond) } else { bright_mark(&prof, bright, STEP)? };
+    let half = 0.5 * (level + top);
+    let mut j = start;
     while j > 1 && prof[j - 1] > half {
         j -= 1;
     }
@@ -1190,6 +1192,16 @@ pub(crate) fn intensity_edge(p: P, dir: P, source: &EdgeSource) -> Option<f64> {
     let f = if b > a { ((half - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
     let edge = (j as f64 - 1.0 + f) * STEP;
     (INTENSITY_MIN..=INTENSITY_MAX).contains(&edge).then_some(edge)
+}
+
+const MARK_MIN_SAMPLES: usize = 2;
+const MARK_NEAREST: f64 = 3.0;
+
+fn bright_mark(prof: &[f64], bright: f64, step: f64) -> Option<(usize, f64)> {
+    let start = (6..prof.len()).find(|&k| prof[k..].iter().take(MARK_MIN_SAMPLES).filter(|&&v| v > bright).count() == MARK_MIN_SAMPLES)?;
+    let mut mark: Vec<f64> = prof[start..].iter().copied().take_while(|&v| v > bright).collect();
+    mark.sort_by(f64::total_cmp);
+    (start as f64 * step >= MARK_NEAREST).then_some((start, mark[mark.len() / 2]))
 }
 
 fn fill_gaps(v: &[Option<f64>], default: f64) -> Vec<f64> {
@@ -1935,6 +1947,27 @@ mod tests {
         let grass_first = strip(|x| if x < 3.5 { 2.0 } else if (6.0..6.6).contains(&x) { 60.0 } else { 30.0 });
         assert_eq!(barrier_face(p, dir, 6.4, &photo(&grass_first)), None, "grass before the wall: no asphalt up to its face");
         assert_eq!(face_on_ray(p, dir, std::slice::from_ref(&line), &photo(&grass_first)), Some(Face { at: 6.0, on_photo: false, cap: 0 }));
+    }
+
+    #[test]
+    fn a_kerb_before_dark_ground_is_measured_against_itself() {
+        let kerb = strip(|x| match x {
+            x if x < 8.0 => 1.0,
+            x if x < 9.5 => 50.0,
+            _ => 0.0,
+        });
+        let (p, dir) = ((0.0, 0.0), (1.0, 0.0));
+        let found = intensity_edge(p, dir, &photo(&kerb)).unwrap();
+        assert!((found - 8.0).abs() < 0.15, "the kerb's inner side: {found:.2}");
+        let roof = strip(|x| match x {
+            x if x < 2.0 => 1.0,
+            x if x < 3.5 => 50.0,
+            _ => 0.0,
+        });
+        assert_eq!(intensity_edge(p, dir, &photo(&roof)), None, "a bright roof by the centre, its shadow beyond: no edge");
+        let grass = strip(|x| if x < 8.0 { 1.0 } else if x < 9.5 { 50.0 } else { 30.0 });
+        let past = intensity_edge(p, dir, &photo(&grass)).unwrap();
+        assert!((past - 8.0).abs() < 0.15, "bright ground beyond: the step as before: {past:.2}");
     }
 
     #[test]
