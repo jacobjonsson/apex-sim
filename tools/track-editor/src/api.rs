@@ -546,6 +546,12 @@ mod tests {
         std::fs::write(&summary, r#"{"lap_m": 4256.0}"#).unwrap();
         let (st, v) = call(&addr, "GET", "/api/track/zandvoort/summary?target=preview", "");
         assert_eq!((st, &v["summary"]["lap_m"]), (200, &Value::from(4256.0)));
+        let previewed = || server.ws.tracks().iter().find(|t| t.id == "zandvoort").map(|t| t.previewed);
+        assert_eq!(previewed(), Some(false));
+        let preview = server.ws.preview_dir("zandvoort");
+        std::fs::create_dir_all(&preview).unwrap();
+        std::fs::write(preview.join("zandvoort.toml"), "").unwrap();
+        assert_eq!(previewed(), Some(true), "a preview build opens in the editor before it is applied");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

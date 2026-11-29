@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   projection, metres, polylineLength, toggleWay, chainLap, candidateOrder, lapRecipe, nearestOnPolyline,
-  distanceToPolyline, bboxAround, growBox, lengthCheck, slug, validId, fmtBytes, hostsOf,
+  distanceToPolyline, bboxAround, growBox, lengthCheck, slug, validId, fmtBytes, hostsOf, splitWays, piecesByWay, normalizeOrder,
 } from '../wizard-logic.js';
+import { readFileSync } from 'node:fs';
 
 /**
  * A square lap of four ways round 0.001 deg (~111 m a side at the equator):
@@ -131,4 +132,29 @@ test('boxes, lengths, ids and sizes', () => {
     { url: 'https://overpass-api.de/api/interpreter', action: 'keep (already on disk)', bytes: 7 },
   ]);
   assert.deepEqual(hosts, [{ host: 'environment.data.gov.uk', files: 2, bytes: 15 }]);
+});
+
+test("Paul Ricard's F1 lap leaves the Mistral straight part-way and comes back", () => {
+  const text = readFileSync(new URL('../../testdata/overpass_paul_ricard.json', import.meta.url), 'utf8');
+  const ways = JSON.parse(text).elements.filter((e) => e.type === 'way').map((e) => ({
+    id: e.id, role: 'raceway', oneway: (e.tags || {}).oneway === 'yes', nodes: e.nodes, points: e.geometry.map((g) => [g.lat, g.lon]),
+  }));
+  const pieces = splitWays(ways);
+  const byWay = piecesByWay(pieces);
+  const mistral = 686705519;
+  assert.deepEqual(byWay.get(mistral).map((p) => p.key), [1, 2, 3, 4, 5].map((k) => `${mistral}/${k}`));
+  const map = new Map(pieces.map((p) => [p.key, p]));
+  const f1 = [686705499, 1209342415, 790806550, 790806552, 686705508, 686705513, 686705515, 686705517, 1209342418, mistral, 1568166487, 229454180, mistral, 229454179, 1282557464, 1282552677, 686700676, 686700678, 686700682, 686700685, 686700689, 686700844, 686705495, 686705498];
+  const legs = f1.map((id, k) => (id !== mistral ? { id } : k < 12 ? { id, from: 2378307888, to: 2380513759 } : { id, from: 2380513739, to: 1710359723 }));
+  const order = candidateOrder({ ways: legs }, byWay);
+  assert.deepEqual(order.filter((k) => k.startsWith(String(mistral))), [`${mistral}/1`, `${mistral}/5`]);
+  const lap = chainLap(map, order);
+  assert.equal(lap.closed, true, `${lap.breaks}`);
+  assert.ok(Math.abs(lap.length / 5842 - 1) < 0.003, `${lap.length}`);
+  assert.deepEqual(lapRecipe(lap, map, { startNode: 2255501646 }), { mode: 'ways', ways: f1, start_node: 2255501646 });
+  const a1 = f1.filter((id, k) => id !== 1568166487 && id !== 229454180 && !(id === mistral && k > 11)).map((id) => ({ id }));
+  const lapA = chainLap(map, candidateOrder({ ways: a1 }, byWay));
+  assert.equal(lapA.closed, true);
+  assert.ok(Math.abs(lapA.length - 5771) < 2, `${lapA.length}`);
+  assert.deepEqual(normalizeOrder([mistral, '686705499/2', 686705513], pieces, byWay), [...byWay.get(mistral).map((p) => p.key), '686705499/2', '686705513']);
 });

@@ -85,19 +85,44 @@ pub fn parse_relations(text: &str) -> Result<Vec<Relation>, String> {
 
 pub fn chain(ways: &[Way], ids: &[u64]) -> Result<Vec<(f64, f64)>, String> {
     let find = |id: u64| ways.iter().find(|w| w.id == id).ok_or(format!("way {id} is not in the outline file"));
-    let mut out: Vec<(f64, f64)> = Vec::new();
-    for (k, &id) in ids.iter().enumerate() {
-        let w = find(id)?;
+    let list = ids.iter().map(|&id| find(id)).collect::<Result<Vec<_>, _>>()?;
+    for w in &list {
         if w.nodes.len() != w.points.len() || w.points.len() < 2 {
-            return Err(format!("way {id}: needs node ids and at least two points"));
+            return Err(format!("way {}: needs node ids and at least two points", w.id));
         }
-        let next = find(ids[(k + 1) % ids.len()])?;
-        if w.nodes.last() != next.nodes.first() {
-            return Err(format!("way {id} ({}) does not end where way {} starts", w.tag("name").unwrap_or("unnamed"), next.id));
+    }
+    let n = list.len();
+    let mut entry = vec![0usize; n];
+    let mut exit = vec![0usize; n];
+    for pass in 0..2 {
+        for k in 0..n {
+            let (w, next) = (list[k], list[(k + 1) % n]);
+            match hand_over(w, entry[k], next, n == 1) {
+                Some((out, into)) => {
+                    exit[k] = out;
+                    entry[(k + 1) % n] = into;
+                }
+                None if pass == 0 => {}
+                None => return Err(format!("way {} ({}) does not end where way {} starts, nor meet it further on", w.id, w.tag("name").unwrap_or("unnamed"), next.id)),
+            }
         }
-        out.extend_from_slice(&w.points[..w.points.len() - 1]);
+    }
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for k in 0..n {
+        out.extend_from_slice(&list[k].points[entry[k]..exit[k]]);
     }
     Ok(out)
+}
+
+fn hand_over(w: &Way, entry: usize, next: &Way, alone: bool) -> Option<(usize, usize)> {
+    let last = w.nodes.len() - 1;
+    if w.nodes[last] == next.nodes[0] && entry < last {
+        return Some((last, 0));
+    }
+    if alone || w.id == next.id {
+        return None;
+    }
+    (entry + 1..=last).find_map(|k| next.nodes.iter().position(|&m| m == w.nodes[k]).filter(|&j| j + 1 < next.nodes.len()).map(|j| (k, j)))
 }
 
 #[cfg(test)]
@@ -122,6 +147,21 @@ mod tests {
         assert!(chain(&ways, &[1]).unwrap_err().contains("does not end"));
         assert!(chain(&ways, &[1, 3]).unwrap_err().contains("not in"));
         assert!(parse("{\"remark\": \"busy\"}").is_err());
+    }
+
+    #[test]
+    fn a_lap_leaves_a_way_part_way_and_comes_back() {
+        let text = r#"{"elements": [
+            {"type": "way", "id": 1, "nodes": [10, 11, 12, 13, 14], "geometry": [{"lat": 0.0, "lon": 0.0}, {"lat": 0.0, "lon": 1.0}, {"lat": 0.0, "lon": 2.0}, {"lat": 0.0, "lon": 3.0}, {"lat": 0.0, "lon": 4.0}]},
+            {"type": "way", "id": 2, "nodes": [11, 20, 13], "geometry": [{"lat": 0.0, "lon": 1.0}, {"lat": 0.5, "lon": 2.0}, {"lat": 0.0, "lon": 3.0}]},
+            {"type": "way", "id": 3, "nodes": [14, 30, 10], "geometry": [{"lat": 0.0, "lon": 4.0}, {"lat": -1.0, "lon": 2.0}, {"lat": 0.0, "lon": 0.0}]}
+        ]}"#;
+        let ways = parse(text).unwrap();
+        let p = chain(&ways, &[1, 2, 1, 3]).unwrap();
+        assert_eq!(p, vec![(0.0, 0.0), (0.0, 1.0), (0.5, 2.0), (0.0, 3.0), (0.0, 4.0), (-1.0, 2.0)]);
+        assert_eq!(chain(&ways, &[2, 1, 3, 1]).unwrap().len(), 6);
+        assert_eq!(chain(&ways, &[1, 3]).unwrap().len(), 6);
+        assert!(chain(&ways, &[1, 1, 3]).unwrap_err().contains("does not end"));
     }
 
     #[test]

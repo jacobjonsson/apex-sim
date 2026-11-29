@@ -40,6 +40,7 @@ pub struct TrackInfo {
     pub raw: Option<String>,
     pub has_raw: bool,
     pub built: bool,
+    pub previewed: bool,
     pub epsg: Option<u32>,
     pub country: Option<String>,
     pub layout: Option<String>,
@@ -112,10 +113,12 @@ impl Workspace {
         let rel = |p: &Path| p.strip_prefix(self.data.parent().unwrap_or(Path::new("."))).unwrap_or(p).to_string_lossy().replace('\\', "/");
         let info = |id: String, name: String, file: String, recipe: Option<&(PathBuf, Recipe)>, country: Option<String>, layout: Option<String>| {
             let raw = recipe.map(|(_, r)| self.data.join(&r.raw));
+            let previewed = Path::new(&file).file_name().is_some_and(|f| self.preview_dir(&id).join(f).is_file());
             TrackInfo {
                 id,
                 name,
                 built: self.data.join(&file).exists(),
+                previewed,
                 frozen: frozen_in(&references, &file),
                 file,
                 recipe: recipe.map(|(p, _)| rel(p)),
