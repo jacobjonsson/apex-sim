@@ -1,3 +1,8 @@
+# Hand edits on top of the recipe's measurements (every build applies them,
+# track-editor build; see tools/track-import/src/edits.rs). Positions on the recipe's
+# source grid: [easting, northing] in metres. Written by track-editor; edit by
+# hand or with the editor.
+
 [[edge]]
 id = "e2"
 enabled = false
@@ -26,7 +31,6 @@ points = [
     [98050.13, 489222.66],
     [98041.68, 489224.96],
 ]
-
 
 [[edge]]
 id = "e3"
@@ -116,26 +120,6 @@ points = [
     [97827.98, 489239.83],
 ]
 
-[[runoff]]
-id = "r1"
-note = "APE-364: the MSC logo beyond T10's kerb, s 2440-2507 left, is painted paving (uniform blue-grey #4e6265 in the photo, the logo's letters white on it), not grass: paved run-off from the kerb out to 17.9-23 m from the centreline (median 11 m beyond the kerb strip once e2 has moved the edge), short of the catch fence at 22-24 m"
-action = "set"
-side = "left"
-from = [98071.74, 489172.55]
-to = [98054.85, 489217.59]
-surface = "asphalt"
-depth = 11.0
-
-[[runoff]]
-id = "r2"
-note = "APE-364: the Rolex logo inside Kumho, s 3415-3502 right, is painted paving (uniform green #557260 with the logo's yellow letters; grass beyond is lighter and mottled), not grass: paved run-off from the kerb out to 18-19.5 m from the centreline at s 3420-3480, 13.5-15 m at s 3490-3500 (median 12 m beyond the kerb strip), inside the catch fence at 19-21 m"
-action = "set"
-side = "right"
-from = [97487.50, 488897.59]
-to = [97445.74, 488846.16]
-surface = "asphalt"
-depth = 12.0
-
 [[edge]]
 id = "e6"
 note = "APE-488: the left edge on the run to the line, s 3965-4215, on the inner side of the painted edge line, the line itself outside the asphalt (trace --line --line-side inner: 6.26-6.38 m from the centreline, median 6.31, wherever the trucks parked on the grid leave it visible; Jacob found the outer side too wide). The photo edge search stops at the truck roofs and shadows here (measured 2.2-7.8 m), so the build held the edge at the straight limit, 6.25 m"
@@ -201,6 +185,48 @@ points = [
     [97394.71, 489354.24],
     [97398.62, 489363.45],
 ]
+
+[[edge]]
+id = "e8"
+note = "APE-492: the left edge before the S after Mastersbocht, s 2340-2410, on the inner side of the painted edge line (trace --line --line-side inner, found on 15 of 15 sections, 6.31-7.31 m from the centreline). A white trailer and its shadow stand on the left of the track at s 2365-2385 in the 2024 photo; the photo edge search read the trailer's roof as the verge (2.0-2.6 m), so the build ran the edge 0.65 m inside the line on average, 1.35 m at the most"
+side = "left"
+points = [
+    [97995.34, 489128.94],
+    [98000.10, 489130.02],
+    [98004.85, 489131.18],
+    [98009.57, 489132.40],
+    [98014.20, 489133.71],
+    [98018.79, 489135.13],
+    [98023.31, 489136.64],
+    [98027.81, 489138.25],
+    [98032.37, 489139.95],
+    [98036.95, 489141.72],
+    [98041.56, 489143.53],
+    [98046.15, 489145.44],
+    [98050.58, 489147.45],
+    [98054.79, 489149.55],
+    [98058.70, 489151.82],
+]
+
+[[runoff]]
+id = "r1"
+note = "APE-364: the MSC logo beyond T10's kerb, s 2440-2507 left, is painted paving (uniform blue-grey #4e6265 in the photo, the logo's letters white on it), not grass: paved run-off from the kerb out to 17.9-23 m from the centreline (median 11 m beyond the kerb strip once e2 has moved the edge), short of the catch fence at 22-24 m"
+action = "set"
+side = "left"
+from = [98071.74, 489172.55]
+to = [98054.85, 489217.59]
+surface = "asphalt"
+depth = 11.0
+
+[[runoff]]
+id = "r2"
+note = "APE-364: the Rolex logo inside Kumho, s 3415-3502 right, is painted paving (uniform green #557260 with the logo's yellow letters; grass beyond is lighter and mottled), not grass: paved run-off from the kerb out to 18-19.5 m from the centreline at s 3420-3480, 13.5-15 m at s 3490-3500 (median 12 m beyond the kerb strip), inside the catch fence at 19-21 m"
+action = "set"
+side = "right"
+from = [97487.50, 488897.59]
+to = [97445.74, 488846.16]
+surface = "asphalt"
+depth = 12.0
 
 [pit_lane]
 note = "APE-488: the entry moved from s 3957 to s 4000, where the photo shows the pit-entry strip starting to open off the right edge between the edge line and the diverging guard rail (the rail 7.3 m from the centreline at s 4000, 8.9 m at s 4020, 11.6 m at s 4050; Jacob found s 4025 too late). OpenStreetMap way 38144527 joins the lap at s 3957, so the built lane crossed the right half of the track and the rail for 90 m. Its nodes from s 4052 to the exit are kept (WGS84 to RD New as the importer does). inner: the painted line that bounds the gore at the entry, the lane's inner side (read off the photo in track-editor section every 2-10 m: it leaves the edge line at s 4052, 14.0 m right of the centreline at s 4104-4112 beside the pit wall's nose, 9.8 m by s 4146, 2.8 m off the pit wall)"
