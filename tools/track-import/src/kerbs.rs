@@ -39,6 +39,8 @@ pub const PDOK_LEVELS: Levels = Levels { white_min: 200, white_spread: 25, paint
 
 pub const RLP_LEVELS: Levels = Levels { white_min: 165, white_spread: 22, paint_min: 140, over_blue: 22, over_green: 15 };
 
+pub const IGN_LEVELS: Levels = Levels { white_min: 200, white_spread: 25, paint_min: 160, over_blue: 8, over_green: 20 };
+
 impl Levels {
     fn white(self, [r, g, b]: [u8; 3]) -> bool {
         let (lo, hi) = (r.min(g).min(b), r.max(g).max(b));
@@ -661,6 +663,22 @@ mod tests {
         assert_eq!(runs(&on("#.##.....#"), 1), vec![(9, 13)]);
         assert_eq!(runs(&on("....."), 3), vec![]);
         assert_eq!(runs(&on("####"), 0), vec![(0, 3)]);
+    }
+
+    #[test]
+    fn ign_levels_find_magny_cours_pink_kerbs() {
+        let pink = [[201, 172, 187], [188, 159, 175], [183, 143, 148], [227, 189, 210], [198, 158, 182], [224, 186, 207]];
+        for p in pink {
+            assert!(IGN_LEVELS.paint(p), "kerb paint {p:?}");
+            assert!(!PDOK_LEVELS.paint(p), "PDOK's levels miss {p:?}");
+        }
+        for w in [[242, 241, 239], [244, 240, 239], [241, 242, 244], [210, 219, 214]] {
+            assert!(IGN_LEVELS.white(w), "kerb white {w:?}");
+        }
+        let around = [[85, 99, 112], [97, 81, 92], [150, 140, 128], [180, 178, 164], [184, 197, 203], [129, 181, 205], [172, 163, 152], [188, 187, 182], [136, 129, 121]];
+        for p in around {
+            assert!(!IGN_LEVELS.paint(p) && !IGN_LEVELS.white(p), "asphalt, verge or blue paint {p:?}");
+        }
     }
 
     #[test]
