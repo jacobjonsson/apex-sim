@@ -74,11 +74,11 @@ impl Livery {
 pub fn paint_material(layer: u16) -> Material {
     let mut m = Material::paint([1.0; 3], 1.0);
     m.metallic = 1.0;
-    m.textured(TextureLayers { color: Some(layer), orm: Some(0), normal: Some(0) })
+    m.textured(TextureLayers { color: Some(layer), orm: Some(0), normal: Some(0), glow: None })
 }
 
 pub fn tire_material(layer: u16) -> Material {
-    Material::glossy([1.0; 3], 1.0).textured(TextureLayers { color: Some(layer), orm: Some(0), normal: Some(0) })
+    Material::glossy([1.0; 3], 1.0).textured(TextureLayers { color: Some(layer), orm: Some(0), normal: Some(0), glow: None })
 }
 
 const STRIPE_HALF: f64 = 0.055;

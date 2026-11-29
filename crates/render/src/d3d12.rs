@@ -14,7 +14,7 @@ use crate::pipeline_cache::{self, Pipelines};
 use crate::dxil;
 use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part, UploadedMeshTextures};
 use crate::{
-    CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, Grade, GroundMap, Mat4, Material, Mesh, MeshId, MeshTextures, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
+    Alpha, CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, Grade, GroundMap, Mat4, Material, Mesh, MeshId, MeshTextures, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
     TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, in_draw_range, invert, mesh_world, normal_scale, sphere_in_frustum, views,
 };
 use apex_core::math::Vec3;
@@ -311,6 +311,7 @@ struct DrawConstants {
     normal_scale: [f32; 4],
     camera: [f32; 4],
     surface: [f32; 4],
+    cover: [f32; 4],
 }
 const ROOT_CONSTANT_COUNT: u32 = (size_of::<DrawConstants>() / 4) as u32;
 const _: () = assert!(ROOT_CONSTANT_COUNT + 5 <= 64, "root signatures hold at most 64 DWORDs");
@@ -452,6 +453,7 @@ struct MaterialConstants {
     emissive: [f32; 4],
     normal_scale: [f32; 4],
     surface: [f32; 4],
+    cover: [f32; 4],
 }
 
 impl MaterialConstants {
@@ -462,8 +464,19 @@ impl MaterialConstants {
             emissive: [e[0], e[1], e[2], material.metallic],
             normal_scale: [n[0], n[1], n[2], material.clearcoat],
             surface: [detail_id(material.detail), material.detail_params[0], material.detail_params[1], material.detail_params[2]],
+            cover: cover(material),
         }
     }
+}
+
+fn cover(material: &Material) -> [f32; 4] {
+    let (cut_below, opacity) = match material.alpha {
+        Alpha::Opaque => (-1.0, 1.0),
+        Alpha::CutBelow(c) => (c, 1.0),
+        Alpha::Blend(o) => (-1.0, o),
+    };
+    let glow = material.glow_layer.map_or(-1.0, f32::from);
+    [cut_below, glow, if material.two_sided { 1.0 } else { 0.0 }, opacity]
 }
 
 fn detail_id(detail: Detail) -> f32 {
@@ -503,6 +516,7 @@ impl ObjectConstants {
             normal_scale: m.normal_scale,
             camera,
             surface: m.surface,
+            cover: m.cover,
         }
     }
 }
@@ -644,6 +658,7 @@ struct ScenePipelines {
     boxes: ID3D12PipelineState,
     ground: ID3D12PipelineState,
     lit: [ID3D12PipelineState; Lit::ALL.len()],
+    cut_out: ID3D12PipelineState,
     leaves: ID3D12PipelineState,
     crowns: ID3D12PipelineState,
     hazes: ID3D12PipelineState,
@@ -812,6 +827,7 @@ struct FrameLists {
     boxes: Vec<BoxDraw>,
     instances: Vec<InstanceDraw>,
     opaque: Vec<u32>,
+    cut_out: Vec<u32>,
     see_through: Vec<u32>,
     in_range: Vec<u32>,
     ground_casters: Vec<u32>,
@@ -842,12 +858,13 @@ impl FrameLists {
 
     fn reserve_instances(&mut self, meshes: usize) {
         room(&mut self.instances, meshes);
-        for list in [&mut self.opaque, &mut self.see_through] {
+        for list in [&mut self.opaque, &mut self.cut_out, &mut self.see_through] {
             room(list, meshes);
         }
-        for list in [&mut self.view.cars, &mut self.view.blurred] {
+        for list in [&mut self.view.cars, &mut self.view.cut_out, &mut self.view.blurred] {
             room(list, meshes);
         }
+        room(&mut self.view.blurred_order, meshes);
     }
 }
 
@@ -858,18 +875,24 @@ fn room<T>(v: &mut Vec<T>, n: usize) {
 #[derive(Debug, Default)]
 struct ViewLists {
     cars: Vec<Drawn>,
+    cut_out: Vec<Drawn>,
     crowns: Vec<Drawn>,
     rest: Vec<Drawn>,
     hazes: Vec<Drawn>,
     leaves: Vec<Drawn>,
     fences: Vec<Drawn>,
     blurred: Vec<Drawn>,
+    blurred_order: Vec<(f64, u32)>,
     haze_order: Vec<(f64, u32)>,
     leaf_order: Vec<(f64, u32)>,
 }
 
 fn sort_nearest_first(by: &mut [(f64, u32)]) {
     by.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+}
+
+fn sort_farthest_first(by: &mut [(f64, u32)]) {
+    by.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 }
 
 #[derive(Clone, Copy)]
@@ -983,6 +1006,7 @@ struct ShadowMap {
     texture: ID3D12Resource,
     pso: ID3D12PipelineState,
     leaves_pso: ID3D12PipelineState,
+    cut_out_pso: ID3D12PipelineState,
 }
 
 #[derive(Debug)]
@@ -1302,6 +1326,7 @@ impl Renderer {
                     for lit in Lit::ALL {
                         pso(label(lit.entry()), "vs_colored", lit.entry(), || input_layout(true), opaque)?;
                     }
+                    pso(label("cut out"), "vs_colored", "ps_lit_cut_out", || input_layout(true), Pso { cull: false, ..opaque })?;
                     pso(label("leaves"), "vs_leaves", "ps_leaves", || input_layout(true), Pso { cull: false, ..opaque })?;
                     pso(label("crowns"), "vs_colored", "ps_crown", || input_layout(true), opaque)?;
                     pso(label("hazes"), "vs_haze", "ps_haze", || input_layout(true), opaque)?;
@@ -1341,6 +1366,11 @@ impl Renderer {
                         "leaves shadow".into(),
                         Box::new(move || create_shadow_pso(pipelines, "leaves shadow", root, vs, Some(ps), &input_layout(true))),
                     ));
+                    let (vs, ps) = (shader("vs_shadow_cut_out")?, shader("ps_shadow_cut_out")?);
+                    jobs.push((
+                        "cut out shadow".into(),
+                        Box::new(move || create_shadow_pso(pipelines, "cut out shadow", root, vs, Some(ps), &input_layout(true))),
+                    ));
                 }
             }
             let mut made = make_pipelines(jobs)?;
@@ -1351,6 +1381,7 @@ impl Renderer {
                     boxes: take("boxes")?,
                     ground: take("ground")?,
                     lit: [take(Lit::Car.entry())?, take(Lit::Scenery.entry())?, take(Lit::Track.entry())?, take(Lit::Terrain.entry())?, take(Lit::Grass.entry())?],
+                    cut_out: take("cut out")?,
                     leaves: take("leaves")?,
                     crowns: take("crowns")?,
                     hazes: take("hazes")?,
@@ -1372,7 +1403,7 @@ impl Renderer {
             let composite_pso = take("composite")?;
             let overlay_pso = take("overlay")?;
             let visor_pso = take("visor")?;
-            let shadow_psos = if options.shadows { Some((take("shadow")?, take("leaves shadow")?)) } else { None };
+            let shadow_psos = if options.shadows { Some((take("shadow")?, take("leaves shadow")?, take("cut out shadow")?)) } else { None };
             steps.step(&pipelines.finish());
 
             let (vertices, indices) = geometry();
@@ -1512,8 +1543,8 @@ impl Renderer {
                 device.CreateShaderResourceView(&image, Some(&srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_start.ptr + SRV_MIRROR * srv_size });
                 MirrorTargets { image, _depth: depth }
             };
-            let (shadow, shadow_stand_in) = if let Some((pso, leaves_pso)) = shadow_psos {
-                (Some(ShadowMap { texture: shadow_texture, pso, leaves_pso }), None)
+            let (shadow, shadow_stand_in) = if let Some((pso, leaves_pso, cut_out_pso)) = shadow_psos {
+                (Some(ShadowMap { texture: shadow_texture, pso, leaves_pso, cut_out_pso }), None)
             } else {
                 (None, Some(shadow_texture))
             };
@@ -2850,6 +2881,7 @@ impl Renderer {
             let decal_vbv = self.decals.vbv(idx);
             lists.instances.clear();
             lists.opaque.clear();
+            lists.cut_out.clear();
             lists.see_through.clear();
             lists.reserve_instances(scene.meshes.len());
             for i in scene.meshes {
@@ -2864,8 +2896,10 @@ impl Renderer {
                     radius: gpu.radius * s.x.abs().max(s.y.abs()).max(s.z.abs()),
                     detail: i.material.detail,
                 });
-                if matches!(i.material.detail, Detail::Spokes | Detail::Glass) {
+                if i.material.see_through() {
                     lists.see_through.push(k);
+                } else if i.material.cut_out() {
+                    lists.cut_out.push(k);
                 } else {
                     lists.opaque.push(k);
                 }
@@ -2921,6 +2955,13 @@ impl Renderer {
                     for &k in &lists.opaque {
                         cast(Drawn::Instance(k), camera);
                     }
+                    if !lists.cut_out.is_empty() {
+                        list.SetPipelineState(&sm.cut_out_pso);
+                        for &k in &lists.cut_out {
+                            cast(Drawn::Instance(k), camera);
+                        }
+                        list.SetPipelineState(&sm.pso);
+                    }
                     if GROUND_CASCADES.contains(&k) {
                         for &i in &lists.ground_casters {
                             cast(Drawn::Static(i), camera);
@@ -2972,6 +3013,7 @@ impl Renderer {
                 normal_scale: [0.0; 4],
                 camera,
                 surface: [0.0; 4],
+                cover: [0.0; 4],
             };
             let full_screen = |x: u32, y: u32, w: u32, h: u32, view_proj: Mat4| {
                 let c = view_constants(x, y, w, h, view_proj);
@@ -3052,6 +3094,12 @@ impl Renderer {
                 v.hazes.clear();
                 v.hazes.extend(v.haze_order.iter().map(|&(_, i)| Drawn::Static(i)));
                 draw_lit(psos, Lit::Car, &v.cars, view_proj);
+                v.cut_out.clear();
+                v.cut_out.extend(lists.cut_out.iter().filter(|&&k| seen(lists.instances[k as usize].centre, lists.instances[k as usize].radius)).map(|&k| Drawn::Instance(k)));
+                if !v.cut_out.is_empty() {
+                    list.SetPipelineState(&psos.cut_out);
+                    draw_meshes(&v.cut_out, view_proj);
+                }
                 mark(profile, 1);
                 if !v.crowns.is_empty() {
                     list.SetPipelineState(&psos.crowns);
@@ -3157,14 +3205,17 @@ impl Renderer {
                 set_view(x, w);
                 draw_fences(&mut lists.view.fences, &self.view_psos.fence, view_proj);
                 let planes = frustum_planes(&view_proj);
-                let blurred = &mut lists.view.blurred;
-                blurred.clear();
+                let (blurred, order) = (&mut lists.view.blurred, &mut lists.view.blurred_order);
+                order.clear();
                 for &k in &lists.see_through {
                     let d = &lists.instances[k as usize];
                     if sphere_in_frustum(&planes, d.centre - cam.position, d.radius) {
-                        blurred.push(Drawn::Instance(k));
+                        order.push(((d.centre - cam.position).length(), k));
                     }
                 }
+                sort_farthest_first(order);
+                blurred.clear();
+                blurred.extend(order.iter().map(|&(_, k)| Drawn::Instance(k)));
                 if !blurred.is_empty() {
                     list.SetPipelineState(&self.spokes_pso);
                     draw_meshes(blurred, view_proj);
@@ -3271,6 +3322,7 @@ impl Renderer {
                 normal_scale: [0.0; 4],
                 camera,
                 surface: [if reflections { 1.0 } else { 0.0 }, views.len() as f32, if ssr_now_in_b { 1.0 } else { 0.0 }, 0.0],
+                cover: [0.0; 4],
             };
             list.SetGraphicsRoot32BitConstants(0, ROOT_CONSTANT_COUNT, &whole as *const DrawConstants as *const c_void, 0);
             list.DrawInstanced(3, 1, 0, 0);

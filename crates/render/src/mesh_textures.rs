@@ -14,6 +14,7 @@ pub struct TextureLayers {
     pub color: Option<u16>,
     pub orm: Option<u16>,
     pub normal: Option<u16>,
+    pub glow: Option<u16>,
 }
 
 impl TextureLayers {
@@ -248,7 +249,7 @@ mod tests {
 
     #[test]
     fn layers_as_the_shaders_read_them() {
-        let l = TextureLayers { color: Some(3), orm: None, normal: Some(0) };
+        let l = TextureLayers { color: Some(3), orm: None, normal: Some(0), glow: Some(1) };
         assert_eq!(l.as_params(), [3.0, -1.0, 0.0]);
     }
 }

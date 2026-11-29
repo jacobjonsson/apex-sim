@@ -1,7 +1,7 @@
 use crate::car_model::SKIN_SIZE;
 use apex_core::math::{Transform, Vec3};
 use apex_render::gltf::{Affine, AlphaMode, Gltf, GltfMaterial, resample};
-use apex_render::{Detail, Material, Mesh, MeshTextures, MeshVertex, TextureLayers};
+use apex_render::{Alpha, Detail, Material, Mesh, MeshTextures, MeshVertex, TextureLayers};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -27,7 +27,8 @@ impl Shading {
                     *v += b;
                 }
             }
-            Material { detail_params: p, ..m }
+            let glow_layer = m.glow_layer.map(|l| l + base.color.unwrap_or(0));
+            Material { detail_params: p, glow_layer, ..m }
         };
         match self {
             Shading::Plain(m) => Shading::Plain(shift(m)),
@@ -137,7 +138,6 @@ impl VisualModel {
         let mut layers = Layers::default();
         let mut shadings: Vec<Option<Shading>> = vec![None; g.materials.len()];
         let mut default_shading = None;
-        let mut warned = vec![false; g.materials.len()];
 
         let mut part = |name: &str, own_frame: bool, out: &mut VisualModel| -> Result<Option<Vec<Piece>>, String> {
             let Some(k) = g.find(name) else { return Ok(None) };
@@ -155,10 +155,6 @@ impl VisualModel {
             for (m, mesh) in by_material {
                 let shading = match m {
                     Some(m) => {
-                        if !warned[m] {
-                            warned[m] = true;
-                            out.warnings.extend(unsupported(&g.materials[m]));
-                        }
                         *shadings[m].get_or_insert_with(|| shading(&g.materials[m], layers.of(g, &g.materials[m], &mut out.textures)))
                     }
                     None => *default_shading.get_or_insert_with(|| shading(&GltfMaterial::default(), TextureLayers::default())),
@@ -223,6 +219,7 @@ fn subtree(g: &Gltf, k: usize) -> Vec<usize> {
 #[derive(Default)]
 struct Layers {
     color: HashMap<usize, u16>,
+    glow: HashMap<usize, u16>,
     orm: HashMap<(Option<usize>, Option<usize>), u16>,
     normal: HashMap<usize, u16>,
 }
@@ -236,6 +233,12 @@ impl Layers {
         let size = t.size;
         let color = m.base_color_texture.map(|i| {
             *self.color.entry(i).or_insert_with(|| {
+                t.color.push(resample(&g.images[i], size).iter().map(|p| p.map(byte)).collect());
+                (t.color.len() - 1) as u16
+            })
+        });
+        let glow = m.emissive_texture.map(|i| {
+            *self.glow.entry(i).or_insert_with(|| {
                 t.color.push(resample(&g.images[i], size).iter().map(|p| p.map(byte)).collect());
                 (t.color.len() - 1) as u16
             })
@@ -262,7 +265,7 @@ impl Layers {
                 (t.normal.len() - 1) as u16
             })
         });
-        TextureLayers { color, orm, normal }
+        TextureLayers { color, orm, normal, glow }
     }
 }
 
@@ -280,26 +283,21 @@ fn shading(m: &GltfMaterial, layers: TextureLayers) -> Shading {
         mat.emissive = emissive;
         if layers != TextureLayers::default() { mat.textured(layers) } else { mat }
     };
+    let base = Material { alpha: alpha(m), two_sided: m.double_sided, ..base };
     if m.name == "rain_light" {
         return Shading::RainLight { unlit: Material { emissive: [0.0; 3], ..base }, lit: base };
     }
     Shading::Plain(base)
 }
 
-fn unsupported(m: &GltfMaterial) -> Vec<String> {
-    let mut w = Vec::new();
+fn alpha(m: &GltfMaterial) -> Alpha {
+    let opacity = m.base_color[3];
     match m.alpha_mode {
-        AlphaMode::Opaque => {}
-        AlphaMode::Mask(_) => w.push(format!("material {}: alpha mask drawn opaque", m.name)),
-        AlphaMode::Blend => w.push(format!("material {}: alpha blending drawn opaque", m.name)),
+        AlphaMode::Opaque => Alpha::Opaque,
+        AlphaMode::Mask(cutoff) if opacity > 0.0 => Alpha::CutBelow(cutoff / opacity),
+        AlphaMode::Mask(_) => Alpha::CutBelow(f32::INFINITY),
+        AlphaMode::Blend => Alpha::Blend(opacity),
     }
-    if m.emissive_texture.is_some() {
-        w.push(format!("material {}: emissive image ignored (its factor alone)", m.name));
-    }
-    if m.double_sided {
-        w.push(format!("material {}: double-sided, drawn one-sided", m.name));
-    }
-    w
 }
 
 fn vec3(v: [f32; 3]) -> Vec3 {
@@ -308,4 +306,43 @@ fn vec3(v: [f32; 3]) -> Vec3 {
 
 fn f32x3(v: Vec3) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(s: Shading) -> Material {
+        match s {
+            Shading::Plain(m) => m,
+            other => panic!("not plain: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn alpha_modes_reach_the_material() {
+        let opaque = GltfMaterial { base_color: [1.0, 1.0, 1.0, 0.5], ..GltfMaterial::default() };
+        assert_eq!(plain(shading(&opaque, TextureLayers::default())).alpha, Alpha::Opaque);
+        let mask = GltfMaterial { alpha_mode: AlphaMode::Mask(0.3), ..opaque.clone() };
+        assert_eq!(plain(shading(&mask, TextureLayers::default())).alpha, Alpha::CutBelow(0.6), "the factor folded into the cutoff");
+        let blend = GltfMaterial { alpha_mode: AlphaMode::Blend, ..opaque.clone() };
+        let m = plain(shading(&blend, TextureLayers::default()));
+        assert_eq!(m.alpha, Alpha::Blend(0.5));
+        assert!(m.see_through() && !m.cut_out());
+        let two = GltfMaterial { double_sided: true, ..GltfMaterial::default() };
+        let m = plain(shading(&two, TextureLayers::default()));
+        assert!(m.two_sided && m.cut_out());
+    }
+
+    #[test]
+    fn an_emissive_image_is_a_glow_layer_shifted_with_the_colours() {
+        let lamp = GltfMaterial { emissive: [2.0; 3], emissive_texture: Some(0), ..GltfMaterial::default() };
+        let layers = TextureLayers { color: Some(0), glow: Some(1), ..TextureLayers::default() };
+        let m = plain(shading(&lamp, layers));
+        assert_eq!(m.glow_layer, Some(1));
+        assert_eq!(m.emissive, [2.0 * EMISSIVE_SCALE; 3]);
+        let shifted = plain(Shading::Plain(m).offset(TextureLayers { color: Some(5), ..TextureLayers::default() }));
+        assert_eq!(shifted.glow_layer, Some(6));
+        assert_eq!(shifted.detail_params[0], 5.0);
+    }
 }

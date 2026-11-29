@@ -1026,7 +1026,7 @@ impl CarMeshes {
         let numbers: Vec<u32> = (1..=numbers.max(1)).collect();
         let procedural_skin = visual.as_ref().is_none_or(|v| v.body.is_none() || v.wheels.is_none());
         let mut textures = if procedural_skin { skin_textures(&model, &numbers) } else { MeshTextures { size: SKIN_SIZE, ..MeshTextures::default() } };
-        let next_layers = |t: &MeshTextures| TextureLayers { color: Some(t.color.len() as u16), orm: Some(t.orm.len() as u16), normal: Some(t.normal.len() as u16) };
+        let next_layers = |t: &MeshTextures| TextureLayers { color: Some(t.color.len() as u16), orm: Some(t.orm.len() as u16), normal: Some(t.normal.len() as u16), glow: None };
         let cockpit_layers = next_layers(&textures);
         let cockpit = crate::cockpit::print_textures();
         textures.color.extend(cockpit.color);
