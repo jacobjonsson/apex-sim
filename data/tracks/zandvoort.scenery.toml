@@ -3613,10 +3613,10 @@ roof = false
 colour = [148, 152, 151]
 footprint = [[-49.8, 2.1], [-21.8, -5.5], [44.2, 141.4], [18.2, 152.7]]
 
-# Main straight, south (traced on the 2024 photo): not in the surface model (put up for the race): 18.1 m from its depth and rake [est]
+# Main straight, south (traced on the 2024 photo): not in the surface model (put up for the race): 12.8 m from its shadow on the 2024 photo
 [[building]]
 kind = "grandstand"
-height = 18.1
+height = 12.8
 roof = false
 colour = [150, 158, 159]
 footprint = [[-145.8, -224.3], [-119.8, -235.3], [-57.8, -90.3], [-86.8, -81.9]]
@@ -3724,24 +3724,24 @@ height = 8.0
 colour = [255, 255, 255]
 footprint = [[-38.8, 118.7], [-20.8, 111.7], [27.2, 226.1], [8.2, 232.7]]
 
-# Hospitality, north, cabins (traced on the 2024 photo): not in the surface model (put up for the race): 4.0 m [est]
+# Hospitality, north, cabins (traced on the 2024 photo): not in the surface model (put up for the race): 2.6 m from its shadow on the 2024 photo
 [[building]]
 kind = "block"
-height = 4.0
+height = 2.6
 colour = [255, 255, 255]
 footprint = [[15.2, 232.7], [21.2, 230.7], [37.6, 270.7], [31.2, 272.7]]
 
-# Hospitality, middle (traced on the 2024 photo): not in the surface model (put up for the race): 8.0 m [est]
+# Hospitality, middle (traced on the 2024 photo): not in the surface model (put up for the race): 12.8 m from its shadow on the 2024 photo
 [[building]]
 kind = "block"
-height = 8.0
+height = 12.8
 colour = [255, 255, 255]
 footprint = [[-89.8, 3.7], [-71.8, -7.3], [-28.8, 89.7], [-51.8, 96.1]]
 
-# Hospitality, south (traced on the 2024 photo): not in the surface model (put up for the race): 8.0 m [est]
+# Hospitality, south (traced on the 2024 photo): not in the surface model (put up for the race): 8.7 m from its shadow on the 2024 photo
 [[building]]
 kind = "block"
-height = 8.0
+height = 8.7
 colour = [255, 255, 255]
 footprint = [[-142.8, -128.3], [-122.8, -136.3], [-96.2, -71.9], [-116.8, -63.9]]
 
@@ -3752,10 +3752,10 @@ height = 4.0
 colour = [250, 252, 250]
 footprint = [[-109.8, -62.2], [-100.4, -65.3], [-81.0, -7.5], [-90.4, -4.4]]
 
-# Tarzan, hospitality (traced on the 2024 photo): not in the surface model (put up for the race): 8.0 m [est]
+# Tarzan, hospitality (traced on the 2024 photo): not in the surface model (put up for the race): 12.3 m from its shadow on the 2024 photo
 [[building]]
 kind = "block"
-height = 8.0
+height = 12.3
 colour = [255, 255, 255]
 footprint = [[120.2, 152.2], [135.2, 148.9], [152.2, 218.7], [148.2, 226.7], [138.2, 230.7], [125.2, 227.7], [119.2, 220.7], [95.2, 167.2]]
 
