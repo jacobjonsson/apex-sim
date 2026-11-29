@@ -149,14 +149,15 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
 
     let forced = &settings.forced_edges;
     let caps = &settings.barrier_caps;
-    let first = edge_pass(&pts, &lefts, (edges, caps), intensity, if intensity.is_empty() { forced } else { &[] }, settings.width, n)?;
+    let ceilings = asphalt_ceilings(&pts, &lefts, intensity);
+    let first = edge_pass(&pts, &lefts, (edges, caps), (intensity, &ceilings), if intensity.is_empty() { forced } else { &[] }, settings.width, n)?;
     let (pass, mut shift, pass_base) = if intensity.is_empty() {
         let shift = first.shift.clone();
         (first, shift, (pts.clone(), lefts.clone()))
     } else {
         let base: Vec<P> = (0..n).map(|i| (pts[i].0 + first.shift[i] * lefts[i].0, pts[i].1 + first.shift[i] * lefts[i].1)).collect();
         let base_lefts = left_normals(&base);
-        let mut second = edge_pass(&base, &base_lefts, (edges, caps), intensity, forced, settings.width, n)?;
+        let mut second = edge_pass(&base, &base_lefts, (edges, caps), (intensity, &ceilings), forced, settings.width, n)?;
         let shift: Vec<f64> = (0..n)
             .map(|i| {
                 let sum = first.shift[i] + second.shift[i];
@@ -172,12 +173,15 @@ pub fn build(outline: &[P], edges: &[(P, P)], intensity: &EdgeSource, dtm: &Rast
     let EdgePass { mut width, floor, mut limits, measured_hits, hand, typical, measured, both, one_side, from_intensity, found, width_10_90, forced_set, hits, sources, cuts, .. } = pass;
     report.extend(straighten(&pts, &pass_base, &measured_hits, (typical, &floor, settings.start), (&mut shift, &mut width, &mut limits)));
     let hand_weight = hand_edges(&pts, &lefts, &pass_base, (&measured_hits, &hand), (typical, &floor), (&mut shift, &mut width, &mut limits));
-    let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, (edges, &[]), &EdgeSource::NONE, &[], settings.width, n).ok().map(|g| g.found) };
+    let grass_alone = if intensity.is_empty() { None } else { edge_pass(&pts, &lefts, (edges, &[]), (&EdgeSource::NONE, &[]), &[], settings.width, n).ok().map(|g| g.found) };
     for (f, set) in forced.iter().zip(&forced_set) {
         report.push(format!("edge drawn by hand on the {}: {set} stations", if f.left { "left" } else { "right" }));
     }
     if !caps.is_empty() {
         report.extend(cut_report(&cuts, caps.len(), &pts, settings.start));
+    }
+    if let Some(line) = ceiling_report(&ceilings, intensity) {
+        report.push(line);
     }
     if !intensity.is_empty() {
         report.push(format!(
@@ -821,7 +825,7 @@ fn at_barrier(found: Option<f64>, face: Option<Face>, edge: bool) -> Option<f64>
     }
 }
 
-fn edge_pass(base: &[P], lefts: &[P], (edges, caps): (&[(P, P)], &[Vec<P>]), intensity: &EdgeSource, forced: &[ForcedEdge], width_setting: Option<f64>, n: usize) -> Result<EdgePass, String> {
+fn edge_pass(base: &[P], lefts: &[P], (edges, caps): (&[(P, P)], &[Vec<P>]), (lap_source, ceilings): (&EdgeSource, &[f64]), forced: &[ForcedEdge], width_setting: Option<f64>, n: usize) -> Result<EdgePass, String> {
     let mut from_intensity = 0usize;
     let mut forced_set = vec![0usize; forced.len()];
     let mut hand: Vec<[Option<f64>; 2]> = vec![[None; 2]; n];
@@ -831,6 +835,7 @@ fn edge_pass(base: &[P], lefts: &[P], (edges, caps): (&[(P, P)], &[Vec<P>]), int
     let looked: Vec<[(Option<f64>, Option<Face>); 2]> = (0..n)
         .map(|i| {
             let (l, p) = (lefts[i], base[i]);
+            let intensity = &lap_source.with_ceiling(ceilings.get(i).copied());
             [(0, l), (1, (-l.0, -l.1))].map(|(side, d)| {
                 let drawn = forced.iter().enumerate().filter(|(_, f)| f.left == (side == 0)).filter_map(|(k, f)| ray_crossing(p, d, &f.points).map(|t| (k, t))).min_by(|a, b| a.1.total_cmp(&b.1));
                 if let Some((k, t)) = drawn {
@@ -1188,20 +1193,70 @@ fn straighten(pts: &[P], base: &(Vec<P>, Vec<P>), measured: &[Sides], (typical, 
     report
 }
 
+const PROFILE_STEP: f64 = 0.25;
+const PROFILE_SAMPLES: usize = 73;
+const LEVEL_SAMPLES: usize = 9;
+const CEILING_REACH: usize = 40;
+const CEILING_ABOVE: f64 = 6.0;
+
+fn profile(p: P, dir: P, rasters: &[Raster], samples: usize) -> Option<Vec<f64>> {
+    (0..samples).map(|k| rasters.iter().find_map(|r| r.sample(p.0 + dir.0 * k as f64 * PROFILE_STEP, p.1 + dir.1 * k as f64 * PROFILE_STEP))).collect()
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+impl EdgeSource<'_> {
+    fn with_ceiling(&self, ceiling: Option<f64>) -> Self {
+        let asphalt_max = ceiling.unwrap_or(self.tuning.asphalt_max);
+        Self { tuning: EdgeTuning { asphalt_max, ..self.tuning }, ..*self }
+    }
+}
+
+fn asphalt_ceilings(base: &[P], lefts: &[P], source: &EdgeSource) -> Vec<f64> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    let n = base.len();
+    let levels: Vec<Option<f64>> = (0..n)
+        .map(|i| {
+            let l = lefts[i];
+            let sides: Vec<f64> = [l, (-l.0, -l.1)].iter().filter_map(|&d| profile(base[i], d, source.rasters, LEVEL_SAMPLES)).map(|p| median(&p)).collect();
+            (!sides.is_empty()).then(|| sides.iter().copied().fold(f64::INFINITY, f64::min))
+        })
+        .collect();
+    (0..n)
+        .map(|i| {
+            let near: Vec<f64> = (0..=2 * CEILING_REACH).filter_map(|k| levels[(i as isize + k as isize - CEILING_REACH as isize).rem_euclid(n as isize) as usize]).collect();
+            if near.is_empty() { source.tuning.asphalt_max } else { source.tuning.asphalt_max.max(median(&near) + CEILING_ABOVE) }
+        })
+        .collect()
+}
+
+fn ceiling_report(ceilings: &[f64], source: &EdgeSource) -> Option<String> {
+    let raised: Vec<f64> = ceilings.iter().copied().filter(|&c| c > source.tuning.asphalt_max).collect();
+    let top = raised.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (!raised.is_empty()).then(|| {
+        format!(
+            "the asphalt reads brighter in {} than its usual {:.0} at {:.0} % of the lap: taken as asphalt there up to {CEILING_ABOVE:.0} above the lap's own level within {CEILING_REACH} m (up to {top:.0})",
+            source.what,
+            source.tuning.asphalt_max,
+            100.0 * raised.len() as f64 / ceilings.len() as f64
+        )
+    })
+}
+
 pub(crate) fn intensity_edge(p: P, dir: P, source: &EdgeSource) -> Option<f64> {
     let (rasters, t) = (source.rasters, source.tuning);
     if rasters.is_empty() {
         return None;
     }
-    const STEP: f64 = 0.25;
-    let sample = |d: f64| rasters.iter().find_map(|r| r.sample(p.0 + dir.0 * d, p.1 + dir.1 * d));
-    let prof: Vec<f64> = (0..=72).map(|k| sample(k as f64 * STEP)).collect::<Option<_>>()?;
-    let median = |v: &[f64]| {
-        let mut v = v.to_vec();
-        v.sort_by(f64::total_cmp);
-        v[v.len() / 2]
-    };
-    let level = median(&prof[..9]);
+    const STEP: f64 = PROFILE_STEP;
+    let prof = profile(p, dir, rasters, PROFILE_SAMPLES)?;
+    let level = median(&prof[..LEVEL_SAMPLES]);
     if level > t.asphalt_max {
         return None;
     }
@@ -1987,6 +2042,28 @@ mod tests {
         let grass_first = strip(|x| if x < 3.5 { 2.0 } else if (6.0..6.6).contains(&x) { 60.0 } else { 30.0 });
         assert_eq!(barrier_face(p, dir, 6.4, &photo(&grass_first)), None, "grass before the wall: no asphalt up to its face");
         assert_eq!(face_on_ray(p, dir, std::slice::from_ref(&line), &photo(&grass_first)), Some(Face { at: 6.0, on_photo: false, cap: 0 }));
+    }
+
+    #[test]
+    fn pale_asphalt_is_measured_against_the_laps_own_level() {
+        let pale = strip(|x| match x {
+            x if x < 6.0 => 20.0,
+            x if x < 7.5 => 50.0,
+            _ => 30.0,
+        });
+        let (p, dir) = ((0.0, 0.0), (1.0, 0.0));
+        assert_eq!(intensity_edge(p, dir, &photo(&pale)), None, "brighter than the photo's usual asphalt");
+        let base: Vec<P> = (0..9).map(|k| (0.0, 0.1 * k as f64 - 0.4)).collect();
+        let lefts = vec![(1.0, 0.0); base.len()];
+        let ceilings = asphalt_ceilings(&base, &lefts, &photo(&pale));
+        assert!(ceilings.iter().all(|&c| (c - 26.0).abs() < 1e-6), "{ceilings:?}");
+        let found = intensity_edge(p, dir, &photo(&pale).with_ceiling(Some(ceilings[0]))).unwrap();
+        assert!((found - 6.0).abs() < 0.2, "the paint's inner side: {found:.2}");
+        assert!(ceiling_report(&ceilings, &photo(&pale)).is_some_and(|r| r.contains("at 100 % of the lap")));
+        let dark = strip(|x| if x < 6.0 { 2.0 } else { 50.0 });
+        let usual = asphalt_ceilings(&base, &lefts, &photo(&dark));
+        assert!(usual.iter().all(|&c| c == crate::photo::TUNING.asphalt_max), "{usual:?}");
+        assert_eq!(ceiling_report(&usual, &photo(&dark)), None);
     }
 
     #[test]
