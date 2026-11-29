@@ -66,19 +66,20 @@ impl Livery {
         PALETTE[(number.max(1) - 1) as usize % PALETTE.len()]
     }
 
-    pub fn helmet_material(&self) -> Material {
-        Material::paint(self.helmet, 0.3)
-    }
 }
 
 pub fn paint_material(layer: u16) -> Material {
     let mut m = Material::paint([1.0; 3], 1.0);
     m.metallic = 1.0;
-    m.textured(TextureLayers { color: Some(layer), orm: Some(0), normal: Some(0) })
+    m.textured(TextureLayers { color: Some(layer), orm: Some(0), normal: Some(0), glow: None })
+}
+
+pub fn suit_material(layer: u16) -> Material {
+    tire_material(layer)
 }
 
 pub fn tire_material(layer: u16) -> Material {
-    Material::glossy([1.0; 3], 1.0).textured(TextureLayers { color: Some(layer), orm: Some(0), normal: Some(0) })
+    Material::glossy([1.0; 3], 1.0).textured(TextureLayers { color: Some(layer), orm: Some(0), normal: Some(0), glow: None })
 }
 
 const STRIPE_HALF: f64 = 0.055;
@@ -138,8 +139,21 @@ pub fn tire_size(t: &TireShape) -> String {
     format!("{:.2}/{:.1}-{:.0}", inch(t.width), inch(2.0 * t.outer_radius), inch(2.0 * t.rim_radius))
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Role {
+    #[default]
+    Body,
+    Helmet,
+    Suit,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Texel {
+    role: Role,
+    accent: f32,
+    trim: f32,
+    badge: f32,
+    lands: [f32; 4],
     stripe: f32,
     seam: f32,
     height: f32,
@@ -152,6 +166,7 @@ struct Texel {
 struct Spots {
     roundels: Vec<(usize, f32, [f32; 2])>,
     decals: Vec<(usize, usize, [f32; 2])>,
+    backs: Vec<(usize, [f32; 2])>,
 }
 
 pub fn car_textures(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireShape; 2], numbers: &[u32]) -> MeshTextures {
@@ -178,20 +193,23 @@ pub fn car_textures(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[Tir
     });
     let roundels: Vec<_> = spots.iter().flat_map(|s| s.roundels.iter().copied()).collect();
     let decals: Vec<_> = spots.iter().flat_map(|s| s.decals.iter().copied()).collect();
+    let backs: Vec<_> = spots.iter().flat_map(|s| s.backs.iter().copied()).collect();
 
     let orm = texels.iter().map(|t| [255, unorm(f64::from(t.roughness)), unorm(f64::from(t.metal)), 255]).collect();
     let normal = normals(bake, &texels);
+    let wear = texels.iter().map(|t| t.lands.map(|v| unorm(f64::from(v)))).collect();
     let color = std::thread::scope(|s| {
         let jobs: Vec<_> = numbers
             .iter()
             .map(|&number| {
-                let (texels, roundels, decals) = (&texels, &roundels, &decals);
-                s.spawn(move || colour_layer(number, texels, roundels, decals))
+                let prints = Prints { roundels: &roundels, decals: &decals, backs: &backs };
+                let texels = &texels;
+                s.spawn(move || colour_layer(number, texels, prints))
             })
             .collect();
         jobs.into_iter().map(|j| j.join().expect("livery colouring panicked")).collect()
     });
-    MeshTextures { size: n, color, orm: vec![orm], normal: vec![normal] }
+    MeshTextures { size: n, color, orm: vec![orm, wear], normal: vec![normal] }
 }
 
 fn unorm(v: f64) -> u8 {
@@ -209,10 +227,14 @@ fn design(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering
     let p = bake.pos[k].map(f64::from);
     let nrm = bake.nrm[k].map(f64::from);
     let aa = 1.0 / (layout.density * panel.texel_scale());
-    if let Panel::Tire(axle) = panel {
-        return tire_texel(&tires[axle], p, nrm, aa);
+    match panel {
+        Panel::Tire(axle) => return tire_texel(&tires[axle], p, nrm, aa),
+        Panel::Helmet => return helmet_texel(p, nrm, aa),
+        Panel::Suit => return suit_texel(p, nrm, aa, k, found),
+        _ => {}
     }
     let [_, v] = layout.part_uv(region, k % n, k / n);
+    t.lands = wear_lands(panel, p, nrm);
     if matches!(panel, Panel::Nose | Panel::EngineCover) {
         t.stripe = coverage(STRIPE_HALF - v.abs(), aa) as f32;
     }
@@ -259,6 +281,118 @@ fn design(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering
         }
     }
     t
+}
+
+pub const WEAR_LAYER: u16 = 1;
+const MARBLE_SIZE: f64 = 0.005;
+const CHIP_CELL: f64 = 0.016;
+const CHIP_RADIUS: (f64, f64) = (0.0015, 0.004);
+
+fn smooth(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn wear_lands(panel: Panel, p: [f64; 3], nrm: [f64; 3]) -> [f32; 4] {
+    let [x, y, z] = p;
+    let low = 1.0 - smooth(0.08, 0.45, z);
+    let ahead = smooth(0.2, 0.9, nrm[0]);
+    let behind = smooth(0.2, 0.9, -nrm[0]);
+    let side = smooth(0.3, 0.8, nrm[1].abs());
+    let flat = [x + 0.37 * y, z + 0.61 * y];
+    let catches_marbles = match panel {
+        Panel::Sidepod => 0.45 + 0.5 * ahead,
+        Panel::EngineCover => 0.15 + 0.35 * smooth(-0.85, -1.15, x),
+        Panel::CockpitSide | Panel::Tub => 0.25 * low,
+        Panel::Nose => 0.15 * ahead,
+        _ => 0.0,
+    };
+    let marble = crate::skin::noise([flat[0] / MARBLE_SIZE, flat[1] / MARBLE_SIZE], 11);
+    let rubber = catches_marbles * smooth(0.62, 0.9, marble);
+    let streak = crate::skin::noise([flat[0] * 2.5, flat[1] * 45.0], 23);
+    let grime = (0.25 + 0.6 * low + 0.15 * behind) * (0.7 + 0.3 * streak);
+    let leading = ahead * match panel {
+        Panel::Nose | Panel::Sidepod => 1.0,
+        Panel::Plain => 0.0,
+        _ => 0.4,
+    };
+    let chips = leading * chip(flat);
+    let spray = (side * low + 0.6 * behind) * smooth(0.35, 0.75, streak);
+    [rubber, grime.clamp(0.0, 1.0), chips, spray.clamp(0.0, 1.0)].map(|v| v as f32)
+}
+
+fn chip(q: [f64; 2]) -> f64 {
+    let (cx, cy) = ((q[0] / CHIP_CELL).floor(), (q[1] / CHIP_CELL).floor());
+    let (ix, iy) = (cx as i64, cy as i64);
+    let centre = [(cx + 0.2 + 0.6 * crate::skin::hash(ix, iy, 31)) * CHIP_CELL, (cy + 0.2 + 0.6 * crate::skin::hash(ix, iy, 37)) * CHIP_CELL];
+    let r = CHIP_RADIUS.0 + (CHIP_RADIUS.1 - CHIP_RADIUS.0) * crate::skin::hash(ix, iy, 41);
+    let d = (q[0] - centre[0]).phypot(q[1] - centre[1]);
+    if d < r { crate::skin::hash(ix, iy, 43) } else { 0.0 }
+}
+
+const HELMET_ROUGHNESS: f32 = 0.3;
+const VISOR_OPENING_COLOR: [f32; 3] = [0.012, 0.012, 0.014];
+const HELMET_BAND: (f64, f64) = (0.026, 0.05);
+const HELMET_PIN: (f64, f64) = (0.058, 0.0025);
+
+fn helmet_texel(p: [f64; 3], nrm: [f64; 3], aa: f64) -> Texel {
+    let (hc, _) = crate::car_model::HELMET;
+    if crate::car_model::in_visor_opening(nrm) {
+        return Texel { role: Role::Helmet, roughness: HELMET_ROUGHNESS, fixed: Some(VISOR_OPENING_COLOR), ..Texel::default() };
+    }
+    let face = coverage(nrm[0] - 0.3, 0.05) * coverage(0.45 - nrm[2], 0.05);
+    let above_chin = coverage(nrm[2] + 0.3, 0.05) * (1.0 - face);
+    let y = (p[1] - hc.y).abs();
+    let band = coverage(HELMET_BAND.1 - y, aa) * coverage(y - HELMET_BAND.0, aa);
+    let pin = coverage(HELMET_PIN.1 - (y - HELMET_PIN.0).abs(), aa);
+    Texel { role: Role::Helmet, accent: (band * above_chin) as f32, trim: (pin * above_chin) as f32, roughness: HELMET_ROUGHNESS, ..Texel::default() }
+}
+
+pub const SUIT_COLOR: [f32; 3] = [0.10, 0.10, 0.12];
+const SUIT_ROUGHNESS: f32 = 0.85;
+const BADGE_COLOR: [f32; 3] = [0.78, 0.78, 0.76];
+const BADGE_HEIGHT: f64 = 0.0004;
+const SHOULDER_LINE: f64 = 0.665;
+const PIPING_HALF: f64 = 0.003;
+const WAIST_SEAM: f64 = 0.47;
+const SIDE_STRIPE: (f64, f64) = (-0.42, 0.018);
+const CHEST_BADGE: ([f64; 2], [f64; 2]) = ([0.075, 0.62], [0.032, 0.018]);
+const CHEST_ROUNDEL: ([f64; 2], f64) = ([-0.075, 0.62], 0.021);
+const BACK_NAME: ([f64; 2], f64) = ([0.0, 0.60], 0.026);
+
+fn suit_texel(p: [f64; 3], nrm: [f64; 3], aa: f64, k: usize, found: &mut Spots) -> Texel {
+    let mut t = Texel { role: Role::Suit, roughness: SUIT_ROUGHNESS, ..Texel::default() };
+    let shoulder = coverage(p[2] - SHOULDER_LINE, aa);
+    let side = coverage(SIDE_STRIPE.1 - (p[0] - SIDE_STRIPE.0).abs(), aa) * coverage(nrm[1].abs() - 0.5, 0.05);
+    t.accent = shoulder.max(side) as f32;
+    t.trim = coverage(PIPING_HALF - (p[2] - SHOULDER_LINE).abs(), aa) as f32;
+    let centre = if nrm[0].abs() > 0.3 { SEAM_HALF - p[1].abs() } else { -1.0 };
+    let seam = coverage(centre, aa).max(coverage(SEAM_HALF - (p[2] - WAIST_SEAM).abs(), aa));
+    t.seam = seam as f32;
+    t.height = -(SEAM_DEPTH * seam) as f32;
+    if nrm[0] > 0.5 {
+        let ([y, z], [hy, hz]) = CHEST_BADGE;
+        let patch = coverage(hy - (p[1] - y).abs(), aa) * coverage(hz - (p[2] - z).abs(), aa);
+        let ([ry, rz], r) = CHEST_ROUNDEL;
+        let roundel = coverage(r - (p[1] - ry).phypot(p[2] - rz), aa);
+        let badge = patch.max(roundel);
+        t.badge = badge as f32;
+        t.height += (BADGE_HEIGHT * badge) as f32;
+    }
+    if nrm[0] < -0.5 {
+        let ([y, z], h) = BACK_NAME;
+        let q = [-(p[1] - y), p[2] - z];
+        if q[1].abs() < h && q[0].abs() < 0.14 {
+            found.backs.push((k, [q[0] as f32, q[1] as f32]));
+        }
+    }
+    t
+}
+
+struct Prints<'a> {
+    roundels: &'a [(usize, f32, [f32; 2])],
+    decals: &'a [(usize, usize, [f32; 2])],
+    backs: &'a [(usize, [f32; 2])],
 }
 
 struct TireLettering {
@@ -314,14 +448,17 @@ fn digit_strokes(number: u32) -> Strokes {
     if fit < 1.0 { Strokes::text(&number.to_string(), DIGIT_HEIGHT * fit, DIGIT_WEIGHT) } else { s }
 }
 
-fn colour_layer(number: u32, texels: &[Texel], roundels: &[(usize, f32, [f32; 2])], decals: &[(usize, usize, [f32; 2])]) -> Vec<[u8; 4]> {
+fn colour_layer(number: u32, texels: &[Texel], prints: Prints<'_>) -> Vec<[u8; 4]> {
+    let Prints { roundels, decals, backs } = prints;
     let l = Livery::of(number);
     let mix = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) };
     let mut linear: Vec<[f32; 3]> = texels
         .iter()
-        .map(|t| match t.fixed {
-            Some(c) => c,
-            None => mix(l.body, l.stripe, t.stripe).map(|v| v * (1.0 - 0.75 * t.seam)),
+        .map(|t| match (t.fixed, t.role) {
+            (Some(c), _) => c,
+            (None, Role::Body) => mix(l.body, l.stripe, t.stripe).map(|v| v * (1.0 - 0.75 * t.seam)),
+            (None, Role::Helmet) => mix(mix(l.helmet, l.body, t.accent), l.stripe, t.trim),
+            (None, Role::Suit) => mix(mix(mix(SUIT_COLOR, l.body, t.accent), l.stripe, t.trim), BADGE_COLOR, t.badge).map(|v| v * (1.0 - 0.6 * t.seam)),
         })
         .collect();
     let aa = 0.002;
@@ -336,6 +473,13 @@ fn colour_layer(number: u32, texels: &[Texel], roundels: &[(usize, f32, [f32; 2]
         let ink = coverage(strokes[d].inside([f64::from(q[0]), f64::from(q[1])]), aa) as f32;
         if ink > 0.0 {
             linear[k] = mix(linear[k], l.stripe, ink);
+        }
+    }
+    let back = Strokes::text(names[0], BACK_NAME.1, f64::from(font::BOLD));
+    for &(k, q) in backs {
+        let ink = coverage(back.inside([f64::from(q[0]), f64::from(q[1])]), aa) as f32;
+        if ink > 0.0 {
+            linear[k] = mix(linear[k], BADGE_COLOR, ink);
         }
     }
     linear.iter().map(|c| [srgb(c[0]), srgb(c[1]), srgb(c[2]), 255]).collect()
@@ -391,6 +535,27 @@ mod tests {
         assert_eq!(Livery::of(1), PALETTE[0]);
         assert_eq!(Livery::of(25), PALETTE[0]);
         assert_eq!(Livery::of(0), PALETTE[0]);
+    }
+
+    #[test]
+    fn the_helmet_and_suit_carry_their_design() {
+        let (hc, hr) = crate::car_model::HELMET;
+        let on_helmet = |n: [f64; 3]| helmet_texel([hc.x + hr * n[0], hc.y + hr * n[1], hc.z + hr * n[2]], n, 1e-4);
+        assert_eq!(on_helmet([1.0, 0.0, 0.1]).fixed, Some(VISOR_OPENING_COLOR), "the visor opening is black");
+        let band_y = 0.5 * (HELMET_BAND.0 + HELMET_BAND.1) / hr;
+        let crown = |y: f64| on_helmet([-0.3, y, (1.0 - 0.09 - y * y).sqrt()]);
+        assert!(crown(0.0).accent == 0.0 && crown(band_y).accent > 0.99 && crown(-band_y).accent > 0.99, "two bands either side of the crown");
+        assert!(crown(HELMET_PIN.0 / hr).trim > 0.99, "pinstripes beside them");
+
+        let mut found = Spots::default();
+        let ([y, z], _) = CHEST_BADGE;
+        assert!(suit_texel([-0.30, y, z], [1.0, 0.0, 0.0], 1e-4, 0, &mut found).badge > 0.99, "a badge on the chest");
+        assert!(suit_texel([-0.45, 0.1, 0.70], [0.0, 0.0, 1.0], 1e-4, 0, &mut found).accent > 0.99, "livery shoulders");
+        assert!(suit_texel([-0.30, 0.0, 0.55], [1.0, 0.0, 0.0], 1e-4, 0, &mut found).seam > 0.99, "the zip down the front");
+        let plain = suit_texel([-0.30, -0.12, 0.52], [1.0, 0.0, 0.0], 1e-4, 0, &mut found);
+        assert!(plain.accent == 0.0 && plain.badge == 0.0 && plain.seam == 0.0);
+        suit_texel([-0.56, 0.0, BACK_NAME.0[1]], [-1.0, 0.0, 0.0], 1e-4, 7, &mut found);
+        assert_eq!(found.backs.len(), 1, "the sponsor across the back");
     }
 
     #[test]

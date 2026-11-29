@@ -150,6 +150,29 @@ pub struct Material {
     pub emissive: [f32; 3],
     pub detail: Detail,
     pub detail_params: [f32; 3],
+    pub alpha: Alpha,
+    pub two_sided: bool,
+    pub glow_layer: Option<u16>,
+    pub wear: Option<Wear>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wear {
+    pub layer: u16,
+    pub amount: [f32; 4],
+}
+
+impl Wear {
+    pub const MAX_LAYER: u16 = 126;
+    pub const STEPS: f32 = 63.0;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Alpha {
+    #[default]
+    Opaque,
+    CutBelow(f32),
+    Blend(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -187,7 +210,19 @@ impl Material {
     }
 
     pub const fn glossy(base_color: [f32; 3], roughness: f32) -> Self {
-        Self { base_color, roughness, metallic: 0.0, clearcoat: 0.0, emissive: [0.0; 3], detail: Detail::None, detail_params: [0.0; 3] }
+        Self {
+            base_color,
+            roughness,
+            metallic: 0.0,
+            clearcoat: 0.0,
+            emissive: [0.0; 3],
+            detail: Detail::None,
+            detail_params: [0.0; 3],
+            alpha: Alpha::Opaque,
+            two_sided: false,
+            glow_layer: None,
+            wear: None,
+        }
     }
 
     pub const fn with_detail(self, detail: Detail) -> Self {
@@ -231,7 +266,27 @@ impl Material {
     }
 
     pub const fn textured(self, layers: TextureLayers) -> Self {
-        Self { detail: Detail::Textured, detail_params: layers.as_params(), ..self }
+        Self { detail: Detail::Textured, detail_params: layers.as_params(), glow_layer: layers.glow, ..self }
+    }
+
+    pub const fn with_alpha(self, alpha: Alpha) -> Self {
+        Self { alpha, ..self }
+    }
+
+    pub const fn worn(self, wear: Wear) -> Self {
+        Self { wear: Some(wear), ..self }
+    }
+
+    pub const fn two_sided(self) -> Self {
+        Self { two_sided: true, ..self }
+    }
+
+    pub const fn cut_out(&self) -> bool {
+        matches!(self.alpha, Alpha::CutBelow(_)) || self.two_sided
+    }
+
+    pub const fn see_through(&self) -> bool {
+        matches!(self.detail, Detail::Spokes | Detail::Glass) || matches!(self.alpha, Alpha::Blend(_))
     }
 
     pub const fn mirror(index: u32) -> Self {

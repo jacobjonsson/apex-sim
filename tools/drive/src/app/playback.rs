@@ -20,6 +20,7 @@ pub(crate) struct Playback<'a> {
     pub(crate) timer: LapTimer,
     barriers: Option<Barriers>,
     pub(crate) touch: (f64, f64),
+    pub(crate) wear: crate::wear::Wear,
 }
 
 impl<'a> Playback<'a> {
@@ -36,6 +37,7 @@ impl<'a> Playback<'a> {
             timer: LapTimer::new(),
             barriers,
             touch: (0.0, 0.0),
+            wear: crate::wear::Wear::default(),
         }
     }
 
@@ -60,6 +62,7 @@ impl<'a> Playback<'a> {
         self.controls = c;
         crate::walls::before_step(&mut self.barriers, &mut self.car);
         self.out = self.car.step(&c, self.dt);
+        self.wear = self.wear.grown(&crate::wear::Exposure::of(&self.car, &self.out, self.dt));
         self.touch = crate::walls::impulse_and_scrape(&self.barriers, &self.car, self.dt);
         if let Some(track) = &self.venue.track {
             let t = self.time();

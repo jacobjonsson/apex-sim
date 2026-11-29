@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const ENTRY_POINTS: [&str; 38] = [
+const ENTRY_POINTS: [&str; 41] = [
     "vs_main",
     "vs_colored",
     "vs_shadow",
@@ -23,6 +23,9 @@ const ENTRY_POINTS: [&str; 38] = [
     "ps_haze",
     "ps_lit_plain",
     "ps_lit_car",
+    "ps_lit_cut_out",
+    "vs_shadow_cut_out",
+    "ps_shadow_cut_out",
     "ps_lit_scenery",
     "ps_lit_track",
     "ps_lit_terrain",

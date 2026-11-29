@@ -11,6 +11,7 @@ cbuffer Draw : register(b0)
     float4 normal_scale;
     float4 camera;
     float4 surface;
+    float4 cover;
 };
 
 cbuffer Frame : register(b1)
@@ -211,6 +212,20 @@ PSIn vs_colored(VSColoredIn i)
 float4 vs_shadow(float3 pos : POSITION) : SV_Position
 {
     return mul(view_proj, mul(world, float4(pos, 1.0)));
+}
+
+struct PSCutShadowIn
+{
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+PSCutShadowIn vs_shadow_cut_out(VSColoredIn i)
+{
+    PSCutShadowIn o;
+    o.pos = mul(view_proj, mul(world, float4(i.pos, 1.0)));
+    o.uv = i.uv;
+    return o;
 }
 
 float cascade_visibility(uint k, float3 wpos, float3 n, float beyond, out bool inside)
@@ -1550,6 +1565,38 @@ float4 shade_brushed(bool turned, float3 col, float roughness, float metallic, f
     return float4(c, saturate(luminance(ambient * tr) / total));
 }
 
+static const float3 WEAR_RUBBER = float3(0.012, 0.011, 0.010);
+static const float3 WEAR_GRIME = float3(0.085, 0.07, 0.05);
+static const float3 WEAR_SPRAY = float3(0.05, 0.045, 0.038);
+static const float3 WEAR_PRIMER = float3(0.52, 0.52, 0.49);
+
+bool two_sided()
+{
+    return (asuint(cover.z) & 1u) != 0u;
+}
+
+void apply_wear(float2 uv, inout float3 albedo, inout float roughness, inout float metallic, inout float clearcoat)
+{
+    uint bits = asuint(cover.z);
+    uint layer = (bits >> 1) & 127u;
+    if (layer == 0u)
+        return;
+    float4 lands = mesh_orm_tex.Sample(aniso_wrap, float3(uv, layer - 1u));
+    float4 amount = float4((bits >> 8) & 63u, (bits >> 14) & 63u, (bits >> 20) & 63u, (bits >> 26) & 63u) / 63.0;
+    float rubber = saturate((amount.x - (1.0 - lands.r)) * 6.0);
+    float grime = lands.g * amount.y * 0.7;
+    float chips = saturate((amount.z - (1.0 - lands.b)) * 10.0);
+    float spray = lands.a * amount.w * 0.6;
+    albedo = lerp(albedo, WEAR_GRIME, grime);
+    albedo = lerp(albedo, WEAR_SPRAY, spray);
+    albedo = lerp(albedo, WEAR_PRIMER, chips);
+    albedo = lerp(albedo, WEAR_RUBBER, rubber);
+    roughness = lerp(lerp(roughness, 0.75, max(grime, spray)), 0.9, max(rubber, 0.5 * chips));
+    float bare = max(rubber, max(chips, grime));
+    metallic *= 1.0 - bare;
+    clearcoat *= 1.0 - max(rubber, chips);
+}
+
 float4 shade_textured(float3 col, float roughness, float metallic, float clearcoat, float3 emitted, float2 uv, float3 wpos, float3 nrm)
 {
     float3 ng = normalize(nrm);
@@ -1558,6 +1605,8 @@ float4 shade_textured(float3 col, float roughness, float metallic, float clearco
     float3 ns = ng;
     if (surface.y >= 0.0)
         albedo *= mesh_color_tex.Sample(aniso_wrap, float3(uv, surface.y)).rgb;
+    if (cover.y >= 0.0)
+        emitted *= mesh_color_tex.Sample(aniso_wrap, float3(uv, cover.y)).rgb;
     if (surface.z >= 0.0)
     {
         float3 orm = mesh_orm_tex.Sample(aniso_wrap, float3(uv, surface.z)).rgb;
@@ -1565,6 +1614,7 @@ float4 shade_textured(float3 col, float roughness, float metallic, float clearco
         roughness *= orm.g;
         metallic *= orm.b;
     }
+    apply_wear(uv, albedo, roughness, metallic, clearcoat);
     if (surface.w >= 0.0)
     {
         float2 t = mesh_normal_tex.Sample(aniso_wrap, float3(uv, surface.w)) * 2.0 - 1.0;
@@ -1605,6 +1655,44 @@ float4 shade_lit(PSIn i, uint kinds)
     if (of_kinds(left, kind, ~KIND(DETAIL_NONE)))
         return shade_surface(left & ~KIND(DETAIL_NONE), kind, base.rgb * i.col, base.w, i.uv, i.wpos, i.nrm);
     return shade(base.rgb * i.col, base.w, emissive.w, normal_scale.w, emissive.rgb, i.wpos, i.nrm);
+}
+
+float cover_alpha(float2 uv)
+{
+    bool textured = (uint)(surface.x + 0.5) == DETAIL_TEXTURED && surface.y >= 0.0;
+    float a = textured ? mesh_color_tex.Sample(aniso_wrap, float3(uv, surface.y)).a : 1.0;
+    return a * cover.w;
+}
+
+bool cut_away(float2 uv)
+{
+    return cover.x >= 0.0 && cover_alpha(uv) < cover.x;
+}
+
+uint cut_mask(float2 uv, float4 pos)
+{
+    if (cover.x < 0.0)
+        return (1u << MSAA_SAMPLES) - 1u;
+    float a = cover_alpha(uv);
+    float edge = saturate((a - cover.x) / max(fwidth(a), 1e-4) + 0.5);
+    return hashed_mask(edge, pcg((uint)pos.x + pcg((uint)pos.y)));
+}
+
+PSIn facing_viewer(PSIn i, bool front)
+{
+    if (!front)
+        i.nrm = -i.nrm;
+    return i;
+}
+
+float4 ps_lit_cut_out(PSIn i, bool front : SV_IsFrontFace, out uint coverage : SV_Coverage) : SV_Target
+{
+    if (!front && !two_sided())
+        discard;
+    coverage = cut_mask(i.uv, i.pos);
+    if (coverage == 0)
+        discard;
+    return shade_lit(facing_viewer(i, front), LIT_CAR);
 }
 
 float4 ps_lit_plain(PSIn i) : SV_Target { return shade_lit(i, LIT_PLAIN); }
@@ -2176,10 +2264,21 @@ float4 shade_glass(float roughness, float3 wpos, float3 nrm)
     return float4(min(sky + sun / f, MAX_RADIANCE), f);
 }
 
-float4 ps_spokes(PSIn i) : SV_Target
+float4 shade_blended(PSIn i, bool front)
 {
-    if ((uint)(surface.x + 0.5) == DETAIL_GLASS)
+    if (diagnosing() || (!front && !two_sided()))
+        discard;
+    float4 c = shade_lit(facing_viewer(i, front), LIT_CAR);
+    return float4(c.rgb, saturate(cover_alpha(i.uv)));
+}
+
+float4 ps_spokes(PSIn i, bool front : SV_IsFrontFace) : SV_Target
+{
+    uint kind = (uint)(surface.x + 0.5);
+    if (kind == DETAIL_GLASS)
         return shade_glass(base.w, i.wpos, i.nrm);
+    if (kind != DETAIL_SPOKES)
+        return shade_blended(i, front);
     float radius = length(i.uv);
     float angle = atan2(i.uv.x, i.uv.y);
     float footprint = radius > 1e-4 ? length(fwidth(i.uv)) / radius : 0.0;
@@ -2691,4 +2790,10 @@ float4 ps_overlay(PSOverlayIn i) : SV_Target
     float coverage = saturate(0.5 - overlay_distance(i.kind, i.local, i.shape));
     clip(coverage - 1.0 / 512.0);
     return float4(i.col.rgb, i.col.a * coverage);
+}
+
+void ps_shadow_cut_out(PSCutShadowIn i)
+{
+    if (cut_away(i.uv))
+        discard;
 }

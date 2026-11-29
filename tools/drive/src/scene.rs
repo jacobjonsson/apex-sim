@@ -4,6 +4,7 @@ use apex_render::{BoxInstance, Camera, Detail, Material, MeshVertex, StaticMesh}
 use apex_track::Track;
 use crate::head::HeadPose;
 use crate::hud::HudData;
+use crate::wear::Wear;
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls};
 use std::collections::HashMap;
 use std::f64::consts::TAU;
@@ -39,6 +40,7 @@ pub struct Snapshot {
     pub input_stamp: u64,
     pub number: u32,
     pub plank: PlankScrape,
+    pub wear: Wear,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -101,6 +103,7 @@ impl Snapshot {
                 0 => PlankScrape { lost: car.plank_lost(), ..prev.plank },
                 _ => PlankScrape { lost: car.plank_lost(), point: out.aero.plank_point, slide: out.aero.plank_slide },
             },
+            wear: prev.wear,
         }
     }
 

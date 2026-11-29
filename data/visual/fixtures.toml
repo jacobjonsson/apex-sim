@@ -31,6 +31,8 @@
 #          run_up seconds (2 by default) before the first warm-up frame,
 #          so its spray, dust and wheels are under way; an orbit camera
 #          rides along with it.
+# wear:    0..1, the car as worn as a long session leaves it: rubber
+#          marbles, grime, stone chips, spray marks, brake dust (APE-186)
 
 [[scene]]
 name = "ff1600_front34"
@@ -49,6 +51,13 @@ name = "ff1600_rear34"
 about = "the FF1600 from behind on the right: rear suspension, gearbox, rain light, the pit wall beyond"
 at = { s = 4200 }
 camera = { kind = "orbit", bearing_deg = 214, distance = 4.4, height = 0.6, target = [-0.3, 0.0, -0.1] }
+
+[[scene]]
+name = "ff1600_worn"
+about = "the FF1600 after a long session, from the front left: rubber marbles on the sidepods, grime low down, stone chips on the nose, brake dust on the rims"
+at = { s = 4200 }
+camera = { kind = "orbit", bearing_deg = 37, distance = 4.6, height = 0.55, target = [0.2, 0.0, -0.1] }
+wear = 0.8
 
 [[scene]]
 name = "ff1600_cockpit"

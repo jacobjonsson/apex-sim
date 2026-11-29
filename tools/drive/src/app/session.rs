@@ -308,6 +308,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     let mut dropped = Duration::ZERO;
     let mut resets = 0;
     let mut steps: u64 = 0;
+    let mut wear = crate::wear::Wear::default();
     let mut meter = StepMeter::on_this_thread();
 
     let result: AnyResult<()> = loop {
@@ -398,6 +399,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             tape.step(&controls);
             crate::walls::before_step(&mut barriers, &mut car);
             out = car.step(&controls, dt);
+            wear = wear.grown(&crate::wear::Exposure::of(&car, &out, dt));
             let (impulse, scrape) = crate::walls::impulse_and_scrape(&barriers, &car, dt);
             sound_tap.touch(impulse, scrape);
             to_render.sound.publish(sound_tap.update(&car, &out, &controls, venue.track.as_deref(), dt));
@@ -438,7 +440,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             }
         }
 
-        snap = Snapshot::of(&car, &out, &controls, steps as f64 * dt, &snap);
+        snap = Snapshot { wear, ..Snapshot::of(&car, &out, &controls, steps as f64 * dt, &snap) };
         snap.hud = hud_data(&car, &out, &controls, lock_deg, ffb_meter, &timer, steps as f64 * dt);
         snap.hud.paused = paused;
         snap.input_stamp = input_stamp;

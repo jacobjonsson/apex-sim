@@ -124,6 +124,11 @@ impl Hardpoints {
         ((-e.x).patan2(e.z), (-e.y).patan2(e.z), ground.x, -ground.y)
     }
 
+    pub fn chassis_pivots(&self, left: bool) -> [[Vec3; 2]; 2] {
+        let s = if left { 1.0 } else { -1.0 };
+        [[on_side(self.lower.front, s), on_side(self.lower.rear, s)], [on_side(self.upper.front, s), on_side(self.upper.rear, s)]]
+    }
+
     pub fn shifted(&self, shift: Vec3) -> Self {
         let m = |p: Vec3| p + shift;
         let w = |a: &Wishbone| Wishbone { front: m(a.front), rear: m(a.rear), ball_joint: m(a.ball_joint) };
@@ -390,6 +395,18 @@ impl CornerKinematics {
         })
     }
 
+    pub fn solved_linkage(&self, travel: f64, rack: f64) -> Option<SolvedLinkage> {
+        let sp = self.spatial.as_ref()?;
+        let s = self.side;
+        let st = sp.solve(travel, s * rack);
+        let car_side = |p: Vec3| on_side(p, s);
+        Some(SolvedLinkage {
+            lower_ball_joint: car_side(st.lbj),
+            upper_ball_joint: car_side(st.ubj),
+            tie_rod: [car_side(sp.inner + Vec3::Y * (s * rack)), car_side(st.outer)],
+        })
+    }
+
     pub fn fv_instant_centre(&self, travel: f64) -> Option<(f64, f64)> {
         if self.spatial.is_some() {
             let p = self.pose(travel);
@@ -400,6 +417,17 @@ impl CornerKinematics {
         let ic = l.solve(travel).ic?;
         Some((self.side * ic.y, ic.z))
     }
+}
+
+fn on_side(p: Vec3, side: f64) -> Vec3 {
+    Vec3::new(p.x, side * p.y, p.z)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SolvedLinkage {
+    pub lower_ball_joint: Vec3,
+    pub upper_ball_joint: Vec3,
+    pub tie_rod: [Vec3; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1298,6 +1326,34 @@ mod tests {
     }
 
     const CORNERS: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)];
+
+    #[test]
+    fn the_solved_linkage_keeps_its_lengths_and_follows_the_rack() {
+        let a = with_tie_rod();
+        for (front, left) in CORNERS {
+            let k = a.corner(front, left);
+            let side = if left { 1.0 } else { -1.0 };
+            let rest = k.solved_linkage(0.0, 0.0).unwrap();
+            let [lower, upper] = a.hardpoints(front).unwrap().unwrap().chassis_pivots(left);
+            let lengths = |l: &SolvedLinkage| {
+                let arm = |bj: Vec3, p: [Vec3; 2]| [(bj - p[0]).length(), (bj - p[1]).length()];
+                let [a, b] = arm(l.lower_ball_joint, lower);
+                let [c, d] = arm(l.upper_ball_joint, upper);
+                [a, b, c, d, (l.tie_rod[1] - l.tie_rod[0]).length(), (l.upper_ball_joint - l.lower_ball_joint).length()]
+            };
+            assert!(rest.lower_ball_joint.y * side < 0.0 && lower[0].y * side < rest.lower_ball_joint.y * side, "pivots inboard of the ball joints");
+            for (travel, rack) in [(0.05, 0.0), (-0.04, 0.0), (0.02, 0.01), (0.0, -0.012)] {
+                let l = k.solved_linkage(travel, rack).unwrap();
+                for (x, y) in lengths(&rest).into_iter().zip(lengths(&l)) {
+                    assert!((x - y).abs() < 1e-9, "{front} {left} at {travel} {rack}: {x} -> {y}");
+                }
+                assert!((l.tie_rod[0].y - rest.tie_rod[0].y - rack).abs() < 1e-12, "the inner joint rides on the rack");
+                let pose = k.pose_with_rack(travel, rack);
+                assert!((l.lower_ball_joint.z - rest.lower_ball_joint.z - pose.contact.z).abs() < 0.02);
+            }
+        }
+        assert!(axle().corner(true, true).solved_linkage(0.0, 0.0).is_none(), "no 3D linkage, nothing solved");
+    }
 
     #[test]
     fn spatial_linkage_matches_the_linear_model_at_ride_height() {

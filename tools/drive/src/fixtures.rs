@@ -35,6 +35,8 @@ pub(crate) struct Scene {
     pub(crate) buffers: Vec<String>,
     #[serde(default)]
     pub(crate) sequence: Option<Sequence>,
+    #[serde(default)]
+    pub(crate) wear: Option<f64>,
 }
 
 pub(crate) const MAX_SEQUENCE_FRAMES: usize = 24;
