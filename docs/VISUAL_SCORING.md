@@ -34,10 +34,12 @@ Exit 0 pass, 1 fail, 3 needs review. `OUT/report.md` for people,
    ten calibration pairs (below) under random ids. Per pair `a.png`,
    `b.png`, `diff.png` (a heat map of where they differ, over A) and
    `zoom.png` (the changed area of both, enlarged, when it is under 40 %
-   of the picture). `README.md` tells a grader what to do; it names no
-   scene and no side. The key is in `OUT/sealed/key.json`, which no
+   of the picture). Every changed **sequence** (below) is one item of
+   its own. `README.md` tells a grader what to do; it names no scene
+   and no side, and `items.json` lists each item's kind, files and the
+   categories it asks. The key is in `OUT/sealed/key.json`, which no
    grader may read.
-4. **Grading**: each grader writes `OUT/grades/NAME.json`: per pair and
+4. **Grading**: each grader writes `OUT/grades/NAME.json`: per item and
    category, which side is worse (`a`, `b`, `neither`), the severity
    (0 none, 1 minor, 2 clear, 3 severe) and its confidence (0..1).
 5. **Judging**: the key unblinds each call to base or now; each grader
@@ -57,7 +59,44 @@ command graders.
 | temporal | flicker, swimming, ghosting, popping (frame sequences only) |
 | artifacts | fireflies, NaN blocks, banding, tearing, noise, aliasing |
 
-The fixtures are stills, so `temporal` is not asked of them (APE-496).
+The first four are asked of pairs (`applies = "stills"`), `temporal` of
+sequences (`applies = "sequences"`).
+
+## Sequences (APE-496)
+
+A still cannot show a shadow that shimmers or a fence that crawls from
+frame to frame. A fixture with a `sequence` (`data/visual/fixtures.toml`)
+also shoots a few frames in a row with the camera moving at a fixed
+clock, after its stills:
+
+```toml
+sequence = { frames = 8, dt = 0.032, speed = 15 }
+```
+
+`frames` 2 .. 24; `dt` the seconds between them, a whole number of the
+repeatable clock's 4 ms frames; `speed` (m/s) moves a track camera and
+its target along the lap, `turn_deg_s` turns an orbit camera round the
+car. Every render frame from 8 before the first to the last draws from
+the moving camera, so whatever keeps a history sees the camera's real
+path. They are `frame_00.png` .. in the scene's directory, files in the
+manifest like any buffer (`buffer` `frame_NN`, with `t_s` and
+`render_frame`), so `--twice` checks them bit for bit and `shots
+fixtures` compares them frame by frame; when only the frames changed,
+the suspect is `frames` (a history, a clock or the camera's path).
+`zandvoort_straight_pan` is the first: 8 frames 32 ms apart, 1280x720,
+a camera low on the main straight's verge at 15 m/s past the
+grandstand's poles, the guardrail posts and the catch fence.
+
+In `shots score` a sequence whose frames changed past the noise is one
+item, asked only `temporal`. Per item: `a.png` and `b.png` (each side's
+frames as a labelled grid), `frames/a_00.png` .. and `frames/b_00.png`
+.. (full size), `a_steps.png` and `b_steps.png` (heat maps of what moved
+from each frame to the next within one side), `diff.png` (A against B,
+frame by frame) and `zoom.png` (the changed area of every frame, A above
+B, when small enough). The deterministic checks run on every frame: one
+blank or NaN-black frame, or a frame missing from the current run,
+fails the sequence (`score.sequence.<scene>`) whatever the votes. A
+sequence item is about 23 MB on disk at 1280x720.
 
 ## Calibration
 
@@ -76,8 +115,20 @@ Every packet carries known answers, made from the base's own pictures
 | `artifacts.tear` | artifacts | a band of rows shifted sideways |
 | `control.dither` (x2) | none | 2 % of pixels moved by 1 of 255: invisible |
 
+When the base run has a sequence, four more items are made from one
+(`calibrate::perturb_sequence`), each leaving the first frame as it was:
+
+| Perturbation | Category | What |
+|---|---|---|
+| `temporal.jitter` | temporal | every later frame shifted by up to 2 px at random |
+| `temporal.flicker` | temporal | one object (the still's object buffer) 1.45x brighter on every other frame |
+| `temporal.ghost` | temporal | each frame blended 45 % with the one before: a trail |
+| `control.dither` (x1) | none | the dither on every frame: invisible |
+
 A grader's votes count only when it named the perturbed side worse in at
-least 80 % of the failures and called none of the controls a defect.
+least 80 % of the failures and called none of the controls a defect: a
+grader blind to motion misses the three temporal ones of eleven and is
+not counted.
 The right category is reported but not required: a shifted region is
 fairly called geometry or artifacts.
 

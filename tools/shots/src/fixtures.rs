@@ -112,8 +112,15 @@ pub struct SceneVerdict {
     pub suspect: Option<(&'static str, &'static str)>,
 }
 
+pub const FRAME_PREFIX: &str = "frame_";
+pub const FRAMES_ONLY: (&str, &str) = ("frames", "only the sequence's frames moved, not its stills: something with a history or a clock (SSR's history, the exposure's adaptation, animation, particles) or the camera's path");
+
+pub fn is_frame(buffer: &str) -> bool {
+    buffer.strip_prefix(FRAME_PREFIX).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
 pub fn suspect(changed: &[String]) -> Option<(&'static str, &'static str)> {
-    STAGES.iter().copied().find(|(b, _)| changed.iter().any(|c| c == b))
+    STAGES.iter().copied().find(|(b, _)| changed.iter().any(|c| c == b)).or_else(|| changed.iter().any(|c| is_frame(c)).then_some(FRAMES_ONLY))
 }
 
 struct Manifest {
@@ -385,6 +392,9 @@ mod tests {
         assert_eq!(suspect(&v(&["beauty", "normals", "depth"])).map(|s| s.0), Some("depth"));
         assert_eq!(suspect(&v(&["beauty"])).map(|s| s.0), Some("beauty"));
         assert_eq!(suspect(&v(&[])), None);
+        assert_eq!(suspect(&v(&["frame_03", "frame_04"])).map(|s| s.0), Some("frames"));
+        assert_eq!(suspect(&v(&["frame_03", "shadow"])).map(|s| s.0), Some("shadow"));
+        assert!(is_frame("frame_00") && !is_frame("frame_") && !is_frame("frames") && !is_frame("beauty"));
     }
 
     fn write_run(dir: &Path, scenes: &[(&str, &[(&str, &Img)])]) {

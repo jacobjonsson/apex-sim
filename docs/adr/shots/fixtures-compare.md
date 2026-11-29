@@ -32,7 +32,10 @@ they may not, and a regression check must not cry wolf on that.
   material (the scene pass's inputs), shadow (the shadow map), occlusion
   (the AO pass), beauty (lighting and post). A change upstream shows in
   everything after it, so the earliest buffer that changed names the
-  suspect; beauty alone points at lighting and post.
+  suspect; beauty alone points at lighting and post. A sequence's
+  frames (`frame_NN`, APE-496) are compared like any buffer; when only
+  they changed and none of the scene's stills, the suspect is `frames`:
+  something with a history or a clock, or the camera's path.
 - `cargo xtask ab BASE fixtures[:NAMES]` runs `drive fixtures --twice`
   on both sides and this comparison with the base's second run as the
   noise, and lists the images and suspects in `ab.md`.
