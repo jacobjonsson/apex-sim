@@ -227,8 +227,8 @@ to_pad = 1.5
 convection = [0.22, 0.07]
 fluid_cm3 = 12.0
 
-# A 1.4 l turbo inline four. The curve is at full boost (the turbo itself,
-# its lag and boost build, is APE-510): 240 N m from 3000 to 4500 rpm, then
+# A 1.4 l turbo inline four. The curve is at full boost (the turbo, below,
+# takes the engine there): 240 N m from 3000 to 4500 rpm, then
 # ~120 kW held to 6250 rpm (240 N m at 5000 rpm would already be 126 kW, so
 # the torque falls from 4500 to keep the class's ~120 kW). Rev limit 6750.
 [engine]
@@ -242,6 +242,17 @@ torque_curve = [
 ]
 friction = [10.0, 0.005] # closed-throttle drag: 10 + 0.005 * rpm N m (40 N m at 6000)
 
+# One turbo, its lag lumped (docs/adr/vehicle/drivetrain-turbo.md, APE-510):
+# with no boost the engine makes 0.55 of the full-boost torque (~1 / the
+# 1.8 bar intake); full throttle makes no boost below 2400 rpm and full boost
+# from 3000; 90 % of full boost in 0.44 s at 4000 rpm, 0.26 s at 6000.
+[engine.turbo]
+na_share = 0.55
+threshold_rpm = 2400.0
+full_boost_rpm = 3000.0
+spool_time = 0.18 # s at full_boost_rpm and full load
+decay_time = 0.8  # s, the shaft spinning down off throttle
+
 [engine.starter]
 torque = 120.0
 free_rpm = 350.0
@@ -254,12 +265,13 @@ displacement = 1.398e-3 # m^3
 ratio = 9.5
 loss = 0.3
 firing_pulses = true
+intake_pressure = 1.8 # bar absolute at full boost
 
 # A twin-plate 140 mm sintered racing clutch, used only to pull away: the
 # barrel shifts flat.
 [clutch]
 max_torque = 480.0                 # N m, 2x peak engine torque
-auto_engage_rpm = [1600.0, 3000.0]
+auto_engage_rpm = [3000.0, 4500.0] # bites over the turbo's threshold, so it pulls away on boost
 pedal_travel = [0.3, 0.7]
 
 [clutch.thermal]
@@ -308,9 +320,10 @@ power_ramp = 0.3
 coast_ramp = 0.2
 
 # ClA 1.0 m^2 (~190 kg at 200 km/h), 40 % on the front at the design ride
-# height; CdA 0.75 m^2.
+# height; CdA 0.65 m^2 (APE-508): the ~120 kW then holds ~230 km/h on the
+# level, as the class's 230-250 km/h top speeds want (0.75 held 220).
 [aero]
-drag_area = 0.75
+drag_area = 0.65
 downforce_front = 0.40
 downforce_rear = 0.60
 drag_height = 0.40      # m: wings, wheels and body together

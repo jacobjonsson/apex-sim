@@ -53,6 +53,10 @@ impl AxleGrip {
     }
 }
 
+fn bank_into(line: &RacingLine, i: usize) -> f64 {
+    -line.bank[i] * line.curvature[i].signum()
+}
+
 impl GripLimits {
     pub fn uniform(lateral: f64, braking: f64, traction: f64, top_speed: f64, downforce: f64) -> Self {
         let axle = AxleGrip { downforce, ..AxleGrip::PLAIN };
@@ -63,19 +67,20 @@ impl GripLimits {
         let cos = 1.0 / (1.0 + line.grade[i] * line.grade[i]).sqrt();
         let kv = line.vertical_curvature[i];
         let kv = if kv < 0.0 { kv * self.crest } else { kv };
-        let body = cos + v * v * kv / GRAVITY;
+        let into = bank_into(line, i);
+        let body = cos * into.pcos() + v * v * (kv + line.curvature[i].abs() * into.psin()) / GRAVITY;
         [self.front, self.rear].map(|a| (body + a.downforce_at(v) / GRAVITY).max(MIN_LOAD))
     }
 
     pub fn lateral_at(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
         let [f, r] = self.loads(line, i, v);
-        let into = (-line.bank[i] * line.curvature[i].signum()).psin();
-        (self.lateral * self.front.grip(f).min(self.rear.grip(r)) + GRAVITY * into).max(MIN_LOAD * self.lateral)
+        let into = bank_into(line, i);
+        ((self.lateral * self.front.grip(f).min(self.rear.grip(r)) + GRAVITY * into.psin()) / into.pcos()).max(MIN_LOAD * self.lateral)
     }
 
     fn demand(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
-        let into = (-line.bank[i] * line.curvature[i].signum()).psin();
-        (v * v * line.curvature[i].abs() - GRAVITY * into).max(0.0)
+        let into = bank_into(line, i);
+        (v * v * line.curvature[i].abs() * into.pcos() - GRAVITY * into.psin()).max(0.0)
     }
 
     fn loads_at(&self, line: &RacingLine, i: usize, v: f64, a: f64) -> [f64; 2] {
@@ -455,10 +460,10 @@ mod tests {
         let n = prof.speed.len();
         for i in 0..n {
             let v = prof.speed[i];
-            let load = (1.0 + v * v * line.vertical_curvature[i] / GRAVITY).max(MIN_LOAD);
-            let bank = GRAVITY * (-line.bank[i] * line.curvature[i].signum()).psin();
-            let limit = g.lateral * load + bank;
-            assert!(v * v * line.curvature[i].abs() <= limit * (1.0 + 1e-6) + 1e-9, "station {i}: {v} m/s on k {}", line.curvature[i]);
+            let into = bank_into(&line, i);
+            let load = (into.pcos() + v * v * (line.vertical_curvature[i] + line.curvature[i].abs() * into.psin()) / GRAVITY).max(MIN_LOAD);
+            let demand = v * v * line.curvature[i].abs() * into.pcos() - GRAVITY * into.psin();
+            assert!(demand <= g.lateral * load * (1.0 + 1e-6) + 1e-9, "station {i}: {v} m/s on k {}", line.curvature[i]);
             let a = prof.accel[i];
             let most = g.braking * load.max(1.2) + 0.5 * 1.2 * 0.55 * 60.0 * 60.0 / 500.0 + GRAVITY * line.grade[i].max(0.0) + 0.5;
             assert!(a >= -most, "station {i}: {a} m/s^2");
@@ -522,7 +527,9 @@ mod tests {
         let into = with(&|l| l.bank.fill(-5f64.to_radians()));
         let away = with(&|l| l.bank.fill(5f64.to_radians()));
         assert!(into > v_flat && away < v_flat, "into {into}, away {away}, flat {v_flat}");
-        assert!((into * into / 50.0 - (g.lateral + GRAVITY * 5f64.to_radians().psin())).abs() < 1e-6);
+        let (s, c, mu) = (5f64.to_radians().psin(), 5f64.to_radians().pcos(), g.lateral / GRAVITY);
+        assert!((into * into / 50.0 - GRAVITY * (s + mu * c) / (c - mu * s)).abs() < 1e-6, "into {into}");
+        assert!((away * away / 50.0 - GRAVITY * (mu * c - s) / (c + mu * s)).abs() < 1e-6, "away {away}");
     }
 
     #[test]

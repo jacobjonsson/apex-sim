@@ -80,22 +80,22 @@ note = "vertical and carcass stiffnesses (relaxation length ~0.25 / ~0.30 m agai
 [[param]]
 files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
 key = "structure.rolling_resistance"
-kind = "pub"
+kind = "est"
 sources = ["S1"]
-note = "Wong's radial car tire fit at rest, 0.0136; no slick's is published"
+note = "Wong's bias-ply fit at rest, 0.0169, as the FF1600's racing tire (APE-517): no slick's is published, and a racing compound, lossy for grip, loses more than the road radial's 0.0136"
 
 [[param]]
 files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
 key = "structure.rolling_resistance_speed"
-kind = "inf"
+kind = "est"
 sources = ["S1"]
-note = "Wong's radial 0.40e-7 per (km/h)^2 in (m/s)^2: x 3.6^2 = 5.18e-7"
+note = "Wong's bias-ply 0.19e-6 per (km/h)^2 in (m/s)^2, 2.46e-6, as the FF1600's racing tire (APE-517; the radial's 5.18e-7 left the slicks ~35 K under their window)"
 
 [[param]]
 files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
 key = "structure.hysteresis_force_share"
 kind = "feel"
-note = "the carcass heat's share from the horizontal forces: 0.5, below the FF1600's treaded tire's 0.8 (a slick has no tall blocks to squirm), above a road tire's 0.1 (a racing compound's high loss)"
+note = "the carcass heat's share from the horizontal forces: 0.8, the FF1600 tire's (APE-385, APE-517): the compound's loss sets it more than the tread pattern; 0.5 left the slicks cold; a road tire's 0.1 (West 2020)"
 
 [[param]]
 files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
@@ -119,7 +119,19 @@ note = "road samples along the patch"
 files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
 key = "thermal"
 kind = "est"
-note = "heat capacities and conductances scaled from the FF1600 tire's to the slicks' size; the window (95 degC, the middle of ~80-110 degC), its widths and the pressures: no thermal data for any F4 slick"
+note = "heat capacities and conductances scaled from the FF1600 tire's to the slicks' size; the window, its widths and the pressures: no thermal data for any F4 slick"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "thermal.optimum_temperature_c"
+kind = "est"
+note = "75 degC on the surface (APE-517): a dry slick's ~80-110 degC is the tread's (a probe's), the model's carcass; at the car's grip at Zandvoort the surface runs ~20 K under the carcass, so the tread's middle, ~95, is ~75 on the surface, as the FF1600 tire's 65 against the ACB10's 70-110 (APE-374)"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "wet.loss_scale"
+kind = "est"
+note = "2.75, a slick (APE-504): no tread to clear the water, 0.70^2.75 = 0.37 of its dry grip on fully wet asphalt, against the treaded FF1600 tire's 1.0; no wet data for any slick"
 
 [[param]]
 files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
@@ -131,7 +143,7 @@ note = "as the FF1600 tire's: a stiff one-sided sink standing in for an Arrheniu
 files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
 key = "brush"
 kind = "est"
-note = "the opt-in brush, fitted to the [est] MF (`tire-rig fit-brush`); the friction law the FF1600 tire's, its Tg and scale fitted (`tire-rig fit-friction`) to centre the window on 95 degC"
+note = "the opt-in brush, fitted to the [est] MF (`tire-rig fit-brush`); the friction law the FF1600 tire's, its Tg and scale fitted (`tire-rig fit-friction`) to centre the window on the surface optimum, 75 degC"
 
 [[param]]
 files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
@@ -220,6 +232,24 @@ note = "the FF1600's, set by feel on the wheel and the hands-off rig"
 
 [[param]]
 files = ["cars/f4.toml"]
+key = "aero.drag_area"
+kind = "est"
+note = "0.65 m^2 (APE-508): set so the engine's ~120 kW holds ~230 km/h drag-limited on the level, the spec sheet's ~235 km/h and the class's 230-250 km/h (a T421 F4 at 249 km/h in low-drag trim, lapmeta.com, unverified); the spec sheet's 0.75 held only 220 km/h"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "engine.turbo"
+kind = "est"
+note = "a lumped turbo (APE-510, docs/adr/vehicle/drivetrain-turbo.md) for a 1.4 l class engine: 0.55 of the full-boost torque without boost, no boost below 2400 rpm, full boost from 3000, spool 0.18 s at 3000 rpm full load, 0.8 s spin-down; no turbo's maps are published for the class"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "engine.compression.intake_pressure"
+kind = "est"
+note = "1.8 bar absolute at full boost: ~1 / na_share 0.55 (APE-510)"
+
+[[param]]
+files = ["cars/f4.toml"]
 key = "engine.compression.firing_pulses"
 kind = "model"
 note = "switch for the per-cylinder gas torque about the mean (APE-245)"
@@ -228,7 +258,7 @@ note = "switch for the per-cylinder gas torque about the mean (APE-245)"
 files = ["cars/f4.toml"]
 key = "clutch.auto_engage_rpm"
 kind = "model"
-note = "the sim's automatic clutch when no pedal is found"
+note = "the sim's automatic clutch when no pedal is found: it bites from 3000 rpm (APE-508), above the turbo's 2400 rpm threshold, so a launch pulls away on boost as a driver's would (from 1600 the engine bogged without boost: 0-100 km/h 4.70 s against 3.44)"
 
 [[param]]
 files = ["cars/f4.toml"]
