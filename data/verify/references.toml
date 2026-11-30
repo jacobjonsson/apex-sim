@@ -147,6 +147,13 @@ kind = "mixed"
 about = "the FF1600 reference envelope v1: every rig, lap and scenario metric of the V1 car, its frozen inputs and conditions, bands tagged by basis (APE-372; `cargo xtask envelope`)"
 
 [[reference]]
+id = "f4_envelope"
+path = "data/reference/f4_v1.toml"
+format = "file"
+kind = "mixed"
+about = "the F4 reference envelope v1: every rig, lap and scenario metric of the F4 with its turbo and slicks (APE-508), its frozen inputs and conditions, bands tagged by basis (APE-509; `cargo xtask envelope --car f4`)"
+
+[[reference]]
 id = "scenario_specs"
 path = "data/scenarios"
 format = "scenario_specs"
