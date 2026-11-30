@@ -176,3 +176,11 @@ car = "cars/f4.toml"
 at = { s = 4200 }
 camera = { kind = "orbit", bearing_deg = 200, distance = 2.6, height = 0.6, target = [-1.15, 0.0, 0.0] }
 size = [960, 720]
+
+[[scene]]
+name = "f4_cockpit_opening"
+about = "the F4's cockpit opening from above and behind on the left: the headrest round the helmet, the padded lip round the opening, the halo over it, the arms to the wheel"
+car = "cars/f4.toml"
+at = { s = 4200 }
+camera = { kind = "orbit", bearing_deg = 100, distance = 1.2, height = 1.2, target = [0.1, 0.0, 0.3] }
+size = [960, 720]

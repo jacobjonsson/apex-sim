@@ -161,10 +161,12 @@ shape = "loft"
 finish = "dark"
 sections = [[-0.228, 0.075, 0.77, 0.96, 2.6], [-0.245, 0.075, 0.77, 0.96, 2.6]]
 
-# The halo: its hoop round the driver's head and its pillar to the tub.
+# The halo: its hoop round the driver's head and its pillar to the tub,
+# carbon-wrapped titanium, each a smooth curve through its points.
 [[part]]
 shape = "tubes"
-finish = "dark"
+finish = "kit"
+smooth = true
 radius = 0.022
 points = [
   [-0.22, 0.27, 0.62], [-0.17, 0.265, 0.80], [-0.05, 0.255, 0.89], [0.15, 0.23, 0.915], [0.36, 0.14, 0.922], [0.48, 0.0, 0.922],
@@ -173,9 +175,34 @@ points = [
 
 [[part]]
 shape = "tubes"
-finish = "dark"
+finish = "kit"
+smooth = true
 radius = 0.022
 points = [[0.48, 0.0, 0.922], [0.58, 0.0, 0.80], [0.68, 0.0, 0.672]]
+
+# The headrest: foam in a black cover round the back and sides of the
+# helmet, clear of it by 2 to 4 cm and of the HANS behind it.
+[[part]]
+shape = "loft"
+finish = "dark"
+sections = [[-0.205, 0.20, 0.56, 0.74, 3.0], [-0.25, 0.21, 0.56, 0.75, 3.0]]
+
+[[part]]
+shape = "loft"
+finish = "dark"
+mirror = true
+y = 0.205
+sections = [[-0.25, 0.045, 0.60, 0.74, 2.6], [-0.10, 0.045, 0.60, 0.72, 2.6], [-0.02, 0.04, 0.60, 0.68, 2.4]]
+
+# The padded lip round the cockpit opening, on the cockpit sides' inner
+# shoulders and across the cowl's back edge.
+[[part]]
+shape = "tubes"
+finish = "dark"
+mirror = true
+smooth = true
+radius = 0.012
+points = [[-0.30, 0.27, 0.59], [0.0, 0.27, 0.605], [0.40, 0.27, 0.645], [0.56, 0.25, 0.66], [0.61, 0.18, 0.665], [0.612, 0.08, 0.684], [0.612, 0.0, 0.688]]
 
 # The floor under the sidepods, its plank and the diffuser between the
 # rear wheels.

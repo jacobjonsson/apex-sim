@@ -4,7 +4,7 @@ use std::f64::consts::{PI, TAU};
 
 const G: f64 = 9.80665;
 const GAIN: Vec3 = Vec3::new(0.015, 0.015, 0.010);
-const MAX_OFFSET: f64 = 0.04;
+pub const MAX_OFFSET: f64 = 0.04;
 const TILT_PER_METRE: f64 = 2.0 * PI / 180.0 / MAX_OFFSET;
 const NECK_HZ: f64 = 1.6;
 const NECK_DAMPING: f64 = 0.8;

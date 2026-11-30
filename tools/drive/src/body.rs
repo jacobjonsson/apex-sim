@@ -241,6 +241,8 @@ pub struct Tubes {
     pub radius: f64,
     #[serde(default)]
     pub segments: Option<usize>,
+    #[serde(default)]
+    pub smooth: bool,
     pub points: Vec<[f64; 3]>,
 }
 

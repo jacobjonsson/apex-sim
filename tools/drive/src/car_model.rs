@@ -679,9 +679,92 @@ fn plate_mesh(p: &Plate, side: f64) -> Mesh {
     across(&p.outline, 0.0, 0.0, [y - 0.5 * p.thickness, y + 0.5 * p.thickness])
 }
 
-fn tubes_mesh(t: &Tubes, side: f64, segments: usize) -> Mesh {
+fn tubes_mesh(t: &Tubes, side: f64, seg: Segments) -> Mesh {
     let points: Vec<Vec3> = t.points.iter().map(|p| Vec3::new(p[0], side * p[1], p[2])).collect();
-    tube_path(&points, t.radius, t.segments.map_or(segments, |s| segments.min(s)))
+    if t.smooth {
+        return swept_tube(&catmull_rom(&points, SMOOTH_STEPS), t.radius, t.segments.map_or(seg.cylinder, |s| seg.cylinder.min(s)));
+    }
+    tube_path(&points, t.radius, t.segments.map_or(seg.tube, |s| seg.tube.min(s)))
+}
+
+const SMOOTH_STEPS: usize = 12;
+
+fn catmull_rom(points: &[Vec3], steps: usize) -> Vec<Vec3> {
+    let n = points.len();
+    if n < 3 {
+        return points.to_vec();
+    }
+    let at = |i: isize| match i {
+        -1 => points[0] * 2.0 - points[1],
+        i if i as usize >= n => points[n - 1] * 2.0 - points[n - 2],
+        i => points[i as usize],
+    };
+    let mut out = Vec::with_capacity((n - 1) * steps + 1);
+    for i in 0..n - 1 {
+        let k = i as isize;
+        let (p0, p1, p2, p3) = (at(k - 1), at(k), at(k + 1), at(k + 2));
+        for s in 0..steps {
+            let t = s as f64 / steps as f64;
+            let (t2, t3) = (t * t, t * t * t);
+            out.push((p1 * 2.0 + (p2 - p0) * t + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2 + (p1 * 3.0 - p0 - p2 * 3.0 + p3) * t3) * 0.5);
+        }
+    }
+    out.push(points[n - 1]);
+    out
+}
+
+fn swept_tube(path: &[Vec3], radius: f64, segments: usize) -> Mesh {
+    let n = path.len();
+    let tangent = |i: usize| (path[(i + 1).min(n - 1)] - path[i.saturating_sub(1)]).try_normalize().unwrap_or(Vec3::X);
+    let t0 = tangent(0);
+    let seed = if t0.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let mut normal = (seed - t0 * seed.dot(t0)).try_normalize().unwrap_or(Vec3::Z);
+    let mut m = Mesh::new();
+    let mut rings = Vec::with_capacity(n);
+    for (i, &p) in path.iter().enumerate() {
+        let t = tangent(i);
+        normal = (normal - t * normal.dot(t)).try_normalize().unwrap_or(normal);
+        let binormal = t.cross(normal);
+        let dirs: Vec<Vec3> = (0..segments)
+            .map(|j| {
+                let (s, c) = (TAU * j as f64 / segments as f64).psin_cos();
+                normal * c + binormal * s
+            })
+            .collect();
+        let first = m.vertices.len() as u32;
+        for &d in &dirs {
+            push_vertex(&mut m, p + d * radius, d);
+        }
+        rings.push((first, t, dirs));
+    }
+    let s = segments as u32;
+    for w in rings.windows(2) {
+        let (a, b) = (w[0].0, w[1].0);
+        for j in 0..s {
+            let k = (j + 1) % s;
+            m.indices.extend_from_slice(&[a + j, b + k, b + j, a + j, a + k, b + k]);
+        }
+    }
+    for (end, flip) in [(0, true), (n - 1, false)] {
+        let (_, t, dirs) = &rings[end];
+        let out = if flip { -*t } else { *t };
+        let centre = push_vertex(&mut m, path[end], out);
+        let first = m.vertices.len() as u32;
+        for &d in dirs {
+            push_vertex(&mut m, path[end] + d * radius, out);
+        }
+        for j in 0..s {
+            let k = (j + 1) % s;
+            let tri = if flip { [centre, first + k, first + j] } else { [centre, first + j, first + k] };
+            m.indices.extend_from_slice(&tri);
+        }
+    }
+    m
+}
+
+fn push_vertex(m: &mut Mesh, p: Vec3, n: Vec3) -> u32 {
+    m.vertices.push(MeshVertex { position: [p.x as f32, p.y as f32, p.z as f32], normal: [n.x as f32, n.y as f32, n.z as f32], color: [1.0; 3], uv: [0.0; 2] });
+    (m.vertices.len() - 1) as u32
 }
 
 fn part_mesh(part: &BodyPart, side: f64, seg: Segments) -> Mesh {
@@ -689,7 +772,7 @@ fn part_mesh(part: &BodyPart, side: f64, seg: Segments) -> Mesh {
         BodyPart::Loft(l) => body_loft(&sections(&l.sections), side * l.y, seg.outline),
         BodyPart::Wing(w) => wing_mesh(w, side),
         BodyPart::Plate(p) => plate_mesh(p, side),
-        BodyPart::Tubes(t) => tubes_mesh(t, side, seg.tube),
+        BodyPart::Tubes(t) => tubes_mesh(t, side, seg),
     }
 }
 
@@ -728,6 +811,7 @@ pub struct Parts {
     pub lamp: Mesh,
     pub glass: Mesh,
     pub seat: Mesh,
+    pub trim: Mesh,
     pub tires: [Mesh; 2],
     pub rims: [Mesh; 2],
     pub spokes: [Mesh; 2],
@@ -766,7 +850,7 @@ impl Parts {
         ]
     }
 
-    pub fn body(&self) -> [&Mesh; 11] {
+    pub fn body(&self) -> [&Mesh; 12] {
         [
             &self.paint,
             &self.dark,
@@ -779,11 +863,12 @@ impl Parts {
             &self.lamp,
             &self.glass,
             &self.seat,
+            &self.trim,
         ]
     }
 }
 
-const BODY_MATERIALS: [Material; 11] = [PAINT, DARK, FRAME, CASTING, EXHAUST, KIT, VISOR, SUIT, LAMP, GLASS, SEAT];
+const BODY_MATERIALS: [Material; 12] = [PAINT, DARK, FRAME, CASTING, EXHAUST, KIT, VISOR, SUIT, LAMP, GLASS, SEAT, KIT];
 
 const CHIN_BAR: f64 = 0.022;
 const VISOR_OPENING: [f64; 3] = [0.86, 0.13, 0.25];
@@ -843,9 +928,30 @@ fn driver_kit(seg: Segments, at: Vec3) -> Mesh {
         kit.append(&tube_path(&yoke.map(|p| p + at), 0.016, seg.tube));
     }
     kit.append(&cuboid(Vec3::new(0.016, 0.10, 0.04)).transformed(Quat::from_axis_angle(Vec3::Y, 0.3), Vec3::new(-0.54, 0.0, 0.765) + at));
-    kit.append(&tube_path(&visor_edge(0.0, TAU, 0.0, 0.001, at), VISOR_SEAL_RADIUS, seg.tube.min(8)));
-    kit.append(&tube_path(&visor_edge(0.2 * PI, 0.8 * PI, PEAK_LIFT, PEAK_RADIUS, at), PEAK_RADIUS, seg.tube.min(8)));
     kit
+}
+
+fn helmet_trim(seg: Segments, at: Vec3) -> Mesh {
+    let mut trim = tube_path(&visor_edge(0.0, TAU, 0.0, 0.001, at), VISOR_SEAL_RADIUS, seg.tube.min(8));
+    trim.append(&tube_path(&visor_edge(0.2 * PI, 0.8 * PI, PEAK_LIFT, PEAK_RADIUS, at), PEAK_RADIUS, seg.tube.min(8)));
+    turned_from(&trim, crate::cockpit::EYE + at, crate::head::MAX_OFFSET)
+}
+
+fn turned_from(mesh: &Mesh, eye: Vec3, reach: f64) -> Mesh {
+    let at = |i: u32| {
+        let p = mesh.vertices[i as usize].position;
+        Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+    };
+    let mut out = Mesh { vertices: mesh.vertices.clone(), indices: Vec::new() };
+    for t in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = t.map(at);
+        let n = (b - a).cross(c - a);
+        let reach_along = reach * (n.x.abs() + n.y.abs() + n.z.abs());
+        if n.dot(eye - a) + reach_along < 0.0 {
+            out.indices.extend_from_slice(t);
+        }
+    }
+    out
 }
 
 const VISOR_CENTRE: Vec3 = Vec3::new(-0.392, 0.0, 0.862);
@@ -1071,6 +1177,7 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     let exhaust = bare(body, Finish::Exhaust, seg, exhaust);
 
     let kit = bare(body, Finish::Kit, seg, driver_kit(seg, at));
+    let trim = helmet_trim(seg, at);
     let visor = sphere(1.0, seg.helmet).scaled(VISOR_HALF).transformed(Quat::IDENTITY, VISOR_CENTRE + at);
     let mut glass = Mesh::new();
     for y in [-1.0, 1.0] {
@@ -1091,6 +1198,7 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
         lamp,
         glass,
         seat,
+        trim,
         tires: textured_tires,
         rims: [rim(&model.tires[0], seg), rim(&model.tires[1], seg)],
         spokes: [spokes(&model.tires[0], &body.rims), spokes(&model.tires[1], &body.rims)],
@@ -1597,10 +1705,19 @@ mod tests {
         closed("plate", &m);
         let (lo, hi) = m.bounds();
         assert!((lo.y + 0.605).abs() < 1e-6 && (hi.y + 0.595).abs() < 1e-6 && (lo.x - 2.0).abs() < 1e-6 && (hi.z - 0.3).abs() < 1e-6, "{lo:?} .. {hi:?}");
-        let tubes = Tubes { finish: Finish::Dark, mirror: true, radius: 0.02, segments: Some(10), points: vec![[0.0, 0.3, 0.5], [0.2, 0.2, 0.9], [0.5, 0.0, 0.8]] };
-        let m = tubes_mesh(&tubes, -1.0, 14);
-        closed("tubes", &m);
-        assert!(m.bounds().1.y < 0.0 + 0.021 && m.bounds().0.y < -0.3, "mirrored");
+        let tubes = Tubes { finish: Finish::Dark, mirror: true, radius: 0.02, segments: Some(10), smooth: false, points: vec![[0.0, 0.3, 0.5], [0.2, 0.2, 0.9], [0.5, 0.0, 0.8]] };
+        for smooth in [false, true] {
+            let m = tubes_mesh(&Tubes { smooth, ..tubes.clone() }, -1.0, FULL);
+            closed("tubes", &m);
+            assert!(m.min_normal_agreement() > 0.5, "smooth {smooth}: normals across the faces");
+            assert!(m.bounds().1.y < 0.0 + 0.021 && m.bounds().0.y < -0.3, "mirrored");
+        }
+        let bend = catmull_rom(&[Vec3::ZERO, Vec3::new(0.2, 0.2, 0.0), Vec3::new(0.4, 0.0, 0.0)], SMOOTH_STEPS);
+        assert_eq!(bend.len(), 2 * SMOOTH_STEPS + 1);
+        assert!(close(bend[SMOOTH_STEPS], Vec3::new(0.2, 0.2, 0.0), 1e-12) && close(bend[0], Vec3::ZERO, 1e-12) && close(bend[2 * SMOOTH_STEPS], Vec3::new(0.4, 0.0, 0.0), 1e-12), "through every point");
+        let turn = |i: usize| (bend[i + 1] - bend[i]).try_normalize().unwrap().dot((bend[i + 2] - bend[i + 1]).try_normalize().unwrap());
+        let sharpest = (0..bend.len() - 2).map(turn).fold(1.0, f64::min);
+        assert!(sharpest > 0.9, "a kink at the bend: {sharpest}");
     }
 
     #[test]
@@ -1710,7 +1827,7 @@ mod tests {
         let (hc, hr) = m.body.helmet();
         let (eye, helmet) = (m.body.eye(), hc);
         assert!((eye - helmet).length() < hr - 0.03, "the eye in the helmet");
-        let halo = m.body.part.iter().filter(|part| part.finish() == Finish::Dark && matches!(part, BodyPart::Tubes(_))).count();
+        let halo = m.body.part.iter().filter(|part| part.finish() == Finish::Kit && matches!(part, BodyPart::Tubes(t) if t.smooth)).count();
         assert_eq!(halo, 2, "a halo: hoop and pillar");
         let wings = m.body.part.iter().filter(|part| matches!(part, BodyPart::Wing(_))).count();
         assert!(wings >= 3, "front and rear wings, multi-element");
@@ -1973,6 +2090,29 @@ mod tests {
         let e = crate::cockpit::EYE - VISOR_CENTRE;
         assert!((e.x / VISOR_HALF.x).powi(2) + (e.y / VISOR_HALF.y).powi(2) + (e.z / VISOR_HALF.z).powi(2) < 0.8, "eye outside the visor");
         assert!(p.tires[0].vertices.iter().all(|v| v.color == [1.0; 3]));
+    }
+
+    #[test]
+    fn the_helmet_trim_turns_every_face_from_the_eye_wherever_the_head_moves() {
+        for (name, def) in every_car() {
+            let car = CarModel::new(&def).unwrap();
+            let p = parts(&car);
+            let eye = crate::cockpit::EYE + car.body.driver.at();
+            let reach = crate::head::MAX_OFFSET;
+            assert!(p.trim.triangle_count() > 200, "{name}: {} trim triangles left to see from outside", p.trim.triangle_count());
+            for t in p.trim.indices.as_chunks::<3>().0 {
+                let [a, b, c] = t.map(|i| {
+                    let q = p.trim.vertices[i as usize].position;
+                    Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]))
+                });
+                let n = (b - a).cross(c - a);
+                for corner in 0..8 {
+                    let bit = |k: u32| if corner >> k & 1 == 1 { reach } else { -reach };
+                    let head = eye + Vec3::new(bit(0), bit(1), bit(2));
+                    assert!(n.dot(head - a) < 0.0, "{name}: a trim face at {a:?} faces the eye at {head:?}");
+                }
+            }
+        }
     }
 
     #[test]
