@@ -206,6 +206,7 @@ pub(crate) fn headless_laps(venue: &Venue, laps: usize, robot: Robot, record: &P
             thermal_laps.push(thermal);
             let steer = steering.take();
             println!("         {}", steer.text());
+            println!("         ffb: {}", steer.ffb_text(&venue.def.params.steering));
             steering_laps.push(steer);
             println!(
                 "         sectors {}  {}, most-inside tire {:.2} m inside the edge",

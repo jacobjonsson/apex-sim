@@ -206,6 +206,22 @@ mod tests {
     }
 
     #[test]
+    fn a_car_scaled_up_to_the_most_its_file_may_ask_still_stays_under_the_cap() {
+        let mut d = def();
+        let most = apex_vehicle::params::FFB_CAR_SCALE[1];
+        d.params.steering.ffb_reference_torque = apex_vehicle::params::FFB_REFERENCE_TORQUE_NM / most;
+        assert_eq!(d.params.steering.ffb_scale(), most);
+        let cap = 0.6;
+        let scale = RimScale { gain: 1.5 * d.params.steering.ffb_scale(), base_max_torque: 12.0, half_rotation: 450f64.to_radians() };
+        let r = Rig::for_car(&d, scale, cap, 100.0 / 3.6);
+        let traces = [0, 1].map(|run| virtual_wheel::run(&d, &r, Drive::Script, &[], run));
+        assert!(traces[0].output.iter().all(|x| x.is_finite() && x.abs() <= cap + 1e-12));
+        assert!(traces[0].output.iter().any(|x| x.abs() > 0.99 * cap), "driven into the cap");
+        let v = judge(&traces, &[], &Limits::default());
+        assert!(v.analysis.findings.iter().all(|f| f.check != Check::UnsafeOutput), "{:#?}", v.analysis.findings);
+    }
+
+    #[test]
     fn an_output_past_the_cap_is_never_excused() {
         let d = def();
         let mut traces = twice(&d, &[]);

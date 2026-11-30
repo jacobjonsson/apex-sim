@@ -201,6 +201,11 @@ mechanical_trail = 0.020   # m, steering axis meets the ground this far ahead of
 caster_deg = 7.0           # top of the steering axis rearward
 kpi_deg = 9.0              # top of the steering axis inboard
 scrub_radius = 0.025       # m, axis meets the ground this far inboard of the patch
+# The rim torque this car's force feedback is scaled for (APE-505,
+# docs/adr/drive/config-ffb-scaling.md): the wheel's command is the rig's
+# ffb_gain times 9.6 N m over this. 9.6 N m, the FF1600's ramp-steer peak
+# (chassis-rig), is the reference itself, so the FF1600 is scaled by 1.
+ffb_reference_torque = 9.6 # N m
 
 # How the steering yields to the kingpin moments between the rim and the
 # road wheels (APE-252, crates/vehicle/src/steering.rs) [est: none measured

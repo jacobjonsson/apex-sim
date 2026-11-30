@@ -826,6 +826,11 @@ fn try_main() -> AnyResult<()> {
     let column = &mut def.params.steering.column;
     column.damping = damping.unwrap_or(column.damping);
     column.friction = friction.unwrap_or(column.friction);
+    let rig_gain = rig.gain;
+    let rig = HandsOff { gain: rig_gain * def.params.steering.ffb_scale(), ..rig };
+    if hands_off_mode || signal_mode || end_stop_mode || parking_mode {
+        println!("ffb: rig gain {rig_gain} x {} = {}", def.params.steering.ffb_scale_text(), rig.gain);
+    }
     if hands_off_mode {
         run_hands_off(&variant(&def, &geometry, ambient_c)?.0, rig);
         if let Some(p) = &summary {

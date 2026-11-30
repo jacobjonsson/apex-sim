@@ -8,6 +8,7 @@ use apex_render::{Grade, TripleScreen};
 use apex_render::RenderOptions;
 use apex_render::sky::SkySettings;
 use apex_render::sun::{DateTime, TimeZone, sun_position};
+use apex_vehicle::params::SteeringParams;
 use apex_vehicle::{DriverAids, PedalSensor, ShiftMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -434,6 +435,14 @@ impl ClutchSource {
 }
 
 impl ControlsConfig {
+    pub(crate) fn car_ffb_gain(&self, steering: &SteeringParams) -> f64 {
+        self.ffb_gain * steering.ffb_scale()
+    }
+
+    pub(crate) fn car_ffb_command_per_nm(&self, steering: &SteeringParams) -> f64 {
+        self.car_ffb_gain(steering) / self.base_max_torque_nm
+    }
+
     pub(crate) fn brake_pedal(&self) -> PedalSensor {
         if self.brake_long_pedal { PedalSensor::Travel { reserve: self.brake_pedal_reserve.clamp(0.0, 2.0) } } else { PedalSensor::Force }
     }
