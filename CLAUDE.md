@@ -337,18 +337,20 @@ long-run suite and `envelope --twice`, which CI does not.
   iterating. Run the full verify before committing. `--only
   STEP[,STEP]`, `--track ID`.
 
-### The FF1600 reference envelope
+### The reference envelope, per car
 
 ```bash
-cargo xtask envelope
+cargo xtask envelope [--car ID]
 ```
 
-Runs the FF1600's frozen validation cases headless (chassis-rig, its
+Runs a car's frozen validation cases headless (default the FF1600; `ID`
+is the car file's name without `_placeholder`; chassis-rig, its
 manoeuvre suite, tire-rig front and rear, ffb-replay hands-off and parking, `drive lap 3`
-at Zandvoort in fixed conditions, the same laps on a line that uses the
-kerbs (`--kerbs 0.4`), the `ff1600_*` scenarios), about 2.5
-minutes, and checks every named metric (~550) against
-`data/reference/ff1600_v1.toml` as approved on main: out of its band
+at its track in fixed conditions, the same laps on a line that uses the
+kerbs (`--kerbs 0.4`), its scenarios: the FF1600's `ff1600_*`), about 2.5
+minutes, and checks every named metric (~550 for the FF1600) against
+`data/reference/<ID>_v1.toml` as approved on main (its header names the
+car file, track and scenarios; results in `out/envelope/<ID>/`): out of its band
 fails, a value that moved or a changed frozen input (car, tire, wheel,
 track, spec files by SHA-256) needs review. `--twice` also checks the
 two runs agree bit for bit; `--save` rewrites the reference. Agents may
@@ -356,21 +358,28 @@ re-save it themselves (on any system: the numbers are the same bits
 on Windows, Linux and macOS, APE-487) when a change is meant to move the car (early in
 development, Jacob's call): nothing out of band, and every move listed,
 before -> after, in the issue's closing comment, in a commit
-of its own that says so; `--only CASE`. `cargo xtask
-verify --envelope` runs it as a step: use it for changes to the car's
-physics, tires, FFB or the robot. The rigs' own `--summary FILE`
+of its own that says so; `--only CASE`. A car with no reference yet
+needs review, and `--car ID --save` writes its first (at Zandvoort, with
+the quick scenarios `data/scenarios/<ID>_*.toml` whose `car` names it;
+add the file to `data/verify/references.toml`, a test checks). `--list`
+prints the cars that have one. `cargo xtask
+verify --envelope` runs every car's as a step (CI too): use it for changes to a car's
+physics, tires, FFB or the robot. A car's validation targets are
+`data/targets/validation/<ID>.toml` (governed), its manoeuvre bands
+`data/targets/manoeuvres/<ID>.toml`. The rigs' own `--summary FILE`
 (chassis-rig, tire-rig, ffb-replay hands-off|parking) write the named
 metrics as JSON (`apex_core::rig_summary`).
 
 ### Which parameters matter
 
 ```bash
-cargo xtask sensitivity
+cargo xtask sensitivity [--car ID]
 ```
 
-Scales each numeric FF1600 car, tire and wheel parameter by -/+10 %
+Scales each numeric car, tire and wheel parameter of a car (default the
+FF1600) by -/+10 %
 (`--step`), one at a time, reruns `chassis-rig --validation-only` (~2 s)
-and `drive lap 3 --pace grip` at Zandvoort, and ranks the
+and `drive lap 3 --pace grip` at its track (Zandvoort), and ranks the
 parameters by the elasticity of the lap time and the validation targets,
 each with its provenance kind (APE-436). The robot plans that lap at
 0.832 of the car's own ramp-steer limit (1.1 g as the FF1600 is), so a
@@ -380,10 +389,10 @@ lap in discrete steps of up to ~0.045 s, so a lap response is ranked
 only when both sides pass `--lap-noise` (0.05 s) in opposite
 directions; the rest are listed as noise or not monotone.
 Parameters set to zero are moved by the absolute step given for them in
-`data/sensitivity/ff1600_zero_steps.toml` and ranked in a table of their
+`data/sensitivity/<ID>_zero_steps.toml` and ranked in a table of their
 own, per step in each metric's units (APE-437); zeros not listed there
 stay skipped.
-`out/sensitivity/sensitivity.md` and `.json`;
+`out/sensitivity/<ID>/sensitivity.md` and `.json`;
 `--cases chassis,lap,lap-fixed`, `--kinds est,...|all` (default all but `model`),
 `--only TEXT` (file path or short name, `tire.f:lateral`), `--jobs N`.
 A full run is ~25 min. Use it to decide which estimates are worth
@@ -392,18 +401,18 @@ better data, and before tuning one.
 ### What is validated
 
 ```bash
-cargo xtask validation
+cargo xtask validation [--car ID]
 ```
 
-The FF1600's model-validation and uncertainty report (APE-338,
-docs/VALIDATION.md): every number of the last `cargo xtask envelope` run
+A car's model-validation and uncertainty report (APE-338,
+docs/VALIDATION.md; default the FF1600): every number of its last `cargo xtask envelope` run
 (`--envelope` runs it first, `--reference` takes the approved one) and a
 lap at full grip against the published lap band, each as failing,
 validated, weakly sourced, plausible only (inside an estimate's band:
 not validated), behaviour check or unvalidated, with band, confidence,
 margin and its sources traced to the registry; and the model's
-behaviours (`data/validation/ff1600.toml`) with the gaps and what would
-close them. `out/validation/report.md`. Quote its status words: don't
+behaviours (`data/validation/<ID>.toml`) with the gaps and what would
+close them. `out/validation/<ID>/report.md`. Quote its status words: don't
 call a car inside an `est` band validated.
 
 ### Before -> after numbers

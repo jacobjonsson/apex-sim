@@ -7,48 +7,65 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
+use super::car::{self, CarSpec, DEFAULT_CAR};
 use super::refs::Approved;
 use super::{cargo, root, round, run_logged, tail, read_log};
 
-pub(crate) const REFERENCE: &str = "data/reference/ff1600_v1.toml";
-const VERSION: &str = "ff1600 v1";
 const OUT: &str = "out/envelope";
 const EVIDENCE: &str = "out/evidence";
 
-pub(crate) const CAR: &str = "cars/ff1600_placeholder.toml";
-pub(crate) const TRACK: &str = "zandvoort";
 pub(crate) const LAPS: usize = 3;
 pub(crate) const AIR_C: f64 = 20.0;
 pub(crate) const ROAD_C: f64 = 25.0;
 pub(crate) const KERB_ONTO: f64 = 0.4;
-const SCENARIOS: [&str; 4] = ["ff1600_launch", "ff1600_braking", "ff1600_skidpad", "ff1600_kerb"];
-const MANOEUVRE_BANDS: &str = "data/targets/manoeuvres/ff1600.toml";
-const TRACK_FILES: [&str; 4] = ["data/tracks/zandvoort.toml", "data/tracks/zandvoort.height", "data/tracks/zandvoort.ground", "data/tracks/zandvoort.scenery.toml"];
-const SCENARIO_TRACKS: [&str; 1] = ["data/scenarios/tracks/skidpad.toml"];
+const TRACK_PARTS: [&str; 4] = [".toml", ".height", ".ground", ".scenery.toml"];
 
 const REL_TOL: f64 = 1e-9;
 
-const USAGE: &str = "usage: cargo xtask envelope [--twice] [--save] [--bands-only] [--only CASE[,CASE]]
+const USAGE: &str = "usage: cargo xtask envelope [--car ID] [--twice] [--save] [--bands-only] [--only CASE[,CASE]]
+       cargo xtask envelope --list
 
-  Runs the FF1600's frozen validation cases headless and checks their
-  numbers against the reference envelope data/reference/ff1600_v1.toml
-  as approved on main.
+  Runs a car's frozen validation cases headless and checks their numbers
+  against its reference envelope, data/reference/<ID>_v<N>.toml (the
+  highest N) as approved on main. The reference's header names the car
+  file, the track and the scenarios; the tires and wheels are the car
+  file's, the manoeuvre bands data/targets/manoeuvres/<ID>.toml.
   cases: chassis, manoeuvres, tire_front, tire_rear, hands_off, parking, lap,
          lap_kerbs, scenarios
+  --car ID  the car: its file's name without _placeholder (default ff1600).
+            A car with no reference yet needs review; --save writes its
+            first, data/reference/<ID>_v1.toml, at Zandvoort with the
+            quick scenarios data/scenarios/<ID>_*.toml whose `car` is it
+  --list    print the ids of the cars that have a reference, one a line
   --twice   run every case twice; fail unless both runs agree exactly
   --save    write this run as the working tree's reference (needs review)
   --bands-only  judge the bands, the frozen inputs and the missing metrics,
             and list the values that moved without asking for review
   --only    just these cases (the rest of the reference is not judged)
 
-Results: out/envelope/result.json, out/envelope/envelope.md, logs under
-out/envelope/run-N/, an evidence bundle. Exit 0 pass, 1 fail, 3 needs review.";
+Results: out/envelope/<ID>/result.json, out/envelope/<ID>/envelope.md, logs
+under out/envelope/<ID>/run-N/, an evidence bundle. Exit 0 pass, 1 fail,
+3 needs review.";
+
+pub(crate) fn out_dir(id: &str) -> String {
+    format!("{OUT}/{id}")
+}
+
+pub(crate) fn command(spec: &CarSpec, extra: &[&str]) -> String {
+    let mut v = vec!["cargo", "xtask", "envelope"];
+    if spec.id != DEFAULT_CAR {
+        v.extend(["--car", spec.id.as_str()]);
+    }
+    v.extend(extra);
+    v.join(" ")
+}
 
 pub(crate) const CASES: [&str; 9] = ["chassis", "manoeuvres", "tire_front", "tire_rear", "hands_off", "parking", "lap", "lap_kerbs", "scenarios"];
 
 #[derive(Debug, Default)]
 struct Options {
     args: Vec<String>,
+    car: String,
     twice: bool,
     save: bool,
     bands_only: bool,
@@ -57,8 +74,9 @@ struct Options {
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
-        let mut o = Self { args: args.to_vec(), ..Self::default() };
-        let mut it = args.iter();
+        let (car, rest) = car::parse_car(args)?;
+        let mut o = Self { args: args.to_vec(), car, ..Self::default() };
+        let mut it = rest.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--twice" => o.twice = true,
@@ -140,7 +158,7 @@ pub(crate) struct Conditions {
     pub(crate) scenarios: Vec<String>,
 }
 
-fn conditions() -> Conditions {
+fn conditions(spec: &CarSpec) -> Conditions {
     Conditions {
         air_c: AIR_C,
         road_c: ROAD_C,
@@ -151,30 +169,38 @@ fn conditions() -> Conditions {
         tires: "at ambient, thermal grip on, Magic Formula".into(),
         robot: "the default robot driver and racing line".into(),
         laps: LAPS,
-        scenarios: SCENARIOS.iter().map(|s| s.to_string()).collect(),
+        scenarios: spec.scenarios.clone(),
     }
 }
 
-fn case_commands() -> BTreeMap<String, String> {
+fn case_commands(spec: &CarSpec, root: &Path) -> BTreeMap<String, String> {
     let s = |v: &[&str]| shell_join(v);
     let laps = LAPS.to_string();
     let (air, road, onto) = (AIR_C.to_string(), ROAD_C.to_string(), KERB_ONTO.to_string());
+    let [(front_tire, front_wheel), (rear_tire, rear_wheel)] = spec.tire_files(root);
+    let (car, track, scenarios) = (spec.car.as_str(), spec.track.as_str(), spec.scenarios.join(","));
     BTreeMap::from([
-        ("chassis".into(), s(&["cargo", "run", "--release", "-p", "apex-chassis-rig", "--", CAR, "--summary", "FILE"])),
-        ("manoeuvres".into(), s(&["cargo", "run", "--release", "-p", "apex-chassis-rig", "--", "manoeuvres", CAR, "OUT_DIR", "--summary", "FILE"])),
-        ("tire_front".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", "data/tires/ff1600_front_placeholder.toml", "data/wheels/ff1600_front_placeholder.toml", "OUT_DIR", "--summary", "FILE"])),
-        ("tire_rear".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", "data/tires/ff1600_rear_placeholder.toml", "data/wheels/ff1600_rear_placeholder.toml", "OUT_DIR", "--summary", "FILE"])),
-        ("hands_off".into(), s(&["cargo", "run", "--release", "-p", "apex-ffb-replay", "--", "hands-off", "--car", CAR, "--summary", "FILE"])),
-        ("parking".into(), s(&["cargo", "run", "--release", "-p", "apex-ffb-replay", "--", "parking", "--car", CAR, "--summary", "FILE"])),
-        ("lap".into(), s(&["cargo", "run", "--release", "-p", "apex-drive", "--", "lap", &laps, "--car", CAR, "--track", TRACK, "--ambient", &air, "--track-temp", &road, "--summary", "FILE"])),
-        ("lap_kerbs".into(), s(&["cargo", "run", "--release", "-p", "apex-drive", "--", "lap", &laps, "--car", CAR, "--track", TRACK, "--ambient", &air, "--track-temp", &road, "--kerbs", &onto, "--summary", "FILE"])),
-        ("scenarios".into(), s(&["cargo", "run", "--release", "-p", "apex-drive", "--", "scenario", &SCENARIOS.join(","), "--trace", "DIR"])),
+        ("chassis".into(), s(&["cargo", "run", "--release", "-p", "apex-chassis-rig", "--", car, "--summary", "FILE"])),
+        ("manoeuvres".into(), s(&["cargo", "run", "--release", "-p", "apex-chassis-rig", "--", "manoeuvres", car, "OUT_DIR", "--summary", "FILE"])),
+        ("tire_front".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", &front_tire, &front_wheel, "OUT_DIR", "--summary", "FILE"])),
+        ("tire_rear".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", &rear_tire, &rear_wheel, "OUT_DIR", "--summary", "FILE"])),
+        ("hands_off".into(), s(&["cargo", "run", "--release", "-p", "apex-ffb-replay", "--", "hands-off", "--car", car, "--summary", "FILE"])),
+        ("parking".into(), s(&["cargo", "run", "--release", "-p", "apex-ffb-replay", "--", "parking", "--car", car, "--summary", "FILE"])),
+        ("lap".into(), s(&["cargo", "run", "--release", "-p", "apex-drive", "--", "lap", &laps, "--car", car, "--track", track, "--ambient", &air, "--track-temp", &road, "--summary", "FILE"])),
+        ("lap_kerbs".into(), s(&["cargo", "run", "--release", "-p", "apex-drive", "--", "lap", &laps, "--car", car, "--track", track, "--ambient", &air, "--track-temp", &road, "--kerbs", &onto, "--summary", "FILE"])),
+        ("scenarios".into(), s(&["cargo", "run", "--release", "-p", "apex-drive", "--", "scenario", &scenarios, "--trace", "DIR"])),
     ])
 }
 
 pub(crate) fn main(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--list") {
+        for id in car::with_reference(&root()) {
+            println!("{id}");
+        }
         return ExitCode::SUCCESS;
     }
     let o = match Options::parse(args) {
@@ -189,19 +215,31 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         eprintln!("xtask envelope: cannot enter {}: {e}", root.display());
         return ExitCode::FAILURE;
     }
+    let spec = match CarSpec::resolve(&root, &o.car) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("xtask envelope: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let out = out_dir(&spec.id);
+    let reference_path = spec.reference.clone();
     let started = Instant::now();
     let started_utc = apex_evidence::utc_now();
     let provenance = Provenance::collect("main");
     let approved = Approved::of(provenance.reference_commit.as_deref());
-    let _ = fs::remove_dir_all(OUT);
-    if let Err(e) = fs::create_dir_all(OUT) {
-        eprintln!("xtask envelope: cannot create {OUT}: {e}");
+    let _ = fs::remove_dir_all(&out);
+    if let Err(e) = fs::create_dir_all(&out) {
+        eprintln!("xtask envelope: cannot create {out}: {e}");
         return ExitCode::FAILURE;
     }
+    if !spec.has_reference {
+        println!("envelope: {} has no reference envelope yet ({reference_path}); `{}` writes its first", spec.title(), command(&spec, &["--save"]));
+    }
 
-    print!("envelope: building the rigs and drive (release) ... ");
+    print!("envelope: {} ({}), building the rigs and drive (release) ... ", spec.title(), spec.car);
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    let exes = match build(&format!("{OUT}/build.log")) {
+    let exes = match build(&format!("{out}/build.log")) {
         Ok(e) => e,
         Err(e) => {
             println!("FAIL\n{e}");
@@ -214,32 +252,32 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
     let mut measured: Vec<Run> = Vec::new();
     for k in 1..=runs {
         println!("run {k} of {runs}:");
-        measured.push(run_cases(&o, &exes, k));
+        measured.push(run_cases(&o, &exes, k, &spec, &out, &root));
     }
     let now = &measured[0];
 
     let mut checks = Vec::new();
-    let approved_text = approved.text(REFERENCE);
-    let tree_text = fs::read_to_string(REFERENCE).ok().map(|t| t.replace("\r\n", "\n"));
+    let approved_text = approved.text(&reference_path);
+    let tree_text = fs::read_to_string(&reference_path).ok().map(|t| t.replace("\r\n", "\n"));
     let mut ref_check = Check::new("envelope.reference");
     let reference = match (&approved_text, &tree_text) {
         (Some(a), _) => match toml::from_str::<Reference>(a) {
             Ok(r) => {
                 ref_check.summary = format!("{} saved {} at {}, approved at {}", r.version, r.saved, r.commit, approved.short());
                 if tree_text.as_deref().map(str::trim_end) != Some(a.trim_end()) {
-                    ref_check.review.push(format!("{REFERENCE} differs on this branch from main ({}): the approved one judges this run", approved.short()));
+                    ref_check.review.push(format!("{reference_path} differs on this branch from main ({}): the approved one judges this run", approved.short()));
                 }
                 Some(r)
             }
             Err(e) => {
-                ref_check.failure = Some(format!("{REFERENCE} at {}: {e}", approved.short()));
+                ref_check.failure = Some(format!("{reference_path} at {}: {e}", approved.short()));
                 None
             }
         },
         (None, Some(t)) => {
             ref_check.review.push(match &approved.commit {
-                Some(c) => format!("{REFERENCE} is not on main ({}): judged against the working tree's copy, which needs approval", &c[..c.len().min(10)]),
-                None => format!("no approved references (no `main`): judged against the working tree's {REFERENCE}"),
+                Some(c) => format!("{reference_path} is not on main ({}): judged against the working tree's copy, which needs approval", &c[..c.len().min(10)]),
+                None => format!("no approved references (no `main`): judged against the working tree's {reference_path}"),
             });
             match toml::from_str::<Reference>(t) {
                 Ok(r) => {
@@ -247,13 +285,13 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
                     Some(r)
                 }
                 Err(e) => {
-                    ref_check.failure = Some(format!("{REFERENCE}: {e}"));
+                    ref_check.failure = Some(format!("{reference_path}: {e}"));
                     None
                 }
             }
         }
         (None, None) => {
-            ref_check.review.push(format!("no {REFERENCE}: nothing to judge against (`cargo xtask envelope --save` writes one)"));
+            ref_check.review.push(format!("no {reference_path}: {} has no reference envelope yet, nothing to judge against (`{}` writes its first)", spec.title(), command(&spec, &["--save"])));
             ref_check.summary = "no reference".into();
             None
         }
@@ -262,9 +300,10 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
     ref_check.settle(failed);
     checks.push(ref_check);
 
-    let inputs = input_digests();
+    let inputs = input_digests(&spec, &root);
+    let conditions = conditions(&spec);
     let mut input_check = Check::new("envelope.inputs");
-    input_check.inputs = json!({ "car": CAR, "track": TRACK, "conditions": conditions() });
+    input_check.inputs = json!({ "car": spec.car, "track": spec.track, "conditions": conditions });
     if let Some(r) = &reference {
         for (path, hash) in &inputs {
             match r.inputs.get(path) {
@@ -276,20 +315,24 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         for path in r.inputs.keys().filter(|p| !inputs.contains_key(*p)) {
             input_check.review.push(format!("{path} was in the reference and is gone"));
         }
-        for (case, cmd) in case_commands() {
+        for (case, cmd) in case_commands(&spec, &root) {
             if r.cases.get(&case) != Some(&cmd) {
                 input_check.review.push(format!("case {case} runs {cmd:?}, the reference's ran {:?}", r.cases.get(&case)));
             }
         }
-        if r.conditions != conditions() {
-            input_check.review.push(format!("the conditions changed: reference {:?}, now {:?}", r.conditions, conditions()));
+        if r.conditions != conditions {
+            input_check.review.push(format!("the conditions changed: reference {:?}, now {conditions:?}", r.conditions));
         }
-        if r.car != CAR || r.track != TRACK {
-            input_check.review.push(format!("the reference is {} at {}, this run {CAR} at {TRACK}", r.car, r.track));
+        if r.car != spec.car || r.track != spec.track {
+            input_check.review.push(format!("the reference is {} at {}, this run {} at {}", r.car, r.track, spec.car, spec.track));
         }
     }
     input_check.summary = if input_check.review.is_empty() { format!("{} frozen files unchanged", inputs.len()) } else { format!("{} of {} frozen inputs changed", input_check.review.len(), inputs.len()) };
-    input_check.details = json!({ "sha256": inputs });
+    let unused: Vec<&String> = spec.found_scenarios.iter().filter(|n| !spec.scenarios.contains(n)).collect();
+    if !unused.is_empty() {
+        println!("envelope: scenarios for {} that are not envelope cases (its reference's conditions.scenarios): {}", spec.title(), unused.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    input_check.details = json!({ "sha256": inputs, "scenarios_not_in_envelope": unused });
     input_check.settle(false);
     checks.push(input_check);
 
@@ -310,21 +353,21 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         if !differ.is_empty() {
             c.failure = Some(differ.iter().take(20).cloned().collect::<Vec<_>>().join("\n"));
         }
-        c.rerun = Some("cargo xtask envelope --twice".into());
+        c.rerun = Some(command(&spec, &["--twice"]));
         c.settle(false);
         checks.push(c);
     }
 
     for case in CASES.iter().filter(|c| o.wants(c)) {
-        checks.push(judge_case(case, now, reference.as_ref(), &approved, o.bands_only));
+        checks.push(judge_case(case, now, reference.as_ref(), &approved, o.bands_only, &spec));
     }
 
     if o.save {
         let mut c = Check::new("envelope.save");
-        match save(now, &inputs, &provenance.short_commit()) {
+        match save(&spec, &root, now, &inputs, &provenance.short_commit()) {
             Ok(()) => {
-                c.summary = format!("wrote {REFERENCE} ({} metrics)", now.metrics.len());
-                c.review.push(format!("{REFERENCE} saved from this run: it judges later runs once approved on main"));
+                c.summary = format!("wrote {reference_path} ({} metrics)", now.metrics.len());
+                c.review.push(format!("{reference_path} saved from this run: it judges later runs once approved on main (data/verify/references.toml must govern it)"));
             }
             Err(e) => c.failure = Some(e),
         }
@@ -333,13 +376,13 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         checks.push(c);
     }
 
-    let md = markdown(now, reference.as_ref());
-    let _ = fs::write(format!("{OUT}/envelope.md"), &md);
-    let config = json!({ "twice": o.twice, "save": o.save, "bands_only": o.bands_only, "only": o.only, "reference": REFERENCE, "version": VERSION, "conditions": conditions() });
+    let md = markdown(&spec, now, reference.as_ref());
+    let _ = fs::write(format!("{out}/envelope.md"), &md);
+    let config = json!({ "car_id": spec.id, "twice": o.twice, "save": o.save, "bands_only": o.bands_only, "only": o.only, "reference": reference_path, "version": spec.version, "conditions": conditions });
     let command = shell_join(&["cargo", "xtask", "envelope"].into_iter().map(String::from).chain(o.args.iter().cloned()).collect::<Vec<_>>());
     let mut report = Report::new("xtask envelope", command, started_utc, round(started.elapsed().as_secs_f64(), 1), config, provenance, checks);
-    let bundle = apex_evidence::bundle::write(&mut report, Path::new("."), Path::new(EVIDENCE), "envelope", apex_evidence::bundle::keep());
-    let path = format!("{OUT}/result.json");
+    let bundle = apex_evidence::bundle::write(&mut report, Path::new("."), Path::new(EVIDENCE), &format!("envelope-{}", spec.id), apex_evidence::bundle::keep());
+    let path = format!("{out}/result.json");
     if let Err(e) = fs::write(&path, report.to_json()) {
         eprintln!("xtask envelope: cannot write {path}: {e}");
     }
@@ -347,7 +390,7 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
     for c in &report.checks {
         println!("  {:<22} {:<12} {}", c.id, c.status.word(), c.summary);
     }
-    println!("  {:<22} {:<12} {path}, {OUT}/envelope.md", "total", report.status.word());
+    println!("  {:<22} {:<12} {path}, {out}/envelope.md", "total", report.status.word());
     if let Ok((_, dir)) = &bundle {
         println!("  evidence               {} (`cargo xtask report {path}`)", apex_evidence::slash(dir));
     }
@@ -366,7 +409,7 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
             println!("rerun: {r}");
         }
     }
-    println!("envelope: {}", report.status.word());
+    println!("envelope: {} {}", spec.title(), report.status.word());
     ExitCode::from(report.status.exit_code())
 }
 
@@ -433,13 +476,15 @@ struct CaseRun {
     failure: Option<String>,
 }
 
-fn run_cases(o: &Options, exes: &Exes, k: usize) -> Run {
-    let dir = format!("{OUT}/run-{k}");
+fn run_cases(o: &Options, exes: &Exes, k: usize, spec: &CarSpec, out: &str, root: &Path) -> Run {
+    let dir = format!("{out}/run-{k}");
     let _ = fs::create_dir_all(&dir);
     let mut run = Run::default();
     let laps = LAPS.to_string();
     let (air, road, onto) = (AIR_C.to_string(), ROAD_C.to_string(), KERB_ONTO.to_string());
-    let scenarios = SCENARIOS.join(",");
+    let scenarios = spec.scenarios.join(",");
+    let tires = spec.tire_files(root);
+    let (car, track) = (spec.car.as_str(), spec.track.as_str());
     for case in CASES.iter().filter(|c| o.wants(c)) {
         let log = format!("{dir}/{case}.log");
         let summary = format!("{dir}/{case}.json");
@@ -448,18 +493,18 @@ fn run_cases(o: &Options, exes: &Exes, k: usize) -> Run {
         print!("  {case:<11} ... ");
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let (exe, args): (&Path, Vec<String>) = match *case {
-            "chassis" => (&exes.chassis, vec![CAR.into(), format!("{dir}/chassis-rig"), "--summary".into(), summary.clone()]),
-            "manoeuvres" => (&exes.chassis, vec!["manoeuvres".into(), CAR.into(), format!("{dir}/manoeuvres"), "--summary".into(), summary.clone()]),
+            "chassis" => (&exes.chassis, vec![car.into(), format!("{dir}/chassis-rig"), "--summary".into(), summary.clone()]),
+            "manoeuvres" => (&exes.chassis, vec!["manoeuvres".into(), car.into(), format!("{dir}/manoeuvres"), "--summary".into(), summary.clone()]),
             "tire_front" | "tire_rear" => {
-                let end = if *case == "tire_front" { "front" } else { "rear" };
-                (&exes.tire, vec![format!("data/tires/ff1600_{end}_placeholder.toml"), format!("data/wheels/ff1600_{end}_placeholder.toml"), format!("{dir}/tire-rig-{end}"), "--summary".into(), summary.clone()])
+                let (end, (tire, wheel)) = if *case == "tire_front" { ("front", &tires[0]) } else { ("rear", &tires[1]) };
+                (&exes.tire, vec![tire.clone(), wheel.clone(), format!("{dir}/tire-rig-{end}"), "--summary".into(), summary.clone()])
             }
-            "hands_off" => (&exes.ffb, vec!["hands-off".into(), "--car".into(), CAR.into(), "--summary".into(), summary.clone()]),
-            "parking" => (&exes.ffb, vec!["parking".into(), "--car".into(), CAR.into(), "--summary".into(), summary.clone()]),
-            "lap" => (&exes.drive, ["lap", &laps, "--car", CAR, "--track", TRACK, "--ambient", &air, "--track-temp", &road, "--record", &format!("{dir}/lap.replay"), "--summary", &summary].iter().map(|s| s.to_string()).collect()),
+            "hands_off" => (&exes.ffb, vec!["hands-off".into(), "--car".into(), car.into(), "--summary".into(), summary.clone()]),
+            "parking" => (&exes.ffb, vec!["parking".into(), "--car".into(), car.into(), "--summary".into(), summary.clone()]),
+            "lap" => (&exes.drive, ["lap", &laps, "--car", car, "--track", track, "--ambient", &air, "--track-temp", &road, "--record", &format!("{dir}/lap.replay"), "--summary", &summary].iter().map(|s| s.to_string()).collect()),
             "lap_kerbs" => (
                 &exes.drive,
-                ["lap", &laps, "--car", CAR, "--track", TRACK, "--ambient", &air, "--track-temp", &road, "--kerbs", &onto, "--record", &format!("{dir}/lap_kerbs.replay"), "--summary", &summary].iter().map(|s| s.to_string()).collect(),
+                ["lap", &laps, "--car", car, "--track", track, "--ambient", &air, "--track-temp", &road, "--kerbs", &onto, "--record", &format!("{dir}/lap_kerbs.replay"), "--summary", &summary].iter().map(|s| s.to_string()).collect(),
             ),
             _ => (&exes.drive, vec!["scenario".into(), scenarios.clone(), "--trace".into(), format!("{dir}/scenario")]),
         };
@@ -615,7 +660,7 @@ pub(crate) fn slug(s: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
-fn judge_case(case: &str, now: &Run, reference: Option<&Reference>, approved: &Approved, bands_only: bool) -> Check {
+fn judge_case(case: &str, now: &Run, reference: Option<&Reference>, approved: &Approved, bands_only: bool, spec: &CarSpec) -> Check {
     let mut c = Check::new(format!("envelope.{case}"));
     let run = now.cases.get(case);
     c.seconds = run.map(|r| round(r.seconds, 1));
@@ -623,7 +668,7 @@ fn judge_case(case: &str, now: &Run, reference: Option<&Reference>, approved: &A
         c.evidence = vec![Artifact::new("log", &r.log), Artifact::new("summary", &r.summary)];
         c.failure.clone_from(&r.failure);
     }
-    c.rerun = Some(format!("cargo xtask envelope --only {case}"));
+    c.rerun = Some(command(spec, &["--only", case]));
     let mine: BTreeMap<&String, &Entry> = now.metrics.iter().filter(|(_, e)| e.case == case).collect();
     let (mut moved, mut added, mut missing, mut out_of_band) = (Vec::new(), Vec::new(), Vec::new(), 0);
     let revision = approved.commit.clone();
@@ -634,7 +679,7 @@ fn judge_case(case: &str, now: &Run, reference: Option<&Reference>, approved: &A
                 continue;
             };
             if then.banded() {
-                let source = Source::new(source_kind(then.basis.as_deref()), format!("{REFERENCE}#{name}")).at(revision.clone()).note(then.source.clone().unwrap_or_default());
+                let source = Source::new(source_kind(then.basis.as_deref()), format!("{}#{name}", spec.reference)).at(revision.clone()).note(then.source.clone().unwrap_or_default());
                 let t = Threshold { min: then.min, max: then.max, source };
                 let m = Metric::judged(name.as_str(), e.value, &e.unit, t);
                 out_of_band += usize::from(m.status == Some(Status::Fail));
@@ -678,27 +723,32 @@ fn show(v: Option<f64>) -> String {
     v.map_or("none".into(), |v| format!("{v:.6}"))
 }
 
-fn input_digests() -> BTreeMap<String, String> {
-    let mut files: Vec<String> = vec![format!("data/{CAR}"), "data/provenance/ff1600_placeholder.toml".into()];
-    if let Ok(text) = fs::read_to_string(format!("data/{CAR}"))
-        && let Ok(t) = text.parse::<toml::Table>()
-    {
-        for axle in ["front", "rear"] {
-            for part in ["tire", "wheel"] {
-                if let Some(f) = t.get(axle).and_then(|a| a.get(part)).and_then(|v| v.as_str()) {
-                    files.push(format!("data/{f}"));
-                }
-            }
+fn input_digests(spec: &CarSpec, root: &Path) -> BTreeMap<String, String> {
+    let exists = |f: &String| root.join(f).is_file();
+    let mut files: Vec<String> = vec![format!("data/{}", spec.car)];
+    files.extend(Some(format!("data/{}", apex_vehicle::provenance::path_for(&spec.car))).filter(exists));
+    for (tire, wheel) in spec.tire_files(root) {
+        files.extend([tire, wheel]);
+    }
+    files.extend(Some(format!("data/targets/manoeuvres/{}.toml", spec.id)).filter(exists));
+    let mut tracks = vec![spec.track.clone()];
+    for name in &spec.scenarios {
+        files.push(format!("data/scenarios/{name}.toml"));
+        match car::scenario_file(root, name).map(|f| f.track) {
+            Some(t) if t.ends_with(".toml") => files.push(format!("data/{t}")),
+            Some(t) => tracks.push(t),
+            None => {}
         }
     }
-    files.push(MANOEUVRE_BANDS.into());
-    files.extend(TRACK_FILES.iter().map(|s| s.to_string()));
-    files.extend(SCENARIOS.iter().map(|s| format!("data/scenarios/{s}.toml")));
-    files.extend(SCENARIO_TRACKS.iter().map(|s| s.to_string()));
+    for t in tracks {
+        files.extend(TRACK_PARTS.iter().enumerate().map(|(i, part)| (i, format!("data/tracks/{t}{part}"))).filter(|(i, f)| *i == 0 || exists(f)).map(|(_, f)| f));
+    }
+    files.sort();
+    files.dedup();
     files
         .into_iter()
         .map(|f| {
-            let hash = fs::read(&f).map_or_else(|e| format!("unreadable: {e}"), |b| apex_evidence::sha256::of_bytes(&normalized(b)));
+            let hash = fs::read(root.join(&f)).map_or_else(|e| format!("unreadable: {e}"), |b| apex_evidence::sha256::of_bytes(&normalized(b)));
             (f, hash)
         })
         .collect()
@@ -735,11 +785,11 @@ fn toml_num(v: f64) -> String {
     }
 }
 
-pub(crate) fn reference_text(metrics: &BTreeMap<String, Entry>, inputs: &BTreeMap<String, String>, commit: &str, saved: &str) -> String {
+pub(crate) fn reference_text(spec: &CarSpec, root: &Path, metrics: &BTreeMap<String, Entry>, inputs: &BTreeMap<String, String>, commit: &str, saved: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "# The FF1600 reference envelope (APE-372; tools/xtask/src/envelope.rs).
+        "# The {} reference envelope (APE-372; tools/xtask/src/envelope.rs).
 #
 # Written by `cargo xtask envelope --save`; `cargo xtask envelope` runs the
 # cases below and judges every metric against this file as approved on
@@ -750,16 +800,17 @@ pub(crate) fn reference_text(metrics: &BTreeMap<String, Entry>, inputs: &BTreeMa
 # car's baseline: our own numbers, not truth.
 #
 # This file is governed (data/verify/references.toml): a change needs review.
-"
+",
+        spec.title()
     );
-    let _ = writeln!(s, "version = {}", toml_str(VERSION));
-    let _ = writeln!(s, "car = {}", toml_str(CAR));
-    let _ = writeln!(s, "track = {}", toml_str(TRACK));
+    let _ = writeln!(s, "version = {}", toml_str(&spec.version));
+    let _ = writeln!(s, "car = {}", toml_str(&spec.car));
+    let _ = writeln!(s, "track = {}", toml_str(&spec.track));
     let _ = writeln!(s, "saved = {}", toml_str(saved));
     let _ = writeln!(s, "commit = {}", toml_str(commit));
-    let _ = writeln!(s, "\n[conditions]\n{}", toml::to_string(&conditions()).unwrap_or_default().trim_end());
-    let _ = writeln!(s, "\n# What each case runs (FILE, DIR, OUT_DIR: under out/envelope/run-N).\n[cases]");
-    for (k, v) in case_commands() {
+    let _ = writeln!(s, "\n[conditions]\n{}", toml::to_string(&conditions(spec)).unwrap_or_default().trim_end());
+    let _ = writeln!(s, "\n# What each case runs (FILE, DIR, OUT_DIR: under out/envelope/<id>/run-N).\n[cases]");
+    for (k, v) in case_commands(spec, root) {
         let _ = writeln!(s, "{k} = {}", toml_str(&v));
     }
     let _ = writeln!(s, "\n# SHA-256 of each frozen input, CRLF read as LF.\n[inputs]");
@@ -796,21 +847,22 @@ pub(crate) fn reference_text(metrics: &BTreeMap<String, Entry>, inputs: &BTreeMa
     s
 }
 
-fn save(run: &Run, inputs: &BTreeMap<String, String>, commit: &str) -> Result<(), String> {
+fn save(spec: &CarSpec, root: &Path, run: &Run, inputs: &BTreeMap<String, String>, commit: &str) -> Result<(), String> {
     if let Some(bad) = run.cases.iter().find(|(_, c)| !c.ok) {
         return Err(format!("not saved: case {} failed", bad.0));
     }
-    let text = reference_text(&run.metrics, inputs, commit, &super::perf::today());
+    let text = reference_text(spec, root, &run.metrics, inputs, commit, &super::perf::today());
     toml::from_str::<Reference>(&text).map_err(|e| format!("not saved: the reference would not read back: {e}"))?;
-    if let Some(dir) = Path::new(REFERENCE).parent() {
+    let path = root.join(&spec.reference);
+    if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    fs::write(REFERENCE, text).map_err(|e| format!("writing {REFERENCE}: {e}"))
+    fs::write(&path, text).map_err(|e| format!("writing {}: {e}", spec.reference))
 }
 
-fn markdown(now: &Run, reference: Option<&Reference>) -> String {
-    let mut s = format!("# FF1600 reference envelope ({VERSION})\n\n");
-    let _ = writeln!(s, "Car `{CAR}` at `{TRACK}`, air {AIR_C} degC, road {ROAD_C} degC, dry, no fuel, new pads, {LAPS} robot laps.\n");
+fn markdown(spec: &CarSpec, now: &Run, reference: Option<&Reference>) -> String {
+    let mut s = format!("# {} reference envelope ({})\n\n", spec.title(), spec.version);
+    let _ = writeln!(s, "Car `{}` at `{}`, air {AIR_C} degC, road {ROAD_C} degC, dry, no fuel, new pads, {LAPS} robot laps.\n", spec.car, spec.track);
     let _ = writeln!(s, "| metric | now | reference | unit | band | basis |\n|---|---:|---:|---|---|---|");
     for (name, e) in &now.metrics {
         let then = reference.and_then(|r| r.metrics.get(name));
@@ -838,6 +890,23 @@ fn fmt(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ff1600() -> (CarSpec, std::path::PathBuf) {
+        let root = root();
+        (CarSpec::resolve(&root, DEFAULT_CAR).expect("the FF1600"), root)
+    }
+
+    #[test]
+    fn the_ff1600_cases_and_inputs_are_those_of_its_reference() {
+        let (spec, root) = ff1600();
+        let text = fs::read_to_string(root.join(&spec.reference)).unwrap().replace("\r\n", "\n");
+        let r: Reference = toml::from_str(&text).unwrap();
+        assert_eq!(case_commands(&spec, &root), r.cases);
+        assert_eq!(conditions(&spec), r.conditions);
+        let inputs = input_digests(&spec, &root);
+        assert_eq!(inputs.keys().collect::<Vec<_>>(), r.inputs.keys().collect::<Vec<_>>());
+        assert_eq!(command(&spec, &["--only", "lap"]), "cargo xtask envelope --only lap");
+    }
 
     #[test]
     fn slugs() {
@@ -870,53 +939,56 @@ mod tests {
 
     #[test]
     fn the_reference_round_trips() {
+        let (spec, root) = ff1600();
         let m = flatten("chassis", &rig_doc());
         let inputs = BTreeMap::from([("data/cars/x.toml".to_string(), "ab".to_string())]);
-        let text = reference_text(&m, &inputs, "abc1234", "2026-11-17");
+        let text = reference_text(&spec, &root, &m, &inputs, "abc1234", "2026-11-17");
         let r: Reference = toml::from_str(&text).unwrap();
         assert_eq!(r.metrics, m);
         assert_eq!(r.inputs, inputs);
-        assert_eq!(r.conditions, conditions());
+        assert_eq!(r.conditions, conditions(&spec));
+        assert_eq!((r.car, r.track, r.version), (spec.car.clone(), spec.track.clone(), spec.version.clone()));
         assert_eq!(r.metrics["chassis.validation.mass"].basis.as_deref(), Some("reg"));
         assert_eq!(r.metrics["chassis.braking_30.first_lock"].value, None);
     }
 
     #[test]
     fn judging_a_case() {
+        let (spec, root) = ff1600();
         let then = flatten("chassis", &rig_doc());
         let reference = Reference {
-            version: VERSION.into(),
-            car: CAR.into(),
-            track: TRACK.into(),
+            version: spec.version.clone(),
+            car: spec.car.clone(),
+            track: spec.track.clone(),
             saved: "-".into(),
             commit: "-".into(),
-            conditions: conditions(),
-            cases: case_commands(),
+            conditions: conditions(&spec),
+            cases: case_commands(&spec, &root),
             inputs: BTreeMap::new(),
             metrics: then.clone(),
         };
         let run_of = |metrics: BTreeMap<String, Entry>| Run { metrics, cases: BTreeMap::from([("chassis".into(), CaseRun { ok: true, ..CaseRun::default() })]) };
         let approved = Approved::default();
-        let same = judge_case("chassis", &run_of(then.clone()), Some(&reference), &approved, false);
+        let same = judge_case("chassis", &run_of(then.clone()), Some(&reference), &approved, false, &spec);
         assert_eq!(same.status, Status::Pass, "{:?}", same.review);
 
         let mut moved = then.clone();
         moved.get_mut("chassis.skidpad.lateral").unwrap().value = Some(0.51);
         moved.insert("chassis.new.metric".into(), Entry { value: Some(1.0), unit: "-".into(), case: "chassis".into(), min: None, max: None, basis: None, source: None });
-        let c = judge_case("chassis", &run_of(moved.clone()), Some(&reference), &approved, false);
+        let c = judge_case("chassis", &run_of(moved.clone()), Some(&reference), &approved, false, &spec);
         assert_eq!(c.status, Status::NeedsReview);
         assert_eq!(c.review.len(), 2, "{:?}", c.review);
-        let loose = judge_case("chassis", &run_of(moved), Some(&reference), &approved, true);
+        let loose = judge_case("chassis", &run_of(moved), Some(&reference), &approved, true, &spec);
         assert_eq!(loose.review.len(), 1, "only the new metric asks for review: {:?}", loose.review);
         assert_eq!(loose.details["moved_values"].as_array().map(Vec::len), Some(1));
 
         let mut heavy = then.clone();
         heavy.get_mut("chassis.validation.mass").unwrap().value = Some(520.0);
-        assert_eq!(judge_case("chassis", &run_of(heavy), Some(&reference), &approved, false).status, Status::Fail);
+        assert_eq!(judge_case("chassis", &run_of(heavy), Some(&reference), &approved, false, &spec).status, Status::Fail);
 
         let mut short = then;
         short.remove("chassis.skidpad.lateral");
-        let c = judge_case("chassis", &run_of(short), Some(&reference), &approved, false);
+        let c = judge_case("chassis", &run_of(short), Some(&reference), &approved, false, &spec);
         assert_eq!(c.status, Status::Fail);
         assert!(c.failure.unwrap().contains("chassis.skidpad.lateral"));
     }

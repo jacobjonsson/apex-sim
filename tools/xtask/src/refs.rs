@@ -456,6 +456,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_cars_bands_and_reference_are_governed() {
+        let root = super::super::root();
+        let registry: Registry = toml::from_str(&fs::read_to_string(root.join(REGISTRY)).unwrap()).unwrap();
+        let governed: Vec<&str> = registry.reference.iter().map(|e| e.path.as_str()).collect();
+        let mut ungoverned = Vec::new();
+        for dir in ["data/reference", "data/targets", "data/targets/validation", "data/targets/manoeuvres", "data/provenance"] {
+            for entry in fs::read_dir(root.join(dir)).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let path = format!("{dir}/{name}");
+                if name.ends_with(".toml") && !governed.contains(&path.as_str()) {
+                    ungoverned.push(path);
+                }
+            }
+        }
+        assert!(ungoverned.is_empty(), "add these to {REGISTRY}: {ungoverned:?}");
+    }
+
+    #[test]
     fn items_are_cut_out_whole() {
         let src = "pub const A: f64 = 1.0;\n/// doc\npub const B: [(&str, f64); 2] =\n    [(\"x\", 0.1), (\"y\", 0.2)];\npub fn spec(n: &str) -> u32 {\n    match n {\n        \"a\" => 1, // {\n        _ => 2,\n    }\n}\nfn after() {}\n";
         assert_eq!(rust_item(src, "pub const A").unwrap(), "pub const A: f64 = 1.0;");

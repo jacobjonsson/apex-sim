@@ -71,11 +71,10 @@ about = "the FFB and display latency targets"
 
 [[reference]]
 id = "ff1600_targets"
-path = "crates/vehicle/src/validation.rs"
-format = "rust_items"
-items = ["pub const FF1600_TARGETS"]
+path = "data/targets/validation/ff1600.toml"
+format = "file"
 kind = "mixed"
-about = "the FF1600 validation bands, each tagged [reg], [pub] or [est] (docs/VALIDATION.md)"
+about = "the FF1600 validation bands, each tagged reg, pub or est; chassis-rig's validation table and the manoeuvre bands' from_validation (APE-501; docs/VALIDATION.md)"
 
 [[reference]]
 id = "ff1600_provenance"

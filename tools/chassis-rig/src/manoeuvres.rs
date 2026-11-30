@@ -18,7 +18,7 @@ pub fn run(car_file: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     let suite = manoeuvre::run(&def);
     let seconds = start.elapsed().as_secs_f64();
     let bands = match BandFile::load(data, car_file)? {
-        Some(file) => manoeuvre::all_bands(&suite, &file)?,
+        Some(file) => manoeuvre::all_bands(&suite, &file, &apex_vehicle::validation::car_targets(data, car_file)?.unwrap_or_default())?,
         None => suite.tires.as_ref().map(manoeuvre::tire_bands).unwrap_or_default(),
     };
     let checks = manoeuvre::check(&suite, &bands)?;

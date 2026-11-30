@@ -1,0 +1,104 @@
+# The FF1600's validation targets (moved from code in APE-501): what
+# `chassis-rig` and `cargo test -p apex-vehicle validation` judge the car's
+# validation table against (docs/VALIDATION.md), and what the manoeuvre
+# bands' `from_validation` keys reuse (data/targets/manoeuvres/ff1600.toml).
+#
+# Found by car: data/targets/validation/<car id>.toml, the car id being the
+# car file's name without `_placeholder` (cars/ff1600_placeholder.toml ->
+# ff1600), and `car` must name the car file.
+#
+# Per target:
+#   metric  what is measured (crates/vehicle/src/validation.rs, Metric):
+#           mass, peak_power, zero_to_100, max_lateral, understeer_gradient,
+#           step_steer_rise, step_steer_overshoot, braking_distance_100,
+#           mean_braking_decel, on_power_understeer, torque_steer,
+#           zero_to_100_launched, threshold_braking_100, threshold_decel
+#   name    the line in the table; unit its unit
+#   min/max the band
+#   basis   reg, pub, inf, est or feel (as data/provenance/)
+#   source  where the band comes from, in one line
+#
+# This file is governed (data/verify/references.toml): a change needs review.
+
+car = "cars/ff1600_placeholder.toml"
+
+[[target]]
+metric = "mass"
+name = "mass with driver"
+unit = "kg"
+min = 500.0
+max = 510.0
+basis = "reg"
+source = "Ford FF1600 Kent tech regs 2023 / BRSCC 2023 5.14: min 500 kg with driver"
+
+[[target]]
+metric = "peak_power"
+name = "peak engine power"
+unit = "kW"
+min = 75.0
+max = 87.0
+basis = "pub"
+source = "Ford: Kent 105 PS (77 kW); listings 110-116 hp (82-87 kW)"
+
+[[target]]
+metric = "zero_to_100"
+name = "0-100 km/h"
+unit = "s"
+min = 4.8
+max = 6.5
+basis = "pub"
+source = "secondary listings: ~6.0 s 0-100 km/h, ~5 s 0-60 mph (low confidence)"
+
+[[target]]
+metric = "max_lateral"
+name = "max steady lateral (ramp steer, 72 km/h)"
+unit = "g"
+min = 1.2
+max = 1.5
+basis = "est"
+source = "no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad found)"
+
+[[target]]
+metric = "understeer_gradient"
+name = "understeer gradient (0.1-0.4 g)"
+unit = "deg/g"
+min = 0.0
+max = 1.5
+basis = "est"
+source = "mild understeer, a stable club setup"
+
+[[target]]
+metric = "step_steer_rise"
+name = "step steer yaw rate 90% rise (90 km/h)"
+unit = "ms"
+min = 40.0
+max = 150.0
+basis = "est"
+source = "light single-seater, short relaxation lengths"
+
+[[target]]
+metric = "step_steer_overshoot"
+name = "step steer yaw rate overshoot"
+unit = "%"
+min = 0.0
+max = 30.0
+basis = "est"
+source = "well-damped yaw mode"
+
+[[target]]
+metric = "threshold_braking_100"
+name = "100-0 km/h, best constant pedal"
+unit = "m"
+min = 26.0
+max = 36.0
+basis = "est"
+source = "v^2 / (2 mu g) with mu 1.1-1.5"
+
+[[target]]
+metric = "threshold_decel"
+name = "mean decel 90-20 km/h, best constant pedal"
+unit = "g"
+min = 1.1
+max = 1.55
+basis = "est"
+source = "tire mu, no downforce"

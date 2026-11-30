@@ -9,6 +9,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+use super::car::{self, CarSpec};
 use super::envelope::{self, flatten};
 use super::{cargo, root, round, run_logged, tail};
 
@@ -19,22 +20,27 @@ const LAP_FIXED_TIME: &str = "lap_fixed.best";
 const LAP_PACE: &str = "lap.pace_g";
 const TARGET_PREFIX: &str = "chassis.validation.";
 const LAP_NOISE_S: f64 = 0.05;
-const ZERO_STEPS: &str = "sensitivity/ff1600_zero_steps.toml";
-const ZERO_UNSTEPPED: &str = "zero, with no step in data/sensitivity/ff1600_zero_steps.toml";
+const ZERO_UNSTEPPED: &str = "zero, with no step in the car's data/sensitivity/<id>_zero_steps.toml";
 
-const USAGE: &str = "usage: cargo xtask sensitivity [--step F] [--cases CASE[,CASE]] [--kinds KIND[,KIND]|all]
+fn zero_steps_path(id: &str) -> String {
+    format!("sensitivity/{id}_zero_steps.toml")
+}
+
+const USAGE: &str = "usage: cargo xtask sensitivity [--car ID] [--step F] [--cases CASE[,CASE]] [--kinds KIND[,KIND]|all]
                                [--only TEXT[,TEXT]] [--lap-noise S] [--jobs N] [--top N]
 
-Scales each numeric FF1600 car, tire and wheel parameter by 1 -/+ step, one
-at a time, reruns the headless cases and ranks the parameters by the
-elasticity of the lap time and the validation targets (APE-436). Parameters
-set to zero are moved by the absolute step given for them in
-data/sensitivity/ff1600_zero_steps.toml and ranked apart, per step in each
-metric's units (APE-437); the other zeros are listed as skipped.
+Scales each numeric car, tire and wheel parameter of a car (its provenance
+file's) by 1 -/+ step, one at a time, reruns the headless cases and ranks
+the parameters by the elasticity of the lap time and the validation targets
+(APE-436). Parameters set to zero are moved by the absolute step given for
+them in data/sensitivity/<ID>_zero_steps.toml and ranked apart, per step in
+each metric's units (APE-437); the other zeros are listed as skipped.
 
+  --car ID       the car (its file's name without _placeholder; default
+                 ff1600); laps at its reference's track (Zandvoort without one)
   --step F       relative step (default 0.1: -/+10 %)
   --cases LIST   chassis (chassis-rig validation table, ~2 s a run), lap
-                 (drive lap 3 at Zandvoort, the robot's pace a share of the
+                 (drive lap 3 at the car's track, the robot's pace a share of the
                  car's grip) and lap-fixed (the same at the fixed 1.1 g,
                  for comparison). Default chassis and lap
   --kinds LIST   provenance kinds to sweep: reg, pub, inf, est, feel, model
@@ -47,11 +53,13 @@ metric's units (APE-437); the other zeros are listed as skipped.
   --jobs N       parallel runs (default: every core)
   --top N        rows per ranking in the Markdown (default 25)
 
-Writes out/sensitivity/sensitivity.md and sensitivity.json; each run's files
-and logs in out/sensitivity/work/<run>/. Exits 1 if the unperturbed run fails.";
+Writes out/sensitivity/<ID>/sensitivity.md and sensitivity.json; each run's
+files and logs in out/sensitivity/<ID>/work/<run>/. Exits 1 if the
+unperturbed run fails.";
 
 #[derive(Debug)]
 struct Options {
+    spec: CarSpec,
     step: f64,
     cases: Vec<String>,
     kinds: Vec<Kind>,
@@ -63,7 +71,9 @@ struct Options {
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
+        let (id, args) = car::parse_car(args)?;
         let mut o = Self {
+            spec: CarSpec { id, ..CarSpec::default() },
             step: 0.1,
             cases: vec!["chassis".into(), "lap".into()],
             kinds: Kind::ALL.into_iter().filter(|k| *k != Kind::Model).collect(),
@@ -173,8 +183,12 @@ fn parse_zero_steps(text: &str) -> Result<Vec<ZeroStep>, String> {
     Ok(file.step)
 }
 
-fn load_zero_steps(data: &Path) -> Result<Vec<ZeroStep>, String> {
-    let path = data.join(ZERO_STEPS);
+fn load_zero_steps(data: &Path, id: &str) -> Result<Vec<ZeroStep>, String> {
+    let path = data.join(zero_steps_path(id));
+    if !path.exists() {
+        println!("xtask sensitivity: no {}: every zero-valued parameter is skipped", path.display());
+        return Ok(Vec::new());
+    }
     let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     parse_zero_steps(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -342,6 +356,9 @@ fn scale(table: &mut toml::Table, p: &Param, change: Change) -> Result<(), Strin
 struct Files {
     car: String,
     texts: BTreeMap<String, String>,
+    copies: BTreeMap<String, String>,
+    track: String,
+    work: PathBuf,
 }
 
 impl Files {
@@ -351,11 +368,20 @@ impl Files {
             let p = data.join(f);
             texts.insert(f.clone(), fs::read_to_string(&p).map_err(|e| format!("reading {}: {e}", p.display()))?);
         }
-        Ok(Self { car: prov.car.clone(), texts })
+        let targets = apex_vehicle::validation::TargetFile::path_for(&prov.car);
+        let copies = fs::read_to_string(data.join(&targets)).ok().map(|t| (targets, t)).into_iter().collect();
+        Ok(Self { car: prov.car.clone(), texts, copies, track: car::DEFAULT_TRACK.into(), work: root().join(OUT).join("work") })
     }
 
     fn write(&self, dir: &Path, change: Option<(&Param, Change)>) -> Result<(), String> {
         let data = dir.join("data");
+        for (file, text) in &self.copies {
+            let out = data.join(file);
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            }
+            fs::write(&out, text).map_err(|e| format!("writing {}: {e}", out.display()))?;
+        }
         for (file, text) in &self.texts {
             let mut table: toml::Table = text.parse().map_err(|e| format!("{file}: {e}"))?;
             if let Some((p, c)) = change
@@ -454,7 +480,7 @@ fn run_job(job: Job, step: f64, files: &Files, params: &[Param], exes: &Exes, ca
     let id = job.id();
     let t = Instant::now();
     let mut r = RunResult::default();
-    let dir = root().join(OUT).join("work").join(&id);
+    let dir = files.work.join(&id);
     let _ = fs::remove_dir_all(&dir);
     if let Err(e) = files.write(&dir, job.param.map(|i| (&params[i], job.side.change(&params[i], step)))) {
         r.failures.push(format!("files: {e}"));
@@ -475,7 +501,7 @@ fn run_job(job: Job, step: f64, files: &Files, params: &[Param], exes: &Exes, ca
                 c.current_dir(root())
                     .args(["lap", &laps, "--car"])
                     .arg(dir.join("data").join(&files.car))
-                    .args(["--track", envelope::TRACK, "--ambient", &air, "--track-temp", &road, "--record"])
+                    .args(["--track", &files.track, "--ambient", &air, "--track-temp", &road, "--record"])
                     .arg(dir.join(format!("{case}.replay")))
                     .arg("--summary")
                     .arg(&summary);
@@ -636,8 +662,15 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let o = match Options::parse(args) {
+    let mut o = match Options::parse(args) {
         Ok(o) => o,
+        Err(e) => {
+            eprintln!("xtask sensitivity: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    o.spec = match CarSpec::resolve(&root(), &o.spec.id) {
+        Ok(s) => s,
         Err(e) => {
             eprintln!("xtask sensitivity: {e}");
             return ExitCode::from(2);
@@ -656,14 +689,16 @@ fn run(o: &Options) -> Result<ExitCode, String> {
     let t0 = Instant::now();
     let root = root();
     let data = root.join("data");
-    let out = root.join(OUT);
+    let car = &o.spec.car;
+    let out = root.join(OUT).join(&o.spec.id);
     fs::create_dir_all(&out).map_err(|e| format!("creating {}: {e}", out.display()))?;
-    let _ = fs::remove_dir_all(out.join("work"));
+    let work = out.join("work");
+    let _ = fs::remove_dir_all(&work);
 
-    let prov = Provenance::for_car(&data, envelope::CAR).ok_or_else(|| format!("{} has no provenance file", envelope::CAR))??;
-    let files = Files::load(&data, &prov)?;
+    let prov = Provenance::for_car(&data, car).ok_or_else(|| format!("{car} has no provenance file (data/{})", provenance::path_for(car)))??;
+    let files = Files { track: o.spec.track.clone(), work: work.clone(), ..Files::load(&data, &prov)? };
     let audit = provenance::audit(&data, prov)?;
-    let steps = load_zero_steps(&data)?;
+    let steps = load_zero_steps(&data, &o.spec.id)?;
     let mut sorted = Sorted::default();
     let mut by_kind = 0;
     for r in &audit.resolved {
@@ -685,7 +720,8 @@ fn run(o: &Options) -> Result<ExitCode, String> {
     let jobs = jobs_for(&params);
     let zeros = params.iter().filter(|p| p.offset.is_some()).count();
     println!(
-        "xtask sensitivity: {} parameters to sweep at -/+{}% and {zeros} zeros by their own step ({} runs of {}), {} skipped, {} filtered out",
+        "xtask sensitivity: {}: {} parameters to sweep at -/+{}% and {zeros} zeros by their own step ({} runs of {}), {} skipped, {} filtered out",
+        o.spec.title(),
         params.len() - zeros,
         o.step * 100.0,
         jobs.len(),
@@ -776,7 +812,7 @@ fn fmt_e(e: Option<f64>) -> String {
 fn markdown(o: &Options, base: &RunResult, swept: &[Swept], zeros: &[Swept], skipped: &[Skipped], seconds: f64) -> String {
     let mut s = String::new();
     let kinds: Vec<_> = o.kinds.iter().map(|k| k.label()).collect();
-    let _ = writeln!(s, "# FF1600 parameter sensitivity (APE-436)\n");
+    let _ = writeln!(s, "# {} parameter sensitivity (APE-436)\n", o.spec.title());
     let _ = writeln!(
         s,
         "{} parameters ({}) scaled by -/+{}% one at a time; cases: {}{}. Elasticity: the metric's relative change over the parameter's \
@@ -794,7 +830,7 @@ fn markdown(o: &Options, base: &RunResult, swept: &[Swept], zeros: &[Swept], ski
     for p in swept {
         *counts.entry(p.param.kind).or_default() += 1;
     }
-    let _ = writeln!(s, "Files: `car` {}, `tire.f`/`tire.r` and `wheel.f`/`wheel.r` the front and rear tire and wheel files it names.\n", envelope::CAR);
+    let _ = writeln!(s, "Files: `car` {}, `tire.f`/`tire.r` and `wheel.f`/`wheel.r` the front and rear tire and wheel files it names.\n", o.spec.car);
     let _ = writeln!(s, "Swept by kind: {}.\n", counts.iter().map(|(k, n)| format!("{} {n}", k.label())).collect::<Vec<_>>().join(", "));
     let failed: Vec<_> = swept.iter().chain(zeros).filter(|p| !p.minus.failures.is_empty() || !p.plus.failures.is_empty()).collect();
     if !failed.is_empty() {
@@ -827,7 +863,7 @@ fn markdown(o: &Options, base: &RunResult, swept: &[Swept], zeros: &[Swept], ski
              {} not monotone (listed below), {} within the noise.\n",
             if fixed { " The last column is the same lap at the fixed 1.1 g (`lap-fixed`, the envelope's), for comparison." } else { "" },
             envelope::LAPS,
-            envelope::TRACK,
+            o.spec.track,
             o.lap_noise,
             swept.iter().filter(|p| p.lap_response.is_some()).count(),
             count(Response::Monotone),
@@ -922,8 +958,9 @@ fn zero_markdown(o: &Options, base: &RunResult, zeros: &[Swept]) -> String {
     let _ = writeln!(
         s,
         "## Zero-valued parameters (APE-437)\n\nSet to zero, so a relative step can't move them: each is moved by the absolute step in \
-         `data/{ZERO_STEPS}` (both ways, or + only where it can't go below zero), and its effect is given per step in the metric's \
-         own units (central difference, or one-sided for + only). Not comparable with the elasticities above.\n"
+         `data/{}` (both ways, or + only where it can't go below zero), and its effect is given per step in the metric's \
+         own units (central difference, or one-sided for + only). Not comparable with the elasticities above.\n",
+        zero_steps_path(&o.spec.id)
     );
     let step = |p: &Swept| p.param.offset.as_ref().map_or_else(String::new, |z| if z.plus_only { format!("+{}", z.step) } else { format!("±{}", z.step) });
     let lap_at = |r: &RunResult| match (base.metrics.get(LAP_TIME), r.metrics.get(LAP_TIME)) {
@@ -1026,7 +1063,7 @@ fn report_json(o: &Options, base: &RunResult, swept: &[Swept], zeros: &[Swept], 
     json!({
         "issue": "APE-436, APE-437",
         "lap_pace": "grip: 0.832 of the car's ramp-steer limit (APE-438)",
-        "car": envelope::CAR,
+        "car": o.spec.car,
         "step": o.step,
         "cases": o.cases,
         "kinds": o.kinds.iter().map(|k| k.label()).collect::<Vec<_>>(),
@@ -1034,7 +1071,7 @@ fn report_json(o: &Options, base: &RunResult, swept: &[Swept], zeros: &[Swept], 
         "lap_noise_s": o.lap_noise,
         "base": base.metrics,
         "parameters": params,
-        "zero_steps_file": format!("data/{ZERO_STEPS}"),
+        "zero_steps_file": format!("data/{}", zero_steps_path(&o.spec.id)),
         "zero_steps": zeros
             .iter()
             .map(|p| {
@@ -1175,8 +1212,8 @@ sign = 1
     #[test]
     fn every_zero_step_names_a_zero_parameter_of_the_ff1600() {
         let data = root().join("data");
-        let steps = load_zero_steps(&data).unwrap();
-        let prov = Provenance::for_car(&data, envelope::CAR).unwrap().unwrap();
+        let steps = load_zero_steps(&data, car::DEFAULT_CAR).unwrap();
+        let prov = Provenance::for_car(&data, car::UNNAMED_SPEC_CAR).unwrap().unwrap();
         let files = Files::load(&data, &prov).unwrap();
         let audit = provenance::audit(&data, prov).unwrap();
         let mut sorted = Sorted::default();
@@ -1249,14 +1286,14 @@ sign = 1
     fn the_car_names_its_copies_and_the_rest_round_trips() {
         let dir = std::env::temp_dir().join(format!("apex-sensitivity-{}", std::process::id()));
         let data = root().join("data");
-        let prov = Provenance::for_car(&data, envelope::CAR).unwrap().unwrap();
+        let prov = Provenance::for_car(&data, car::UNNAMED_SPEC_CAR).unwrap().unwrap();
         let files = Files::load(&data, &prov).unwrap();
         files.write(&dir, None).unwrap();
-        let car: toml::Table = fs::read_to_string(dir.join("data").join(envelope::CAR)).unwrap().parse().unwrap();
+        let car: toml::Table = fs::read_to_string(dir.join("data").join(car::UNNAMED_SPEC_CAR)).unwrap().parse().unwrap();
         let tire = car["front"]["tire"].as_str().unwrap();
         assert!(Path::new(tire).is_absolute() && tire.starts_with(&*dir.to_string_lossy().replace('\\', "/")), "{tire}");
-        let mut copy = apex_vehicle::CarDefinition::load(&dir.join("data"), envelope::CAR).unwrap();
-        let orig = apex_vehicle::CarDefinition::load(&data, envelope::CAR).unwrap();
+        let mut copy = apex_vehicle::CarDefinition::load(&dir.join("data"), car::UNNAMED_SPEC_CAR).unwrap();
+        let orig = apex_vehicle::CarDefinition::load(&data, car::UNNAMED_SPEC_CAR).unwrap();
         copy.params.front.tire.clone_from(&orig.params.front.tire);
         copy.params.front.wheel.clone_from(&orig.params.front.wheel);
         copy.params.rear.tire.clone_from(&orig.params.rear.tire);

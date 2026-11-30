@@ -1,15 +1,25 @@
 use apex_core::fmath::PortableMath;
 use crate::car::{Car, CarOutput, Controls};
 use crate::drivetrain::{CentreDiffParams, DriveLayout};
-use crate::params::{CarDefinition, CvJointParams};
+use crate::params::{car_id, CarDefinition, CvJointParams};
 use crate::GRAVITY;
 use apex_core::math::Vec3;
+use serde::Deserialize;
+use std::fs;
+use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Basis {
+    #[serde(rename = "reg")]
     Regulation,
+    #[serde(rename = "pub")]
     Published,
+    #[serde(rename = "inf")]
+    Inferred,
+    #[serde(rename = "est")]
     Estimate,
+    #[serde(rename = "feel")]
+    Feel,
 }
 
 impl Basis {
@@ -17,196 +27,174 @@ impl Basis {
         match self {
             Basis::Regulation => "reg",
             Basis::Published => "pub",
+            Basis::Inferred => "inf",
             Basis::Estimate => "est",
+            Basis::Feel => "feel",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Target {
+    #[serde(rename = "metric")]
     pub key: Metric,
-    pub name: &'static str,
-    pub unit: &'static str,
+    pub name: String,
+    pub unit: String,
     pub min: f64,
     pub max: f64,
     pub basis: Basis,
-    pub source: &'static str,
+    pub source: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Metric {
+    #[serde(rename = "mass")]
     Mass,
+    #[serde(rename = "peak_power")]
     PeakPower,
+    #[serde(rename = "zero_to_100")]
     ZeroTo100,
+    #[serde(rename = "max_lateral")]
     MaxLateral,
+    #[serde(rename = "understeer_gradient")]
     UndersteerGradient,
+    #[serde(rename = "step_steer_rise")]
     StepSteerRise,
+    #[serde(rename = "step_steer_overshoot")]
     StepSteerOvershoot,
+    #[serde(rename = "braking_distance_100")]
     BrakingDistance100,
+    #[serde(rename = "mean_braking_decel")]
     MeanBrakingDecel,
+    #[serde(rename = "on_power_understeer")]
     OnPowerUndersteer,
+    #[serde(rename = "torque_steer")]
     TorqueSteer,
+    #[serde(rename = "zero_to_100_launched")]
     ZeroTo100Launched,
+    #[serde(rename = "threshold_braking_100")]
     ThresholdBraking100,
+    #[serde(rename = "threshold_decel")]
     ThresholdDecel,
 }
 
-pub const FF1600_TARGETS: &[Target] = &[
-    Target {
-        key: Metric::Mass,
-        name: "mass with driver",
-        unit: "kg",
-        min: 500.0,
-        max: 510.0,
-        basis: Basis::Regulation,
-        source: "Ford FF1600 Kent tech regs 2023 / BRSCC 2023 5.14: min 500 kg with driver",
-    },
-    Target {
-        key: Metric::PeakPower,
-        name: "peak engine power",
-        unit: "kW",
-        min: 75.0,
-        max: 87.0,
-        basis: Basis::Published,
-        source: "Ford: Kent 105 PS (77 kW); listings 110-116 hp (82-87 kW)",
-    },
-    Target {
-        key: Metric::ZeroTo100,
-        name: "0-100 km/h",
-        unit: "s",
-        min: 4.8,
-        max: 6.5,
-        basis: Basis::Published,
-        source: "secondary listings: ~6.0 s 0-100 km/h, ~5 s 0-60 mph (low confidence)",
-    },
-    Target {
-        key: Metric::MaxLateral,
-        name: "max steady lateral (ramp steer, 72 km/h)",
-        unit: "g",
-        min: 1.2,
-        max: 1.5,
-        basis: Basis::Estimate,
-        source: "no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad found)",
-    },
-    Target {
-        key: Metric::UndersteerGradient,
-        name: "understeer gradient (0.1-0.4 g)",
-        unit: "deg/g",
-        min: 0.0,
-        max: 1.5,
-        basis: Basis::Estimate,
-        source: "mild understeer, a stable club setup",
-    },
-    Target {
-        key: Metric::StepSteerRise,
-        name: "step steer yaw rate 90% rise (90 km/h)",
-        unit: "ms",
-        min: 40.0,
-        max: 150.0,
-        basis: Basis::Estimate,
-        source: "light single-seater, short relaxation lengths",
-    },
-    Target {
-        key: Metric::StepSteerOvershoot,
-        name: "step steer yaw rate overshoot",
-        unit: "%",
-        min: 0.0,
-        max: 30.0,
-        basis: Basis::Estimate,
-        source: "well-damped yaw mode",
-    },
-    Target {
-        key: Metric::ThresholdBraking100,
-        name: "100-0 km/h, best constant pedal",
-        unit: "m",
-        min: 26.0,
-        max: 36.0,
-        basis: Basis::Estimate,
-        source: "v^2 / (2 mu g) with mu 1.1-1.5",
-    },
-    Target {
-        key: Metric::ThresholdDecel,
-        name: "mean decel 90-20 km/h, best constant pedal",
-        unit: "g",
-        min: 1.1,
-        max: 1.55,
-        basis: Basis::Estimate,
-        source: "tire mu, no downforce",
-    },
-];
+impl Metric {
+    pub const ALL: [Metric; 14] = [
+        Metric::Mass,
+        Metric::PeakPower,
+        Metric::ZeroTo100,
+        Metric::MaxLateral,
+        Metric::UndersteerGradient,
+        Metric::StepSteerRise,
+        Metric::StepSteerOvershoot,
+        Metric::BrakingDistance100,
+        Metric::MeanBrakingDecel,
+        Metric::OnPowerUndersteer,
+        Metric::TorqueSteer,
+        Metric::ZeroTo100Launched,
+        Metric::ThresholdBraking100,
+        Metric::ThresholdDecel,
+    ];
 
-pub fn car_targets(file: &str) -> Option<&'static [Target]> {
-    match file.replace('\\', "/").as_str() {
-        "cars/ff1600_placeholder.toml" => Some(FF1600_TARGETS),
-        _ => None,
+    pub fn key(self) -> &'static str {
+        match self {
+            Metric::Mass => "mass",
+            Metric::PeakPower => "peak_power",
+            Metric::ZeroTo100 => "zero_to_100",
+            Metric::MaxLateral => "max_lateral",
+            Metric::UndersteerGradient => "understeer_gradient",
+            Metric::StepSteerRise => "step_steer_rise",
+            Metric::StepSteerOvershoot => "step_steer_overshoot",
+            Metric::BrakingDistance100 => "braking_distance_100",
+            Metric::MeanBrakingDecel => "mean_braking_decel",
+            Metric::OnPowerUndersteer => "on_power_understeer",
+            Metric::TorqueSteer => "torque_steer",
+            Metric::ZeroTo100Launched => "zero_to_100_launched",
+            Metric::ThresholdBraking100 => "threshold_braking_100",
+            Metric::ThresholdDecel => "threshold_decel",
+        }
     }
 }
 
-pub const FWD_TARGETS: &[Target] = &[
-    Target {
-        key: Metric::ZeroTo100,
-        name: "0-100 km/h",
-        unit: "s",
-        min: 6.5,
-        max: 10.5,
-        basis: Basis::Estimate,
-        source: "traction-limited: mu g Wf / (1 + mu h / L) ~ 0.45 g on 40 % front weight, then spin and shifts",
-    },
-    Target {
-        key: Metric::OnPowerUndersteer,
-        name: "understeer change driving 0.25 g (ramp, 20 m/s)",
-        unit: "deg/g",
-        min: 0.05,
-        max: 0.8,
-        basis: Basis::Estimate,
-        source: "the driven fronts spend grip on drive: understeer grows on power",
-    },
-    Target {
-        key: Metric::TorqueSteer,
-        name: "torque steer at the rim (full throttle 0-100)",
-        unit: "N m",
-        min: 0.2,
-        max: 3.0,
-        basis: Basis::Estimate,
-        source: "T tan(beta/2) left less right at the traction limit (~300 N m a wheel, 3-6 deg) through the steering gear; felt, held one-handed",
-    },
-];
+pub const TARGETS_DIR: &str = "targets/validation";
 
-pub const AWD_TARGETS: &[Target] = &[
-    Target {
-        key: Metric::ZeroTo100,
-        name: "0-100 km/h",
-        unit: "s",
-        min: 4.4,
-        max: 6.5,
-        basis: Basis::Estimate,
-        source: "power-limited past the first metres: the RWD car's band, a little quicker off the line",
-    },
-    Target {
-        key: Metric::OnPowerUndersteer,
-        name: "understeer change driving 0.25 g (ramp, 20 m/s)",
-        unit: "deg/g",
-        min: 0.0,
-        max: 0.8,
-        basis: Basis::Estimate,
-        source: "40 % of the drive on the fronts: understeer grows on power",
-    },
-    Target {
-        key: Metric::TorqueSteer,
-        name: "torque steer at the rim (full throttle 0-100)",
-        unit: "N m",
-        min: 0.05,
-        max: 2.0,
-        basis: Basis::Estimate,
-        source: "the FWD band scaled by the front's ~40 % share of the drive",
-    },
-];
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetFile {
+    pub car: String,
+    #[serde(rename = "target")]
+    pub targets: Vec<Target>,
+}
 
-pub fn targets(layout: DriveLayout) -> &'static [Target] {
+impl TargetFile {
+    pub fn path_for(car_file: &str) -> String {
+        format!("{TARGETS_DIR}/{}.toml", car_id(car_file))
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let file: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        for (i, t) in file.targets.iter().enumerate() {
+            if t.min.is_nan() || t.max.is_nan() || t.min > t.max || t.source.trim().is_empty() || t.name.trim().is_empty() {
+                return Err(format!("{}: a target needs a name, a source and min <= max", t.key.key()));
+            }
+            if file.targets[..i].iter().any(|o| o.key == t.key) {
+                return Err(format!("{}: two targets", t.key.key()));
+            }
+        }
+        Ok(file)
+    }
+
+    pub fn load(data_dir: &Path, car_file: &str) -> Result<Option<Self>, String> {
+        let rel = Self::path_for(car_file);
+        let path = data_dir.join(&rel);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let file = Self::parse(&text).map_err(|e| format!("{rel}: {e}"))?;
+        if file.car.replace('\\', "/") != car_file.replace('\\', "/") {
+            return Err(format!("{rel} is for {}, not {car_file}", file.car));
+        }
+        Ok(Some(file))
+    }
+}
+
+pub fn car_targets(data_dir: &Path, car_file: &str) -> Result<Option<Vec<Target>>, String> {
+    Ok(TargetFile::load(data_dir, car_file)?.map(|f| f.targets))
+}
+
+fn estimate(key: Metric, name: &str, unit: &str, range: [f64; 2], source: &str) -> Target {
+    Target { key, name: name.into(), unit: unit.into(), min: range[0], max: range[1], basis: Basis::Estimate, source: source.into() }
+}
+
+pub fn fwd_targets() -> Vec<Target> {
+    vec![
+        estimate(Metric::ZeroTo100, "0-100 km/h", "s", [6.5, 10.5], "traction-limited: mu g Wf / (1 + mu h / L) ~ 0.45 g on 40 % front weight, then spin and shifts"),
+        estimate(Metric::OnPowerUndersteer, "understeer change driving 0.25 g (ramp, 20 m/s)", "deg/g", [0.05, 0.8], "the driven fronts spend grip on drive: understeer grows on power"),
+        estimate(
+            Metric::TorqueSteer,
+            "torque steer at the rim (full throttle 0-100)",
+            "N m",
+            [0.2, 3.0],
+            "T tan(beta/2) left less right at the traction limit (~300 N m a wheel, 3-6 deg) through the steering gear; felt, held one-handed",
+        ),
+    ]
+}
+
+pub fn awd_targets() -> Vec<Target> {
+    vec![
+        estimate(Metric::ZeroTo100, "0-100 km/h", "s", [4.4, 6.5], "power-limited past the first metres: the RWD car's band, a little quicker off the line"),
+        estimate(Metric::OnPowerUndersteer, "understeer change driving 0.25 g (ramp, 20 m/s)", "deg/g", [0.0, 0.8], "40 % of the drive on the fronts: understeer grows on power"),
+        estimate(Metric::TorqueSteer, "torque steer at the rim (full throttle 0-100)", "N m", [0.05, 2.0], "the FWD band scaled by the front's ~40 % share of the drive"),
+    ]
+}
+
+pub fn variant_targets(layout: DriveLayout) -> Option<Vec<Target>> {
     match layout {
-        DriveLayout::Rear => FF1600_TARGETS,
-        DriveLayout::Front => FWD_TARGETS,
-        DriveLayout::All => AWD_TARGETS,
+        DriveLayout::Rear => None,
+        DriveLayout::Front => Some(fwd_targets()),
+        DriveLayout::All => Some(awd_targets()),
     }
 }
 
@@ -922,17 +910,50 @@ pub fn check<'a>(targets: &'a [Target], m: &Measurements) -> Vec<(&'a Target, f6
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn ff1600() -> CarDefinition {
         let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car data")
     }
 
+    fn ff1600_targets() -> Vec<Target> {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        car_targets(&data, "cars/ff1600_placeholder.toml").expect("targets file").expect("the FF1600 has targets")
+    }
+
+    #[test]
+    fn the_ff1600_targets_come_from_its_file() {
+        let t = ff1600_targets();
+        assert_eq!(t.len(), 9);
+        assert_eq!(TargetFile::path_for("cars/ff1600_placeholder.toml"), "targets/validation/ff1600.toml");
+        let mass = t.iter().find(|t| t.key == Metric::Mass).unwrap();
+        assert_eq!((mass.min, mass.max, mass.basis, mass.unit.as_str()), (500.0, 510.0, Basis::Regulation, "kg"));
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        assert!(car_targets(&data, "cars/other.toml").expect("no file is no targets").is_none());
+        for m in Metric::ALL {
+            let text = format!("car = \"x\"\n[[target]]\nmetric = \"{}\"\nname = \"n\"\nunit = \"u\"\nmin = 0.0\nmax = 1.0\nbasis = \"feel\"\nsource = \"s\"\n", m.key());
+            assert_eq!(TargetFile::parse(&text).expect("parses").targets[0].key, m);
+        }
+        let bad = |extra: &str| TargetFile::parse(&format!("car = \"x\"\n[[target]]\nmetric = \"mass\"\nname = \"n\"\nunit = \"u\"\nbasis = \"est\"\nsource = \"s\"\n{extra}"));
+        assert!(bad("min = 2.0\nmax = 1.0").is_err());
+        assert!(bad("min = 0.0\nmax = 1.0\n[[target]]\nmetric = \"mass\"\nname = \"n\"\nunit = \"u\"\nmin = 0.0\nmax = 1.0\nbasis = \"est\"\nsource = \"s\"").is_err());
+        assert!(bad("min = 0.0\nmax = 1.0\nguess = 1").is_err());
+    }
+
+    #[test]
+    fn car_ids_drop_the_placeholder_suffix() {
+        use crate::params::{car_file_for, car_id};
+        assert_eq!(car_id("cars/ff1600_placeholder.toml"), "ff1600");
+        assert_eq!(car_id("cars\\f4.toml"), "f4");
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        assert_eq!(car_file_for(&data, "ff1600").as_deref(), Some("cars/ff1600_placeholder.toml"));
+        assert_eq!(car_file_for(&data, "nope"), None);
+    }
+
     #[test]
     fn ff1600_meets_every_validation_target() {
         let m = measure(&ff1600());
-        let failed: Vec<String> = check(FF1600_TARGETS, &m)
+        let failed: Vec<String> = check(&ff1600_targets(), &m)
             .into_iter()
             .filter(|(_, _, ok)| !ok)
             .map(|(t, v, _)| format!("{} = {v:.3} {} not in [{}, {}] ({})", t.name, t.unit, t.min, t.max, t.source))
@@ -962,7 +983,7 @@ mod tests {
         let def = ff1600();
         for layout in [DriveLayout::Front, DriveLayout::All] {
             let m = measure(&layout_variant(&def, layout));
-            let failed: Vec<String> = check(targets(layout), &m)
+            let failed: Vec<String> = check(&variant_targets(layout).expect("a variant's targets"), &m)
                 .into_iter()
                 .filter(|(_, _, ok)| !ok)
                 .map(|(t, v, _)| format!("{layout:?}: {} = {v:.3} {} not in [{}, {}]", t.name, t.unit, t.min, t.max))
@@ -1045,7 +1066,8 @@ mod tests {
         let mut def = ff1600();
         def.params.mass.mass = 560.0;
         let m = Measurements { mass: def.params.mass.mass, ..Default::default() };
-        let mass = check(FF1600_TARGETS, &m).into_iter().find(|(t, _, _)| t.key == Metric::Mass).unwrap();
+        let targets = ff1600_targets();
+        let mass = check(&targets, &m).into_iter().find(|(t, _, _)| t.key == Metric::Mass).unwrap();
         assert!(!mass.2);
     }
 

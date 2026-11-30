@@ -118,30 +118,6 @@ fn judged_metric(name: impl Into<String>, unit: &str, value: f64, target: RigTar
     }
 }
 
-fn snake(name: &str) -> String {
-    let mut out = String::new();
-    let mut prev_lower = false;
-    for c in name.chars() {
-        if c.is_ascii_uppercase() {
-            if !out.is_empty() {
-                out.push('_');
-            }
-            out.push(c.to_ascii_lowercase());
-            prev_lower = false;
-        } else if c.is_ascii_digit() {
-            if prev_lower {
-                out.push('_');
-            }
-            out.push(c);
-            prev_lower = false;
-        } else {
-            out.push(c);
-            prev_lower = true;
-        }
-    }
-    out
-}
-
 fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path, validation_only: bool) -> Result<(), Box<dyn Error>> {
     let mut def = CarDefinition::load(Path::new("data"), car_file)?;
     let variant = layout.is_some_and(|l| l != def.params.layout());
@@ -149,10 +125,10 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path, validation_o
         def = validation::layout_variant(&def, l);
     }
     if validation_only {
-        let Some(targets) = (if variant { None } else { validation::car_targets(car_file) }) else {
-            return Err(format!("--validation-only: no validation targets for {car_file}").into());
+        let Some(targets) = (if variant { None } else { validation::car_targets(Path::new("data"), car_file)? }) else {
+            return Err(format!("--validation-only: no validation targets for {car_file} (data/{})", validation::TargetFile::path_for(car_file)).into());
         };
-        return validate(&def, car_file, targets, variant);
+        return validate(&def, car_file, &targets, variant);
     }
     fs::create_dir_all(out_dir)?;
     if variant {
@@ -183,16 +159,17 @@ fn run(car_file: &str, layout: Option<DriveLayout>, out_dir: &Path, validation_o
     fuel_tank(&def, RIG_DT);
 
     println!("\nwrote CSVs to {}", out_dir.display());
-    let targets = match (variant, validation::car_targets(car_file)) {
-        (false, Some(t)) => t,
-        (true, _) if car_file == DEFAULT_CAR => validation::targets(def.params.layout()),
-        _ => {
-            let other = if variant { " driven through other wheels" } else { "" };
-            println!("\nvalidation: targets exist for {DEFAULT_CAR} (and its --layout variants); none for {car_file}{other}");
-            return Ok(());
+    let own = if variant { None } else { validation::car_targets(Path::new("data"), car_file)? };
+    let built_in = if variant && car_file == DEFAULT_CAR { validation::variant_targets(def.params.layout()) } else { None };
+    let Some(targets) = own.or(built_in) else {
+        if variant {
+            println!("\nvalidation: --layout variants have targets for {DEFAULT_CAR} only; none for {car_file} driven through other wheels");
+        } else {
+            println!("\nvalidation: no targets for {car_file} (data/{} is where they go)", validation::TargetFile::path_for(car_file));
         }
+        return Ok(());
     };
-    validate(&def, car_file, targets, variant)
+    validate(&def, car_file, &targets, variant)
 }
 
 fn provenance(car_file: &str) -> Result<bool, Box<dyn Error>> {
@@ -583,8 +560,8 @@ fn validate(def: &CarDefinition, car_file: &str, targets: &[validation::Target],
     for (t, v, ok) in validation::check(targets, &m) {
         failed += usize::from(!ok);
         if let Ok(mut s) = SUMMARY.lock() {
-            let target = RigTarget { min: t.min, max: t.max, basis: t.basis.label().into(), source: t.source.into() };
-            s.add_judged(format!("validation.{}", snake(&format!("{:?}", t.key))), t.unit, v, target);
+            let target = RigTarget { min: t.min, max: t.max, basis: t.basis.label().into(), source: t.source.clone() };
+            s.add_judged(format!("validation.{}", t.key.key()), t.unit.as_str(), v, target);
         }
         println!(
             "  {:<42} {v:>8.2} {:<6} [{:>6.2}, {:>6.2}] {}  {}",
