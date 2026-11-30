@@ -979,6 +979,8 @@ const PLATE_FACE: f64 = -0.004;
 const PLATE_BACK: f64 = 0.024;
 const PLATE: (f64, f64, f64, f64) = (0.099, 0.066, 0.004, 5.0);
 const GRIP_THICKNESS: f64 = 0.019;
+pub const DISPLAY_GRIP_TUBE: f64 = GRIP_THICKNESS;
+pub const DISPLAY_GRIP_DEPTH: f64 = 0.008;
 const SCREEN: (f64, f64, f64) = (0.080, 0.044, 0.012);
 const SCREEN_FACE: f64 = PLATE_FACE - 0.003;
 const WHEEL_DIGIT: (f64, f64, f64, f64) = (0.0, 0.012, 0.0075, 0.0125);
@@ -1050,7 +1052,7 @@ fn grips((from, to): (f64, f64)) -> Mesh {
             .map(|k| {
                 let t = from + (to - from) * f64::from(k) / 8.0;
                 let (s, c) = t.psin_cos();
-                Vec3::new(0.008, side * RIM_RADIUS * s, RIM_RADIUS * c)
+                Vec3::new(DISPLAY_GRIP_DEPTH, side * RIM_RADIUS * s, RIM_RADIUS * c)
             })
             .collect();
         for w in arc.windows(2) {

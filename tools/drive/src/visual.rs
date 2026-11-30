@@ -113,6 +113,7 @@ pub struct Mark {
 pub struct WheelDisplay {
     pub shift_lights: Vec<Mark>,
     pub gear_digit: Option<Mark>,
+    pub grip: Option<Mark>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -155,35 +156,9 @@ impl VisualModel {
     }
 
     pub fn from_gltf(g: &Gltf) -> Result<VisualModel, String> {
-        let mut out = VisualModel { textures: MeshTextures { size: SKIN_SIZE, ..MeshTextures::default() }, ..VisualModel::default() };
-        let mut layers = Layers::default();
-        let mut shadings: Vec<Option<Shading>> = vec![None; g.materials.len()];
-        let mut default_shading = None;
-
-        let mut part = |name: &str, own_frame: bool, out: &mut VisualModel| -> Result<Option<Vec<Piece>>, String> {
-            let Some(k) = g.find(name) else { return Ok(None) };
-            let to_part = if own_frame { g.world(k).inverse().ok_or_else(|| format!("node {name} is squashed flat"))? } else { Affine::IDENTITY };
-            let mut by_material: Vec<(Option<usize>, Mesh)> = Vec::new();
-            for n in subtree(g, k) {
-                for p in g.primitives_in(n, &to_part.then(&g.world(n))) {
-                    match by_material.iter_mut().find(|(m, _)| *m == p.material) {
-                        Some((_, mesh)) => mesh.append(&p.mesh),
-                        None => by_material.push((p.material, p.mesh)),
-                    }
-                }
-            }
-            let mut pieces = Vec::new();
-            for (m, mesh) in by_material {
-                let shading = match m {
-                    Some(m) => {
-                        *shadings[m].get_or_insert_with(|| shading(&g.materials[m], layers.of(g, &g.materials[m], &mut out.textures)))
-                    }
-                    None => *default_shading.get_or_insert_with(|| shading(&GltfMaterial::default(), TextureLayers::default())),
-                };
-                pieces.push(Piece { mesh, shading });
-            }
-            Ok(Some(pieces))
-        };
+        let mut out = VisualModel::default();
+        let mut reader = Reader::new(g);
+        let mut part = |name: &str, own_frame: bool, _: &mut VisualModel| reader.part(name, own_frame);
 
         out.body = part("body", false, &mut out)?;
         for rigid in ["driver", "suspension"] {
@@ -236,6 +211,7 @@ impl VisualModel {
                 out.warnings.push(format!("node {} is not a part (not drawn)", n.name));
             }
         }
+        out.textures = reader.textures;
         Ok(out)
     }
 
@@ -244,6 +220,47 @@ impl VisualModel {
         self.body.as_ref().map_or(0, |b| count(b)) + self.wheels.as_ref().map_or(0, |w| 2 * (count(&w[0]) + count(&w[1]))) + self.steering_wheel.as_ref().map_or(0, |s| count(&s.1)) + count(&self.mirror_glass)
     }
 
+}
+
+pub struct Reader<'a> {
+    g: &'a Gltf,
+    layers: Layers,
+    shadings: Vec<Option<Shading>>,
+    default_shading: Option<Shading>,
+    pub textures: MeshTextures,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(g: &'a Gltf) -> Self {
+        Reader { g, layers: Layers::default(), shadings: vec![None; g.materials.len()], default_shading: None, textures: MeshTextures { size: SKIN_SIZE, ..MeshTextures::default() } }
+    }
+
+    pub fn part(&mut self, name: &str, own_frame: bool) -> Result<Option<Vec<Piece>>, String> {
+        let g = self.g;
+        let Some(k) = g.find(name) else { return Ok(None) };
+        let to_part = if own_frame { g.world(k).inverse().ok_or_else(|| format!("node {name} is squashed flat"))? } else { Affine::IDENTITY };
+        let mut by_material: Vec<(Option<usize>, Mesh)> = Vec::new();
+        for n in subtree(g, k) {
+            for p in g.primitives_in(n, &to_part.then(&g.world(n))) {
+                match by_material.iter_mut().find(|(m, _)| *m == p.material) {
+                    Some((_, mesh)) => mesh.append(&p.mesh),
+                    None => by_material.push((p.material, p.mesh)),
+                }
+            }
+        }
+        let mut pieces = Vec::new();
+        for (m, mesh) in by_material {
+            let shading = match m {
+                Some(m) => {
+                    let (layers, textures) = (&mut self.layers, &mut self.textures);
+                    *self.shadings[m].get_or_insert_with(|| shading(&g.materials[m], layers.of(g, &g.materials[m], textures)))
+                }
+                None => *self.default_shading.get_or_insert_with(|| shading(&GltfMaterial::default(), TextureLayers::default())),
+            };
+            pieces.push(Piece { mesh, shading });
+        }
+        Ok(Some(pieces))
+    }
 }
 
 fn under(g: &Gltf, k: usize, name: &str) -> bool {
@@ -278,7 +295,7 @@ fn wheel_display(g: &Gltf, wheel: usize) -> Result<WheelDisplay, String> {
             return Err(format!("more than {MAX_SHIFT_LIGHTS} shift lights"));
         }
     }
-    Ok(WheelDisplay { shift_lights, gear_digit: mark("gear_digit")? })
+    Ok(WheelDisplay { shift_lights, gear_digit: mark("gear_digit")?, grip: mark("grip_left")? })
 }
 
 fn subtree(g: &Gltf, k: usize) -> Vec<usize> {

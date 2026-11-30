@@ -48,6 +48,15 @@ pub struct Cockpit {
     wheel: [f64; 2],
     #[serde(default)]
     grips_deg: Option<[f64; 2]>,
+    #[serde(skip)]
+    grip: Option<GripFit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GripFit {
+    pub circle: f64,
+    pub depth: f64,
+    pub tube: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,6 +77,13 @@ impl Hold {
 impl Cockpit {
     pub fn wheel_shift(&self) -> Vec3 {
         Vec3::new(self.wheel[0], 0.0, self.wheel[1])
+    }
+
+    pub fn grip(&self) -> GripFit {
+        self.grip.unwrap_or(match self.kit {
+            Kit::Dash => GripFit { circle: crate::cockpit::RIM_RADIUS, depth: 0.0, tube: crate::cockpit::GRIP_RADIUS },
+            Kit::Display => GripFit { circle: crate::cockpit::RIM_RADIUS, depth: crate::cockpit::DISPLAY_GRIP_DEPTH, tube: crate::cockpit::DISPLAY_GRIP_TUBE },
+        })
     }
 
     pub fn hold(&self) -> Hold {
@@ -378,7 +394,7 @@ impl Body {
         (c + self.driver.at(), r)
     }
 
-    pub fn seated(&self, eye: Option<Vec3>, wheel: Option<Vec3>) -> Body {
+    pub fn seated(&self, eye: Option<Vec3>, wheel: Option<Vec3>, grip: Option<GripFit>) -> Body {
         let mut b = self.clone();
         if let Some(eye) = eye {
             let at = eye - crate::cockpit::EYE;
@@ -387,6 +403,9 @@ impl Body {
         if let Some(w) = wheel {
             let shift = w - crate::cockpit::WHEEL_CENTRE - b.driver.at();
             b.cockpit.wheel = [shift.x, shift.z];
+        }
+        if grip.is_some() {
+            b.cockpit.grip = grip;
         }
         b
     }

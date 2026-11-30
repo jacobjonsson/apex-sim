@@ -1,5 +1,5 @@
 use apex_core::fmath::PortableMath;
-use crate::body::{Body, Finish, LiveryPlaces, Part as BodyPart, Plate, RearSpring, Rims, Tubes, Wing};
+use crate::body::{Body, Finish, GripFit, LiveryPlaces, Part as BodyPart, Plate, RearSpring, Rims, Tubes, Wing};
 use crate::livery::{WEAR_LAYER, paint_material, suit_material, tire_material};
 use crate::skin::{self, Layout};
 use crate::cockpit::CockpitDraw;
@@ -31,7 +31,6 @@ const EXHAUST: Material = Material::metal([0.50, 0.42, 0.34], 0.45);
 const KIT: Material = Material::carbon([0.03, 0.03, 0.035], 0.3);
 const VISOR: Material = Material::glossy([0.012, 0.012, 0.015], 0.04);
 const SUIT: Material = Material::glossy([0.10, 0.10, 0.12], 0.85);
-const SLEEVE_AND_GLOVE: Material = Material::glossy([1.0; 3], 0.8);
 const SEAT: Material = Material::carbon([0.045, 0.045, 0.05], 0.4);
 const LAMP: Material = Material::glossy([0.30, 0.01, 0.01], 0.2);
 const LAMP_LIT: Material = Material::emissive([3.0, 0.06, 0.02]);
@@ -1274,6 +1273,7 @@ pub struct CarMeshes {
     model: CarModel,
     ids: Ids,
     look: ModelParts<MeshId>,
+    gloves: [[Shaded<MeshId>; 2]; 2],
     numbers: Vec<u32>,
     cockpit_layers: TextureLayers,
     eye: Vec3,
@@ -1287,7 +1287,6 @@ struct Ids {
     lens: MeshId,
     segment: MeshId,
     upper_arm: MeshId,
-    forearms: [MeshId; 2],
     tires: [MeshId; 2],
     rims: [MeshId; 2],
     spokes: [MeshId; 2],
@@ -1347,6 +1346,7 @@ pub struct PreparedCar {
     look: ModelParts<usize>,
     cockpit_layers: TextureLayers,
     eye: Vec3,
+    gloves: [[Shaded<usize>; 2]; 2],
 }
 
 impl CarMeshes {
@@ -1360,8 +1360,10 @@ impl CarMeshes {
     pub fn prepare(packer: &MeshPacker, mut model: CarModel, numbers: u32) -> Result<PreparedCar, Box<dyn std::error::Error + Send + Sync>> {
         let visual = load_visual(model.visual.as_deref())?;
         if let Some(v) = visual.as_ref().filter(|v| !v.driver) {
-            model.body = Arc::new(model.body.seated(v.eye, v.steering_wheel.as_ref().map(|s| s.0.translation)));
+            let grip = v.display.grip.map(|m| GripFit { circle: m.frame.translation.y.phypot(m.frame.translation.z), depth: m.frame.translation.x, tube: m.scale });
+            model.body = Arc::new(model.body.seated(v.eye, v.steering_wheel.as_ref().map(|s| s.0.translation), grip));
         }
+        let gloves = crate::arms::gloves(model.body.cockpit.grip())?;
         if let (Some(v), Some(path)) = (&visual, &model.visual) {
             println!("car model: {} ({} triangles)", path.display(), v.triangles());
             for w in v.warnings.iter().chain(&fit_warnings(&model.body, v)) {
@@ -1369,10 +1371,10 @@ impl CarMeshes {
             }
         }
         let p = parts(&model);
-        let arms = [crate::arms::upper_arm(crate::arms::FULL), crate::arms::forearm(crate::arms::FULL), crate::arms::forearm_right(crate::arms::FULL)];
+        let upper_arm = crate::arms::upper_arm(crate::arms::FULL);
         let mut meshes: Vec<&Mesh> = p.body().to_vec();
         meshes.extend(p.driver());
-        meshes.extend([&arms[0], &arms[1], &arms[2]]);
+        meshes.push(&upper_arm);
         for pair in [&p.tires, &p.rims, &p.spokes, &p.spoke_discs, &p.mirrors] {
             meshes.extend(pair);
         }
@@ -1406,6 +1408,15 @@ impl CarMeshes {
                 meshes.extend(q.iter());
             }
         }
+        let mut glove_ids: [[Shaded<usize>; 2]; 2] = Default::default();
+        for (ids, parts) in glove_ids.iter_mut().zip([&gloves.hands, &gloves.sleeves]) {
+            for (side, pieces) in ids.iter_mut().zip(parts) {
+                for p in pieces {
+                    side.push((meshes.len(), p.shading));
+                    meshes.push(&p.mesh);
+                }
+            }
+        }
         let packed = packer.pack_meshes(&meshes)?;
         let numbers: Vec<u32> = (1..=numbers.max(1)).collect();
         let procedural_skin = visual.as_ref().is_none_or(|v| v.body.is_none() || v.wheels.is_none() || !v.driver);
@@ -1423,15 +1434,20 @@ impl CarMeshes {
             textures.normal.extend(v.textures.normal.iter().cloned());
         }
         let look = look.with_layers(model_layers);
+        let glove_layers = next_layers(&textures);
+        textures.color.extend(gloves.textures.color.iter().cloned());
+        textures.orm.extend(gloves.textures.orm.iter().cloned());
+        textures.normal.extend(gloves.textures.normal.iter().cloned());
+        let glove_ids = glove_ids.map(|part| part.map(|l| l.into_iter().map(|(k, sh)| (k, sh.offset(glove_layers))).collect::<Vec<_>>()));
         let textures = textures.pack()?;
         let textures = packer.upload_mesh_textures(&textures)?;
         let eye = visual.as_ref().filter(|v| v.driver).and_then(|v| v.eye).unwrap_or_else(|| model.body.eye());
-        Ok(PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye })
+        Ok(PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye, gloves: glove_ids })
     }
 
     #[cfg(windows)]
     pub fn upload(renderer: &mut Renderer, prepared: PreparedCar) -> Self {
-        let PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye } = prepared;
+        let PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye, gloves } = prepared;
         renderer.set_uploaded_mesh_textures(textures);
         let given = renderer.add_packed_meshes(packed);
         let mut it = given.iter().copied();
@@ -1442,7 +1458,6 @@ impl CarMeshes {
             body,
             driver,
             upper_arm: next(),
-            forearms: [next(), next()],
             tires: [next(), next()],
             rims: [next(), next()],
             spokes: [next(), next()],
@@ -1456,15 +1471,16 @@ impl CarMeshes {
             segment: next(),
         };
         let look = look.map(&|k: usize| given[k]);
+        let gloves = gloves.map(|part| part.map(|l| l.into_iter().map(|(k, sh)| (given[k], sh)).collect()));
         let spring_length = [model.spring_length(0), model.spring_length(1)];
-        Self { model, ids, look, numbers, cockpit_layers, eye, spring_length, rain_light: false }
+        Self { model, ids, look, gloves, numbers, cockpit_layers, eye, spring_length, rain_light: false }
     }
 
     pub fn mesh_ids(&self) -> Vec<MeshId> {
         let i = &self.ids;
         let mut ids: Vec<MeshId> = i.body.iter().chain(&i.driver).map(|b| b.0).collect();
         ids.extend([i.upper_arm, i.tube, i.disc, i.ball, i.lens, i.segment]);
-        for pair in [i.forearms, i.tires, i.rims, i.spokes, i.spoke_discs, i.mirrors, i.springs] {
+        for pair in [i.tires, i.rims, i.spokes, i.spoke_discs, i.mirrors, i.springs] {
             ids.extend(pair);
         }
         let m = &self.look;
@@ -1473,6 +1489,7 @@ impl CarMeshes {
             ids.extend(list.iter().map(|p| p.0));
         }
         ids.extend(m.mirrors.iter().flatten().map(|f| f.1));
+        ids.extend(self.gloves.iter().flatten().flatten().map(|g| g.0));
         ids
     }
 
@@ -1636,9 +1653,16 @@ impl CarMeshes {
             out.push(MeshInstance::new(id, world(Vec3::ZERO), q, self.livery(mat, s)));
         }
         let at = m.body.driver.at();
-        for (arm, forearm) in crate::arms::pose(s.steering_wheel_angle, m.body.cockpit.hold(), m.body.cockpit.wheel_shift()).into_iter().zip(ids.forearms) {
+        let c = &m.body.cockpit;
+        let [hands, sleeves] = &self.gloves;
+        for ((arm, hand), sleeve) in crate::arms::pose(s.steering_wheel_angle, c.hold(), c.wheel_shift(), c.grip()).into_iter().zip(hands).zip(sleeves) {
             out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder + at), q * arm.upper_arm(), SUIT));
-            out.push(MeshInstance::new(forearm, world(arm.elbow + at), q * arm.forearm, SLEEVE_AND_GLOVE));
+            for &(id, sh) in sleeve {
+                out.push(MeshInstance::new(id, world(arm.wrist + at), q * arm.forearm, self.shade(sh)));
+            }
+            for &(id, sh) in hand {
+                out.push(MeshInstance::new(id, world(arm.grip + at), q * arm.hand, self.shade(sh)));
+            }
         }
     }
 
@@ -2199,7 +2223,7 @@ mod tests {
     #[test]
     fn materials_suit_the_parts() {
         use apex_render::Detail;
-        let all = BODY_MATERIALS.iter().chain(&[ALLOY, RIM, ARM, JOINT, SPRING, DAMPER, ROD, DISC, SLEEVE_AND_GLOVE, MIRROR_GLASS]);
+        let all = BODY_MATERIALS.iter().chain(&[ALLOY, RIM, ARM, JOINT, SPRING, DAMPER, ROD, DISC, MIRROR_GLASS]);
         for m in all {
             assert!(m.base_color.iter().all(|c| (0.0..=1.0).contains(c)) && (0.0..=1.0).contains(&m.roughness), "{m:?}");
             assert!(m.metallic == 0.0 || m.metallic == 1.0, "{m:?}");
@@ -2267,7 +2291,7 @@ mod tests {
         let mount = crate::cockpit::wheel_mount();
         let (eye, wheel) = (Vec3::new(0.4, 0.0, 0.7), Vec3::new(0.85, 0.0, 0.58));
         let model = |at: Vec3, turn: Quat, driver: bool| VisualModel { steering_wheel: Some((Transform::new(at, turn), Vec::new())), eye: Some(eye), driver, ..VisualModel::default() };
-        let body = m.body.seated(Some(eye), Some(wheel));
+        let body = m.body.seated(Some(eye), Some(wheel), None);
         assert!((body.eye() - eye).length() < 1e-12, "the eye where the model puts it");
         let held = crate::cockpit::WHEEL_CENTRE + body.driver.at() + body.cockpit.wheel_shift();
         assert!((held - wheel).length() < 1e-12, "the hands on the model's wheel: {held:?}");
