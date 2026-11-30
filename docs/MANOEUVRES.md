@@ -76,8 +76,12 @@ acceleration are positive in a left turn. All tests turn left.
 ## Manoeuvres
 
 All transient tests run at **80 km/h** (`TEST_SPEED`, ISO 7401's usual
-speed). Speed is held by a PI loop on throttle and brake, after 1 s of
-straight running to settle.
+speed). Speed is held by a PI loop on throttle and brake, after straight
+running until the speed has settled: at least 1 s, then until it is within
+0.01 m/s of 80 km/h and changing by less than 0.01 m/s^2 (at most 30 s).
+A 1 s settle left a turbo car still gaining speed as its boost built
+(APE-519): the F4's yaw rate crept up with the speed for the whole step,
+so its peak read 3.3 s.
 
 | Manoeuvre | Set-up | Metrics |
 |---|---|---|

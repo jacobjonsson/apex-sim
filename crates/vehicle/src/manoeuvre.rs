@@ -245,13 +245,24 @@ fn sample(t: f64, car: &Car, c: &Controls, out: &CarOutput) -> Sample {
     }
 }
 
+pub const SETTLE_MIN_S: f64 = 1.0;
+pub const SETTLE_MAX_S: f64 = 30.0;
+pub const SETTLED_SPEED_ERROR: f64 = 0.01;
+pub const SETTLED_ACCEL: f64 = 0.01;
+
 fn at_speed(def: &CarDefinition) -> (Car, SpeedHold) {
     let mut car = Car::new(def.clone());
     car.set_speed(TEST_SPEED);
     let mut hold = SpeedHold::new(TEST_SPEED);
-    for _ in 0..(1.0 / DT) as usize {
+    for i in 1..=(SETTLE_MAX_S / DT) as usize {
+        let before = car.body_velocity().x;
         let c = hold.controls(&car, 0.0);
         car.step(&c, DT);
+        let v = car.body_velocity().x;
+        let settled = (TEST_SPEED - v).abs() < SETTLED_SPEED_ERROR && ((v - before) / DT).abs() < SETTLED_ACCEL;
+        if i as f64 * DT >= SETTLE_MIN_S && settled {
+            break;
+        }
     }
     (car, hold)
 }
