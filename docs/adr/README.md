@@ -56,6 +56,7 @@ decision, change its record in the same commit.
 ### audio
 
 - [The car's sound is synthesised from physics state, not sampled](audio/audio-procedural-synthesis.md)
+- [Each car's engine voice is data in its car file, read once into fixed arrays](audio/audio-engine-voice.md)
 - [The synth's DSP blocks are deterministic f32 parts chosen to sweep without clicks](audio/dsp-building-blocks.md)
 
 ### blender

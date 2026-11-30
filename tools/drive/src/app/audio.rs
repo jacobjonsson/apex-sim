@@ -37,19 +37,20 @@ pub(crate) fn render_robot_audio(venue: &Venue, seconds: f64, robot: Robot, out_
             println!("robot {line}");
         }
     }
-    let samples = write_audio(&frames, dt, volume, out_path)?;
-    print_plank_scrapes(&frames, &samples, dt, volume);
+    let voice = &venue.def.params.sound;
+    let samples = write_audio(&frames, dt, volume, voice, out_path)?;
+    print_plank_scrapes(&frames, &samples, dt, volume, voice);
     Ok(())
 }
 
-fn print_plank_scrapes(frames: &[apex_audio::AudioFrame], samples: &[f32], dt: f64, volume: f32) {
+fn print_plank_scrapes(frames: &[apex_audio::AudioFrame], samples: &[f32], dt: f64, volume: f32, voice: &apex_audio::EngineVoice) {
     let block = sound::block_steps(dt);
     let energy: Vec<f64> = frames.chunks(block).map(|c| c.last().map_or(0.0, |f| f.plank_energy)).collect();
     if energy.last().is_none_or(|&e| e <= 0.0) {
         return;
     }
     let quiet: Vec<apex_audio::AudioFrame> = frames.iter().map(|f| apex_audio::AudioFrame { plank_energy: 0.0, ..*f }).collect();
-    let without = sound::render(&quiet, dt, volume);
+    let without = sound::render(&quiet, dt, volume, voice);
     let per_block = samples.len() / energy.len().max(1);
     let rms = |x: &[f32], from: usize, to: usize| {
         let x = &x[from * per_block..(to * per_block).min(x.len())];
@@ -91,12 +92,12 @@ pub(crate) fn render_replay_audio(path: &Path, seconds: Option<f64>, out_path: &
         tap.touch(pb.touch.0, pb.touch.1);
         frames.push(*tap.update(&pb.car, &pb.out, &pb.controls, venue.track.as_deref(), pb.dt));
     }
-    write_audio(&frames, pb.dt, volume, out_path).map(|_| ())
+    write_audio(&frames, pb.dt, volume, &venue.def.params.sound, out_path).map(|_| ())
 }
 
-fn write_audio(frames: &[apex_audio::AudioFrame], dt: f64, volume: f32, path: &Path) -> AnyResult<Vec<f32>> {
+fn write_audio(frames: &[apex_audio::AudioFrame], dt: f64, volume: f32, voice: &apex_audio::EngineVoice, path: &Path) -> AnyResult<Vec<f32>> {
     let wall = Instant::now();
-    let (samples, peak) = sound::render_wav(frames, dt, volume, path)?;
+    let (samples, peak) = sound::render_wav(frames, dt, volume, voice, path)?;
     let squeal = frames.iter().filter(|f| f.tires.iter().any(|t| t.slip_power > 3_000.0)).count();
     let kerb = frames.iter().filter(|f| f.tires.iter().any(|t| t.ground == apex_audio::Ground::Kerb)).count();
     let slip = {

@@ -247,3 +247,9 @@ files = ["cars/f4.toml"]
 key = "steering.ffb_reference_torque"
 kind = "model"
 note = "the rim torque the rig's FFB gain is set for (APE-505): the F4's ramp-steer peak (chassis-rig, 11.5 N m at 1.36 g), so its wheel is scaled by 9.6 / 11.5 = 0.83 against the FF1600's; no property of the real car"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "sound"
+kind = "feel"
+note = "the engine's voice in the sound synth (APE-512): set by ear for a turbo four against the FF1600's Kent, not measured from an engine; cylinders = 4 as engine.compression"

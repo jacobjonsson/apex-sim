@@ -15,12 +15,14 @@ event can fall between two blocks.
 
 The sound is procedural: every part follows the physics directly.
 
-- Engine: a four-cylinder four-stroke fires twice per revolution. Each
+- Engine (its numbers per car in the car file's `[sound]`:
+  audio-engine-voice.md): a four-stroke fires each cylinder once every
+  two revolutions (a four twice per revolution). Each
   firing is a pressure pulse, strong under load and weak on the overrun,
-  that rings a fixed bank of exhaust resonances (130, 390, 1050, 2500 Hz),
-  so the pitch follows rpm while the timbre stays put. Cylinders differ by
-  a few percent (`CYLINDER_TRIM` 1.0, 0.92, 1.07, 0.96: the half-order
-  rumble of a real four), the limiter cuts firings, the overrun pops, the
+  that rings a fixed bank of exhaust resonances (the FF1600's 130, 390,
+  1050, 2500 Hz), so the pitch follows rpm while the timbre stays put.
+  Cylinders differ by a few percent (the FF1600's trim 1.0, 0.92, 1.07,
+  0.96: the half-order rumble of a real four), the limiter cuts firings, the overrun pops, the
   starter whines while cranking. A dead engine puffs at each compression's
   top dead centre as the physics' crank angle passes it (every pi on a
   four), so cranking is as lumpy as the crank's speed, the starter

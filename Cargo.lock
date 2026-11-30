@@ -14,6 +14,10 @@ dependencies = [
 [[package]]
 name = "apex-audio"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
 
 [[package]]
 name = "apex-chassis-rig"
@@ -191,6 +195,7 @@ dependencies = [
 name = "apex-vehicle"
 version = "0.1.0"
 dependencies = [
+ "apex-audio",
  "apex-core",
  "apex-platform",
  "apex-tire",

@@ -551,3 +551,40 @@ points = [
 stiffness = 300000.0 # N/m per point [model]
 damping = 6000.0     # N s/m per point [model]
 friction = 0.5       # steel and carbon sliding on asphalt [est]
+
+# The engine's voice in the sound synth (APE-512, docs/adr/audio/
+# audio-engine-voice.md), tuned by ear on the Kent: an inline four firing
+# evenly every 180 deg of crank (firing_intervals, the share of the mean
+# interval after each cylinder fires, in firing order), the cylinders a few
+# percent apart (cylinder_trim: a real four's half-order rumble). Each
+# firing is a pulse pulse_share of the firing period long that rings the
+# exhaust's resonances ([hz, q, gain]; from the third up they brighten
+# with load) and a low body (body_hz, body_gain). Overall level is full at
+# loud_rpm. Intake roar: noise through a band at base_hz + hz_per_rpm x
+# rpm, with throttle, full at full_rpm. Overrun pops: a chance per firing
+# above min_rpm on a closed throttle; cut_crackle is the chance per firing
+# of a bang while the ignition is cut on a flat upshift (0: the Kent's cut
+# is silent). No [sound.turbo]: a turbo car adds whistle_hz, whistle_gain,
+# hiss_gain, flutter_hz, flutter_gain, blow_off_gain and blow_off_s.
+[sound]
+cylinders = 4
+firing_intervals = [1.0, 1.0, 1.0, 1.0]
+cylinder_trim = [1.0, 0.92, 1.07, 0.96]
+exhaust_formants = [[130.0, 1.6, 1.0], [390.0, 2.5, 0.75], [1050.0, 3.0, 0.32], [2500.0, 3.0, 0.12]]
+pulse_share = 0.22
+body_hz = 260.0
+body_gain = 0.9
+loud_rpm = 6500.0
+
+[sound.intake]
+base_hz = 500.0
+hz_per_rpm = 0.12
+q = 1.4
+gain = 0.35
+full_rpm = 7000.0
+
+[sound.pops]
+min_rpm = 3500.0
+chance = 0.035
+level = 0.9
+cut_crackle = 0.0
