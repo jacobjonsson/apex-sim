@@ -5,10 +5,12 @@
 # The F4 is a made-up car of the class: its car bands are estimates (est)
 # from the shared spec sheet and the F4 class, so a value inside one is
 # plausible only, never validated. The one pub band, the lap at full grip
-# (data/targets/f4.toml: FIA F4 timing sheets at Zandvoort), names its
-# sources in text, not in the registry (data/provenance/f4.toml,
-# [[source]]), so it reads weakly sourced until they are registered and
-# traced here.
+# (data/targets/f4.toml: FIA F4 timing sheets at Zandvoort), is traced
+# below to the series' published results in the registry
+# (data/provenance/f4.toml, [[source]] S4, S5; APE-522).
+#
+# [[trace]]: the sources of bands whose own files cannot cite the source
+# registry, as data/validation/ff1600.toml's.
 #
 # [[behaviour]]: what the model does, and which of the envelope's metrics
 # speak for it (`*` matches anything). A behaviour is as validated as its
@@ -16,6 +18,10 @@
 # would close it. Every banded metric must belong to a behaviour.
 
 car = "cars/f4.toml"
+
+[[trace]]
+metrics = ["lap_grip.best"]
+refs = ["S4", "S5"]
 
 [[behaviour]]
 name = "Mass and its distribution"
