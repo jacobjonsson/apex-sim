@@ -85,7 +85,7 @@ decision, change its record in the same commit.
 
 ### drive
 
-- [The driver's arms are two-bone IK to hands that shuffle round the rim as a function of the steering angle alone](drive/arms-hand-shuffle-ik.md)
+- [The driver's arms are two-bone IK to hands that shuffle round a round rim, or hold a wheel's grips, as a function of the steering angle alone](drive/arms-hand-shuffle-ik.md)
 - [The robot measures its car before it plans, and plans its speeds from that car's grip, drive and drag](drive/autopilot-car-feel-and-plan.md)
 - [The robot's line may run onto a kerb: its band widens only where there is one, ramped at the kerb's ends, and is the default line to the bit without kerbs](drive/autopilot-kerb-line.md)
 - [The racing robot steers by feedforward curvature with damped path feedback, and drives its pedals from the plan with traction and lock control](drive/autopilot-racing-controls.md)

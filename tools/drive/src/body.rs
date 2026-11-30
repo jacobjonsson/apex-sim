@@ -46,11 +46,44 @@ pub struct Cockpit {
     pub kit: Kit,
     #[serde(default)]
     wheel: [f64; 2],
+    #[serde(default)]
+    grips_deg: Option<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hold {
+    Shuffle,
+    Grips { from: f64, to: f64 },
+}
+
+impl Hold {
+    pub fn grips(self) -> Option<(f64, f64)> {
+        match self {
+            Hold::Shuffle => None,
+            Hold::Grips { from, to } => Some((from, to)),
+        }
+    }
 }
 
 impl Cockpit {
     pub fn wheel_shift(&self) -> Vec3 {
         Vec3::new(self.wheel[0], 0.0, self.wheel[1])
+    }
+
+    pub fn hold(&self) -> Hold {
+        match self.grips_deg {
+            None => Hold::Shuffle,
+            Some([from, to]) => Hold::Grips { from: from.to_radians(), to: to.to_radians() },
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match (self.kit, self.grips_deg) {
+            (Kit::Dash, Some(_)) => Err("cockpit: the dash kit's rim is all grip: no grips_deg".into()),
+            (Kit::Display, None) => Err("cockpit: the display kit's wheel needs its grips_deg".into()),
+            (_, Some([from, to])) if !(0.0 < from && from < to && to < 180.0) => Err(format!("cockpit: grips_deg [{from}, {to}] must rise within 0 .. 180 deg from the top")),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -67,7 +100,33 @@ pub struct Mirrors {
 #[serde(deny_unknown_fields)]
 pub struct Suspension {
     pub front_rocker: (f64, f64),
-    pub rear_spring_top: (f64, f64),
+    #[serde(default)]
+    rear_spring_top: Option<(f64, f64)>,
+    #[serde(default)]
+    rear_rocker: Option<(f64, f64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RearSpring {
+    Top((f64, f64)),
+    Rocker((f64, f64)),
+}
+
+impl Suspension {
+    pub fn rear(&self) -> RearSpring {
+        match (self.rear_spring_top, self.rear_rocker) {
+            (_, Some(k)) => RearSpring::Rocker(k),
+            (Some(top), None) => RearSpring::Top(top),
+            (None, None) => unreachable!("checked when the body is read"),
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match (self.rear_spring_top, self.rear_rocker) {
+            (Some(_), None) | (None, Some(_)) => Ok(()),
+            _ => Err("suspension: one of rear_spring_top (coil-overs from the lower wishbones) or rear_rocker (pushrods to rockers, dampers inboard)".into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -278,6 +337,8 @@ impl Body {
         if self.rims.spokes == 0 || self.rims.inches <= 0.0 {
             return Err("rims: spokes and inches must be positive".into());
         }
+        self.cockpit.check()?;
+        self.suspension.check()?;
         for (k, part) in self.part.iter().enumerate() {
             let bad = match part {
                 Part::Loft(l) => (l.sections.len() < 2).then_some("a loft needs two sections or more"),
@@ -346,5 +407,20 @@ mod tests {
         let unknown = DEFAULT_BODY.replace("finish = \"tub\"", "finish = \"tub\"\ncolour = 3");
         assert_ne!(unknown, DEFAULT_BODY);
         assert!(Body::parse(&unknown).is_err(), "an unknown key is an error");
+    }
+
+    #[test]
+    fn the_hands_hold_what_the_kit_draws() {
+        assert_eq!(Body::standard().cockpit.hold(), Hold::Shuffle);
+        let f4 = include_str!("../../../data/visual/bodies/f4.toml");
+        let hold = Body::parse(f4).unwrap().cockpit.hold();
+        assert!(matches!(hold, Hold::Grips { from, to } if from > 0.0 && to < std::f64::consts::PI), "{hold:?}");
+        let dash_with_grips = DEFAULT_BODY.replace("kit = \"dash\"", "kit = \"dash\"\ngrips_deg = [40.0, 140.0]");
+        assert!(Body::parse(&dash_with_grips).unwrap_err().contains("all grip"));
+        let no_grips = f4.replace("grips_deg", "#");
+        assert!(Body::parse(&no_grips).unwrap_err().contains("needs its grips_deg"));
+        let backwards = f4.replace("grips_deg = [48.0, 132.0]", "grips_deg = [132.0, 48.0]");
+        assert_ne!(backwards, f4);
+        assert!(Body::parse(&backwards).unwrap_err().contains("must rise"));
     }
 }

@@ -1,4 +1,5 @@
 use apex_core::fmath::PortableMath;
+use crate::body::Hold;
 use crate::cockpit::{GRIP_RADIUS, RIM_RADIUS, WHEEL_CENTRE, wheel_pose};
 use apex_core::math::{Mat3, Quat, Vec3};
 use apex_render::Mesh;
@@ -62,20 +63,27 @@ pub fn regrips(side: f64, lock: f64) -> Vec<f64> {
     (-n..=n).map(|k| side * (f64::from(k) * REGRIP_STEP - REACH_UP)).filter(|a| a.abs() <= lock).collect()
 }
 
-fn grip(side: f64, steering_wheel_angle: f64, wheel_shift: Vec3) -> (Vec3, Vec3) {
+fn on_rim(side: f64, steering_wheel_angle: f64, hold: Hold) -> f64 {
+    match hold {
+        Hold::Shuffle => hand(side, steering_wheel_angle).0,
+        Hold::Grips { from, to } => side * 0.5 * (from + to) + steering_wheel_angle,
+    }
+}
+
+fn grip(side: f64, rim_angle: f64, wheel_shift: Vec3) -> (Vec3, Vec3) {
     let mount = wheel_pose(0.0).rotation;
-    let (s, c) = hand(side, steering_wheel_angle).0.psin_cos();
+    let (s, c) = rim_angle.psin_cos();
     let at = WHEEL_CENTRE + wheel_shift + mount.rotate(Vec3::new(0.0, RIM_RADIUS * s, RIM_RADIUS * c));
     let along = mount.rotate(Vec3::new(0.0, -c, s) * side);
     (at, along)
 }
 
-pub fn pose(steering_wheel_angle: f64, wheel_shift: Vec3) -> [ArmPose; 2] {
-    [1.0, -1.0].map(|side| arm(side, steering_wheel_angle, wheel_shift))
+pub fn pose(steering_wheel_angle: f64, hold: Hold, wheel_shift: Vec3) -> [ArmPose; 2] {
+    [1.0, -1.0].map(|side| arm(side, on_rim(side, steering_wheel_angle, hold), wheel_shift))
 }
 
-fn arm(side: f64, steering_wheel_angle: f64, wheel_shift: Vec3) -> ArmPose {
-    let (grip, along) = grip(side, steering_wheel_angle, wheel_shift);
+fn arm(side: f64, rim_angle: f64, wheel_shift: Vec3) -> ArmPose {
+    let (grip, along) = grip(side, rim_angle, wheel_shift);
     let mut shoulder = Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
     let reach = MAX_REACH * (UPPER_ARM + FOREARM);
     let to_grip = grip - shoulder;
@@ -231,8 +239,12 @@ mod tests {
     use super::*;
 
     fn merged(steering_wheel_angle: f64, detail: Detail) -> Mesh {
+        merged_on(steering_wheel_angle, Hold::Shuffle, Vec3::ZERO, detail)
+    }
+
+    fn merged_on(steering_wheel_angle: f64, hold: Hold, wheel_shift: Vec3, detail: Detail) -> Mesh {
         let mut m = Mesh::new();
-        for (a, side) in pose(steering_wheel_angle, Vec3::ZERO).into_iter().zip([1.0, -1.0]) {
+        for (a, side) in pose(steering_wheel_angle, hold, wheel_shift).into_iter().zip([1.0, -1.0]) {
             m.append(&upper_arm(detail).transformed(a.upper_arm(), a.shoulder));
             let forearm = if side > 0.0 { forearm(detail) } else { forearm_right(detail) };
             m.append(&forearm.transformed(a.forearm, a.elbow));
@@ -293,17 +305,17 @@ mod tests {
                 assert!((arm.upper_arm().rotate(Vec3::Z) * UPPER_ARM + arm.shoulder - arm.elbow).length() < 1e-9);
             }
         }
-        let [l, r] = pose(0.0, Vec3::ZERO);
+        let [l, r] = pose(0.0, Hold::Shuffle, Vec3::ZERO);
         assert!((l.grip - (WHEEL_CENTRE + Vec3::new(0.0, RIM_RADIUS, 0.0))).length() < 1e-12);
         assert!((r.grip - (WHEEL_CENTRE - Vec3::new(0.0, RIM_RADIUS, 0.0))).length() < 1e-12);
         assert!((l.shoulder - SHOULDER).length() < 1e-12);
         assert!(l.forearm.rotate(Vec3::X).z > 0.9 && r.forearm.rotate(Vec3::X).z > 0.9, "fists up the rim");
-        let [l, r] = pose(0.6, Vec3::ZERO);
+        let [l, r] = pose(0.6, Hold::Shuffle, Vec3::ZERO);
         assert!(l.grip.z < WHEEL_CENTRE.z - 0.05 && r.grip.z > WHEEL_CENTRE.z + 0.05);
     }
 
     fn pose_of(a: f64) -> [(ArmPose, f64); 2] {
-        let [l, r] = pose(a, Vec3::ZERO);
+        let [l, r] = pose(a, Hold::Shuffle, Vec3::ZERO);
         [(l, 1.0), (r, -1.0)]
     }
 
@@ -375,6 +387,54 @@ mod tests {
         let (hc, hr) = crate::car_model::HELMET;
         for a in angles().step_by(10) {
             let m = merged(a, FULL);
+            for v in &m.vertices {
+                let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
+                if p.z < COCKPIT_TOP {
+                    assert!(p.y.abs() < COCKPIT_INNER + 1e-3, "arm through the cockpit wall at {p:?} ({a})");
+                }
+                assert!((p - hc).length() > hr, "arm in the helmet at {p:?} ({a})");
+            }
+        }
+    }
+
+    fn three_quarters_of_a_turn_each_way() -> impl Iterator<Item = f64> {
+        (-950..=950).map(|k| f64::from(k) * 0.005)
+    }
+
+    fn f4() -> crate::body::Body {
+        crate::body::Body::parse(include_str!("../../../data/visual/bodies/f4.toml")).unwrap()
+    }
+
+    #[test]
+    fn hands_hold_the_grips_of_a_wheel_with_grips_at_every_angle() {
+        let body = f4();
+        let (hold, shift) = (body.cockpit.hold(), body.cockpit.wheel_shift());
+        let (from, to) = hold.grips().unwrap();
+        let middle = 0.5 * (from + to);
+        for a in three_quarters_of_a_turn_each_way() {
+            let pose = wheel_pose(a);
+            for (arm, side) in super::pose(a, hold, shift).into_iter().zip([1.0, -1.0]) {
+                assert!(((arm.elbow - arm.shoulder).length() - UPPER_ARM).abs() < 1e-9, "upper arm at {a}");
+                assert!(((arm.grip - arm.elbow).length() - FOREARM).abs() < 1e-9, "forearm at {a}");
+                let local = pose.inverse_transform_point(arm.grip - shift);
+                assert!(local.x.abs() < 1e-9 && (local.y.phypot(local.z) - RIM_RADIUS).abs() < 1e-9, "grip off the rim at {local:?} at {a}");
+                let off_top = (side * local.y).patan2(local.z);
+                assert!((off_top - middle).abs() < 1e-9 && off_top > from && off_top < to, "side {side} at {a}: {:.1} deg off the top", off_top.to_degrees());
+                let radial = Vec3::new(0.0, local.y, local.z) * (1.0 / RIM_RADIUS);
+                let tangent = pose.rotation.rotate(Vec3::new(0.0, -radial.z, radial.y)) * side;
+                assert!(arm.forearm.rotate(Vec3::X).dot(tangent) > 0.0, "fist across the grip at {a}");
+                let moved = arm.shoulder - Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
+                assert!(moved.length() < 0.06 && moved.x >= -1e-12, "shoulder moved {moved:?} at {a}");
+            }
+        }
+    }
+
+    #[test]
+    fn arms_on_the_grips_fit_the_cockpit() {
+        let body = f4();
+        let (hc, hr) = crate::car_model::HELMET;
+        for a in three_quarters_of_a_turn_each_way().step_by(10) {
+            let m = merged_on(a, body.cockpit.hold(), body.cockpit.wheel_shift(), FULL);
             for v in &m.vertices {
                 let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
                 if p.z < COCKPIT_TOP {

@@ -221,11 +221,16 @@ pub struct CarShape {
     cg_height: f64,
     eye: Vec3,
     mirror: Vec3,
+    steering_wheel: Vec3,
 }
 
 impl CarShape {
-    pub fn new(def: &CarDefinition, eye: Vec3, mirror: Vec3) -> Self {
-        Self { cg_height: def.params.mass.cg_height, eye, mirror }
+    pub fn new(def: &CarDefinition, eye: Vec3, mirror: Vec3, steering_wheel: Vec3) -> Self {
+        Self { cg_height: def.params.mass.cg_height, eye, mirror, steering_wheel }
+    }
+
+    pub fn steering_wheel(&self) -> Vec3 {
+        self.steering_wheel
     }
 
     pub fn mirror(&self) -> Vec3 {

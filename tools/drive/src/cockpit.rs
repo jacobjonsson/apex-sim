@@ -953,7 +953,6 @@ impl DisplayParts {
 const PLATE_FACE: f64 = -0.004;
 const PLATE_BACK: f64 = 0.024;
 const PLATE: (f64, f64, f64, f64) = (0.099, 0.066, 0.004, 5.0);
-const GRIP_ARC: (f64, f64) = (48.0 * PI / 180.0, 132.0 * PI / 180.0);
 const GRIP_THICKNESS: f64 = 0.019;
 const SCREEN: (f64, f64, f64) = (0.080, 0.044, 0.012);
 const SCREEN_FACE: f64 = PLATE_FACE - 0.003;
@@ -1005,9 +1004,8 @@ fn on_face(list: &[(f64, f64)], mesh: &Mesh) -> Mesh {
     m
 }
 
-fn grips() -> Mesh {
+fn grips((from, to): (f64, f64)) -> Mesh {
     let mut m = Mesh::new();
-    let (from, to) = GRIP_ARC;
     for side in [1.0, -1.0] {
         let arc: Vec<Vec3> = (0..=8)
             .map(|k| {
@@ -1040,7 +1038,7 @@ fn readouts() -> Mesh {
     m
 }
 
-pub fn display_parts() -> DisplayParts {
+pub fn display_parts(grip_arc: (f64, f64)) -> DisplayParts {
     let (a, b, zc, e) = PLATE;
     let section = |x: f64| LoftSection { center: Vec3::new(x, 0.0, zc), outline: superellipse(a, b, e, 48) };
     let plate = loft(&[section(PLATE_FACE), section(PLATE_BACK)], true);
@@ -1062,7 +1060,7 @@ pub fn display_parts() -> DisplayParts {
     let straps = print_meshes().into_iter().enumerate().find(|(_, (p, _))| *p == Print::Webbing).map(|(k, (_, m))| layout.map(k, &m)).expect("the webbing");
     DisplayParts {
         plate,
-        grips: grips(),
+        grips: grips(grip_arc),
         screen,
         readouts: readouts(),
         buttons: on_face(&BUTTONS, &cap(0.0065, 0.005)),
@@ -1089,7 +1087,7 @@ pub struct DisplayCockpit {
 impl DisplayCockpit {
     #[cfg(windows)]
     fn new(renderer: &mut Renderer, body: &Body, cg_height: f64, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let p = display_parts();
+        let p = display_parts(body.cockpit.hold().grips().ok_or("the display kit's wheel has grips")?);
         let meshes = [&p.plate, &p.grips, &p.screen, &p.readouts, &p.buttons, &p.accents, &p.rotaries, &p.paddles, &p.boss, &p.column, &p.lens, &p.segment, &p.straps, &p.buckle];
         let ids: [MeshId; 14] = renderer.add_meshes(&meshes)?.try_into().map_err(|_| "cockpit: an id per mesh")?;
         let webbing = match textures {
@@ -1158,14 +1156,15 @@ mod tests {
 
     #[test]
     fn the_display_wheel_is_closed_and_shows_its_lights_and_gear_to_the_driver() {
-        let p = display_parts();
+        let body = Body::parse(include_str!("../../../data/visual/bodies/f4.toml")).unwrap();
+        let grip_arc = body.cockpit.hold().grips().unwrap();
+        let p = display_parts(grip_arc);
         for (name, m) in p.all() {
             assert!(m.triangle_count() > 0, "{name}: empty");
             assert!(m.signed_volume() > 0.0, "{name} inside out");
             assert!(m.min_normal_agreement() > 0.0, "{name}: a normal points inwards");
             assert_eq!(m.open_edges(), 0, "{name}: not closed");
         }
-        let body = Body::parse(include_str!("../../../data/visual/bodies/f4.toml")).unwrap();
         assert_eq!(body.cockpit.kit, Kit::Display);
         let (eye, shift) = (body.eye() - body.driver.at(), body.cockpit.wheel_shift());
         let pose = wheel_pose(0.0);
@@ -1176,7 +1175,7 @@ mod tests {
             let d = target - eye;
             let down = (-d.z).patan2(d.x).to_degrees();
             assert!((8.0..24.0).contains(&down), "{local:?} {down:.1} deg below the eye: under the visor's edge or above the cowl");
-            let (from, to) = GRIP_ARC;
+            let (from, to) = grip_arc;
             let clear = (0..=200).all(|k| {
                 let q = pose.inverse_transform_point(eye + d * (f64::from(k) / 200.0) - shift);
                 let r = q.y.phypot(q.z);
