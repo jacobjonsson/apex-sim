@@ -38,16 +38,16 @@ source = "FIA F4 cars at the Zandvoort GP circuit (4259 m), best laps from the f
 
 [[robot_lap]]
 track = "zandvoort"
-lap_s = [110.50, 111.50] # measured 1:51.000 (APE-508)
+lap_s = [110.44, 111.44] # measured 1:50.945 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 1:51.000 before)
 
 [[robot_lap]]
 track = "magny_cours"
-lap_s = [117.29, 118.29] # measured 1:57.789 (APE-508)
+lap_s = [117.25, 118.25] # measured 1:57.751 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 1:57.789 before)
 
 [[robot_lap]]
 track = "nurburgring_gp"
-lap_s = [134.12, 135.12] # measured 2:14.619 (APE-508)
+lap_s = [134.10, 135.10] # measured 2:14.603 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 2:14.619 before)
 
 [[robot_lap]]
 track = "paul_ricard"
-lap_s = [140.94, 141.94] # measured 2:21.436 (APE-508)
+lap_s = [141.02, 142.02] # measured 2:21.522 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 2:21.436 before)

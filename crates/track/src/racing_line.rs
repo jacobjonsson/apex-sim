@@ -31,7 +31,31 @@ pub struct GripLimits {
     pub crest: f64,
     pub transfer: f64,
     pub brake_front: Option<f64>,
-    pub scrub: f64,
+    pub scrub: Scrub,
+}
+
+pub const SCRUB_POINTS: usize = 11;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Scrub {
+    pub slip: [f64; SCRUB_POINTS],
+    pub rolling: [f64; 2],
+}
+
+impl Scrub {
+    pub const NONE: Self = Self { slip: [0.0; SCRUB_POINTS], rolling: [0.0; 2] };
+
+    pub fn constant(slip: f64) -> Self {
+        Self { slip: [slip; SCRUB_POINTS], rolling: [0.0; 2] }
+    }
+
+    pub fn per_lateral(&self, share: f64, v: f64) -> f64 {
+        let last = (SCRUB_POINTS - 1) as f64;
+        let x = (share.max(0.0) * last).min(last);
+        let i = (x.floor() as usize).min(SCRUB_POINTS - 2);
+        let slip = self.slip[i] + (x - i as f64) * (self.slip[i + 1] - self.slip[i]);
+        slip + self.rolling[0] + self.rolling[1] * v * v
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -60,7 +84,7 @@ fn bank_into(line: &RacingLine, i: usize) -> f64 {
 impl GripLimits {
     pub fn uniform(lateral: f64, braking: f64, traction: f64, top_speed: f64, downforce: f64) -> Self {
         let axle = AxleGrip { downforce, ..AxleGrip::PLAIN };
-        Self { lateral, braking, traction, top_speed, front: axle, rear: axle, weight_front: 0.5, drive_front: 0.0, crest: 1.0, transfer: 0.0, brake_front: None, scrub: 0.0 }
+        Self { lateral, braking, traction, top_speed, front: axle, rear: axle, weight_front: 0.5, drive_front: 0.0, crest: 1.0, transfer: 0.0, brake_front: None, scrub: Scrub::NONE }
     }
 
     pub fn loads(&self, line: &RacingLine, i: usize, v: f64) -> [f64; 2] {
@@ -141,7 +165,13 @@ impl GripLimits {
     }
 
     pub fn cornering_drag(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
-        self.scrub * self.demand(line, i, v)
+        let demand = self.demand(line, i, v);
+        if demand <= 0.0 {
+            return 0.0;
+        }
+        let [f, r] = self.loads(line, i, v);
+        let held = self.lateral * self.front.grip(f).min(self.rear.grip(r));
+        demand * self.scrub.per_lateral(demand / held.max(1e-9), v)
     }
 
     pub(crate) fn corner_speed(&self, line: &RacingLine, i: usize) -> f64 {
@@ -272,7 +302,7 @@ impl RacingLine {
 
     pub(crate) fn driven(&self, grip: &GripLimits, power: &impl Fn(f64) -> f64, drag: &impl Fn(f64) -> f64, i: usize, v: f64, seg: f64) -> f64 {
         let a = grip.traction_at(self, i, v).min(power(v) - grip.cornering_drag(self, i, v)) - drag(v) - self.climb(i);
-        (v * v + 2.0 * a.max(0.0) * seg).sqrt()
+        (v * v + 2.0 * a * seg).max(0.0).sqrt()
     }
 
     fn climb(&self, i: usize) -> f64 {
@@ -617,7 +647,7 @@ mod tests {
     fn cornering_drag_takes_from_the_power_not_the_grip() {
         let l = ring(100.0);
         let plain = GripLimits { top_speed: 120.0, ..grip(1.3) };
-        let scrubbing = GripLimits { scrub: 0.03, ..plain };
+        let scrubbing = GripLimits { scrub: Scrub::constant(0.03), ..plain };
         let v = (0.6 * plain.lateral * 100.0).sqrt();
         let ay = v * v / 100.0;
         let gain = |g: &GripLimits, power: f64| {
@@ -631,5 +661,22 @@ mod tests {
         let mut straight = ring(100.0);
         straight.curvature.fill(0.0);
         assert_eq!(scrubbing.cornering_drag(&straight, 0, v), 0.0);
+    }
+
+    #[test]
+    fn cornering_drag_follows_the_share_of_the_grip_used_and_the_rolling_loss() {
+        let l = ring(100.0);
+        let slip = std::array::from_fn(|k| 0.05 * (k as f64 / (SCRUB_POINTS - 1) as f64).powi(2));
+        let g = GripLimits { top_speed: 120.0, scrub: Scrub { slip, rolling: [0.01, 1e-5] }, ..grip(1.3) };
+        let drag_at = |share: f64| {
+            let v = (share * g.lateral * 100.0).sqrt();
+            let ay = v * v / 100.0;
+            (g.cornering_drag(&l, 0, v) / ay, 0.05 * share * share + 0.01 + 1e-5 * v * v)
+        };
+        for share in [0.3, 0.6, 0.9] {
+            let (got, want) = drag_at(share);
+            assert!((got - want).abs() < 2e-3, "share {share}: {got} per lateral m/s^2 against {want}");
+        }
+        assert!(drag_at(0.9).0 > 2.0 * drag_at(0.3).0, "near the limit the tires slip more for each m/s^2");
     }
 }

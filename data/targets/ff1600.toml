@@ -38,16 +38,16 @@ source = "2023 Historic Monoposto Racing, Zandvoort GP 4259 m, FF1600 Division 3
 
 [[robot_lap]]
 track = "zandvoort"
-lap_s = [118.10, 119.10] # measured 1:58.604 (APE-508: the robot plans a banked corner with the load the banking adds; 2:01.306 before)
+lap_s = [118.06, 119.06] # measured 1:58.561 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 1:58.604 before)
 
 [[robot_lap]]
 track = "magny_cours"
-lap_s = [125.14, 126.14] # measured 2:05.641 (APE-508: the robot plans a banked corner with the load the banking adds; 2:06.422 before)
+lap_s = [125.37, 126.37] # measured 2:05.866 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 2:05.641 before)
 
 [[robot_lap]]
 track = "nurburgring_gp"
-lap_s = [143.01, 144.01] # measured 2:23.513 (APE-508: the robot plans a banked corner with the load the banking adds; 2:24.905 before)
+lap_s = [142.94, 143.94] # measured 2:23.440 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 2:23.513 before)
 
 [[robot_lap]]
 track = "paul_ricard"
-lap_s = [150.77, 151.77] # measured 2:31.270 (APE-508: the robot plans a banked corner with the load the banking adds; 2:31.822 before)
+lap_s = [150.81, 151.81] # measured 2:31.305 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 2:31.270 before)

@@ -3,7 +3,7 @@ use crate::learn::{Learning, Sight};
 use crate::replay::CarInputs;
 use crate::trace::{self, Slot, What};
 use apex_core::math::Vec3;
-use apex_track::{AxleGrip, GripLimits, RacingLine, Refinement, SpeedProfile, Track};
+use apex_track::{AxleGrip, GripLimits, RacingLine, Refinement, Scrub, SpeedProfile, Track, SCRUB_POINTS};
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, DriveLayout, GRAVITY};
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +31,7 @@ pub struct CarFeel {
     pub front_peak_slip: f64,
     pub drive: Arc<[f64]>,
     pub grip: f64,
-    pub scrub: f64,
+    pub scrub: [f64; SCRUB_POINTS],
 }
 
 const FEEL_SPEED: f64 = 20.0;
@@ -53,7 +53,7 @@ impl CarFeel {
             front_peak_slip: peak_slip(&def.front_tire, static_front),
             drive: drive_curve(def).into(),
             grip,
-            scrub: scrub_slip(def, grip),
+            scrub: scrub_curve(def, grip),
         };
         MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((key, feel.clone()));
         feel
@@ -147,17 +147,38 @@ fn deg_per_g_to_rad_per_accel(deg_per_g: f64) -> f64 {
     deg_per_g.to_radians() / GRAVITY
 }
 
-const SCRUB_SHARE: f64 = 0.6;
-
-fn scrub_slip(def: &CarDefinition, grip: f64) -> f64 {
-    let mut slip = 0.0;
-    ramp_steer(def, SCRUB_SHARE * grip, |_, out| {
-        let c = &out.corners;
-        let front = 0.5 * (c[0].wheel.slip_angle.abs() + c[1].wheel.slip_angle.abs());
-        let rear = 0.5 * (c[2].wheel.slip_angle.abs() + c[3].wheel.slip_angle.abs());
-        slip = cornering_drag(1.0, [front, rear], def.params.mass.weight_front);
+fn scrub_curve(def: &CarDefinition, grip: f64) -> [f64; SCRUB_POINTS] {
+    let mut seen = vec![(0.0, 0.0)];
+    ramp_steer(def, grip, |_, out| {
+        let share = out.acceleration.y / (grip * GRAVITY);
+        if share > seen[seen.len() - 1].0 {
+            let c = &out.corners;
+            let front = 0.5 * (c[0].wheel.slip_angle.abs() + c[1].wheel.slip_angle.abs());
+            let rear = 0.5 * (c[2].wheel.slip_angle.abs() + c[3].wheel.slip_angle.abs());
+            seen.push((share, cornering_drag(1.0, [front, rear], def.params.mass.weight_front)));
+        }
     });
-    slip
+    std::array::from_fn(|k| slip_at_share(&seen, k as f64 / (SCRUB_POINTS - 1) as f64))
+}
+
+fn slip_at_share(seen: &[(f64, f64)], share: f64) -> f64 {
+    let n = seen.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let k = seen.iter().position(|&(u, _)| u >= share).unwrap_or(n - 1).clamp(1, n - 1);
+    let ((u0, a0), (u1, a1)) = (seen[k - 1], seen[k]);
+    let along = if u1 > u0 { (share - u0) / (u1 - u0) } else { 1.0 };
+    (a0 + along * (a1 - a0)).max(0.0)
+}
+
+fn hysteresis_drag(def: &CarDefinition) -> [f64; 2] {
+    let wf = def.params.mass.weight_front;
+    let [f, r] = [&def.front_tire.structure, &def.rear_tire.structure];
+    [
+        wf * f.rolling_resistance * f.hysteresis_force_share + (1.0 - wf) * r.rolling_resistance * r.hysteresis_force_share,
+        wf * f.rolling_resistance_speed * f.hysteresis_force_share + (1.0 - wf) * r.rolling_resistance_speed * r.hysteresis_force_share,
+    ]
 }
 
 fn downforce_growth(def: &CarDefinition) -> [f64; 2] {
@@ -285,7 +306,10 @@ impl Plan {
         let power = |v: f64| feel.drive_force(v) / m;
         let drag = |v: f64| resistance_of(def, v, m);
         let top_speed = (60..120).map(f64::from).find(|&v| power(v) <= drag(v)).unwrap_or(120.0).max(60.0);
-        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, front, rear, weight_front: wf, drive_front, crest: CREST, transfer: p.mass.cg_height / p.geometry.wheelbase, brake_front: Some(p.brakes.front_bias()), scrub: feel.scrub };
+        let true_share = pace_g / feel.grip;
+        let felt = Scrub { slip: feel.scrub, rolling: [0.0; 2] };
+        let scrub = Scrub { slip: std::array::from_fn(|k| felt.per_lateral(true_share * k as f64 / (SCRUB_POINTS - 1) as f64, 0.0)), rolling: hysteresis_drag(def) };
+        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, front, rear, weight_front: wf, drive_front, crest: CREST, transfer: p.mass.cg_height / p.geometry.wheelbase, brake_front: Some(p.brakes.front_bias()), scrub };
         with(&grip, &power, &drag)
     }
 
@@ -333,7 +357,10 @@ fn resistance(def: &CarDefinition, v: f64) -> f64 {
 }
 
 fn resistance_of(def: &CarDefinition, v: f64, mass: f64) -> f64 {
-    0.5 * AIR_DENSITY * def.params.aero.drag_area * v * v / mass + 0.015 * GRAVITY
+    let a = &def.params.aero;
+    let wf = def.params.mass.weight_front;
+    let rolling = wf * def.front_tire.structure.rolling_resistance_at(v) + (1.0 - wf) * def.rear_tire.structure.rolling_resistance_at(v);
+    0.5 * AIR_DENSITY * a.drag_area * v * v / mass + rolling * (GRAVITY + 0.5 * AIR_DENSITY * a.downforce_area() * v * v / mass)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -566,7 +593,8 @@ impl Autopilot {
         let c = &last.corners;
         let front = 0.5 * (c[0].wheel.slip_angle.abs() + c[1].wheel.slip_angle.abs());
         let rear = 0.5 * (c[2].wheel.slip_angle.abs() + c[3].wheel.slip_angle.abs());
-        let scrub = cornering_drag(last.acceleration.y, [front, rear], p.mass.weight_front);
+        let [h0, h2] = hysteresis_drag(car.definition());
+        let scrub = cornering_drag(last.acceleration.y, [front, rear], p.mass.weight_front) + last.acceleration.y.abs() * (h0 + h2 * speed * speed);
         let free = resistance_of(car.definition(), speed, mass) + scrub + GRAVITY * grade / (1.0 + grade * grade).sqrt();
         let drive = plan.feel.drive_force(speed).max(1.0);
         let throttle_for = |a: f64| (a + free) * mass / drive;
@@ -948,7 +976,8 @@ mod traction_tests {
         assert!((deg_per_g(ff.understeer) - 0.64).abs() < 0.02, "{ff:?}");
         assert_eq!(ff.growth, [0.0; 2]);
         assert!((2f64.to_radians()..10f64.to_radians()).contains(&ff.front_peak_slip), "{ff:?}");
-        assert!((0.025..0.032).contains(&ff.scrub), "{ff:?}");
+        assert!((0.025..0.032).contains(&ff.scrub[6]), "{ff:?}");
+        assert!(ff.scrub.windows(2).all(|w| w[1] > w[0]) && ff.scrub[10] > 2.0 * ff.scrub[6], "{ff:?}");
     }
 
     #[test]

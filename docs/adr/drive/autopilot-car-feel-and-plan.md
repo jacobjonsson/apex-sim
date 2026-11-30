@@ -1,8 +1,8 @@
 # The robot measures its car before it plans, and plans its speeds from that car's grip, drive and drag
 
 - Status: accepted
-- Code: `tools/drive/src/autopilot.rs` (`CarFeel`, `CarFeel::of`, `drive_curve`, `scrub_slip`, `SCRUB_SHARE`, `downforce_growth`, `Plan`, `Plan::limits`, `Plan::profile_at`, `Plan::fuel_per_lap`, `Autopilot::GRIP_SHARE`, `Autopilot::grip_of`, `CREST`)
-- Issues: APE-20, APE-189, APE-215, APE-438, APE-442, APE-460
+- Code: `tools/drive/src/autopilot.rs` (`CarFeel`, `CarFeel::of`, `drive_curve`, `scrub_curve`, `hysteresis_drag`, `resistance_of`, `downforce_growth`, `Plan`, `Plan::limits`, `Plan::profile_at`, `Plan::fuel_per_lap`, `Autopilot::GRIP_SHARE`, `Autopilot::grip_of`, `CREST`)
+- Issues: APE-20, APE-189, APE-215, APE-438, APE-442, APE-460, APE-520
 
 ## Context
 
@@ -21,7 +21,8 @@ The robot was first tuned in the FF1600. To drive another car (or the FF1600 aft
 
   - The front tires' peak slip angle at their static load.
   - Its grip [g]: the most lateral acceleration it holds on chassis-rig's slow ramp steer at 72 km/h, tires warm (the `max_lateral` validation target; APE-438, APE-442).
-  - Its scrub (APE-460): on the same ramp steer as the understeer gradient, the axles' slip angles weighted by their weight share when the car reaches `SCRUB_SHARE` = 0.6 of its grip. A cornering tire's force leans back by its slip angle, so the profile takes `scrub * a_y` off the drive where the power limits it (`GripLimits::cornering_drag`); where grip limits it, the friction circle already holds that force. The slip angles grow faster than the lateral acceleration, so `a_y * slip(a_y)` would be quadratic, but the FF1600 at full throttle on lap 3 at grip:1 lost 0.19, 0.34, 0.30, 0.30, 0.41 m/s^2 at 6-8, 8-10, 10-12, 12-14, 14+ m/s^2 against the straights' acceleration in the same gear: about linear, 0.027-0.038 of a_y. The slip at 0.6 of the grip, 0.027 rad for the FF1600, matches that across the range; the quadratic estimate gave twice the loss at 14 m/s^2.
+  - Its scrub (APE-460, APE-520): on the same ramp steer, now on to its grip, the axles' slip angles weighted by their weight share at each tenth of the grip (0, 0.1 .. 1), as `GripLimits::cornering_drag` takes it (`track/racing_line-min-curvature-speed-profile.md`): the slip at the share of the plan's lateral grip a corner uses, rescaled by pace over grip so a slower pace slips as little as the car does there, plus the tires' rolling loss under cornering force (`hysteresis_drag`: their rolling resistance, constant and with speed, times `hysteresis_force_share`, weighted by axle share). APE-460 took one slip, at 0.6 of the grip, for every corner. At grip:1 on lap 3 at Zandvoort, at full throttle, both cars then fell short of the plan's acceleration by 0.1-0.3 m/s^2 at 8-12 m/s^2 lateral, 0.4-0.5 at 12-16 and 0.8-0.9 at 16-20 (F4), the straights within 0.03: the slip grows faster than the lateral acceleration (FF1600: 0.022 rad at 0.5 of its grip, 0.041 at 0.8, 0.08 at 1), and the slicks' hysteresis loss takes another ~0.018 a_y at 45 m/s. With the curve and the rolling loss the shortfall is 0.03-0.2 m/s^2 up to 16 m/s^2. A single slip at 0.6 of the grip had matched the FF1600's losses only because they were compared with the straights' acceleration in the same gear (APE-460).
+  - Drag and rolling resistance (`resistance_of`, APE-520): air drag with the car file's `drag_area`, and the tires' rolling resistance at that speed (weighted by axle share) on the weight plus the downforce; it was a flat 0.015 g. The drive curve adds it and the profile takes it off again, so on the flat at the car file's weight it cancels; it matters for braking, fuel and a heavier car.
 - **Grip limits** (`Plan::limits`): each axle's downforce per unit of the mass it carries, growing with speed, and its tires' load sensitivity at their static load; the weaker axle for its share sets the cornering limit (APE-215: a car's downforce split need not match its weight split). The pace is the grip at the car file's weight; for a heavier car (fuel aboard) the load sensitivity takes a little off:
 
   ```text
@@ -36,4 +37,4 @@ The robot was first tuned in the FF1600. To drive another car (or the FF1600 aft
 
 ## Consequences
 
-A change to the car's grip, aero, drive or tires moves the robot's plan and so its lap times; that is intended. The 60 m/s floor on the speed cap and `GRIP_SHARE` are tied to the FF1600 and keep its laps unchanged.
+A change to the car's grip, aero, drive or tires moves the robot's plan and so its lap times; that is intended. The grip is the ramp steer's at 72 km/h, which already holds that speed's downforce, and the plan adds the downforce from zero: at speed it plans more than the car holds on a constant-speed ramp steer (F4 at 55 m/s: 19.1 planned, 17.5 m/s^2 held; FF1600 12.9 against 12.2, the drive for drag and scrub taking rear grip). A plan of the held grip was honest but slower: the F4's grip:1 lap 1:41.78 -> 1:42.62, the default pace 1:50.55 -> 1:51.95, because the robot never drives past its plan where the car has more (APE-520). So the plan keeps the ramp's grip, and at the full grip the robot laps ~0.3-0.6 s slower than its plan, at the default pace within 0.12 s. The 60 m/s floor on the speed cap and `GRIP_SHARE` are tied to the FF1600 and keep its laps unchanged.
