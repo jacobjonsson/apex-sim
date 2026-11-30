@@ -1259,12 +1259,6 @@ pub fn fit_warnings(body: &Body, v: &VisualModel) -> Vec<String> {
         if off > MODEL_FIT {
             out.push(format!("the steering_wheel is {:.0} mm from where the driver's hands hold it ({:.3}, {:.3}, {:.3}): a wheel off the car's centreline", off * 1e3, held.x, held.y, held.z));
         }
-        let axis = pivot.rotation.rotate(Vec3::X);
-        let column = crate::cockpit::wheel_mount().rotate(Vec3::X);
-        let angle = axis.dot(column).clamp(-1.0, 1.0).pacos().to_degrees();
-        if angle > 5.0 {
-            out.push(format!("the steering_wheel turns about an axis {angle:.0} deg off the column the arms hold it on"));
-        }
     }
     out
 }
@@ -1361,7 +1355,7 @@ impl CarMeshes {
         let visual = load_visual(model.visual.as_deref())?;
         if let Some(v) = visual.as_ref().filter(|v| !v.driver) {
             let grip = v.display.grip.map(|m| GripFit { circle: m.frame.translation.y.phypot(m.frame.translation.z), depth: m.frame.translation.x, tube: m.scale });
-            model.body = Arc::new(model.body.seated(v.eye, v.steering_wheel.as_ref().map(|s| s.0.translation), grip));
+            model.body = Arc::new(model.body.seated(v.eye, v.steering_wheel.as_ref().map(|s| s.0), grip));
         }
         let gloves = crate::arms::gloves(model.body.cockpit.grip())?;
         if let (Some(v), Some(path)) = (&visual, &model.visual) {
@@ -1655,7 +1649,7 @@ impl CarMeshes {
         let at = m.body.driver.at();
         let c = &m.body.cockpit;
         let [hands, sleeves] = &self.gloves;
-        for ((arm, hand), sleeve) in crate::arms::pose(s.steering_wheel_angle, c.hold(), c.wheel_shift(), c.grip()).into_iter().zip(hands).zip(sleeves) {
+        for ((arm, hand), sleeve) in crate::arms::pose(s.steering_wheel_angle, c.hold(), c.wheel_shift(), c.grip(), c.column()).into_iter().zip(hands).zip(sleeves) {
             out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder + at), q * arm.upper_arm(), SUIT));
             for &(id, sh) in sleeve {
                 out.push(MeshInstance::new(id, world(arm.wrist + at), q * arm.forearm, self.shade(sh)));
@@ -2291,15 +2285,17 @@ mod tests {
         let mount = crate::cockpit::wheel_mount();
         let (eye, wheel) = (Vec3::new(0.4, 0.0, 0.7), Vec3::new(0.85, 0.0, 0.58));
         let model = |at: Vec3, turn: Quat, driver: bool| VisualModel { steering_wheel: Some((Transform::new(at, turn), Vec::new())), eye: Some(eye), driver, ..VisualModel::default() };
-        let body = m.body.seated(Some(eye), Some(wheel), None);
+        let upright = Quat::from_axis_angle(Vec3::Y, -0.03);
+        let body = m.body.seated(Some(eye), Some(Transform::new(wheel, upright)), None);
         assert!((body.eye() - eye).length() < 1e-12, "the eye where the model puts it");
+        assert_eq!(body.cockpit.column(), upright, "the arms hold the wheel on the model's own column");
+        assert_eq!(m.body.cockpit.column(), mount, "a kit's wheel on the sim's column");
         let held = crate::cockpit::WHEEL_CENTRE + body.driver.at() + body.cockpit.wheel_shift();
         assert!((held - wheel).length() < 1e-12, "the hands on the model's wheel: {held:?}");
         assert!(fit_warnings(&body, &model(wheel, mount, false)).is_empty());
         let off = fit_warnings(&body, &model(wheel + Vec3::new(0.0, 0.05, 0.0), mount, false));
         assert!(off.len() == 1 && off[0].contains("50 mm"), "{off:?}");
-        let tilted = fit_warnings(&body, &model(wheel, mount * Quat::from_axis_angle(Vec3::Y, 0.35), false));
-        assert!(tilted.len() == 1 && tilted[0].contains("20 deg"), "{tilted:?}");
+        assert!(fit_warnings(&body, &model(wheel, upright, false)).is_empty(), "a wheel at its own angle");
         assert!(fit_warnings(&m.body, &model(wheel + Vec3::new(0.0, 0.2, 0.0), mount, true)).is_empty(), "the model's own driver holds its own wheel");
     }
 

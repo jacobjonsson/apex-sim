@@ -4,6 +4,7 @@ import math
 import os
 import sys
 import tomllib
+import numpy as np
 from mathutils import Matrix, Vector
 
 ARGS = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
@@ -26,7 +27,7 @@ STEERING_GROUP = "Bone.steering wheel"
 
 SOURCE_WHEEL_PIVOT = Vector((0.5687, SOURCE_CENTRE_Y, 0.354))
 SOURCE_WHEEL_FACE_X = 0.5737
-SOURCE_WHEEL_NORMAL = Vector((0.9992, 0.0, -0.0405))
+COLUMN_END = 0.002
 SOURCE_LEDS = 16
 SOURCE_LED_PITCH = 0.0040
 SOURCE_LED_Z = 0.4138
@@ -36,7 +37,6 @@ DIGIT_MARK_SCALE = 0.37
 GRIP_BAND = 0.025
 GRIP_FROM_CENTRE = 0.084
 
-COLUMN_TILT_DEG = 24.0
 EYE_FROM_WHEEL = Vector((-0.39, 0.0, 0.17))
 SECTION_OVER_TREAD = 1.09
 TEXTURE_SIZE = 2048
@@ -181,12 +181,27 @@ def empty(name, parent, world):
     return e
 
 
+def column(steering, near):
+    vs = [v.co for v in steering.data.vertices]
+    front = max(v.x for v in vs)
+    end = np.array([tuple(v) for v in vs if v.x > front - COLUMN_END])
+    centre = end.mean(axis=0)
+    axis = Vector(np.linalg.svd(end - centre)[2][2])
+    if axis.x < 0.0:
+        axis = -axis
+    centre = Vector(centre)
+    on_axis = centre + axis * (near - centre).dot(axis)
+    y = (Vector((0.0, 1.0, 0.0)) - axis * axis.y).normalized()
+    frame = Matrix((axis, y, axis.cross(y))).transposed().to_quaternion()
+    return on_axis, frame, len(end), front - on_axis.x
+
+
 def left_grip(steering):
     band = [v.co for v in steering.data.vertices if abs(v.co.z) < GRIP_BAND and v.co.y > GRIP_FROM_CENTRE]
     xs, ys = [v.x for v in band], [v.y for v in band]
     centre = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), 0.0))
-    tube = 0.25 * ((max(xs) - min(xs)) + (max(ys) - min(ys)))
-    return centre, tube
+    half = (0.5 * (max(xs) - min(xs)), 0.5 * (max(ys) - min(ys)))
+    return centre, 0.5 * (half[0] + half[1]), half
 
 
 def materials(objects):
@@ -236,32 +251,27 @@ def main():
     for axle, obj in wheels.items():
         fit_wheel(obj, *tires[axle])
 
-    pivot = place @ SOURCE_WHEEL_PIVOT
-    face_normal = (place.to_3x3() @ SOURCE_WHEEL_NORMAL).normalized()
-    column = Matrix.Rotation(math.radians(COLUMN_TILT_DEG), 3, "Y")
-    want = -(column @ Vector((1.0, 0.0, 0.0)))
-    tilt = face_normal.rotation_difference(want)
-    steering.data.transform(Matrix.Translation(pivot) @ tilt.to_matrix().to_4x4() @ Matrix.Translation(-pivot))
-    recentre(steering, pivot, column.to_quaternion())
-    retilt = Matrix.Translation(pivot) @ tilt.to_matrix().to_4x4() @ Matrix.Translation(-pivot)
-    marks_frame = column.to_4x4()
+    pivot, frame, ring, stub = column(steering, place @ SOURCE_WHEEL_PIVOT)
+    recentre(steering, pivot, frame)
+    marks_frame = frame.to_matrix().to_4x4()
     for i in range(SOURCE_LEDS):
         y = SOURCE_CENTRE_Y + (i - 0.5 * (SOURCE_LEDS - 1)) * SOURCE_LED_PITCH
-        at = retilt @ (place @ Vector((SOURCE_WHEEL_FACE_X, y, SOURCE_LED_Z)))
+        at = place @ Vector((SOURCE_WHEEL_FACE_X, y, SOURCE_LED_Z))
         empty("led", steering, Matrix.Translation(at) @ marks_frame @ Matrix.Scale(LED_MARK_SCALE, 4))
     leds = sorted([o for o in steering.children if o.name.startswith("led")], key=lambda o: -o.matrix_world.translation.y)
     for i, o in enumerate(leds):
         o.name = f"shift_light_{i}"
-    gear = retilt @ (place @ SOURCE_GEAR_SCREEN)
+    gear = place @ SOURCE_GEAR_SCREEN
     empty("gear_digit", steering, Matrix.Translation(gear) @ marks_frame @ Matrix.Scale(DIGIT_MARK_SCALE, 4))
-    grip_at, grip_tube = left_grip(steering)
+    grip_at, grip_tube, grip_half = left_grip(steering)
     bpy.context.view_layer.update()
     empty("grip_left", steering, steering.matrix_world @ Matrix.Translation(grip_at) @ Matrix.Scale(grip_tube, 4))
-    print(f"left grip at {tuple(round(c, 4) for c in grip_at)} in the wheel's frame, {grip_tube * 1e3:.1f} mm radius")
+    print(f"left grip at {tuple(round(c, 4) for c in grip_at)} in the wheel's frame, {grip_tube * 1e3:.1f} mm radius ({grip_half[0] * 1e3:.1f} mm along the column, {grip_half[1] * 1e3:.1f} mm across)")
 
     eye = pivot + EYE_FROM_WHEEL
     empty("eye", None, Matrix.Translation(eye))
-    print(f"steering wheel pivot {tuple(round(c, 3) for c in pivot)}, re-tilted {math.degrees(tilt.angle):.1f} deg; eye {tuple(round(c, 3) for c in eye)}")
+    tilt = math.degrees(math.atan2(-(frame @ Vector((1.0, 0.0, 0.0))).z, (frame @ Vector((1.0, 0.0, 0.0))).x))
+    print(f"steering wheel pivot {tuple(round(c, 3) for c in pivot)} on its column ({ring} vertices round its end, {stub * 1e3:.0f} mm ahead), {tilt:.1f} deg down from the horizontal; eye {tuple(round(c, 3) for c in eye)}")
 
     exported = [body, suspension, steering, *wheels.values(), *mirrors.values()]
     materials(exported)

@@ -30,7 +30,8 @@ Parts by node name (each node with everything under it):
   wheel's centre. The sim poses all four (the right ones turned half
   round).
 - `steering_wheel`: turns about its node's x (along the column, forwards),
-  positive to the left.
+  positive to the left. The node's frame is the column the arms hold the
+  wheel on (`Cockpit::column`), at whatever angle the model has it.
 - `mirror_left`, `mirror_right`: the mirrors' glass; on the driver's car
   their faces towards the eye show the mirror images.
 - `eye`: the driver's eye, for the cockpit camera. With the sim's driver
@@ -67,9 +68,10 @@ draws the rest, per part:
   shift lights). With one: the model's wheel turns with the steering, the
   sim lights its marked shift lights (any number, spread over the same
   rpm window and colours as the kit's ten, `strip_light`) and shows the
-  gear on its marked digit. The arms turn the wheel about the sim's
-  column (24 deg), so loading warns when the model's column is over 5 deg
-  off it or its wheel off the centreline (`fit_warnings`).
+  gear on its marked digit. The arms hold the wheel on the model's own
+  column (its node's frame, `Body::seated`); the kits keep the sim's
+  24 deg (`wheel_mount`). Loading warns when the model's wheel is off the
+  centreline (`fit_warnings`).
 - The livery's skin is built whenever the sim draws its driver (his
   helmet and suit carry it).
 
@@ -131,11 +133,18 @@ The script rebuilds the `.glb` from the bought `.blend`:
   front axle at the car file's, its axles at our tyres' mean radius. Each
   wheel is scaled to its tyre file's radius and section (its tyres were one
   size, 0.30 m at that scale).
-- Its steering wheel stands almost upright (2 deg); it is turned 26 deg
-  about its centre onto the sim's 24 deg column, which the arms' reach and
-  grips are built on, rather than giving the arms a second column.
+- Its steering wheel is kept as modelled, upright on a level column whose
+  stub runs 136 mm forward into the dash: the node's frame is the
+  column's, measured from the stub's end (the axis through the ring of
+  vertices round it, the pivot on that axis at the wheel's depth). Until
+  2026-11-30 the wheel was turned 26 deg about its centre onto the sim's
+  24 deg column, the one column the arms then knew; the stub then hung
+  below the wheel and the wheel leaned back (GitHub issue 8). The arms now
+  take each car's column instead.
 - Its left grip is measured from the wheel's mesh (the handle's vertices
-  within 25 mm of the wheel's centre height, past 84 mm out) and marked.
+  within 25 mm of the wheel's centre height, past 84 mm out) and marked:
+  96 mm out, 6.7 mm deep, 12.2 mm radius (12.5 mm along the column,
+  11.9 mm across: round enough for one tube).
 - Its 16 LEDs and gear screen are marked (`shift_light_N`, `gear_digit`)
   from their measured places on the wheel; the `eye` is put at the body
   file's eye-to-wheel offset from its wheel (0.39 m behind, 0.17 m up),

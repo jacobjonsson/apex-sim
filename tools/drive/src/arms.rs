@@ -1,6 +1,6 @@
 use apex_core::fmath::PortableMath;
 use crate::body::{GripFit, Hold};
-use crate::cockpit::{WHEEL_CENTRE, wheel_pose};
+use crate::cockpit::WHEEL_CENTRE;
 use crate::visual::{Piece, Reader};
 use apex_core::math::{Mat3, Quat, Vec3};
 use apex_render::gltf::Gltf;
@@ -14,6 +14,10 @@ pub const FOREARM: f64 = 0.245;
 pub const HAND: f64 = 0.085;
 const MAX_REACH: f64 = 0.99;
 const ELBOW_DOWN: f64 = 0.6;
+const WALL_BLEND: f64 = 0.03;
+const ELBOW_TUCK: f64 = 2.0;
+const TUCK_STEPS: u32 = 64;
+const WALL_SAMPLES: u32 = 32;
 const COCKPIT_INNER: f64 = 0.235;
 const COCKPIT_TOP: f64 = 0.56;
 
@@ -74,16 +78,19 @@ fn on_rim(side: f64, steering_wheel_angle: f64, hold: Hold) -> f64 {
     }
 }
 
-fn grip(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit) -> (Vec3, Vec3) {
-    let mount = wheel_pose(0.0).rotation;
+fn grip(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit, mount: Quat) -> (Vec3, Vec3, Vec3) {
     let (s, c) = rim_angle.psin_cos();
     let at = WHEEL_CENTRE + wheel_shift + mount.rotate(Vec3::new(fit.depth, fit.circle * s, fit.circle * c));
     let along = mount.rotate(Vec3::new(0.0, -c, s) * side);
-    (at, along)
+    (at, along, mount.rotate(Vec3::new(0.0, s, c)))
 }
 
-pub fn pose(steering_wheel_angle: f64, hold: Hold, wheel_shift: Vec3, fit: GripFit) -> [ArmPose; 2] {
-    [1.0, -1.0].map(|side| arm(side, on_rim(side, steering_wheel_angle, hold), wheel_shift, fit))
+pub fn pose(steering_wheel_angle: f64, hold: Hold, wheel_shift: Vec3, fit: GripFit, column: Quat) -> [ArmPose; 2] {
+    let wall = match hold {
+        Hold::Shuffle => Wall::Raise,
+        Hold::Grips { .. } => Wall::Tuck,
+    };
+    [1.0, -1.0].map(|side| arm(side, on_rim(side, steering_wheel_angle, hold), wheel_shift, fit, column, wall))
 }
 
 fn frame(x: Vec3, z: Vec3) -> Quat {
@@ -91,26 +98,42 @@ fn frame(x: Vec3, z: Vec3) -> Quat {
 }
 
 const WRIST_PASSES: usize = 6;
+const REST_OUT: f64 = 10.0 * PI / 180.0;
+const WRIST_EASY: f64 = 45.0 * PI / 180.0;
+const WRIST_TURNS: f64 = 40.0 * PI / 180.0;
 
-fn arm(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit) -> ArmPose {
-    let (grip, along) = grip(side, rim_angle, wheel_shift, fit);
+fn arm(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit, column: Quat, wall: Wall) -> ArmPose {
+    let (grip, along, out) = grip(side, rim_angle, wheel_shift, fit, column);
+    let rest = column.rotate(Vec3::X) * REST_OUT.pcos() - out * REST_OUT.psin();
+    let turned = along.cross(rest);
     let across = |from: Vec3, last: Vec3| {
         let v = grip - from;
         (v - along * v.dot(along)).try_normalize().unwrap_or(last)
     };
     let home = Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
-    let mut hz = across(home, wheel_pose(0.0).rotation.rotate(Vec3::X));
+    let mut facing = across(home, rest);
     for _ in 0..WRIST_PASSES {
-        hz = across(reach(side, grip - hz * HAND, false).1, hz);
+        facing = across(reach(side, grip - facing * HAND, Wall::Ignore).1, facing);
     }
+    let facing = facing.dot(turned).patan2(facing.dot(rest));
+    let t = ((facing.abs() - WRIST_EASY) / WRIST_TURNS + 0.5).clamp(0.0, 1.0);
+    let (s, c) = (facing * t * t * (3.0 - 2.0 * t)).psin_cos();
+    let hz = rest * c + turned * s;
     let wrist = grip - hz * HAND;
-    let (shoulder, elbow) = reach(side, wrist, true);
+    let (shoulder, elbow) = reach(side, wrist, wall);
     let z = (wrist - elbow) * (1.0 / FOREARM);
     let x = (along - z * along.dot(z)).try_normalize().unwrap_or_else(|| z.cross(Vec3::Y).try_normalize().unwrap_or(Vec3::X));
     ArmPose { shoulder, elbow, wrist, grip, forearm: frame(x, z), hand: frame(along, hz) }
 }
 
-fn reach(side: f64, wrist: Vec3, keep_inside: bool) -> (Vec3, Vec3) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wall {
+    Ignore,
+    Raise,
+    Tuck,
+}
+
+fn reach(side: f64, wrist: Vec3, wall: Wall) -> (Vec3, Vec3) {
     let mut shoulder = Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
     let most = MAX_REACH * (UPPER_ARM + FOREARM);
     let to_wrist = wrist - shoulder;
@@ -126,26 +149,53 @@ fn reach(side: f64, wrist: Vec3, keep_inside: bool) -> (Vec3, Vec3) {
         let v = (pole - u * pole.dot(u)).try_normalize().unwrap_or(Vec3::new(0.0, side, 0.0));
         shoulder + u * (UPPER_ARM * cos_a) + v * (UPPER_ARM * (1.0 - cos_a * cos_a).sqrt())
     };
-    let mut elbow = elbow_at(ELBOW_DOWN);
-    if keep_inside && !inside_cockpit(shoulder, elbow, wrist) {
-        let (mut fits, mut fails) = (-FRAC_PI_2, ELBOW_DOWN);
+    let free = elbow_at(ELBOW_DOWN);
+    if wall == Wall::Ignore || inside_cockpit(shoulder, free, wrist, wall) {
+        return (shoulder, free);
+    }
+    let fits = |d: f64| inside_cockpit(shoulder, elbow_at(d), wrist, wall);
+    let edge = |mut fits_at: f64, mut fails_at: f64| {
         for _ in 0..24 {
-            let mid = 0.5 * (fits + fails);
-            if inside_cockpit(shoulder, elbow_at(mid), wrist) {
-                fits = mid;
+            let mid = 0.5 * (fits_at + fails_at);
+            if fits(mid) {
+                fits_at = mid;
             } else {
-                fails = mid;
+                fails_at = mid;
             }
         }
-        elbow = elbow_at(fits);
+        fits_at
+    };
+    if wall == Wall::Tuck {
+        let step = |k: u32| ELBOW_DOWN + (ELBOW_TUCK - ELBOW_DOWN) * f64::from(k) / f64::from(TUCK_STEPS);
+        return match (1..=TUCK_STEPS).find(|&k| fits(step(k))) {
+            Some(k) => (shoulder, elbow_at(edge(step(k), step(k - 1)))),
+            None => reach(side, wrist, Wall::Raise),
+        };
     }
-    (shoulder, elbow)
+    let raised = elbow_at(edge(-FRAC_PI_2, ELBOW_DOWN));
+    let t = (1.0 + within_the_sides(shoulder, free, wrist) / WALL_BLEND).clamp(0.0, 1.0);
+    let w = t * t * (3.0 - 2.0 * t);
+    let centre = shoulder + u * (UPPER_ARM * cos_a);
+    let off = raised + (free - raised) * w - centre;
+    let v = (off - u * off.dot(u)).try_normalize().unwrap_or(raised - centre);
+    (shoulder, centre + v * (UPPER_ARM * (1.0 - cos_a * cos_a).sqrt()))
 }
 
-fn inside_cockpit(shoulder: Vec3, elbow: Vec3, wrist: Vec3) -> bool {
-    let fits = |p: Vec3, r: f64| p.z - r >= COCKPIT_TOP || p.y.abs() + r <= COCKPIT_INNER;
-    (0..=8).all(|k| {
-        let t = f64::from(k) / 8.0;
+fn within_the_sides(shoulder: Vec3, elbow: Vec3, wrist: Vec3) -> f64 {
+    (0..=WALL_SAMPLES)
+        .map(|k| {
+            let t = f64::from(k) / f64::from(WALL_SAMPLES);
+            let upper = shoulder + (elbow - shoulder) * t;
+            let fore = elbow + (wrist - elbow) * t;
+            (COCKPIT_INNER - upper.y.abs() - (SHOULDER_R + (ELBOW_R - SHOULDER_R) * t)).min(COCKPIT_INNER - fore.y.abs() - FOREARM_R)
+        })
+        .fold(f64::MAX, f64::min)
+}
+
+fn inside_cockpit(shoulder: Vec3, elbow: Vec3, wrist: Vec3, wall: Wall) -> bool {
+    let fits = |p: Vec3, r: f64| (wall == Wall::Raise && p.z - r >= COCKPIT_TOP) || p.y.abs() + r <= COCKPIT_INNER;
+    (0..=WALL_SAMPLES).all(|k| {
+        let t = f64::from(k) / f64::from(WALL_SAMPLES);
         fits(shoulder + (elbow - shoulder) * t, SHOULDER_R + (ELBOW_R - SHOULDER_R) * t) && fits(elbow + (wrist - elbow) * t, FOREARM_R)
     })
 }
@@ -282,45 +332,114 @@ pub fn forearm_right(detail: Detail) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cockpit::{GRIP_RADIUS, RIM_RADIUS};
+    use crate::cockpit::{GRIP_RADIUS, RIM_RADIUS, wheel_mount, wheel_pose};
+    use apex_core::math::Transform;
 
     const RIM: GripFit = GripFit { circle: RIM_RADIUS, depth: 0.0, tube: GRIP_RADIUS };
-    const WRIST_MOST: f64 = 90.0;
+
+    const WRIST_MOST: f64 = 82.0;
+    const LOCK_270: f64 = 1.5 * PI;
+
+    struct Wheel {
+        name: &'static str,
+        hold: Hold,
+        shift: Vec3,
+        fit: GripFit,
+        column: Quat,
+        wrist_out_deg: f64,
+    }
+
+    impl Wheel {
+        fn pose(&self, a: f64) -> [(ArmPose, f64); 2] {
+            let [l, r] = pose(a, self.hold, self.shift, self.fit, self.column);
+            [(l, 1.0), (r, -1.0)]
+        }
+
+        fn rim(&self, a: f64) -> Transform {
+            Transform::new(WHEEL_CENTRE + self.shift, self.column * Quat::from_axis_angle(Vec3::X, -a))
+        }
+    }
+
+    fn f4_model() -> Wheel {
+        let pivot = Transform::new(Vec3::new(0.711, 0.0, 0.553), Quat::IDENTITY);
+        let fit = GripFit { circle: 0.0959, depth: 0.0067, tube: 0.0122 };
+        let body = f4().seated(Some(Vec3::new(0.321, 0.0, 0.723)), Some(pivot), Some(fit));
+        Wheel { name: "the Tatuus model's wheel", hold: body.cockpit.hold(), shift: body.cockpit.wheel_shift(), fit: body.cockpit.grip(), column: body.cockpit.column(), wrist_out_deg: 20.0 }
+    }
+
+    fn wheels() -> [Wheel; 3] {
+        let kit = f4();
+        [
+            Wheel { name: "the dash kit's rim", hold: Hold::Shuffle, shift: Vec3::ZERO, fit: RIM, column: wheel_mount(), wrist_out_deg: 20.0 },
+            Wheel { name: "the display kit's grips", hold: kit.cockpit.hold(), shift: kit.cockpit.wheel_shift(), fit: kit.cockpit.grip(), column: kit.cockpit.column(), wrist_out_deg: 25.0 },
+            f4_model(),
+        ]
+    }
+
+    fn three_quarters_of_a_turn_each_way() -> impl Iterator<Item = f64> {
+        let n = (LOCK_270 / 0.005).floor() as i32;
+        (-n..=n).map(|k| f64::from(k) * 0.005)
+    }
 
     #[test]
-    fn the_hand_holds_its_grip_and_the_elbow_moves_smoothly_with_the_wheel() {
-        let body = f4();
-        let fit = GripFit { circle: 0.0959, depth: 0.0067, tube: 0.0126 };
-        let mut last: Option<[ArmPose; 2]> = None;
-        let mut jumps = 0;
-        for k in -950..=950 {
-            let a = f64::from(k) * 0.005;
-            let now = pose(a, body.cockpit.hold(), body.cockpit.wheel_shift(), fit);
-            for arm in &now {
-                assert!(arm.hand.rotate(Vec3::Z).dot(arm.hand.rotate(Vec3::X)).abs() < 1e-9);
-                let wrist_side = (arm.wrist - arm.grip).dot(arm.hand.rotate(Vec3::X));
-                assert!(wrist_side.abs() < 1e-9, "the wrist off the hand's plane at {a}");
-            }
-            if let Some(prev) = last {
-                for (p, n) in prev.iter().zip(&now) {
-                    assert!((p.wrist - n.wrist).length() < 0.01, "the wrist jumped at {a}");
-                    if (p.elbow - n.elbow).length() > 0.02 {
-                        jumps += 1;
+    fn nothing_pops_as_the_wheel_turns_three_quarters_of_a_turn_each_way() {
+        for w in wheels() {
+            let mut last: Option<[(ArmPose, f64); 2]> = None;
+            for a in three_quarters_of_a_turn_each_way() {
+                let now = w.pose(a);
+                for (arm, _) in &now {
+                    assert!(arm.hand.rotate(Vec3::Z).dot(arm.hand.rotate(Vec3::X)).abs() < 1e-9);
+                    let wrist_side = (arm.wrist - arm.grip).dot(arm.hand.rotate(Vec3::X));
+                    assert!(wrist_side.abs() < 1e-9, "{}: the wrist off the hand's plane at {a}", w.name);
+                }
+                if let Some(prev) = last {
+                    for ((p, side), (n, _)) in prev.iter().zip(&now) {
+                        let (wrist, elbow, hand) = ((p.wrist - n.wrist).length(), (p.elbow - n.elbow).length(), p.hand.angle_to(n.hand));
+                        let sliding = w.hold == Hold::Shuffle && super::hand(*side, a).1 > 0.0;
+                        let (most_wrist, most_hand) = if sliding { (0.02, 0.15) } else { (0.004, 0.02) };
+                        assert!(wrist < most_wrist, "{}: side {side}'s wrist moved {wrist:.4} m at {a:.3}", w.name);
+                        assert!(hand < most_hand, "{}: side {side}'s hand turned {hand:.4} rad at {a:.3}", w.name);
+                        assert!(elbow < 0.01 + 2.0 * wrist, "{}: side {side}'s elbow jumped {elbow:.4} m at {a:.3}", w.name);
                     }
                 }
+                last = Some(now);
             }
-            last = Some(now);
         }
-        assert!(jumps <= 4, "the elbow jumped {jumps} times over three quarters of a turn each way");
+    }
+
+    #[test]
+    fn the_palm_and_thumb_hold_the_driver_side_of_the_grip() {
+        for w in wheels() {
+            for a in three_quarters_of_a_turn_each_way().step_by(5) {
+                let rim = w.rim(a);
+                let ahead = w.column.rotate(Vec3::X);
+                for (arm, side) in w.pose(a) {
+                    let to_grip = arm.hand.rotate(Vec3::Z);
+                    assert!(to_grip.dot(ahead) > 0.4, "{}: side {side}'s wrist not behind its grip at {a:.2}: {to_grip:?}", w.name);
+                    let local = rim.inverse_transform_point(arm.grip);
+                    let radial = Vec3::new(0.0, local.y, local.z).try_normalize().unwrap();
+                    let inward = rim.rotation.rotate(-radial) * side;
+                    assert!(arm.hand.rotate(Vec3::Y).dot(inward) > 0.0, "{}: the palm the wrong side at {a}", w.name);
+                    let bend = arm.forearm.rotate(Vec3::Z).dot(to_grip).clamp(-1.0, 1.0).pacos().to_degrees();
+                    assert!(bend < WRIST_MOST, "{}: the wrist bent {bend:.0} deg at {a:.2}", w.name);
+                }
+            }
+            let [(l, _), (r, _)] = w.pose(0.0);
+            for (arm, side) in [(l, 1.0), (r, -1.0)] {
+                let out = arm.hand.rotate(Vec3::Z).dot(w.rim(0.0).rotation.rotate(Vec3::Y) * side);
+                assert!(out < 0.0 && out > -w.wrist_out_deg.to_radians().psin(), "{}: straight ahead side {side}'s wrist {:.0} deg outboard of its grip", w.name, -out.pasin().to_degrees());
+            }
+        }
     }
 
     fn merged(steering_wheel_angle: f64, detail: Detail) -> Mesh {
-        merged_on(steering_wheel_angle, Hold::Shuffle, Vec3::ZERO, RIM, detail, true)
+        merged_on(steering_wheel_angle, &wheels()[0], detail, true)
     }
 
-    fn merged_on(steering_wheel_angle: f64, hold: Hold, wheel_shift: Vec3, fit: GripFit, detail: Detail, gloved: bool) -> Mesh {
+    fn merged_on(steering_wheel_angle: f64, w: &Wheel, detail: Detail, gloved: bool) -> Mesh {
+        let fit = w.fit;
         let mut m = Mesh::new();
-        for (a, side) in pose(steering_wheel_angle, hold, wheel_shift, fit).into_iter().zip([1.0, -1.0]) {
+        for (a, side) in w.pose(steering_wheel_angle) {
             m.append(&upper_arm(detail).transformed(a.upper_arm(), a.shoulder));
             if gloved {
                 m.append(&sleeve(side).transformed(a.forearm, a.wrist));
@@ -345,7 +464,7 @@ mod tests {
             ("upper arm", upper_arm(FULL)),
             ("forearm", forearm(FULL)),
             ("right forearm", forearm_right(FULL)),
-            ("merged", merged_on(0.7, Hold::Shuffle, Vec3::ZERO, RIM, FULL, false)),
+            ("merged", merged_on(0.7, &wheels()[0], FULL, false)),
         ] {
             assert!(m.triangle_count() > 0, "{name}: empty");
             assert!(m.signed_volume() > 0.0, "{name} inside out");
@@ -374,7 +493,12 @@ mod tests {
             let g = glove(1.0, GripFit { tube, ..RIM });
             let pts: Vec<[f64; 3]> = g.vertices.iter().map(|v| v.position.map(f64::from)).collect();
             let near = pts.iter().filter(|p| p[0].abs() < 0.04).map(|p| p[1].phypot(p[2])).fold(f64::MAX, f64::min);
-            assert!(near > tube && near < tube + 0.003, "tube {tube}: the glove's nearest {near:.4} m from the grip's axis");
+            assert!(near > tube && near < tube + 0.0005, "tube {tube}: the glove's nearest {near:.4} m from the grip's axis");
+            for k in 0..12 {
+                let b = f64::from(k) * PI / 12.0;
+                let finger = pts.iter().filter(|p| p[0].abs() < 0.04 && (p[2].patan2(-p[1]) - b).abs() < PI / 24.0).map(|p| p[1].phypot(p[2])).fold(f64::MAX, f64::min);
+                assert!(finger < tube + 0.003, "tube {tube}: the fingers {:.1} mm off the grip {:.0} deg round it", (finger - tube) * 1e3, b.to_degrees());
+            }
             let covers = |a: f64| {
                 pts.iter().any(|p| {
                     let (y, z) = (p[1], p[2]);
@@ -414,17 +538,17 @@ mod tests {
                 assert!((arm.upper_arm().rotate(Vec3::Z) * UPPER_ARM + arm.shoulder - arm.elbow).length() < 1e-9);
             }
         }
-        let [l, r] = pose(0.0, Hold::Shuffle, Vec3::ZERO, RIM);
+        let [l, r] = pose(0.0, Hold::Shuffle, Vec3::ZERO, RIM, wheel_mount());
         assert!((l.grip - (WHEEL_CENTRE + Vec3::new(0.0, RIM_RADIUS, 0.0))).length() < 1e-12);
         assert!((r.grip - (WHEEL_CENTRE - Vec3::new(0.0, RIM_RADIUS, 0.0))).length() < 1e-12);
         assert!((l.shoulder - SHOULDER).length() < 1e-12);
         assert!(l.hand.rotate(Vec3::X).z > 0.9 && r.hand.rotate(Vec3::X).z > 0.9, "fists up the rim");
-        let [l, r] = pose(0.6, Hold::Shuffle, Vec3::ZERO, RIM);
+        let [l, r] = pose(0.6, Hold::Shuffle, Vec3::ZERO, RIM, wheel_mount());
         assert!(l.grip.z < WHEEL_CENTRE.z - 0.05 && r.grip.z > WHEEL_CENTRE.z + 0.05);
     }
 
     fn pose_of(a: f64) -> [(ArmPose, f64); 2] {
-        let [l, r] = pose(a, Hold::Shuffle, Vec3::ZERO, RIM);
+        let [l, r] = pose(a, Hold::Shuffle, Vec3::ZERO, RIM, wheel_mount());
         [(l, 1.0), (r, -1.0)]
     }
 
@@ -496,18 +620,12 @@ mod tests {
         let (hc, hr) = crate::car_model::HELMET;
         for a in angles().step_by(10) {
             let m = merged(a, FULL);
+            assert!(through_the_wall(&m) < 1e-3, "an arm through the cockpit wall at {a}");
             for v in &m.vertices {
                 let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
-                if p.z < COCKPIT_TOP {
-                    assert!(p.y.abs() < COCKPIT_INNER + 1e-3, "arm through the cockpit wall at {p:?} ({a})");
-                }
                 assert!((p - hc).length() > hr, "arm in the helmet at {p:?} ({a})");
             }
         }
-    }
-
-    fn three_quarters_of_a_turn_each_way() -> impl Iterator<Item = f64> {
-        (-950..=950).map(|k| f64::from(k) * 0.005)
     }
 
     fn f4() -> crate::body::Body {
@@ -516,43 +634,50 @@ mod tests {
 
     #[test]
     fn hands_hold_the_grips_of_a_wheel_with_grips_at_every_angle() {
-        let body = f4();
-        let (hold, shift, fit) = (body.cockpit.hold(), body.cockpit.wheel_shift(), body.cockpit.grip());
-        let (from, to) = hold.grips().unwrap();
-        let middle = 0.5 * (from + to);
-        for a in three_quarters_of_a_turn_each_way() {
-            let pose = wheel_pose(a);
-            for (arm, side) in super::pose(a, hold, shift, fit).into_iter().zip([1.0, -1.0]) {
-                assert!(((arm.elbow - arm.shoulder).length() - UPPER_ARM).abs() < 1e-9, "upper arm at {a}");
-                assert!(((arm.wrist - arm.elbow).length() - FOREARM).abs() < 1e-9, "forearm at {a}");
-                assert!(((arm.grip - arm.wrist).length() - HAND).abs() < 1e-9, "hand at {a}");
-                let local = pose.inverse_transform_point(arm.grip - shift);
-                assert!((local.x - fit.depth).abs() < 1e-9 && (local.y.phypot(local.z) - fit.circle).abs() < 1e-9, "grip off the grips at {local:?} at {a}");
-                let off_top = (side * local.y).patan2(local.z);
-                assert!((off_top - middle).abs() < 1e-9 && off_top > from && off_top < to, "side {side} at {a}: {:.1} deg off the top", off_top.to_degrees());
-                let radial = Vec3::new(0.0, local.y, local.z) * (1.0 / RIM_RADIUS);
-                let tangent = pose.rotation.rotate(Vec3::new(0.0, -radial.z, radial.y)) * side;
-                assert!((arm.hand.rotate(Vec3::X).dot(tangent) - 1.0).abs() < 1e-9, "fist across the grip at {a}");
-                let bend = arm.forearm.rotate(Vec3::Z).dot(arm.hand.rotate(Vec3::Z)).clamp(-1.0, 1.0).pacos().to_degrees();
-                assert!(bend < WRIST_MOST, "the wrist bent {bend:.0} deg at {a}");
-                let moved = arm.shoulder - Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
-                assert!(moved.length() < 0.06 && moved.x >= -1e-12, "shoulder moved {moved:?} at {a}");
+        for w in wheels().into_iter().skip(1) {
+            let (from, to) = w.hold.grips().unwrap();
+            let middle = 0.5 * (from + to);
+            for a in three_quarters_of_a_turn_each_way() {
+                let rim = w.rim(a);
+                for (arm, side) in w.pose(a) {
+                    assert!(((arm.elbow - arm.shoulder).length() - UPPER_ARM).abs() < 1e-9, "{}: upper arm at {a}", w.name);
+                    assert!(((arm.wrist - arm.elbow).length() - FOREARM).abs() < 1e-9, "{}: forearm at {a}", w.name);
+                    assert!(((arm.grip - arm.wrist).length() - HAND).abs() < 1e-9, "{}: hand at {a}", w.name);
+                    let local = rim.inverse_transform_point(arm.grip);
+                    assert!((local.x - w.fit.depth).abs() < 1e-9 && (local.y.phypot(local.z) - w.fit.circle).abs() < 1e-9, "{}: grip off the grips at {local:?} at {a}", w.name);
+                    let off_top = (side * local.y).patan2(local.z);
+                    assert!((off_top - middle).abs() < 1e-9 && off_top > from && off_top < to, "{}: side {side} at {a}: {:.1} deg off the top", w.name, off_top.to_degrees());
+                    let radial = Vec3::new(0.0, local.y, local.z) * (1.0 / local.y.phypot(local.z));
+                    let tangent = rim.rotation.rotate(Vec3::new(0.0, -radial.z, radial.y)) * side;
+                    assert!((arm.hand.rotate(Vec3::X).dot(tangent) - 1.0).abs() < 1e-9, "{}: fist across the grip at {a}", w.name);
+                    let moved = arm.shoulder - Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
+                    assert!(moved.length() < 0.06 && moved.x >= -1e-12, "{}: shoulder moved {moved:?} at {a}", w.name);
+                }
             }
         }
     }
 
+    fn through_the_wall(m: &Mesh) -> f64 {
+        m.vertices
+            .iter()
+            .map(|v| Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2])))
+            .filter(|p| p.z < COCKPIT_TOP)
+            .map(|p| p.y.abs() - COCKPIT_INNER)
+            .fold(0.0, f64::max)
+    }
+
     #[test]
-    fn arms_on_the_grips_fit_the_cockpit() {
-        let body = f4();
+    fn arms_on_the_grips_keep_their_elbows_inside_the_cockpit() {
         let (hc, hr) = crate::car_model::HELMET;
-        for a in three_quarters_of_a_turn_each_way().step_by(10) {
-            let m = merged_on(a, body.cockpit.hold(), body.cockpit.wheel_shift(), body.cockpit.grip(), FULL, true);
-            for v in &m.vertices {
-                let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
-                if p.z < COCKPIT_TOP {
-                    assert!(p.y.abs() < COCKPIT_INNER + 1e-3, "arm through the cockpit wall at {p:?} ({a})");
+        for w in wheels().into_iter().skip(1) {
+            for a in three_quarters_of_a_turn_each_way().step_by(10) {
+                let m = merged_on(a, &w, FULL, true);
+                let past = through_the_wall(&m);
+                assert!(past < 1e-3, "{}: an arm {:.1} mm through the cockpit wall at {a:.2}", w.name, past * 1e3);
+                for v in &m.vertices {
+                    let p = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
+                    assert!((p - hc).length() > hr, "{}: arm in the helmet at {p:?} ({a})", w.name);
                 }
-                assert!((p - hc).length() > hr, "arm in the helmet at {p:?} ({a})");
             }
         }
     }

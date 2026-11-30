@@ -1,4 +1,4 @@
-use apex_core::math::Vec3;
+use apex_core::math::{Quat, Transform, Vec3};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -50,6 +50,8 @@ pub struct Cockpit {
     grips_deg: Option<[f64; 2]>,
     #[serde(skip)]
     grip: Option<GripFit>,
+    #[serde(skip)]
+    column: Option<Quat>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,6 +86,10 @@ impl Cockpit {
             Kit::Dash => GripFit { circle: crate::cockpit::RIM_RADIUS, depth: 0.0, tube: crate::cockpit::GRIP_RADIUS },
             Kit::Display => GripFit { circle: crate::cockpit::RIM_RADIUS, depth: crate::cockpit::DISPLAY_GRIP_DEPTH, tube: crate::cockpit::DISPLAY_GRIP_TUBE },
         })
+    }
+
+    pub fn column(&self) -> Quat {
+        self.column.unwrap_or_else(crate::cockpit::wheel_mount)
     }
 
     pub fn hold(&self) -> Hold {
@@ -394,15 +400,16 @@ impl Body {
         (c + self.driver.at(), r)
     }
 
-    pub fn seated(&self, eye: Option<Vec3>, wheel: Option<Vec3>, grip: Option<GripFit>) -> Body {
+    pub fn seated(&self, eye: Option<Vec3>, wheel: Option<Transform>, grip: Option<GripFit>) -> Body {
         let mut b = self.clone();
         if let Some(eye) = eye {
             let at = eye - crate::cockpit::EYE;
             b.driver.at = [at.x, at.y, at.z];
         }
         if let Some(w) = wheel {
-            let shift = w - crate::cockpit::WHEEL_CENTRE - b.driver.at();
+            let shift = w.translation - crate::cockpit::WHEEL_CENTRE - b.driver.at();
             b.cockpit.wheel = [shift.x, shift.z];
+            b.cockpit.column = Some(w.rotation);
         }
         if grip.is_some() {
             b.cockpit.grip = grip;
