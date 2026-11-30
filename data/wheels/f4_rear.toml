@@ -1,0 +1,11 @@
+# F4 rear wheel (APE-507): a 13 x 10 in forged aluminium rim, the 580 mm
+# slick, the driveshaft stub and CV joint. Driveline inertia comes with the
+# drivetrain. Where the numbers come from is in data/provenance/f4.toml.
+
+inertia = 0.75 # kg m^2
+
+# Low-speed carcass damping (see the front wheel), y for the ~165 kg rear
+# corner.
+low_speed_damping_x = 5100.0  # N s/m
+low_speed_damping_y = 11000.0 # N s/m
+low_speed_threshold = 3.0     # m/s

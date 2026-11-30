@@ -1,0 +1,151 @@
+# Where every number of the F4 comes from (APE-506, APE-507;
+# crates/vehicle/src/provenance.rs). The F4 is a made-up F4-class car, not a
+# replica of any real one, so nearly every number is an estimate for the
+# class (est) or set for how the car drives (feel).
+#
+# Each numeric parameter of the car, tire and wheel files resolves to the
+# [[param]] whose key pattern matches it most specifically (dotted path, `*`
+# for any one segment; a pattern covers everything under it). Kinds:
+#   reg    fixed by the class regulations
+#   pub    published for a real car or part (manufacturer, datasheet, standard, listing)
+#   inf    worked out from reg / pub values by the arithmetic or physics in the note
+#   est    our estimate for the class: plausible, NOT measured
+#   feel   set for how the car drives
+#   model  a modelling or numerical choice, no property of the real car
+# reg, pub and inf cite sources from the registry below. `cargo test -p
+# apex-vehicle provenance` fails on a parameter without an entry, an entry
+# that resolves nothing, an unknown source, or an inline tag in a data file
+# that disagrees. `chassis-rig` prints the counts and the sourced list.
+#
+# This file is governed (data/verify/references.toml): a change needs review.
+
+car = "cars/f4.toml"
+files = [
+  "tires/f4_front.toml",
+  "tires/f4_rear.toml",
+  "wheels/f4_front.toml",
+  "wheels/f4_rear.toml",
+]
+
+# ---------------------------------------------------------------- sources
+
+[[source]]
+id = "S1"
+title = "J. Y. Wong, Theory of Ground Vehicles, 4th ed., Wiley 2008, chapter 1 (publisher's excerpt)"
+url = "https://catalogimages.wiley.com/images/db/pdf/9780470170380.excerpt.pdf"
+kind = "secondary"
+access = "textbook, section 1.2: rolling resistance of radial car tires at rated load and pressure fr = 0.0136 + 0.40e-7 V^2 (V km/h, eq. 1.2); bias-ply 0.0169 + 0.19e-6 V^2"
+
+# ---------------------------------------------------------------- tires
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "*"
+kind = "est"
+note = "Magic Formula 5.2 coefficients hand-picked for a made-up F4-class dry slick (peak mu 1.65 / 1.70 at Fz0, ~5 deg peak slip angle, a stiffer carcass than the FF1600's treaded cross-ply), not fitted: no F4 slick's force-and-moment data is public; terms at 0 are unused; the combined-slip weights fitted to keep the forces on the file's own friction ellipse (0.98-1.02)"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "nominal_load"
+kind = "est"
+note = "the coefficients' reference load, set so the brush's judged 0.5-2 x Fz0 covers the F4's corner loads from rest to ~2x (downforce at 230 km/h, load transfer): 1600 N front (static ~1170 N), 2200 N rear (static ~1620 N)"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "unloaded_radius"
+kind = "est"
+note = "a 540 mm front and 580 mm rear slick on 13 in rims, sizes of the class (no tire chosen)"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "structure"
+kind = "est"
+note = "vertical and carcass stiffnesses (relaxation length ~0.25 / ~0.30 m against the FF1600's 0.35 / 0.51), patch twist and radius, tread width 205 / 245 mm"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "structure.rolling_resistance"
+kind = "pub"
+sources = ["S1"]
+note = "Wong's radial car tire fit at rest, 0.0136; no slick's is published"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "structure.rolling_resistance_speed"
+kind = "inf"
+sources = ["S1"]
+note = "Wong's radial 0.40e-7 per (km/h)^2 in (m/s)^2: x 3.6^2 = 5.18e-7"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "structure.hysteresis_force_share"
+kind = "feel"
+note = "the carcass heat's share from the horizontal forces: 0.5, below the FF1600's treaded tire's 0.8 (a slick has no tall blocks to squirm), above a road tire's 0.1 (a racing compound's high loss)"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "enveloping"
+kind = "est"
+note = "tandem cam shape: the FF1600 tire's car-tire values from the literature, not fitted to this tire"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "enveloping.max_step"
+kind = "model"
+note = "tallest step searched for (sets the sample window)"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "enveloping.sample_spacing"
+kind = "model"
+note = "road samples along the patch"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "thermal"
+kind = "est"
+note = "heat capacities and conductances scaled from the FF1600 tire's to the slicks' size; the window (95 degC, the middle of ~80-110 degC), its widths and the pressures: no thermal data for any F4 slick"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "thermal.decomposition_conductance"
+kind = "model"
+note = "as the FF1600 tire's: a stiff one-sided sink standing in for an Arrhenius mass-loss rate that doubles every ~10 K (APE-369)"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "brush"
+kind = "est"
+note = "the opt-in brush, fitted to the [est] MF (`tire-rig fit-brush`); the friction law the FF1600 tire's, its Tg and scale fitted (`tire-rig fit-friction`) to centre the window on 95 degC"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "brush.elements"
+kind = "model"
+note = "bristles along the patch"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "brush.friction.reference_speed"
+kind = "model"
+note = "the speed the law is fitted and checked at"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "targets"
+kind = "est"
+note = "the brush's own acceptance targets: what it fitted to the [est] MF does, each with its source string"
+
+# ---------------------------------------------------------------- wheels
+
+[[param]]
+files = ["wheels/f4_front.toml", "wheels/f4_rear.toml"]
+key = "inertia"
+kind = "est"
+note = "13 x 8 / 13 x 10 in forged aluminium rims, the slicks, hub and disc: not measured"
+
+[[param]]
+files = ["wheels/f4_front.toml", "wheels/f4_rear.toml"]
+key = "*"
+kind = "model"
+note = "low-speed carcass damping that settles the wheel at rest, faded out by low_speed_threshold; the FF1600's scaled to these wheels' inertia, carcass and corner mass"
