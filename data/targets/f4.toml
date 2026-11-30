@@ -1,0 +1,53 @@
+# The F4's target bands: where a quick driver in a real FIA F4 car (~120 kW,
+# 570 kg with the driver) lands, per track (APE-508; docs/VALIDATION.md,
+# "Lap time at Zandvoort"). The F4 is a made-up car of the class, not a
+# replica, so its band is the class's.
+#
+# A band is driver pace, not the robot's default pace. `drive lap` prints the
+# car's band beside the robot's laps; `cargo test -p apex-drive` drives the
+# car with the robot cornering at the car's full grip (`--pace grip:1`) and
+# fails if its best lap of 3 is outside the band. No tuning to hit a band: a
+# gap that points at a model fault gets its own issue.
+#
+# Per band:
+#   track   the track library id (data/tracks/library.toml)
+#   lap_s   [fastest, slowest] flying lap [s]
+#   basis   reg, pub, est or feel (as data/provenance/f4.toml)
+#   source  where the band comes from, in one line
+#
+# This file is governed (data/verify/references.toml): a change needs review.
+
+car = "cars/f4.toml"
+
+[[lap]]
+track = "zandvoort"
+lap_s = [94.0, 104.0]
+basis = "pub"
+source = "FIA F4 cars at the Zandvoort GP circuit (4259 m), best laps from the front to the back of the field: ADAC F4 2021 pole 1:34.407 (adac-motorsport.de); British F4 2025 qualifying best 1:37.073, race lap record 1:36.815 (2024), 2025 race best laps 1:39.1-1:43.6 (fiaformula4.com/events/zandvoort, getraceresults.com timing sheets)"
+
+# The robot's lap windows (APE-502): where the robot's own flying lap must
+# land per track, lap 2 of `drive lap 3 --car cars/f4.toml --track ID` at the
+# robot's default pace, 20 degC. Not a target: a regression check on the
+# robot and the car. `cargo test -p apex-drive` and `drive lap --summary`
+# check it; update it (and say why) when a change is meant to alter the
+# robot's laps. A car with any window needs one for every library track.
+#
+# Per window:
+#   track   the track library id
+#   lap_s   [fastest, slowest] lap 2 [s]
+
+[[robot_lap]]
+track = "zandvoort"
+lap_s = [110.50, 111.50] # measured 1:51.000 (APE-508)
+
+[[robot_lap]]
+track = "magny_cours"
+lap_s = [117.29, 118.29] # measured 1:57.789 (APE-508)
+
+[[robot_lap]]
+track = "nurburgring_gp"
+lap_s = [134.12, 135.12] # measured 2:14.619 (APE-508)
+
+[[robot_lap]]
+track = "paul_ricard"
+lap_s = [140.94, 141.94] # measured 2:21.436 (APE-508)

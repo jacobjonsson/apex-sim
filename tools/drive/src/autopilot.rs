@@ -1401,9 +1401,10 @@ mod racing_tests {
         assert!(t < tc - 4.0, "racing line {t:.2} s vs centreline {tc:.2} s");
         let l = &plan.line;
         for (i, v) in plan.profile.speed.iter().enumerate() {
-            let load = (1.0 + v * v * l.vertical_curvature[i] / GRAVITY).max(0.05);
-            let bank = GRAVITY * (-l.bank[i] * l.curvature[i].signum()).psin();
-            assert!(v * v * l.curvature[i].abs() <= (plan.grip.lateral * load + bank) * (1.0 + 1e-6) + 1e-9, "station {i}");
+            let into = -l.bank[i] * l.curvature[i].signum();
+            let load = (into.pcos() + v * v * (l.vertical_curvature[i] + l.curvature[i].abs() * into.psin()) / GRAVITY).max(0.05);
+            let demand = v * v * l.curvature[i].abs() * into.pcos() - GRAVITY * into.psin();
+            assert!(demand <= plan.grip.lateral * load * (1.0 + 1e-6) + 1e-9, "station {i}");
         }
     }
 

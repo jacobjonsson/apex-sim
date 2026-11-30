@@ -129,6 +129,12 @@ note = "75 degC on the surface (APE-517): a dry slick's ~80-110 degC is the trea
 
 [[param]]
 files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
+key = "wet.loss_scale"
+kind = "est"
+note = "2.75, a slick (APE-504): no tread to clear the water, 0.70^2.75 = 0.37 of its dry grip on fully wet asphalt, against the treaded FF1600 tire's 1.0; no wet data for any slick"
+
+[[param]]
+files = ["tires/f4_front.toml", "tires/f4_rear.toml"]
 key = "thermal.decomposition_conductance"
 kind = "model"
 note = "as the FF1600 tire's: a stiff one-sided sink standing in for an Arrhenius mass-loss rate that doubles every ~10 K (APE-369)"
@@ -226,6 +232,24 @@ note = "the FF1600's, set by feel on the wheel and the hands-off rig"
 
 [[param]]
 files = ["cars/f4.toml"]
+key = "aero.drag_area"
+kind = "est"
+note = "0.65 m^2 (APE-508): set so the engine's ~120 kW holds ~230 km/h drag-limited on the level, the spec sheet's ~235 km/h and the class's 230-250 km/h (a T421 F4 at 249 km/h in low-drag trim, lapmeta.com, unverified); the spec sheet's 0.75 held only 220 km/h"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "engine.turbo"
+kind = "est"
+note = "a lumped turbo (APE-510, docs/adr/vehicle/drivetrain-turbo.md) for a 1.4 l class engine: 0.55 of the full-boost torque without boost, no boost below 2400 rpm, full boost from 3000, spool 0.18 s at 3000 rpm full load, 0.8 s spin-down; no turbo's maps are published for the class"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "engine.compression.intake_pressure"
+kind = "est"
+note = "1.8 bar absolute at full boost: ~1 / na_share 0.55 (APE-510)"
+
+[[param]]
+files = ["cars/f4.toml"]
 key = "engine.compression.firing_pulses"
 kind = "model"
 note = "switch for the per-cylinder gas torque about the mean (APE-245)"
@@ -234,7 +258,7 @@ note = "switch for the per-cylinder gas torque about the mean (APE-245)"
 files = ["cars/f4.toml"]
 key = "clutch.auto_engage_rpm"
 kind = "model"
-note = "the sim's automatic clutch when no pedal is found"
+note = "the sim's automatic clutch when no pedal is found: it bites from 3000 rpm (APE-508), above the turbo's 2400 rpm threshold, so a launch pulls away on boost as a driver's would (from 1600 the engine bogged without boost: 0-100 km/h 4.70 s against 3.44)"
 
 [[param]]
 files = ["cars/f4.toml"]

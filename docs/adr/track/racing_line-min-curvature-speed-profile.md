@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/track/src/racing_line.rs` (`RacingLine::minimum_curvature`, `solve_min_curvature`, `RacingLine::speed_profile`, `GripLimits`, `AxleGrip`, `MIN_LOAD`)
-- Issues: APE-215, APE-232, APE-442
+- Issues: APE-215, APE-232, APE-442, APE-508
 
 ## Context
 
@@ -37,8 +37,14 @@ Twice round the lap so the passes wrap.
 (uphill) and adds it to braking. The tires are pressed down by
 `g cos(grade) + v^2 k_v` (k_v > 0 in a dip, < 0 over a crest), so every
 grip limit scales with that load over `g`; the load never drops below
-`MIN_LOAD` = 5 %. Banking into the corner adds `g sin(bank)` of lateral
-grip, banking away takes it off. Over a short crest the body's momentum
+`MIN_LOAD` = 5 %. A corner banked into it by `b` (APE-508) presses the
+tires down by `g cos(b) + v^2 k sin(b)` too, and asks of them only the
+in-plane part of the turn, `v^2 k cos(b) - g sin(b)` (banking away: `b`
+< 0), so with friction `mu` a bank holds
+`v^2 k = g (sin b + mu cos b) / (cos b - mu sin b)`: on Zandvoort's 18 deg
+banking at 1.5 g, 3.56 g where the earlier `mu + sin b` said 1.81 (the
+car's physics already loaded its tires so; the plan left the F4 ~2.4 s
+and the FF1600 ~2.7 s a lap at Zandvoort). Over a short crest the body's momentum
 lifts it off its springs, so the tires unload `crest` times more than the
 quasi-static `v^2 k_v` says.
 

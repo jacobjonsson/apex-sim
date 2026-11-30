@@ -105,6 +105,13 @@ kind = "mixed"
 about = "where each F4 car, tire and wheel parameter comes from (pub, inf, est, feel, model) and the source registry (APE-506, APE-507)"
 
 [[reference]]
+id = "f4_lap_bands"
+path = "data/targets/f4.toml"
+format = "file"
+kind = "mixed"
+about = "the F4's lap-time band at Zandvoort (pub, FIA F4 best laps) and its robot lap windows on every library track; the robot at the car's full grip must lap inside the band (APE-508)"
+
+[[reference]]
 id = "f4_manoeuvre_bands"
 path = "data/targets/manoeuvres/f4.toml"
 format = "file"
