@@ -198,7 +198,7 @@ Keys in time order. Each value holds until a later key sets it again;
 | `steer_deg` | steering-wheel angle [deg], left positive (stops a lane hold) |
 | `lane` | hold a lane: `"line"`, `"centre"`, `"kerb"` or metres left (pure pursuit 15 m ahead, with an integral term) |
 | `kerb_overlap` | for `lane = "kerb"`: the wheels on the kerb's side this far onto it [m] (0.3). The kerb lane is the racing line, blended onto the start's kerb over the 30 m before it and back by its end |
-| `speed`, `speed_share` | hold a speed with the pedals: m/s or `"line"` |
+| `speed`, `speed_share` | hold a speed with the pedals: m/s or `"line"`. A PI hold: it starts from 0.3 throttle and learns the throttle that holds the speed (1 per m/s short, learning 1 per m/s per s, not while the pedal is flat out or off), and brakes 0.2 per m/s over |
 | `robot` | true: the reference robot drives; false: the timeline again |
 | `shift_up_rpm`, `shift_down_rpm` | shift above / below these [rpm]; 0 never |
 | `reset` | once: car 0 put back at rest on the racing line where it is |
