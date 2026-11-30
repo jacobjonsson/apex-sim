@@ -31,7 +31,26 @@ approximation and robust; `minimum_time` (APE-232) refines it.
 (lateral grip against the line's curvature), then a forward pass
 (traction and engine power, less drag) and a backward pass (braking plus
 drag), each limited by the lateral grip the curvature already uses.
-Twice round the lap so the passes wrap.
+Twice round the lap so the passes wrap. Where the drive cannot hold the
+speed (a long fast corner whose grip leaves the driven axle too little for
+drag and cornering drag, or a climb at the top speed), the forward pass
+lets the car slow (APE-520); it used to hold the speed it had.
+
+**Cornering drag** (APE-460, APE-520). A cornering tire's force leans back
+by its slip angle, and a bias-ply tire's rolling loss grows with the force
+it carries (`hysteresis_force_share`), so where the power limits it the
+forward pass takes
+
+```text
+a_y * (slip(share) + rolling_0 + rolling_2 v^2)
+```
+
+off the drive (`GripLimits::cornering_drag`, `Scrub`): `slip` is the axles'
+slip angle (weighted by their weight share) at the share of the lateral
+grip the corner uses, a curve of `SCRUB_POINTS` (0, 0.1 .. 1) the plan's
+car measured; the rolling terms are the tires' speed-dependent rolling
+resistance times their hysteresis share. Where grip limits it, the
+friction circle already holds that force.
 
 **Hills and banking.** Grade takes `g sin(grade)` off the forward pass
 (uphill) and adds it to braking. The tires are pressed down by
