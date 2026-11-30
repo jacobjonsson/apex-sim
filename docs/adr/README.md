@@ -355,6 +355,7 @@ decision, change its record in the same commit.
 - [The A/B matches printed numbers by their line's template and reads old bases as they were](xtask/compare-metric-matching.md)
 - [The pinned DXC is unpacked beside its place and renamed in when complete](xtask/dxc-install.md)
 - [The envelope hashes frozen inputs with committed line endings and compares references without the trailing newline](xtask/envelope-input-digests.md)
+- [Each car's envelope, validation report and sensitivity come from files named by its id, and a saved reference's header fixes its cases](xtask/envelope-per-car.md)
 - [The perf gate's tolerances come from the spread measured between runs on an unchanged tree](xtask/perf-gate-tolerances.md)
 - [The refs check reads both registries, so dropping a reference from the list does not hide a change to it](xtask/refs-registry-union.md)
 - [cargo xtask test runs the test binaries side by side, slowest first, the GPU tests in one lane](xtask/run_tests-parallel-binaries.md)

@@ -110,12 +110,13 @@ PR, on two Windows runners and a Linux one side by side:
 
 - **Tests and references**: `cargo xtask verify --only test`, the
   workspace's tests and the governed references (`refs`).
-- **Clippy, FF1600 envelope, scenarios and properties**: `cargo xtask
-  verify --only clippy`, `cargo xtask envelope`, `drive scenario all
+- **Clippy, envelopes, scenarios and properties**: `cargo xtask
+  verify --only clippy`, `cargo xtask envelope --car ID` for every car
+  with a reference (`.github/scripts/envelopes.sh`), `drive scenario all
   --seeds 4` and `apex-props run all`. Each step runs even when the one
   before it failed.
 - **Linux headless tools**: `cargo xtask verify --only clippy,test,lap`,
-  `drive scenario all --seeds 4` and `cargo xtask envelope` on Linux, so
+  `drive scenario all --seeds 4` and every car's envelope on Linux, so
   the build off Windows doesn't rot ("Working without the PC" below).
 
 Each check writes its `cargo xtask report` to the run's summary page and
@@ -275,8 +276,10 @@ that is meant to alter the robot's laps updates the windows.
 Each file in `data/cars` is a car; `drive`, `drive preview`, `drive lap`,
 `drive bench` and `drive audio` take `--car FILE` (relative to `data/`),
 the menu's car screen lists them all, and `chassis-rig FILE` runs its
-handling tests on one (validation table for the FF1600,
-`validation::car_targets`).
+handling tests on one (validation table for a car with targets,
+`validation::car_targets`, `data/targets/validation/<car>.toml`).
+`cargo xtask envelope|validation|sensitivity --car ID` judge one car
+(ID the file's name without `_placeholder`; default `ff1600`).
 
 - `cars/ff1600_placeholder.toml`, the default and the only car: a
   Formula Ford 1600, no wings (sources in docs/VALIDATION.md).

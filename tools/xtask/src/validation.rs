@@ -1,3 +1,4 @@
+use super::car::{self, CarSpec};
 use super::envelope::{self, Entry, Reference};
 use super::{cargo, root, run_logged, read_log, tail};
 use apex_vehicle::provenance::{self, Kind, Provenance};
@@ -10,30 +11,39 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 const OUT: &str = "out/validation";
-const TRACE: &str = "data/validation/ff1600.toml";
-const LAP_TARGETS: &str = "data/targets/ff1600.toml";
-const ENVELOPE_RUN: &str = "out/envelope/run-1";
-const SENSITIVITY: &str = "out/sensitivity/sensitivity.json";
 const GRIP_LAP: &str = "lap_grip";
 
-const USAGE: &str = "usage: cargo xtask validation [--envelope] [--reference] [--no-lap]
+const USAGE: &str = "usage: cargo xtask validation [--car ID] [--envelope] [--reference] [--no-lap]
 
-  The FF1600's model-validation and uncertainty report: every number the
-  reference envelope measures, judged against its band, with the band's
-  basis, confidence, tolerance and traced sources, and the behaviours the
-  model has with no validated band (the gaps).
-  Reads the last `cargo xtask envelope` run (out/envelope/run-1) and runs
-  one robot lap at the car's full grip (`drive lap 3 --pace grip:1`) for
-  the published lap-time band.
-  --envelope   run `cargo xtask envelope` first
-  --reference  report on the approved reference's numbers
-               (data/reference/ff1600_v1.toml) instead of a run; no lap
+  A car's model-validation and uncertainty report (default the FF1600):
+  every number its reference envelope measures, judged against its band,
+  with the band's basis, confidence, tolerance and traced sources, and the
+  behaviours the model has with no validated band (the gaps).
+  Reads the car's last `cargo xtask envelope` run (out/envelope/<ID>/run-1)
+  and runs one robot lap at the car's full grip (`drive lap 3 --pace
+  grip:1`) for its lap-time band (data/targets/<ID>.toml).
+  --car ID     the car (its file's name without _placeholder; default ff1600)
+  --envelope   run `cargo xtask envelope --car ID` first
+  --reference  report on the reference's numbers
+               (data/reference/<ID>_v<N>.toml) instead of a run; no lap
   --no-lap     skip the grip lap (its band is listed, not judged)
 
-Results: out/validation/report.md and report.json. The behaviours, and
-the sources of bands whose files cannot cite the registry, are in
-data/validation/ff1600.toml. Exit 0 when nothing fails, 1 when a band
+Results: out/validation/<ID>/report.md and report.json. The behaviours,
+and the sources of bands whose files cannot cite the registry, are in
+data/validation/<ID>.toml. Exit 0 when nothing fails, 1 when a band
 fails or a source does not resolve.";
+
+fn trace_path(spec: &CarSpec) -> String {
+    format!("data/validation/{}.toml", spec.id)
+}
+
+fn lap_targets_path(spec: &CarSpec) -> String {
+    format!("data/targets/{}.toml", spec.id)
+}
+
+fn sensitivity_path(spec: &CarSpec) -> String {
+    format!("out/sensitivity/{}/sensitivity.json", spec.id)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Status {
@@ -161,6 +171,8 @@ impl Confidence {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TraceFile {
     pub(crate) car: String,
+    #[serde(skip)]
+    pub(crate) path: String,
     #[serde(default, rename = "trace")]
     pub(crate) traces: Vec<Trace>,
     #[serde(rename = "behaviour")]
@@ -226,6 +238,9 @@ pub(crate) struct Judged {
 
 #[derive(Debug)]
 pub(crate) struct Report {
+    pub(crate) title: String,
+    pub(crate) trace: String,
+    pub(crate) sensitivity: String,
     pub(crate) from: String,
     pub(crate) metrics: Vec<Judged>,
     pub(crate) behaviours: Vec<(Behaviour, Standing, Vec<usize>)>,
@@ -240,6 +255,13 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    let (id, args) = match car::parse_car(args) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("xtask validation: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     if let Some(bad) = args.iter().find(|a| !["--envelope", "--reference", "--no-lap"].contains(&a.as_str())) {
         eprintln!("xtask validation: unknown argument {bad}\n\n{USAGE}");
         return ExitCode::from(2);
@@ -250,58 +272,67 @@ pub(crate) fn main(args: &[String]) -> ExitCode {
         eprintln!("xtask validation: cannot enter {}: {e}", root.display());
         return ExitCode::FAILURE;
     }
-    let _ = fs::create_dir_all(OUT);
+    let spec = match CarSpec::resolve(&root, &id) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("xtask validation: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let out = format!("{OUT}/{}", spec.id);
+    let _ = fs::create_dir_all(&out);
     if flag("--envelope") {
-        println!("validation: running `cargo xtask envelope` first");
-        let log = format!("{OUT}/envelope.log");
+        println!("validation: running `cargo xtask envelope --car {}` first", spec.id);
+        let log = format!("{out}/envelope.log");
         let Ok(exe) = std::env::current_exe() else { return ExitCode::FAILURE };
-        if !run_logged(Command::new(exe).arg("envelope"), &log) {
+        if !run_logged(Command::new(exe).args(["envelope", "--car", &spec.id]), &log) {
             println!("validation: the envelope did not pass (log: {log}); reporting on its numbers anyway");
         }
     }
+    let envelope_run = format!("{}/run-1", envelope::out_dir(&spec.id));
     let (from, mut metrics) = if flag("--reference") {
-        match reference_metrics(&root) {
-            Ok(m) => (format!("the approved reference {} (working tree)", envelope::REFERENCE), m),
+        match reference_metrics(&root, &spec) {
+            Ok(m) => (format!("the approved reference {} (working tree)", spec.reference), m),
             Err(e) => {
                 eprintln!("xtask validation: {e}");
                 return ExitCode::FAILURE;
             }
         }
     } else {
-        match run_metrics(Path::new(ENVELOPE_RUN)) {
-            Ok(m) if !m.is_empty() => (format!("the last envelope run ({ENVELOPE_RUN})"), m),
+        match run_metrics(Path::new(&envelope_run)) {
+            Ok(m) if !m.is_empty() => (format!("the last envelope run ({envelope_run})"), m),
             Ok(_) | Err(_) => {
-                eprintln!("xtask validation: no envelope run in {ENVELOPE_RUN}: run `cargo xtask envelope` (or pass --envelope, or --reference)");
+                eprintln!("xtask validation: no envelope run in {envelope_run}: run `cargo xtask envelope --car {}` (or pass --envelope, or --reference)", spec.id);
                 return ExitCode::FAILURE;
             }
         }
     };
     let lap = !flag("--reference") && !flag("--no-lap");
-    match grip_lap(&root, lap) {
+    match grip_lap(&root, &spec, &out, lap) {
         Ok(found) => metrics.extend(found),
         Err(e) => {
             eprintln!("xtask validation: {e}");
             return ExitCode::FAILURE;
         }
     }
-    let report = match load_inputs(&root).and_then(|(trace, prov)| Ok(judge(&root, &from, metrics, &trace, &prov, params(&root.join("data"), &prov)?, estimates()))) {
-        Ok(r) => r,
+    let report = match load_inputs(&root, &spec).and_then(|(trace, prov)| Ok(judge(&root, &from, metrics, &trace, &prov, params(&root.join("data"), &prov)?, estimates(&spec)))) {
+        Ok(r) => Report { title: spec.title(), sensitivity: sensitivity_path(&spec), ..r },
         Err(e) => {
             eprintln!("xtask validation: {e}");
             return ExitCode::FAILURE;
         }
     };
     let md = markdown(&report);
-    let _ = fs::write(format!("{OUT}/report.md"), &md);
-    let _ = fs::write(format!("{OUT}/report.json"), serde_json::to_string_pretty(&to_json(&report)).unwrap_or_default());
+    let _ = fs::write(format!("{out}/report.md"), &md);
+    let _ = fs::write(format!("{out}/report.json"), serde_json::to_string_pretty(&to_json(&report)).unwrap_or_default());
     print!("{}", console(&report));
-    println!("report: {OUT}/report.md, {OUT}/report.json");
+    println!("report: {out}/report.md, {out}/report.json");
     if report.metrics.iter().any(|m| m.status == Status::Failing) || !report.problems.is_empty() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
-fn reference_metrics(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
-    let text = fs::read_to_string(root.join(envelope::REFERENCE)).map_err(|e| format!("{}: {e}", envelope::REFERENCE))?;
-    let r: Reference = toml::from_str(&text.replace("\r\n", "\n")).map_err(|e| format!("{}: {e}", envelope::REFERENCE))?;
+fn reference_metrics(root: &Path, spec: &CarSpec) -> Result<BTreeMap<String, Entry>, String> {
+    let text = fs::read_to_string(root.join(&spec.reference)).map_err(|e| format!("{}: {e}", spec.reference))?;
+    let r: Reference = toml::from_str(&text.replace("\r\n", "\n")).map_err(|e| format!("{}: {e}", spec.reference))?;
     Ok(r.metrics)
 }
 
@@ -316,21 +347,28 @@ fn run_metrics(dir: &Path) -> Result<BTreeMap<String, Entry>, String> {
     Ok(m)
 }
 
-fn grip_lap(root: &Path, run: bool) -> Result<BTreeMap<String, Entry>, String> {
-    let text = fs::read_to_string(root.join(LAP_TARGETS)).map_err(|e| format!("{LAP_TARGETS}: {e}"))?;
-    let targets: LapTargets = toml::from_str(&text).map_err(|e| format!("{LAP_TARGETS}: {e}"))?;
-    let band = targets.lap.iter().find(|b| b.track == envelope::TRACK).ok_or(format!("{LAP_TARGETS}: no [[lap]] band for {}", envelope::TRACK))?;
+fn grip_lap(root: &Path, spec: &CarSpec, out: &str, run: bool) -> Result<BTreeMap<String, Entry>, String> {
+    let lap_targets = lap_targets_path(spec);
+    let Ok(text) = fs::read_to_string(root.join(&lap_targets)) else {
+        println!("validation: no {lap_targets}: {} has no lap-time band, no grip lap", spec.title());
+        return Ok(BTreeMap::new());
+    };
+    let targets: LapTargets = toml::from_str(&text).map_err(|e| format!("{lap_targets}: {e}"))?;
+    let Some(band) = targets.lap.iter().find(|b| b.track == spec.track) else {
+        println!("validation: {lap_targets} has no [[lap]] band for {}, no grip lap", spec.track);
+        return Ok(BTreeMap::new());
+    };
     let mut value = None;
     if run {
-        let summary = format!("{OUT}/{GRIP_LAP}.json");
-        let log = format!("{OUT}/{GRIP_LAP}.log");
+        let summary = format!("{out}/{GRIP_LAP}.json");
+        let log = format!("{out}/{GRIP_LAP}.log");
         let _ = fs::remove_file(&summary);
         let laps = envelope::LAPS.to_string();
         let (air, road) = (envelope::AIR_C.to_string(), envelope::ROAD_C.to_string());
         print!("validation: a robot lap at the car's full grip (drive lap {laps} --pace grip:1) ... ");
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let mut cmd = cargo();
-        cmd.args(["run", "--release", "-q", "-p", "apex-drive", "--", "lap", &laps, "--pace", "grip:1", "--car", envelope::CAR, "--track", envelope::TRACK, "--ambient", &air, "--track-temp", &road, "--summary", &summary]);
+        cmd.args(["run", "--release", "-q", "-p", "apex-drive", "--", "lap", &laps, "--pace", "grip:1", "--car", &spec.car, "--track", &spec.track, "--ambient", &air, "--track-temp", &road, "--summary", &summary]);
         let ok = run_logged(&mut cmd, &log);
         let doc = fs::read_to_string(&summary).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
         match (ok, doc) {
@@ -341,7 +379,7 @@ fn grip_lap(root: &Path, run: bool) -> Result<BTreeMap<String, Entry>, String> {
             _ => return Err(format!("the grip lap failed (log: {log})\n{}", tail(&read_log(&log), 12))),
         }
     }
-    let source = format!("{LAP_TARGETS}: {}", band.source);
+    let source = format!("{lap_targets}: {}", band.source);
     let entry = if run {
         Entry { value, unit: "s".into(), case: GRIP_LAP.into(), min: Some(band.lap_s[0]), max: Some(band.lap_s[1]), basis: Some(band.basis.clone()), source: Some(source) }
     } else {
@@ -351,10 +389,19 @@ fn grip_lap(root: &Path, run: bool) -> Result<BTreeMap<String, Entry>, String> {
     Ok(BTreeMap::from([(format!("{GRIP_LAP}.best"), entry)]))
 }
 
-fn load_inputs(root: &Path) -> Result<(TraceFile, Provenance), String> {
+fn load_inputs(root: &Path, spec: &CarSpec) -> Result<(TraceFile, Provenance), String> {
     let data = root.join("data");
-    let text = fs::read_to_string(root.join(TRACE)).map_err(|e| format!("{TRACE}: {e}"))?;
-    let trace: TraceFile = toml::from_str(&text).map_err(|e| format!("{TRACE}: {e}"))?;
+    let path = trace_path(spec);
+    let trace = match fs::read_to_string(root.join(&path)) {
+        Ok(text) => TraceFile { path: path.clone(), ..toml::from_str(&text).map_err(|e| format!("{path}: {e}"))? },
+        Err(_) => {
+            println!("validation: no {path}: {} has no behaviours or traces listed", spec.title());
+            TraceFile { car: spec.car.clone(), path, traces: Vec::new(), behaviours: Vec::new() }
+        }
+    };
+    if trace.car != spec.car {
+        return Err(format!("{} is for {}, not {}", trace.path, trace.car, spec.car));
+    }
     let prov = Provenance::for_car(&data, &trace.car).ok_or(format!("no provenance file for {}", trace.car))??;
     Ok((trace, prov))
 }
@@ -363,8 +410,8 @@ fn params(data: &Path, prov: &Provenance) -> Result<BTreeMap<Kind, usize>, Strin
     Ok(provenance::audit(data, prov.clone())?.counts())
 }
 
-fn estimates() -> Vec<(String, f64)> {
-    let Some(doc) = fs::read_to_string(SENSITIVITY).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return Vec::new() };
+fn estimates(spec: &CarSpec) -> Vec<(String, f64)> {
+    let Some(doc) = fs::read_to_string(sensitivity_path(spec)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return Vec::new() };
     let mut v: Vec<(String, f64)> = doc["parameters"]
         .as_array()
         .into_iter()
@@ -466,11 +513,12 @@ fn status(e: &Entry, traced: bool, low: bool) -> Status {
 }
 
 pub(crate) fn judge(root: &Path, from: &str, metrics: BTreeMap<String, Entry>, trace: &TraceFile, prov: &Provenance, params: BTreeMap<Kind, usize>, estimates: Vec<(String, f64)>) -> Report {
+    let tr = &trace.path;
     let mut problems = Vec::new();
     for t in &trace.traces {
         for p in &t.metrics {
             if !metrics.keys().any(|k| matches(p, k)) {
-                problems.push(format!("{TRACE}: [[trace]] {p} matches no metric"));
+                problems.push(format!("{tr}: [[trace]] {p} matches no metric"));
             }
         }
     }
@@ -507,7 +555,7 @@ pub(crate) fn judge(root: &Path, from: &str, metrics: BTreeMap<String, Entry>, t
             let members: Vec<usize> = (0..judged.len()).filter(|&i| b.metrics.iter().any(|p| matches(p, &judged[i].key))).collect();
             for p in &b.metrics {
                 if !judged.iter().any(|j| matches(p, &j.key)) {
-                    problems.push(format!("{TRACE}: behaviour {:?}: {p} matches no metric", b.name));
+                    problems.push(format!("{tr}: behaviour {:?}: {p} matches no metric", b.name));
                 }
             }
             for &i in &members {
@@ -518,7 +566,7 @@ pub(crate) fn judge(root: &Path, from: &str, metrics: BTreeMap<String, Entry>, t
         })
         .collect();
     let orphans = (0..judged.len()).filter(|&i| !covered[i] && judged[i].status != Status::Unbanded).collect();
-    Report { from: from.into(), metrics: judged, behaviours, orphans, problems, params, estimates }
+    Report { title: car::DEFAULT_CAR.to_uppercase(), trace: trace.path.clone(), sensitivity: String::new(), from: from.into(), metrics: judged, behaviours, orphans, problems, params, estimates }
 }
 
 fn band(e: &Entry) -> String {
@@ -589,7 +637,7 @@ fn tally(r: &Report, members: &[usize]) -> String {
 
 fn console(r: &Report) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "validation of the FF1600 from {}:", r.from);
+    let _ = writeln!(s, "validation of the {} from {}:", r.title, r.from);
     for (st, n) in counts(r) {
         let _ = writeln!(s, "  {:<22} {n:>4} metrics", st.label());
     }
@@ -627,9 +675,9 @@ fn banded_table(s: &mut String, r: &Report, rows: &[&Judged]) {
 
 pub(crate) fn markdown(r: &Report) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "# FF1600 model validation and uncertainty\n");
-    let _ = writeln!(s, "From {}. `cargo xtask validation` (APE-338) writes this file; the behaviours and the sources of bands whose files cannot cite the registry are in `{TRACE}`.\n", r.from);
-    let _ = writeln!(s, "Every number the FF1600's reference envelope measures (`cargo xtask envelope`: chassis-rig, its manoeuvre suite, tire-rig, ffb-replay, `drive lap 3` at Zandvoort, the `ff1600_*` scenarios), and a robot lap at the car's full grip for the published lap-time band, judged as:\n");
+    let _ = writeln!(s, "# {} model validation and uncertainty\n", r.title);
+    let _ = writeln!(s, "From {}. `cargo xtask validation` (APE-338) writes this file; the behaviours and the sources of bands whose files cannot cite the registry are in `{}`.\n", r.from, r.trace);
+    let _ = writeln!(s, "Every number the {}'s reference envelope measures (`cargo xtask envelope`: chassis-rig, its manoeuvre suite, tire-rig, ffb-replay, `drive lap 3`, its scenarios), and a robot lap at the car's full grip for its lap-time band, judged as:\n", r.title);
     let _ = writeln!(s, "| Metrics | Count | Meaning |\n|---|---|---|");
     for (st, n) in counts(r) {
         let _ = writeln!(s, "| {} | {n} | {} |", st.label(), st.means());
@@ -658,7 +706,7 @@ pub(crate) fn markdown(r: &Report) -> String {
     for (title, st, note) in [
         ("Validated", Status::Validated, "Inside bands from the regulations, a publication or a physics identity, with their sources traced."),
         ("Weakly sourced", Status::Untraced, "Said to be published or regulated, but citing nothing that resolves, or sources of low confidence: closer to an estimate than a validation."),
-        ("Plausible only: not validated", Status::Plausible, "Inside bands we estimated for the class. They show the car is plausible, not that it is right: no real FF1600 has been measured doing this."),
+        ("Plausible only: not validated", Status::Plausible, "Inside bands we estimated for the class. They show the car is plausible, not that it is right: no real car of the class has been measured doing this."),
         ("Set for feel", Status::Feel, "Inside bands chosen for how the car drives."),
         ("Behaviour checks", Status::Behaviour, "Rules of the simulation and its scenarios, not claims about the real car."),
     ] {
@@ -703,9 +751,9 @@ pub(crate) fn markdown(r: &Report) -> String {
         let _ = writeln!(s, "| {} | {n} |", k.label());
     }
     if r.estimates.is_empty() {
-        let _ = writeln!(s, "\n`cargo xtask sensitivity` ranks the estimates by how much they move the lap and the targets; with its `{SENSITIVITY}` present this report lists the ten to measure first.\n");
+        let _ = writeln!(s, "\n`cargo xtask sensitivity` ranks the estimates by how much they move the lap and the targets; with its `{}` present this report lists the ten to measure first.\n", r.sensitivity);
     } else {
-        let _ = writeln!(s, "\nThe estimates that move the lap or a validation target most (`{SENSITIVITY}`, largest elasticity): measure these first.\n\n| Parameter | Largest elasticity |\n|---|---|");
+        let _ = writeln!(s, "\nThe estimates that move the lap or a validation target most (`{}`, largest elasticity): measure these first.\n\n| Parameter | Largest elasticity |\n|---|---|", r.sensitivity);
         for (name, e) in &r.estimates {
             let _ = writeln!(s, "| `{name}` | {e:.3} |");
         }
@@ -739,6 +787,7 @@ pub(crate) fn to_json(r: &Report) -> Value {
         })
     };
     json!({
+        "car": r.title,
         "from": r.from,
         "counts": counts(r).iter().map(|(k, v)| (k.label().to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
         "behaviour_counts": behaviour_counts(r).iter().map(|(k, v)| (k.label().to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
@@ -796,9 +845,12 @@ mod tests {
     #[test]
     fn the_approved_reference_is_fully_traced_and_covered() {
         let root = super::super::root();
-        let (trace, prov) = load_inputs(&root).expect("inputs");
-        let mut metrics = reference_metrics(&root).expect("reference");
-        metrics.extend(grip_lap(&root, false).expect("lap band"));
+        let spec = CarSpec::resolve(&root, car::DEFAULT_CAR).expect("the FF1600");
+        let (trace, prov) = load_inputs(&root, &spec).expect("inputs");
+        let mut metrics = reference_metrics(&root, &spec).expect("reference");
+        let lap = grip_lap(&root, &spec, "out/validation/test", false).expect("lap band");
+        assert_eq!(lap.len(), 1, "the FF1600 has a lap band at its track");
+        metrics.extend(lap);
         let r = judge(&root, "test", metrics, &trace, &prov, params(&root.join("data"), &prov).expect("params"), Vec::new());
         assert!(r.problems.is_empty(), "{:#?}", r.problems);
         let orphans: Vec<&str> = r.orphans.iter().map(|&i| r.metrics[i].key.as_str()).collect();

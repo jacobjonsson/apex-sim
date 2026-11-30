@@ -425,9 +425,7 @@ pub const BASES: [&str; 5] = ["reg", "pub", "inf", "est", "feel"];
 
 impl BandFile {
     pub fn load(data_dir: &Path, car_file: &str) -> Result<Option<Self>, String> {
-        let stem = Path::new(car_file).file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        let name = stem.strip_suffix("_placeholder").unwrap_or(stem);
-        let path = data_dir.join("targets").join("manoeuvres").join(format!("{name}.toml"));
+        let path = data_dir.join("targets").join("manoeuvres").join(format!("{}.toml", crate::params::car_id(car_file)));
         if !path.exists() {
             return Ok(None);
         }
@@ -439,10 +437,10 @@ impl BandFile {
         Ok(Some(file))
     }
 
-    pub fn bands(&self) -> Result<Vec<Band>, String> {
+    pub fn bands(&self, targets: &[validation::Target]) -> Result<Vec<Band>, String> {
         let mut out = Vec::new();
         for key in &self.from_validation {
-            let t = validation::FF1600_TARGETS
+            let t = targets
                 .iter()
                 .find(|t| validation_key(t.key) == Some(key.as_str()))
                 .ok_or_else(|| format!("from_validation: {key:?} is not a validation target"))?;
@@ -507,8 +505,8 @@ pub fn tire_bands(t: &TireCurves) -> Vec<Band> {
     .collect()
 }
 
-pub fn all_bands(suite: &Suite, file: &BandFile) -> Result<Vec<Band>, String> {
-    let mut bands = file.bands()?;
+pub fn all_bands(suite: &Suite, file: &BandFile, targets: &[validation::Target]) -> Result<Vec<Band>, String> {
+    let mut bands = file.bands(targets)?;
     if let Some(t) = &suite.tires {
         bands.extend(tire_bands(t).into_iter().filter(|b| !bands.iter().any(|o| o.metric == b.metric)).collect::<Vec<_>>());
     }
@@ -536,7 +534,8 @@ mod tests {
         let (a, b) = (run(&def), run(&def));
         assert!(a == b, "two runs of the suite differ");
         let file = BandFile::load(&data(), "cars/ff1600_placeholder.toml").expect("band file").expect("the FF1600 has a band file");
-        let checks = check(&a, &all_bands(&a, &file).expect("bands")).expect("every band is measured");
+        let targets = validation::car_targets(&data(), "cars/ff1600_placeholder.toml").expect("targets").expect("the FF1600 has targets");
+        let checks = check(&a, &all_bands(&a, &file, &targets).expect("bands")).expect("every band is measured");
         let failed: Vec<String> = checks
             .iter()
             .filter(|c| !c.passes())
@@ -555,7 +554,8 @@ mod tests {
 
     #[test]
     fn a_band_file_rejects_an_unknown_basis_and_a_duplicate() {
-        let bad = |extra: &str| toml::from_str::<BandFile>(&format!("car = \"x\"\n{extra}")).expect("parses").bands();
+        let targets = validation::car_targets(&data(), "cars/ff1600_placeholder.toml").expect("targets").expect("the FF1600 has targets");
+        let bad = |extra: &str| toml::from_str::<BandFile>(&format!("car = \"x\"\n{extra}")).expect("parses").bands(&targets);
         assert!(bad("[[band]]\nmetric = \"a\"\nrange = [0.0, 1.0]\nbasis = \"guess\"\nsource = \"s\"").is_err());
         assert!(bad("[[band]]\nmetric = \"a\"\nrange = [0.0, 1.0]\nbasis = \"est\"\nsource = \"s\"\n[[band]]\nmetric = \"a\"\nrange = [0.0, 1.0]\nbasis = \"est\"\nsource = \"s\"").is_err());
         assert!(bad("from_validation = [\"mass\"]").is_err());

@@ -23,11 +23,12 @@ regulation test. docs/VALIDATION.md has the targets and results.
   A driven front runs on a transverse engine's unequal half-shafts
   through CV joints (APE-218, `vehicle/validation-manoeuvre-methods.md`).
   The variants have their own
-  estimated targets (`validation::FWD_TARGETS`, `AWD_TARGETS`).
+  estimated targets (`validation::fwd_targets`, `awd_targets`), in code
+  since they belong to the code-built variants, not to a car file.
 - The validation table gives each target its basis: reg (class rules),
-  pub (published), est (our estimate). Only the FF1600 has targets
-  (`validation::car_targets`); another car skips the table. A FAIL
-  exits non-zero.
+  pub (published), inf, est (our estimate) or feel. A car's targets are
+  its `data/targets/validation/<id>.toml` (`validation::car_targets`,
+  APE-501); a car without one skips the table. A FAIL exits non-zero.
 - The full-pedal stop from 100 km/h is reported but not banded (since
   APE-375): the targets judge the best constant pedal's stop
   (`threshold_braking_100`, `_decel`).

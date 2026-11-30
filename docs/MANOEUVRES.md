@@ -43,7 +43,7 @@ The bands come from three places:
   `est`. Their reasoning was written down before the suite first ran,
   and they were not tuned to the car.
 - **`from_validation`.** These keys reuse a validation target
-  (`FF1600_TARGETS`, docs/VALIDATION.md) as it stands, so the band lives
+  (`data/targets/validation/<car>.toml`, docs/VALIDATION.md) as it stands, so the band lives
   in one place.
 - **The tire files' `[targets]`.** Peak μ is judged at the target load
   nearest the static corner load, as value ± tolerance.

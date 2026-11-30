@@ -33,7 +33,10 @@ the Kent's cylinders and displacement (S10), the fuel's density (S8) and
 the brake fluid's boiling points (S9). Everything else that shapes the
 handling (tires, suspension, inertias, brakes, engine curve) is estimated.
 
-The targets live in `crates/vehicle/src/validation.rs` (`FF1600_TARGETS`).
+The targets live in `data/targets/validation/ff1600.toml` (governed; APE-501
+moved them out of code): each car's are `data/targets/validation/<id>.toml`,
+the id being the car file's name without `_placeholder`, and the file's
+`car` names the car file.
 `cargo test -p apex-vehicle validation` fails when the car leaves a band, and
 `cargo run --release -p apex-chassis-rig` prints the table and exits non-zero
 on a FAIL.
@@ -41,16 +44,19 @@ on a FAIL.
 ## The validation report (APE-338)
 
 ```bash
-cargo xtask validation [--envelope] [--reference] [--no-lap]
+cargo xtask validation [--car ID] [--envelope] [--reference] [--no-lap]
 ```
 
-It judges every number the FF1600's reference envelope measures (the
-last `cargo xtask envelope` run, `out/envelope/run-1`; `--envelope` runs
+It judges every number a car's reference envelope measures (default the
+FF1600; the last `cargo xtask envelope --car ID` run,
+`out/envelope/<ID>/run-1`; `--envelope` runs
 it first, `--reference` takes the approved reference's numbers) and a
 robot lap at the car's full grip (`drive lap 3 --pace grip:1`) against
-the published lap-time band. It writes `out/validation/report.md` and
-`report.json` and fails when a band fails or a cited source does not
-resolve. Each metric gets:
+its lap-time band (`data/targets/<ID>.toml`). It writes
+`out/validation/<ID>/report.md` and `report.json` and fails when a band
+fails or a cited source does not resolve. A car with no
+`data/validation/<ID>.toml` gets the metrics without behaviours; one
+with no lap band gets no grip lap. Each metric gets:
 
 - a **status**: *failing*; *validated* (inside a reg, pub, inf or
   measured band whose sources resolve and are not of low confidence);

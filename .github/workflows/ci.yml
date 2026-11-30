@@ -84,12 +84,10 @@ jobs:
         shell: bash
         run: bash .github/scripts/check.sh "Clippy" out/verify/summary.json -- cargo xtask verify --only clippy
 
-      - name: cargo xtask envelope
+      - name: cargo xtask envelope, every car with a reference
         if: ${{ !cancelled() }}
         shell: bash
-        env:
-          DETAILS_MD: out/envelope/envelope.md
-        run: bash .github/scripts/check.sh "FF1600 envelope" out/envelope/result.json -- cargo xtask envelope
+        run: bash .github/scripts/envelopes.sh ""
 
       - name: drive scenario all --seeds 4
         if: ${{ !cancelled() }}
@@ -109,10 +107,10 @@ jobs:
           if-no-files-found: ignore
           path: |
             out/verify
-            out/envelope/*.md
-            out/envelope/*.json
-            out/envelope/*.log
-            out/envelope/run-*/*.log
+            out/envelope/*/*.md
+            out/envelope/*/*.json
+            out/envelope/*/*.log
+            out/envelope/*/run-*/*.log
             out/scenario
             out/props
             out/evidence
@@ -142,12 +140,10 @@ jobs:
         shell: bash
         run: bash .github/scripts/check.sh "Linux scenarios" out/scenario/result.json -- cargo run --release -p apex-drive -- scenario all --seeds 4
 
-      - name: cargo xtask envelope
+      - name: cargo xtask envelope, every car with a reference
         if: ${{ !cancelled() }}
         shell: bash
-        env:
-          DETAILS_MD: out/envelope/envelope.md
-        run: bash .github/scripts/check.sh "Linux FF1600 envelope" out/envelope/result.json -- cargo xtask envelope
+        run: bash .github/scripts/envelopes.sh "Linux "
 
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
@@ -157,9 +153,9 @@ jobs:
           if-no-files-found: ignore
           path: |
             out/verify
-            out/envelope/*.md
-            out/envelope/*.json
-            out/envelope/*.log
-            out/envelope/run-*/*.log
+            out/envelope/*/*.md
+            out/envelope/*/*.json
+            out/envelope/*/*.log
+            out/envelope/*/run-*/*.log
             out/scenario
             out/evidence

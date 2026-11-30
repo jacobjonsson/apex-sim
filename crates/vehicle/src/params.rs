@@ -380,6 +380,16 @@ pub struct CarDefinition {
     pub visual_model: Option<std::path::PathBuf>,
 }
 
+pub fn car_id(car_file: &str) -> &str {
+    let name = car_file.rsplit(['/', '\\']).next().unwrap_or(car_file);
+    let stem = name.strip_suffix(".toml").unwrap_or(name);
+    stem.strip_suffix("_placeholder").unwrap_or(stem)
+}
+
+pub fn car_file_for(data_dir: &Path, id: &str) -> Option<String> {
+    [format!("cars/{id}.toml"), format!("cars/{id}_placeholder.toml")].into_iter().find(|f| data_dir.join(f).is_file())
+}
+
 impl CarDefinition {
     pub fn load(data_dir: &Path, car_file: &str) -> Result<Self, String> {
         let read = |rel: &str| {

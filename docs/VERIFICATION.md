@@ -145,7 +145,7 @@ What verification judges against is listed in
 | `robot_lap_windows` | `data/targets/` (each car's `[[robot_lap]]` per track, APE-502) | baseline |
 | `gpu_budget` | `tools/drive/src/quality.rs` (`TARGET_HZ`, `GPU_SHARE`, `PASS_SHARES`) | policy |
 | `latency_targets` | `crates/core/src/latency.rs` | policy |
-| `ff1600_targets` | `crates/vehicle/src/validation.rs` (`FF1600_TARGETS`) | mixed ([reg], [pub], [est]) |
+| `ff1600_targets` | `data/targets/validation/ff1600.toml` | mixed ([reg], [pub], [est]) |
 | `scenario_specs` | `data/scenarios/` (each spec's `[[assert]]` bands, docs/SCENARIOS.md) | mixed (each assertion's `source`) |
 | `invariant_limits` | `crates/vehicle/src/invariants.rs` (`Limits`) | policy |
 | `property_tolerances` | `tools/props/src/lib.rs` (`PROPERTIES`: assumptions, tolerances) | policy |

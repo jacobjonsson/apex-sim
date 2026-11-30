@@ -1,4 +1,5 @@
 mod ab;
+mod car;
 mod comments;
 mod dxc;
 mod envelope;
@@ -22,7 +23,7 @@ const EVIDENCE: &str = "out/evidence";
 const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--long] [--envelope] [--save-baseline] [--only STEP[,STEP]] [--track ID] [--repeats N]
 
   steps: comments, clippy, test, build, lap, preview; with --perf also bench, perf;
-         with --long the long-run scenarios; with --envelope the FF1600's
+         with --long the long-run scenarios; with --envelope every car's
          reference envelope (`cargo xtask envelope`); always refs last
          (baselines and thresholds changed against main)
   --quick           comments, clippy, lap 1, preview 5 (no tests)
@@ -30,8 +31,9 @@ const USAGE: &str = "usage: cargo xtask verify [--quick] [--perf] [--long] [--en
                     this machine's baseline (data/perf/baseline.toml)
   --save-baseline   write this run's perf numbers as the machine's baseline
                     (working tree: needs review until approved on main)
-  --envelope        also the FF1600 reference envelope: the rigs, laps and
-                    scenarios against data/reference/ff1600_v1.toml (~2 min)
+  --envelope        also the reference envelope of every car that has one
+                    (data/reference/<id>_v<N>.toml): the rigs, laps and
+                    scenarios, `cargo xtask envelope --car ID` (~2.5 min a car)
   --only STEPS      just these steps (comma list)
   --track ID        lap, preview, bench and perf on this track
   --repeats N       perf previews for the medians (default 3)
@@ -57,16 +59,16 @@ Exit 0 pass, 1 fail, 3 needs review.
   two replayed trajectories step by step: the first divergence and each
   channel's delta against its tolerance (`cargo xtask trajectory --help`).
 
-       cargo xtask envelope [--twice] [--save] [--only CASE[,CASE]]
-  the FF1600's frozen validation cases against its reference envelope
-  (`cargo xtask envelope --help`).
+       cargo xtask envelope [--car ID] [--twice] [--save] [--only CASE[,CASE]]
+  a car's frozen validation cases (default the FF1600) against its
+  reference envelope (`cargo xtask envelope --help`).
 
-       cargo xtask sensitivity [--step F] [--cases CASE[,CASE]] [--kinds KIND[,KIND]] [--only TEXT[,TEXT]]
-  ranks the FF1600's parameters by how much each moves its lap time and
-  validation targets (`cargo xtask sensitivity --help`).
+       cargo xtask sensitivity [--car ID] [--step F] [--cases CASE[,CASE]] [--kinds KIND[,KIND]] [--only TEXT[,TEXT]]
+  ranks a car's parameters (default the FF1600) by how much each moves
+  its lap time and validation targets (`cargo xtask sensitivity --help`).
 
-       cargo xtask validation [--envelope] [--reference] [--no-lap]
-  the FF1600's model-validation and uncertainty report: every envelope
+       cargo xtask validation [--car ID] [--envelope] [--reference] [--no-lap]
+  a car's model-validation and uncertainty report: every envelope
   number with its band's basis, confidence and sources, and the gaps
   (`cargo xtask validation --help`).
 
@@ -314,42 +316,56 @@ fn verify(o: &Options) -> ExitCode {
 }
 
 fn envelope_step(log: &str) -> Outcome {
-    let result = "out/envelope/result.json";
-    let _ = fs::remove_file(result);
+    let cars = car::with_reference(&root());
+    if cars.is_empty() {
+        return Outcome::failed("envelope", log, "no car has a reference envelope (data/reference/<id>_v<N>.toml)");
+    }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("xtask"));
-    run_logged(Command::new(exe).arg("envelope"), log);
-    let report = match fs::read_to_string(result).map_err(|e| e.to_string()).and_then(|t| Report::from_json(&t)) {
-        Ok(r) => r,
-        Err(e) => return Outcome::failed("envelope", log, &format!("no {result}: {e}\n{}", tail(&read_log(log), 20))),
-    };
-    let not = |s: Status| report.checks.iter().filter(|c| c.status == s).collect::<Vec<_>>();
-    let (failed, review) = (not(Status::Fail), not(Status::NeedsReview));
-    let metrics: usize = report.checks.iter().filter_map(|c| c.details["metrics"].as_u64()).sum::<u64>() as usize;
-    let line = format!(
-        "{metrics} metrics, {} checks: {} pass, {} fail, {} need review",
-        report.checks.len(),
-        report.count(Status::Pass),
-        failed.len(),
-        review.len()
-    );
-    let failure = (!failed.is_empty()).then(|| {
-        failed.iter().map(|c| format!("{}: {}\n{}", c.id, c.summary, c.failure.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n")
-    });
-    let mut reasons: Vec<String> = review.iter().flat_map(|c| c.review.iter().take(5).map(move |r| format!("{}: {r}", c.id))).collect();
-    let total: usize = review.iter().map(|c| c.review.len()).sum();
-    if total > reasons.len() {
-        reasons.push(format!("... {} more in {result}", total - reasons.len()));
+    let (mut lines, mut failures, mut reasons, mut evidence, mut statuses) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), serde_json::Map::new());
+    let mut pass = true;
+    for id in &cars {
+        let dir = envelope::out_dir(id);
+        let result = format!("{dir}/result.json");
+        let car_log = if cars.len() == 1 { log.to_string() } else { format!("{OUT}/envelope-{id}.log") };
+        let _ = fs::remove_file(&result);
+        run_logged(Command::new(&exe).args(["envelope", "--car", id]), &car_log);
+        let report = match fs::read_to_string(&result).map_err(|e| e.to_string()).and_then(|t| Report::from_json(&t)) {
+            Ok(r) => r,
+            Err(e) => {
+                pass = false;
+                failures.push(format!("{id}: no {result}: {e}\n{}", tail(&read_log(&car_log), 20)));
+                lines.push(format!("{id}: no result"));
+                continue;
+            }
+        };
+        let not = |s: Status| report.checks.iter().filter(|c| c.status == s).collect::<Vec<_>>();
+        let (failed, review) = (not(Status::Fail), not(Status::NeedsReview));
+        let metrics: usize = report.checks.iter().filter_map(|c| c.details["metrics"].as_u64()).sum::<u64>() as usize;
+        lines.push(format!("{id}: {metrics} metrics, {} checks: {} pass, {} fail, {} need review", report.checks.len(), report.count(Status::Pass), failed.len(), review.len()));
+        pass &= failed.is_empty();
+        failures.extend(failed.iter().map(|c| format!("{id} {}: {}\n{}", c.id, c.summary, c.failure.as_deref().unwrap_or(""))));
+        let mut mine: Vec<String> = review.iter().flat_map(|c| c.review.iter().take(5).map(move |r| format!("{id} {}: {r}", c.id))).collect();
+        let total: usize = review.iter().map(|c| c.review.len()).sum();
+        if total > mine.len() {
+            mine.push(format!("... {} more in {result}", total - mine.len()));
+        }
+        reasons.extend(mine);
+        statuses.insert(id.clone(), json!({ "status": report.status.word(), "checks": report.checks.len() }));
+        evidence.extend([Artifact::new("summary", &result), Artifact::new("summary", format!("{dir}/envelope.md"))]);
+        if cars.len() > 1 {
+            evidence.push(Artifact::new("log", &car_log));
+        }
     }
     Outcome {
         name: "envelope",
-        pass: failed.is_empty(),
-        numbers: json!({ "status": report.status.word(), "checks": report.checks.len() }),
-        line,
+        pass,
+        numbers: json!({ "cars": statuses }),
+        line: lines.join("; "),
         log: log.into(),
-        failure,
-        evidence: vec![Artifact::new("summary", result), Artifact::new("summary", "out/envelope/envelope.md")],
+        failure: (!failures.is_empty()).then(|| failures.join("\n")),
+        evidence,
         review: reasons,
-        rerun: Some("cargo xtask envelope".into()),
+        rerun: Some(cars.iter().map(|id| format!("cargo xtask envelope --car {id}")).collect::<Vec<_>>().join("; ")),
         ..Outcome::default()
     }
 }
