@@ -182,8 +182,8 @@ fn case_commands(spec: &CarSpec, root: &Path) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("chassis".into(), s(&["cargo", "run", "--release", "-p", "apex-chassis-rig", "--", car, "--summary", "FILE"])),
         ("manoeuvres".into(), s(&["cargo", "run", "--release", "-p", "apex-chassis-rig", "--", "manoeuvres", car, "OUT_DIR", "--summary", "FILE"])),
-        ("tire_front".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", &front_tire, &front_wheel, "OUT_DIR", "--summary", "FILE"])),
-        ("tire_rear".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", &rear_tire, &rear_wheel, "OUT_DIR", "--summary", "FILE"])),
+        ("tire_front".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", &front_tire, &front_wheel, "OUT_DIR", "--car", car, "--summary", "FILE"])),
+        ("tire_rear".into(), s(&["cargo", "run", "--release", "-p", "apex-tire-rig", "--", &rear_tire, &rear_wheel, "OUT_DIR", "--car", car, "--summary", "FILE"])),
         ("hands_off".into(), s(&["cargo", "run", "--release", "-p", "apex-ffb-replay", "--", "hands-off", "--car", car, "--summary", "FILE"])),
         ("parking".into(), s(&["cargo", "run", "--release", "-p", "apex-ffb-replay", "--", "parking", "--car", car, "--summary", "FILE"])),
         ("lap".into(), s(&["cargo", "run", "--release", "-p", "apex-drive", "--", "lap", &laps, "--car", car, "--track", track, "--ambient", &air, "--track-temp", &road, "--summary", "FILE"])),
@@ -497,7 +497,7 @@ fn run_cases(o: &Options, exes: &Exes, k: usize, spec: &CarSpec, out: &str, root
             "manoeuvres" => (&exes.chassis, vec!["manoeuvres".into(), car.into(), format!("{dir}/manoeuvres"), "--summary".into(), summary.clone()]),
             "tire_front" | "tire_rear" => {
                 let (end, (tire, wheel)) = if *case == "tire_front" { ("front", &tires[0]) } else { ("rear", &tires[1]) };
-                (&exes.tire, vec![tire.clone(), wheel.clone(), format!("{dir}/tire-rig-{end}"), "--summary".into(), summary.clone()])
+                (&exes.tire, vec![tire.clone(), wheel.clone(), format!("{dir}/tire-rig-{end}"), "--car".into(), car.into(), "--summary".into(), summary.clone()])
             }
             "hands_off" => (&exes.ffb, vec!["hands-off".into(), "--car".into(), car.into(), "--summary".into(), summary.clone()]),
             "parking" => (&exes.ffb, vec!["parking".into(), "--car".into(), car.into(), "--summary".into(), summary.clone()]),

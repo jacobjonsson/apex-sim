@@ -12,7 +12,8 @@
 # the reasoning in its source line, set before the suite first ran on the
 # car. The validation-style bands (steady.max_lateral, braking.*,
 # acceleration.zero_to_100) are written here rather than taken
-# from_validation, which reads the FF1600's targets only.
+# from_validation: the manoeuvre suite's ramp runs at 80 km/h, the
+# validation table's (data/targets/validation/f4.toml) at 72 km/h.
 # The tires' peak friction is judged against each tire file's own [targets].
 # The longitudinal load transfers against m a h / L take each axle's
 # downforce out of its measured load at every sample (APE-514), so the

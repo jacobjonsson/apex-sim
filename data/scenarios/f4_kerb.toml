@@ -1,0 +1,89 @@
+# The F4's kerb strike (APE-509), as ff1600_kerb: the F4 through Tarzan, Zandvoort's first bend, its
+# right-hand wheels riding the raised apex kerb (kerb 1 of the lap's, 297
+# to 351 m: `drive scenario` prints which in the trace's header) at 80 % of
+# the robot's speed there. Before and after the kerb the car keeps to the
+# asphalt's edge on that side.
+name = "f4_kerb"
+about = "F4 through Tarzan at 80 % of the robot's speed, its right-hand wheels 0.4 m onto the raised apex kerb: rides it upright, off it by its end, no wheel on the grass"
+track = "zandvoort"
+car = "cars/f4.toml"
+limit = 20.0
+seeds = "the speed (+-0.5 m/s) and where it starts (+-5 m)"
+
+[start]
+kerb = 1
+into = -60.0
+offset = "line"
+speed = "line"
+speed_share = 0.8
+
+[start.jitter]
+into = 5.0
+speed = 0.5
+
+[[input]]
+t = 0.0
+lane = "kerb"
+kerb_overlap = 0.4
+speed = "line"
+speed_share = 0.8
+shift_up_rpm = 6450.0
+shift_down_rpm = 3500.0
+
+[stop]
+when = "progress >= 150"
+
+[[assert]]
+name = "rides the kerb"
+metric = "max"
+channel = "on_kerb"
+min = 1.0
+source = "policy"
+note = "the scenario happened: a wheel on the kerb"
+
+[[assert]]
+name = "wheels on the kerb, longest"
+metric = "max"
+channel = "on_kerb"
+unit = "count"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "peak wheel load"
+metric = "max"
+channel = "fz_max"
+unit = "N"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "peak bump-stop force"
+metric = "max"
+channel = "stop_force"
+unit = "N"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "upright"
+metric = "min"
+channel = "upright"
+min = 1.0
+source = "policy"
+
+[[assert]]
+name = "time with a wheel on the grass"
+metric = "duration"
+when = "off_track >= 1"
+max = 0.05
+unit = "s"
+source = "policy"
+note = "riding the kerb, not beyond it (a wheel may brush the grass where the kerb tapers at its ends)"
+
+[[assert]]
+name = "no spin"
+metric = "count"
+event = "spin"
+max = 0.0
+source = "policy"

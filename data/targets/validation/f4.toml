@@ -1,0 +1,114 @@
+# The F4's validation targets (APE-509): what `chassis-rig cars/f4.toml`
+# and `cargo xtask envelope --car f4` judge the car's validation table
+# against (docs/VALIDATION.md; the format is data/targets/validation/
+# ff1600.toml's).
+#
+# The F4 is a made-up car of the class: every band is an estimate (est)
+# from the shared spec sheet (APE-506) and the F4 class it stands for
+# (FIA Formula 4: ~570 kg with the driver, 1.4-1.6 l turbo fours of about
+# 120 kW, slicks, small wings and a flat floor), set before the targets
+# first ran on the car and wide enough for the class, not fitted to the
+# car's own numbers.
+#
+# This file is governed (data/verify/references.toml): a change needs review.
+
+car = "cars/f4.toml"
+
+[[target]]
+metric = "mass"
+name = "mass with driver"
+unit = "kg"
+min = 565.0
+max = 580.0
+basis = "est"
+source = "spec sheet: 570 kg with an 80 kg driver; FIA F4 cars run at a 570 kg minimum with the driver"
+
+[[target]]
+metric = "peak_power"
+name = "peak engine power"
+unit = "kW"
+min = 110.0
+max = 135.0
+basis = "est"
+source = "spec sheet: ~120 kW at 6250 rpm; F4-class 1.4-1.6 l turbo fours are quoted at 160-180 hp (119-134 kW)"
+
+[[target]]
+metric = "zero_to_100"
+name = "0-100 km/h"
+unit = "s"
+min = 3.3
+max = 4.5
+basis = "est"
+source = "F4 class: 0-100 km/h ~3.5-4.5 s, traction-limited off the line on 245 mm rear slicks, then the turbo's lag out of each shift"
+
+[[target]]
+metric = "max_lateral"
+name = "max steady lateral (ramp steer, 72 km/h)"
+unit = "g"
+min = 1.4
+max = 1.7
+basis = "est"
+source = "spec sheet: slicks at peak mu ~1.6 less their load sensitivity, with little downforce at 20 m/s (~240 N, 4 % of the weight)"
+
+[[target]]
+metric = "max_lateral_high_speed"
+name = "max steady lateral (ramp steer, 180 km/h)"
+unit = "g"
+min = 1.65
+max = 2.0
+basis = "est"
+source = "spec sheet: ClA ~1.0 puts ~1500 N (27 % of the weight) on the tires at 50 m/s; at mu ~1.6 less load sensitivity that is 1.7-1.9 g, the downforce the 72 km/h ramp does not see"
+
+[[target]]
+metric = "understeer_gradient"
+name = "understeer gradient (0.1-0.4 g)"
+unit = "deg/g"
+min = 0.0
+max = 1.5
+basis = "est"
+source = "mild understeer, a stable set-up, as the FF1600's band"
+
+[[target]]
+metric = "step_steer_rise"
+name = "step steer yaw rate 90% rise (90 km/h)"
+unit = "ms"
+min = 30.0
+max = 150.0
+basis = "est"
+source = "a light single-seater on short-relaxation slicks (0.25-0.30 m) answers the wheel within a tenth of a second or so"
+
+[[target]]
+metric = "step_steer_overshoot"
+name = "step steer yaw rate overshoot"
+unit = "%"
+min = 0.0
+max = 30.0
+basis = "est"
+source = "a well-damped yaw mode"
+
+[[target]]
+metric = "threshold_braking_100"
+name = "100-0 km/h, best constant pedal"
+unit = "m"
+min = 20.5
+max = 26.0
+basis = "est"
+source = "spec sheet: 100-0 km/h at a mean 1.5-1.9 g is 20.7-26.2 m, v^2 / (2 a); slicks, steel discs, no ABS"
+
+[[target]]
+metric = "threshold_decel"
+name = "mean decel 90-20 km/h, best constant pedal"
+unit = "g"
+min = 1.5
+max = 1.85
+basis = "est"
+source = "spec sheet: slicks at mu ~1.6-1.7 and a little downforce at 90 km/h (~370 N), no ABS"
+
+[[target]]
+metric = "top_speed"
+name = "top speed, full throttle from rest"
+unit = "km/h"
+min = 210.0
+max = 245.0
+basis = "est"
+source = "spec sheet: ~235 km/h at Zandvoort gearing; F4-class cars reach 220-240 km/h, drag-limited at ~120 kW on CdA 0.65-0.8"

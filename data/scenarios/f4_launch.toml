@@ -1,0 +1,58 @@
+# The F4's standing start on Zandvoort's main straight (APE-509), as
+# ff1600_launch: full throttle on the automatic clutch, upshifts 300 rpm
+# short of its 6750 rpm limiter (6450 rpm, as the chassis rig's 0-100 km/h,
+# validation::upshift_rpm), the steering holding the centreline.
+name = "f4_launch"
+about = "F4 standing start, full throttle, upshifts at 6450 rpm, 20 m into Zandvoort's main straight: 0-100 km/h"
+car = "cars/f4.toml"
+track = "zandvoort"
+limit = 15.0
+
+[start]
+straight = 0
+into = 20.0
+offset = "centre"
+speed = 0.0
+
+[[input]]
+t = 0.0
+throttle = 1.0
+lane = "centre"
+shift_up_rpm = 6450.0
+
+[stop]
+when = "speed_kmh >= 120"
+
+[[assert]]
+name = "0-100 km/h"
+metric = "time"
+to = "speed_kmh >= 100"
+min = 3.3
+max = 4.5
+unit = "s"
+source = "estimated"
+note = "F4 class ~3.5-4.5 s, traction-limited off the line; data/targets/validation/f4.toml zero_to_100"
+
+[[assert]]
+name = "0-60 km/h"
+metric = "time"
+to = "speed_kmh >= 60"
+unit = "s"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "drives straight"
+metric = "max"
+channel = "abs_offset"
+max = 0.5
+unit = "m"
+source = "policy"
+note = "the lane holder keeps a launch within half a metre of the centreline"
+
+[[assert]]
+name = "no spin"
+metric = "count"
+event = "spin"
+max = 0.0
+source = "policy"

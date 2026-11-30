@@ -588,8 +588,13 @@ fn validate(def: &CarDefinition, car_file: &str, targets: &[validation::Target],
         ("zero_to_100_launched", "s", m.zero_to_100_launched),
         ("understeer_speed_held", "deg/g", m.on_power.held),
         ("understeer_on_power", "deg/g", m.on_power.pulled),
+        ("max_lateral_high_speed", "g", m.high_speed_ramp.max_ay),
+        ("understeer_high_speed", "deg/g", m.high_speed_ramp.understeer_gradient),
+        ("top_speed", "km/h", m.top_speed * 3.6),
     ] {
-        metric(format!("validation.{name}"), unit, v);
+        if !targets.iter().any(|t| t.key.key() == name) {
+            metric(format!("validation.{name}"), unit, v);
+        }
     }
     println!(
         "  peak power at {:.0} rpm; steering torque {:.1} N m at 0.5 g, {:.1} N m at 1.0 g, peak {:.1} N m at {:.2} g (grip {:.2} g); step steer {:.1} N m",
@@ -606,6 +611,15 @@ fn validate(def: &CarDefinition, car_file: &str, targets: &[validation::Target],
     println!(
         "  understeer {:+.2} deg/g speed held, {:+.2} driving 0.25 g; rim torque holding it straight 0-100: mean {:+.2} N m, peak {:.2}",
         m.on_power.held, m.on_power.pulled, m.torque_steer.mean, m.torque_steer.peak
+    );
+    println!(
+        "  max steady lateral {:.2} g at {:.0} m/s, {:.2} g at {:.0} m/s (understeer {:+.2} deg/g there); top speed {:.1} km/h, full throttle from rest",
+        m.ramp.max_ay,
+        validation::RAMP_STEER_SPEED,
+        m.high_speed_ramp.max_ay,
+        validation::HIGH_SPEED_RAMP_STEER_SPEED,
+        m.high_speed_ramp.understeer_gradient,
+        m.top_speed * 3.6
     );
     if failed > 0 {
         return Err(format!("{failed} validation target(s) failed").into());
