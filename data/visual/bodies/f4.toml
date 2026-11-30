@@ -20,10 +20,14 @@ at = [0.35, 0.0, -0.06]
 
 # The wheel 6 cm nearer the driver and 10 cm higher than the FF1600's, as
 # a reclined single-seater driver holds it: its display and shift lights
-# clear of the visor's lower edge.
+# clear of the visor's lower edge. Its two suede grips run round the rim's
+# circle from 48 to 132 deg off its top, each side; the hands hold their
+# middles at every steering angle and never let go, as a driver of a
+# wheel with grips does.
 [cockpit]
 kit = "display"
 wheel = [-0.06, 0.10]
+grips_deg = [48.0, 132.0]
 
 [mirrors]
 face = [0.43, 0.475, 0.71]
@@ -31,11 +35,14 @@ half = [0.05, 0.022]
 aim = [-1.0, 0.06, -0.02]
 stalk_from = [0.46, 0.33, 0.66]
 
-# The front rockers inside the nose, the rear dampers laid inboard on the
-# gearbox, under the engine cover.
+# The front rockers inside the nose (y, height of the pivot; m, the left
+# side). At the rear, pushrods from the lower wishbones to rockers on the
+# gearbox (rear_rocker, the pivot), the dampers lying forward from them
+# along the gearbox's top, inside the engine cover (APE-518); a car with
+# coil-overs from the wishbones gives rear_spring_top instead.
 [suspension]
 front_rocker = [0.12, 0.40]
-rear_spring_top = [0.13, 0.40]
+rear_rocker = [0.08, 0.32]
 
 # One pipe from the engine's right, rising to a single tailpipe over the
 # crash structure, under the rear wing.

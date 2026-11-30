@@ -160,3 +160,19 @@ about = "the F4 driver's view down the main straight: halo, the display wheel an
 car = "cars/f4.toml"
 at = { s = 4150 }
 camera = { kind = "cockpit" }
+
+[[scene]]
+name = "f4_hands_lock"
+about = "the F4's driver at half a turn of lock to the left, from above the left sidepod: both hands on the display wheel's grips, the arms crossed (APE-518)"
+car = "cars/f4.toml"
+at = { s = 4200, steer_deg = 180 }
+camera = { kind = "orbit", bearing_deg = 30, distance = 0.9, height = 0.75, target = [0.39, 0.0, 0.33] }
+size = [960, 720]
+
+[[scene]]
+name = "f4_rear_corner"
+about = "the F4's right rear corner from behind and above: pushrod into the engine cover, dampers hidden inside it, wishbones, driveshaft (APE-518)"
+car = "cars/f4.toml"
+at = { s = 4200 }
+camera = { kind = "orbit", bearing_deg = 200, distance = 2.6, height = 0.6, target = [-1.15, 0.0, 0.0] }
+size = [960, 720]

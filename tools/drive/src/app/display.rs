@@ -96,7 +96,7 @@ impl ShotView {
         match *self {
             ShotView::Live => None,
             ShotView::Cockpit | ShotView::CockpitPosed(_) => Some(shape.cockpit_camera(s, fov, head)),
-            ShotView::HandsPosed(_) => Some(shape.orbit_camera(s, fov, 0.5, 0.8, 0.75, Vec3::new(0.10, 0.0, 0.58 - shape.cg_height()))),
+            ShotView::HandsPosed(_) => Some(shape.orbit_camera(s, fov, 0.5, 0.8, 0.75, shape.steering_wheel() - Vec3::new(0.0, 0.0, shape.cg_height()))),
             ShotView::Fixed(c) => Some(c),
             ShotView::Orbit { bearing, distance, height, target } | ShotView::Sparks { bearing, distance, height, target } => {
                 Some(shape.orbit_camera(s, fov, bearing, distance, height, target))

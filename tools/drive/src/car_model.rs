@@ -1,5 +1,5 @@
 use apex_core::fmath::PortableMath;
-use crate::body::{Body, Finish, LiveryPlaces, Part as BodyPart, Plate, Rims, Tubes, Wing};
+use crate::body::{Body, Finish, LiveryPlaces, Part as BodyPart, Plate, RearSpring, Rims, Tubes, Wing};
 use crate::livery::{WEAR_LAYER, paint_material, suit_material, tire_material};
 use crate::skin::{self, Layout};
 use crate::visual::{MirrorFace, Shading};
@@ -194,9 +194,8 @@ impl CarModel {
         link(disc, disc + out * DISC_THICKNESS, DISC_RADIUS, Part::Disc);
 
         let mount = lbj + (lower_in - lbj) * 0.12 + Vec3::new(0.0, 0.0, 0.015);
-        let spring = if front {
-            let (ky, kz) = self.body.suspension.front_rocker;
-            let k = (s * ky, kz);
+        let rocker = |k: (f64, f64), lie: Lie, link: &mut dyn FnMut(Vec3, Vec3, f64, Part), joints: &mut Fixed<(Vec3, f64), CORNER_JOINTS>| {
+            let k = (s * k.0, k.1);
             let (ra, rb) = (0.07, 0.06);
             let rest = self.linkage(corner, 0.0);
             let rest_mount = Vec3::new(ax, d.y + rest.lower_ball_joint.0, rest.lower_ball_joint.1);
@@ -214,12 +213,21 @@ impl CarModel {
             link(k3, b3, 0.012, Part::Arm);
             joints.push((k3, 0.02));
             let b_rest = add2(k, scale2(rot2(unit2(sub2(a0, k)), s * FRAC_PI_2), rb));
-            let along = rot2(unit2(sub2(b_rest, k)), s * FRAC_PI_2);
-            let along = if along.1 > 0.0 { scale2(along, -1.0) } else { along };
-            let foot = add2(b_rest, scale2(along, 0.20));
-            let top = Vec3::new(ax - 0.04, foot.0, foot.1);
+            let top = match lie {
+                Lie::Across => {
+                    let along = rot2(unit2(sub2(b_rest, k)), s * FRAC_PI_2);
+                    let along = if along.1 > 0.0 { scale2(along, -1.0) } else { along };
+                    let foot = add2(b_rest, scale2(along, 0.20));
+                    Vec3::new(ax - 0.04, foot.0, foot.1)
+                }
+                Lie::Forward => Vec3::new(ax + ROCKER_DAMPER_LENGTH, b_rest.0, b_rest.1),
+            };
             link(b3, top, 0.006, Part::Rod);
             link(b3 + (top - b3) * 0.45, top, 0.02, Part::Damper);
+            (b3, top)
+        };
+        let spring = if front {
+            let spring = rocker(self.body.suspension.front_rocker, Lie::Across, &mut link, &mut joints);
 
             if tie_rod.is_none() {
                 let z = 0.19;
@@ -228,14 +236,19 @@ impl CarModel {
                 link(self.kingpin_at(corner, w.travel, z), arm_end, 0.012, Part::Upright);
                 link(arm_end, Vec3::new(ax + 0.11, s * 0.20 + shift, z), 0.009, Part::Rod);
             }
-            (b3, top)
+            spring
         } else {
-            let (ty, tz) = self.body.suspension.rear_spring_top;
-            let top = Vec3::new(ax, s * ty, tz);
-            link(mount, top, 0.007, Part::Rod);
-            link(mount + (top - mount) * 0.45, top, 0.022, Part::Damper);
-            link(top, Vec3::new(ax, s * 0.12, tz), 0.016, Part::Frame);
-            joints.push((top, 0.02));
+            let spring = match self.body.suspension.rear() {
+                RearSpring::Rocker(k) => rocker(k, Lie::Forward, &mut link, &mut joints),
+                RearSpring::Top((ty, tz)) => {
+                    let top = Vec3::new(ax, s * ty, tz);
+                    link(mount, top, 0.007, Part::Rod);
+                    link(mount + (top - mount) * 0.45, top, 0.022, Part::Damper);
+                    link(top, Vec3::new(ax, s * 0.12, tz), 0.016, Part::Frame);
+                    joints.push((top, 0.02));
+                    (mount, top)
+                }
+            };
             let inboard = Vec3::new(ax, s * 0.11, self.radius[a]);
             link(inboard, centre, 0.016, Part::Shaft);
             joints.push((inboard, 0.035));
@@ -243,7 +256,7 @@ impl CarModel {
             if tie_rod.is_none() {
                 link(lbj + Vec3::new(-0.10, 0.0, 0.04), lower_in + Vec3::new(-0.20, 0.0, 0.04), 0.009, Part::Arm);
             }
-            (mount, top)
+            spring
         };
         if let Some((inner, outer)) = tie_rod {
             links.push(Link { a: self.kingpin_at(corner, w.travel, outer.z), b: outer, radius: 0.012, part: Part::Upright });
@@ -261,6 +274,13 @@ impl CarModel {
 }
 
 const SPRING_SPAN: f64 = 0.6;
+const ROCKER_DAMPER_LENGTH: f64 = 0.20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lie {
+    Across,
+    Forward,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -281,7 +301,7 @@ pub struct Link {
     pub part: Part,
 }
 
-pub const CORNER_LINKS: usize = 18;
+pub const CORNER_LINKS: usize = 19;
 pub const CORNER_JOINTS: usize = 11;
 
 #[derive(Debug, Clone, Copy)]
@@ -1281,6 +1301,11 @@ impl CarMeshes {
         self.eye
     }
 
+    pub fn steering_wheel(&self) -> Vec3 {
+        let body = &self.model.body;
+        crate::cockpit::WHEEL_CENTRE + body.driver.at() + body.cockpit.wheel_shift()
+    }
+
     pub fn mirror_face(&self) -> Vec3 {
         match &self.look.mirrors {
             Some(m) => m[0].0.centre,
@@ -1398,7 +1423,7 @@ impl CarMeshes {
             out.push(MeshInstance::new(id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
         }
         let at = m.body.driver.at();
-        for (arm, forearm) in crate::arms::pose(s.steering_wheel_angle, m.body.cockpit.wheel_shift()).into_iter().zip(ids.forearms) {
+        for (arm, forearm) in crate::arms::pose(s.steering_wheel_angle, m.body.cockpit.hold(), m.body.cockpit.wheel_shift()).into_iter().zip(ids.forearms) {
             out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder + at), q * arm.upper_arm(), SUIT));
             out.push(MeshInstance::new(forearm, world(arm.elbow + at), q * arm.forearm, SLEEVE_AND_GLOVE));
         }
@@ -1891,9 +1916,10 @@ mod tests {
 
     #[test]
     fn the_corners_fit_their_parts() {
-        let m = model();
         let mut most = (0, 0);
-        for i in 0..4 {
+        for (_, d) in every_car() {
+            let m = CarModel::new(&d).unwrap();
+            for i in 0..4 {
             let count = |travel: f64, steer: f64| {
                 let w = [wheel(travel, 0.02, steer, 1.0); 4];
                 let p = m.corner_parts(i, &w);
@@ -1904,6 +1930,7 @@ mod tests {
                 assert_eq!(count(travel, steer), n, "corner {i}");
             }
             most = (most.0.max(n.0), most.1.max(n.1));
+            }
         }
         assert_eq!(most, (CORNER_LINKS, CORNER_JOINTS));
     }
@@ -2078,5 +2105,37 @@ mod tests {
         let (hc, hr) = HELMET;
         let helmet = px(hc.x, 0.0, hc.z + hr);
         assert!(helmet[0] > 150 && i32::from(helmet[2]) < i32::from(helmet[0]) - 70, "helmet {helmet:?}");
+    }
+
+    fn inside_loft(rows: &[[f64; 5]], y0: f64, p: Vec3) -> bool {
+        let mut rows = rows.to_vec();
+        rows.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let lofted = sections(&rows);
+        let s = section_at(&lofted, p.x);
+        (lofted[0].x..=lofted[lofted.len() - 1].x).contains(&p.x) && p.z > s.bottom && p.z < s.top && (p.y - y0).abs() < loft_side(&lofted, p.x, p.z)
+    }
+
+    #[test]
+    fn the_f4s_rear_dampers_lie_inside_its_engine_cover() {
+        let d = CarDefinition::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"), "cars/f4.toml").unwrap();
+        let m = CarModel::new(&d).unwrap();
+        let cover = m.body.first_loft(Finish::EngineCover).expect("an engine cover");
+        for travel in [-0.04, 0.0, 0.04] {
+            for corner in [2, 3] {
+                let mut wheels = [WheelState::default(); 4];
+                wheels[corner] = wheel(travel, 0.0, 0.0, 0.0);
+                let parts = m.corner_parts(corner, &wheels);
+                let dampers: Vec<&Link> = parts.links.iter().filter(|l| l.part == Part::Damper).collect();
+                assert_eq!(dampers.len(), 1);
+                let (a, b) = parts.spring;
+                let r = dampers[0].radius;
+                for k in 0..=10 {
+                    let p = a + (b - a) * (f64::from(k) / 10.0);
+                    for edge in [Vec3::new(0.0, r * p.y.signum(), 0.0), Vec3::new(0.0, 0.0, r), Vec3::new(0.0, 0.0, -r)] {
+                        assert!(inside_loft(&cover.sections, cover.y, p + edge), "corner {corner}, travel {travel}: the damper at {p:?} outside the engine cover");
+                    }
+                }
+            }
+        }
     }
 }
