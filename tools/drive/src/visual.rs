@@ -417,8 +417,8 @@ mod tests {
 
     fn node(name: &str, parent: Option<usize>, at: Vec3, scale: f64, solid: bool) -> Node {
         let linear = Mat3::from_rows(Vec3::new(scale, 0.0, 0.0), Vec3::new(0.0, scale, 0.0), Vec3::new(0.0, 0.0, scale));
-        let primitives = if solid { vec![Primitive { mesh: cuboid(Vec3::new(0.1, 0.1, 0.1)), material: None }] } else { Vec::new() };
-        Node { name: name.into(), parent, local: Affine { linear, translation: at }, primitives }
+        let primitives = if solid { vec![Primitive { mesh: cuboid(Vec3::new(0.1, 0.1, 0.1)), material: None, influences: None }] } else { Vec::new() };
+        Node { name: name.into(), parent, local: Affine { linear, translation: at }, primitives, skin: None }
     }
 
     fn cockpit_model(lights: usize) -> Gltf {

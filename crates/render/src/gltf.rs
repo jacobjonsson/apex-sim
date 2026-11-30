@@ -1,5 +1,6 @@
 use crate::json::Json;
 use crate::png::{Image, decode_png};
+use crate::skin::{INFLUENCES, Influence};
 use crate::{Mesh, MeshVertex, decode_jpeg};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
 
@@ -8,6 +9,14 @@ pub struct Gltf {
     pub nodes: Vec<Node>,
     pub materials: Vec<GltfMaterial>,
     pub images: Vec<Image>,
+    pub skins: Vec<Skin>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Skin {
+    pub name: String,
+    pub joints: Vec<usize>,
+    pub inverse_bind: Vec<Affine>,
 }
 
 #[derive(Debug, Clone)]
@@ -16,12 +25,14 @@ pub struct Node {
     pub parent: Option<usize>,
     pub local: Affine,
     pub primitives: Vec<Primitive>,
+    pub skin: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Primitive {
     pub mesh: Mesh,
     pub material: Option<usize>,
+    pub influences: Option<Vec<Influence>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -203,7 +214,11 @@ impl Gltf {
                 None => Vec::new(),
             };
             let name = n.get("name").and_then(Json::as_str).map(str::to_string).unwrap_or_else(|| format!("node{k}"));
-            nodes.push(Node { name, parent: None, local: node_pose(n)?, primitives });
+            let skin = n.get("skin").and_then(Json::as_usize);
+            if skin.is_some() && primitives.iter().any(|p| p.influences.is_none()) {
+                return Err(format!("glTF: node {name} has a skin but a primitive without joints and weights"));
+            }
+            nodes.push(Node { name, parent: None, local: node_pose(n)?, primitives, skin });
         }
         for (k, n) in nodes_json.iter().enumerate() {
             for c in n.get("children").map(Json::items).unwrap_or(&[]) {
@@ -224,7 +239,21 @@ impl Gltf {
                 p = nodes[q].parent;
             }
         }
-        Ok(Gltf { nodes, materials, images })
+        let skins = j.get("skins").map(Json::items).unwrap_or(&[]).iter().enumerate().map(|(k, s)| file.skin(k, s, nodes.len())).collect::<Result<Vec<_>, _>>()?;
+        for (k, n) in nodes.iter().enumerate() {
+            let Some(s) = n.skin else { continue };
+            let skin = skins.get(s).ok_or_else(|| format!("glTF: node {k} names skin {s}, which is not there"))?;
+            let most = n.primitives.iter().flat_map(|p| p.influences.iter().flatten()).flat_map(|i| i.joints.iter().zip(i.weights).filter(|(_, w)| *w > 0.0).map(|(j, _)| *j)).max();
+            if most.is_some_and(|j| usize::from(j) >= skin.joints.len()) {
+                return Err(format!("glTF: node {} uses joint {} of its skin's {}", n.name, most.unwrap_or(0), skin.joints.len()));
+            }
+        }
+        Ok(Gltf { nodes, materials, images, skins })
+    }
+
+    pub fn skin_pose(&self, skin: usize, world: impl Fn(usize) -> Affine) -> Vec<Affine> {
+        let s = &self.skins[skin];
+        s.joints.iter().zip(&s.inverse_bind).map(|(&j, ib)| world(j).then(ib)).collect()
     }
 
     pub fn find(&self, name: &str) -> Option<usize> {
@@ -258,7 +287,7 @@ impl Gltf {
                         t.swap(1, 2);
                     }
                 }
-                Primitive { mesh, material: p.material }
+                Primitive { mesh, material: p.material, influences: p.influences.clone() }
             })
             .collect()
     }
@@ -367,7 +396,8 @@ impl File<'_> {
             Some("VEC2") => 2,
             Some("VEC3") => 3,
             Some("VEC4") => 4,
-            t => return Err(format!("glTF: accessor {k}: type {t:?} (scalars and vectors only)")),
+            Some("MAT4") => 16,
+            t => return Err(format!("glTF: accessor {k}: type {t:?} (scalars, vectors and 4x4 matrices only)")),
         };
         let view = a.get("bufferView").and_then(Json::as_usize).ok_or_else(|| format!("glTF: accessor {k} has no buffer view"))?;
         let (data, stride) = self.view(view)?;
@@ -484,7 +514,55 @@ impl File<'_> {
         if material.is_some_and(|m| m >= materials) {
             return Err("glTF: a primitive names a material that is not there".into());
         }
-        Ok(Primitive { mesh: Mesh { vertices, indices }, material })
+        if attrs.get("JOINTS_1").is_some() || attrs.get("WEIGHTS_1").is_some() {
+            return Err(format!("glTF: more than {INFLUENCES} joints a vertex (JOINTS_1): limit the influences to {INFLUENCES} when exporting"));
+        }
+        let influences = match (attr("JOINTS_0")?, attr("WEIGHTS_0")?) {
+            (None, None) => None,
+            (Some(j), Some(w)) => {
+                if j.components != INFLUENCES || w.components != INFLUENCES || j.count != n || w.count != n || !matches!(j.component, 5121 | 5123) {
+                    return Err("glTF: JOINTS_0 and WEIGHTS_0 must be four unsigned bytes or shorts and four weights per vertex".into());
+                }
+                Some(
+                    (0..n)
+                        .map(|i| Influence { joints: std::array::from_fn(|c| j.get(i, c) as u16), weights: std::array::from_fn(|c| w.get(i, c) as f32) })
+                        .collect(),
+                )
+            }
+            _ => return Err("glTF: a primitive has joints without weights, or weights without joints".into()),
+        };
+        Ok(Primitive { mesh: Mesh { vertices, indices }, material, influences })
+    }
+
+    fn skin(&self, k: usize, s: &Json, nodes: usize) -> Result<Skin, String> {
+        let joints: Vec<usize> = s
+            .get("joints")
+            .map(Json::items)
+            .unwrap_or(&[])
+            .iter()
+            .map(|j| j.as_usize().filter(|&j| j < nodes).ok_or_else(|| format!("glTF: skin {k} names a joint that is not a node")))
+            .collect::<Result<_, _>>()?;
+        if joints.is_empty() || joints.len() > crate::skin::MAX_JOINTS {
+            return Err(format!("glTF: skin {k} has {} joints (1 ..= {})", joints.len(), crate::skin::MAX_JOINTS));
+        }
+        let inverse_bind = match s.get("inverseBindMatrices").and_then(Json::as_usize) {
+            None => vec![Affine::IDENTITY; joints.len()],
+            Some(a) => {
+                let a = self.accessor(a)?;
+                if a.components != 16 || a.count != joints.len() || a.component != 5126 {
+                    return Err(format!("glTF: skin {k}'s inverse bind matrices must be one float 4x4 matrix per joint"));
+                }
+                (0..a.count)
+                    .map(|i| {
+                        let m: [f64; 16] = std::array::from_fn(|c| a.get(i, c));
+                        let lin = std::array::from_fn(|r| std::array::from_fn(|c| m[4 * c + r]));
+                        Affine { linear: axes_mat(lin), translation: axes([m[12], m[13], m[14]]) }
+                    })
+                    .collect()
+            }
+        };
+        let name = s.get("name").and_then(Json::as_str).unwrap_or("").to_string();
+        Ok(Skin { name, joints, inverse_bind })
     }
 }
 
@@ -652,6 +730,130 @@ pub(crate) mod tests {
         let back = w.inverse().unwrap().then(&w);
         for v in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(0.3, -2.0, 5.0)] {
             assert!(close(back.transform_point(v), v));
+        }
+    }
+
+    fn skinned_file(extra_attributes: &str, joints_of_far_end: u8) -> Vec<u8> {
+        let pos = f32s(&[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
+        let nrm = f32s(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        let joints: Vec<u8> = [0, joints_of_far_end, joints_of_far_end, 0].iter().flat_map(|&j| [j, 0, 0, 0]).collect();
+        let weights = f32s(&[1.0, 0.0, 0.0, 0.0, 0.75, 0.25, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let idx: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let mut ibm = vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        ibm.extend([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 1.0]);
+        let ibm = f32s(&ibm);
+        let mut bin = Vec::new();
+        let mut views = Vec::new();
+        for part in [&pos, &nrm, &joints, &weights, &idx, &ibm] {
+            views.push(format!(r#"{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#, bin.len(), part.len()));
+            bin.extend(part.iter());
+            bin.resize(bin.len().next_multiple_of(4), 0);
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},
+            "nodes":[{{"name":"arm","mesh":0,"skin":0}},{{"name":"shoulder","children":[2]}},{{"name":"elbow","translation":[1,0,0]}}],
+            "skins":[{{"name":"rig","joints":[1,2],"inverseBindMatrices":5}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3{extra_attributes}}},"indices":4}}]}}],
+            "buffers":[{{"byteLength":{}}}],"bufferViews":[{}],
+            "accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},
+              {{"bufferView":2,"componentType":5121,"count":4,"type":"VEC4"}},{{"bufferView":3,"componentType":5126,"count":4,"type":"VEC4"}},
+              {{"bufferView":4,"componentType":5123,"count":6,"type":"SCALAR"}},{{"bufferView":5,"componentType":5126,"count":2,"type":"MAT4"}}]}}"#,
+            bin.len(),
+            views.join(",")
+        );
+        glb(&json, &bin)
+    }
+
+    #[test]
+    fn reads_a_skin_its_joints_and_weights_in_the_sims_axes() {
+        let g = Gltf::parse_glb(&skinned_file("", 1)).unwrap();
+        let arm = g.find("arm").unwrap();
+        assert_eq!(g.nodes[arm].skin, Some(0));
+        let skin = &g.skins[0];
+        assert_eq!((skin.name.as_str(), skin.joints.clone()), ("rig", vec![g.find("shoulder").unwrap(), g.find("elbow").unwrap()]));
+        assert!((skin.inverse_bind[1].translation - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-9);
+        let p = &g.nodes[arm].primitives[0];
+        let inf = p.influences.as_ref().unwrap();
+        assert_eq!(inf[1], Influence { joints: [1, 0, 0, 0], weights: [0.75, 0.25, 0.0, 0.0] });
+        assert_eq!(p.mesh.vertices[2].position, [2.0, 0.0, 1.0]);
+        let rest = g.skin_pose(0, |k| g.world(k));
+        assert!(rest.iter().all(|m| (m.linear.mul_vec(Vec3::new(0.3, 0.7, 1.1)) - Vec3::new(0.3, 0.7, 1.1)).length() < 1e-9 && m.translation.length() < 1e-9));
+        let bend = Quat::from_axis_angle(Vec3::Z, std::f64::consts::FRAC_PI_2);
+        let elbow = g.find("elbow").unwrap();
+        let posed = g.skin_pose(0, |k| if k == elbow { Affine { linear: bend.to_mat3(), translation: Vec3::new(1.0, 0.0, 0.0) } } else { g.world(k) });
+        let mesh = crate::skin::SkinnedMesh {
+            mesh: p.mesh.clone(),
+            influences: inf.clone(),
+            joint_count: 2,
+            blend: crate::skin::SkinBlend::Linear,
+            bounds: (Vec3::new(1.0, 0.0, 0.5), 3.0),
+        };
+        mesh.check().unwrap();
+        let mut out = Vec::new();
+        crate::skin::skin_vertices(&mesh, &posed.iter().map(Affine::rigid).collect::<Vec<_>>(), &mut out);
+        assert!((vec3(out[2].position) - Vec3::new(1.0, 1.0, 1.0)).length() < 1e-6, "{:?}", out[2].position);
+        assert!((vec3(out[1].position) - Vec3::new(1.25, 0.75, 0.0)).length() < 1e-6, "{:?}", out[1].position);
+    }
+
+    #[test]
+    fn reads_a_skin_as_blender_exports_it_and_bends_it_at_the_elbow() {
+        let g = Gltf::parse_glb(include_bytes!("testdata/skinned_arm.glb")).unwrap();
+        let arm = g.find("arm").unwrap();
+        let skin = g.nodes[arm].skin.expect("the arm is skinned");
+        let names: Vec<&str> = g.skins[skin].joints.iter().map(|&j| g.nodes[j].name.as_str()).collect();
+        assert_eq!(names, ["upper", "lower"]);
+        let rest = g.skin_pose(skin, |k| g.world(k));
+        for m in &rest {
+            assert!((m.linear.mul_vec(Vec3::new(0.2, -0.4, 0.9)) - Vec3::new(0.2, -0.4, 0.9)).length() < 1e-5 && m.translation.length() < 1e-5, "{m:?}");
+        }
+        let p = &g.nodes[arm].primitives[0];
+        let mesh = crate::skin::SkinnedMesh {
+            mesh: p.mesh.clone(),
+            influences: p.influences.clone().unwrap(),
+            joint_count: 2,
+            blend: crate::skin::SkinBlend::DualQuaternion,
+            bounds: (Vec3::new(0.3, 0.0, 0.0), 0.7),
+        };
+        mesh.check().unwrap();
+        let elbow = Vec3::new(0.3, 0.0, 0.0);
+        let bend = Quat::from_axis_angle(Vec3::Z, std::f64::consts::FRAC_PI_2);
+        let lower = g.find("lower").unwrap();
+        let about = Affine { linear: bend.to_mat3(), translation: elbow - bend.rotate(elbow) };
+        let posed = g.skin_pose(skin, |k| if k == lower { about.then(&g.world(k)) } else { g.world(k) });
+        let mut out = Vec::new();
+        crate::skin::skin_vertices(&mesh, &posed.iter().map(Affine::rigid).collect::<Vec<_>>(), &mut out);
+        for (v, o) in p.mesh.vertices.iter().zip(&out) {
+            let (x, at) = (f64::from(v.position[0]), vec3(o.position));
+            if x < 0.1 {
+                assert!((at - vec3(v.position)).length() < 1e-4, "the upper arm stays: {:?} -> {at:?}", v.position);
+            }
+            if x > 0.59 {
+                assert!((at - Vec3::new(0.3, 0.3, 0.0)).length() < 0.06, "the forearm's end turned up: {:?} -> {at:?}", v.position);
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_skins_it_cannot_draw() {
+        let e = Gltf::parse_glb(&skinned_file(r#","JOINTS_1":2,"WEIGHTS_1":3"#, 1)).unwrap_err();
+        assert!(e.contains("JOINTS_1"), "{e}");
+        let e = Gltf::parse_glb(&skinned_file("", 7)).unwrap_err();
+        assert!(e.contains("joint 7"), "{e}");
+        let e = Gltf::parse_glb(&skinned_file("", 1).replace_json(r#""WEIGHTS_0":3"#, r#""TANGENT_X":3"#)).unwrap_err();
+        assert!(e.contains("without weights"), "{e}");
+    }
+
+    trait ReplaceJson {
+        fn replace_json(&self, from: &str, to: &str) -> Vec<u8>;
+    }
+
+    impl ReplaceJson for Vec<u8> {
+        fn replace_json(&self, from: &str, to: &str) -> Vec<u8> {
+            let len = u32::from_le_bytes(self[12..16].try_into().unwrap()) as usize;
+            let json = std::str::from_utf8(&self[20..20 + len]).unwrap().replace(from, to);
+            let bin_at = 20 + len;
+            let bin_len = u32::from_le_bytes(self[bin_at..bin_at + 4].try_into().unwrap()) as usize;
+            glb(&json, &self[bin_at + 8..bin_at + 8 + bin_len])
         }
     }
 
