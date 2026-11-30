@@ -76,8 +76,12 @@ acceleration are positive in a left turn. All tests turn left.
 ## Manoeuvres
 
 All transient tests run at **80 km/h** (`TEST_SPEED`, ISO 7401's usual
-speed). Speed is held by a PI loop on throttle and brake, after 1 s of
-straight running to settle.
+speed). Speed is held by a PI loop on throttle and brake, after straight
+running until the speed has settled: at least 1 s, then until it is within
+0.01 m/s of 80 km/h and changing by less than 0.01 m/s^2 (at most 30 s).
+A 1 s settle left a turbo car still gaining speed as its boost built
+(APE-519): the F4's yaw rate crept up with the speed for the whole step,
+so its peak read 3.3 s.
 
 | Manoeuvre | Set-up | Metrics |
 |---|---|---|
@@ -86,8 +90,15 @@ straight running to settle.
 | Step steer (ISO 7401) | Steering-wheel ramp at 400 deg/s to the angle that gives 0.4 g steady (read off the steady-state run), held for 3.5 s | yaw-rate response time and peak time, both from 50 % of the steering input; yaw overshoot; lateral-acceleration response time; steady yaw gain |
 | Frequency response (stepped sine) | A sine on the steering wheel with the step's amplitude, at 14 frequencies from 0.2 to 4 Hz (`SWEEP_HZ`). Each frequency is a separate run: settle for 2 periods (at least 2 s), then fit gain and phase over at least 3 whole periods (at least 3 s) by correlation with sin and cos | yaw gain at 0.2 Hz; yaw gain peak over the 0.2 Hz gain, and its frequency; yaw and lateral phase lag at 1 Hz; lateral -3 dB bandwidth |
 | Braking | 100-0 km/h at the best constant pedal (`validation::threshold_braking`: the shortest stop over pedal 0.30-1.00). The trace is that pedal from 100 km/h | stopping distance; mean deceleration 90-20 km/h; front load gain over 90-30 km/h against `m ax h / L` (ratio of the means); nose-down pitch per g |
-| Acceleration | Full throttle from rest, upshift at 6500 rpm, to 100 km/h | 0-100 km/h (`validation::acceleration`); rear load gain against `m ax h / L` (ratio of the means, while accelerating faster than 0.05 g after 0.3 s); nose-up pitch per g |
+| Acceleration | Full throttle from rest, upshift 300 rpm short of the limiter (`validation::upshift_rpm`: 6500 rpm on the FF1600), to 100 km/h | 0-100 km/h (`validation::acceleration`); rear load gain against `m ax h / L` (ratio of the means, while accelerating faster than 0.05 g after 0.3 s); nose-up pitch per g |
 | Tire slip curves | The car's brush tires in steady state (`Brush::steady_state`) at each tire file's target load: Fy/Fz over 0-15 deg of slip angle, Fx/Fz over -40 to +40 % slip ratio | peak μy and μx per axle (`targets::brush_peak`) |
+
+The longitudinal transfers take each axle's downforce out of its
+measured tire load at every sample (APE-514), against the loads at
+sample 0: at rest for the run, and for the stop one step after the car
+is set to 100 km/h from rest, before the suspension has taken up the
+downforce. With aero the identity then holds as without (F4: braking
+0.967, traction 1.031; before, 1.044 and 1.261).
 
 The step and sweep use a stepped sine rather than one continuous chirp.
 Each frequency runs to a steady state of its own, so a gain or phase

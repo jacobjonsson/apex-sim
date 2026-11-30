@@ -167,7 +167,7 @@ fn write_plots(suite: &Suite, checks: &[Check], out_dir: &Path) -> Result<Vec<(S
     )?;
     save(
         "acceleration.svg",
-        Chart::new("Full-throttle acceleration from rest, upshift at 6500 rpm", "time [s]", "speed [km/h / 100], accel [g], load [kN]")
+        Chart::new(format!("Full-throttle acceleration from rest, upshift at {:.0} rpm", suite.upshift_rpm), "time [s]", "speed [km/h / 100], accel [g], load [kN]")
             .with(Series::line("speed / 100", pick(&suite.acceleration, &|s| (s.t, s.speed * 3.6 / 100.0))))
             .with(Series::line("acceleration", pick(&suite.acceleration, &|s| (s.t, s.ax_g))))
             .with(Series::line("rear axle load", pick(&suite.acceleration, &|s| (s.t, (s.fz[2] + s.fz[3]) / 1e3)))),

@@ -38,7 +38,9 @@ regulation test. docs/VALIDATION.md has the targets and results.
   pull of 0.25 g at the CG: a 25 % grade's worth, so the driven wheels
   carry 0.25 g of drive at a steady speed, with an acceleration's load
   transfer.
-- Acceleration upshifts 300 rpm short of the limiter, and only once
+- Acceleration upshifts 300 rpm short of the car's own limiter
+  (`validation::upshift_rpm`; the validation table, the manoeuvre
+  suite and the acceleration log alike), and only once
   the driven wheels hook up: a spinning wheel's rpm is not the car's
   speed.
 - Anti-dive is measured braking with the clutch in, since engine

@@ -14,7 +14,7 @@ version = "ff1600 v1"
 car = "cars/ff1600_placeholder.toml"
 track = "zandvoort"
 saved = "2026-11-30"
-commit = "88b0300"
+commit = "2483361"
 
 [conditions]
 air_c = 20.0
@@ -37,8 +37,8 @@ lap_kerbs = "cargo run --release -p apex-drive -- lap 3 --car cars/ff1600_placeh
 manoeuvres = "cargo run --release -p apex-chassis-rig -- manoeuvres cars/ff1600_placeholder.toml OUT_DIR --summary FILE"
 parking = "cargo run --release -p apex-ffb-replay -- parking --car cars/ff1600_placeholder.toml --summary FILE"
 scenarios = "cargo run --release -p apex-drive -- scenario ff1600_launch,ff1600_braking,ff1600_skidpad,ff1600_kerb --trace DIR"
-tire_front = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_front_placeholder.toml data/wheels/ff1600_front_placeholder.toml OUT_DIR --summary FILE"
-tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_placeholder.toml data/wheels/ff1600_rear_placeholder.toml OUT_DIR --summary FILE"
+tire_front = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_front_placeholder.toml data/wheels/ff1600_front_placeholder.toml OUT_DIR --car cars/ff1600_placeholder.toml --summary FILE"
+tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_placeholder.toml data/wheels/ff1600_rear_placeholder.toml OUT_DIR --car cars/ff1600_placeholder.toml --summary FILE"
 
 # SHA-256 of each frozen input, CRLF read as LF.
 [inputs]
@@ -121,6 +121,7 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "chassis.validation.braking_distance_100" = { value = 35.76150096940516, unit = "m", case = "chassis" }
 "chassis.validation.mass" = { value = 500.0, unit = "kg", case = "chassis", min = 500.0, max = 510.0, basis = "reg", source = "Ford FF1600 Kent tech regs 2023 / BRSCC 2023 5.14: min 500 kg with driver" }
 "chassis.validation.max_lateral" = { value = 1.3137374193934042, unit = "g", case = "chassis", min = 1.2, max = 1.5, basis = "est", source = "no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad found)" }
+"chassis.validation.max_lateral_high_speed" = { value = 1.2717245063985576, unit = "g", case = "chassis" }
 "chassis.validation.mean_braking_decel" = { value = 1.0345012675301344, unit = "g", case = "chassis" }
 "chassis.validation.peak_power" = { value = 79.79645340118074, unit = "kW", case = "chassis", min = 75.0, max = 87.0, basis = "pub", source = "Ford: Kent 105 PS (77 kW); listings 110-116 hp (82-87 kW)" }
 "chassis.validation.ramp_torque_1g" = { value = 8.998269269366372, unit = "N m", case = "chassis" }
@@ -134,7 +135,9 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "chassis.validation.threshold_braking_100" = { value = 27.541539040553353, unit = "m", case = "chassis", min = 26.0, max = 36.0, basis = "est", source = "v^2 / (2 mu g) with mu 1.1-1.5" }
 "chassis.validation.threshold_decel" = { value = 1.4404828696131546, unit = "g", case = "chassis", min = 1.1, max = 1.55, basis = "est", source = "tire mu, no downforce" }
 "chassis.validation.threshold_pedal" = { value = 0.8500000000000001, unit = "-", case = "chassis" }
+"chassis.validation.top_speed" = { value = 195.55032222953903, unit = "km/h", case = "chassis" }
 "chassis.validation.understeer_gradient" = { value = 0.6347832775041504, unit = "deg/g", case = "chassis", min = 0.0, max = 1.5, basis = "est", source = "mild understeer, a stable club setup" }
+"chassis.validation.understeer_high_speed" = { value = 0.5228530238028779, unit = "deg/g", case = "chassis" }
 "chassis.validation.understeer_on_power" = { value = 0.5852214238839166, unit = "deg/g", case = "chassis" }
 "chassis.validation.understeer_speed_held" = { value = 0.45791401007433574, unit = "deg/g", case = "chassis" }
 "chassis.validation.zero_to_100" = { value = 5.240000000000085, unit = "s", case = "chassis", min = 4.8, max = 6.5, basis = "pub", source = "secondary listings: ~6.0 s 0-100 km/h, ~5 s 0-60 mph (low confidence)" }
@@ -432,30 +435,30 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "manoeuvres.braking.distance_100" = { value = 27.541539040553353, unit = "m", case = "manoeuvres", min = 26.0, max = 36.0, basis = "est", source = "validation target: v^2 / (2 mu g) with mu 1.1-1.5" }
 "manoeuvres.braking.mean_decel" = { value = 1.4404828696131546, unit = "g", case = "manoeuvres", min = 1.1, max = 1.55, basis = "est", source = "validation target: tire mu, no downforce" }
 "manoeuvres.braking.pitch_gradient" = { value = 0.19074720306896376, unit = "deg/g", case = "manoeuvres" }
-"manoeuvres.steady.max_lateral" = { value = 1.3108994586792124, unit = "g", case = "manoeuvres", min = 1.2, max = 1.5, basis = "est", source = "validation target: no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad found)" }
-"manoeuvres.steady.roll_gradient" = { value = 0.8049348088816292, unit = "deg/g", case = "manoeuvres", min = 0.5, max = 2.0, basis = "est", source = "a wingless single-seater on steel springs and two bars rolls about 1-1.5 deg/g; well under a road car's several deg/g, more than a winged car's stiff set-up" }
-"manoeuvres.steady.sideslip_gradient" = { value = -0.584757809187651, unit = "deg/g", case = "manoeuvres" }
-"manoeuvres.steady.steering_gradient" = { value = 25.8616086152162, unit = "deg/g", case = "manoeuvres" }
-"manoeuvres.steady.understeer_gradient" = { value = 0.45767048423043366, unit = "deg/g", case = "manoeuvres", min = 0.0, max = 1.5, basis = "est", source = "validation target: mild understeer, a stable club setup" }
-"manoeuvres.step.lateral_response_time" = { value = 131.0, unit = "ms", case = "manoeuvres", min = 40.0, max = 250.0, basis = "est", source = "lateral acceleration lags yaw rate by the time the sideslip takes to build; within a quarter second for a quick single-seater" }
-"manoeuvres.step.steady_yaw_gain" = { value = 0.9625174545725392, unit = "1/s", case = "manoeuvres" }
-"manoeuvres.step.yaw_overshoot" = { value = 5.9160725989008345, unit = "%", case = "manoeuvres", min = 0.0, max = 30.0, basis = "est", source = "a well-damped yaw mode, as the validation target for the 3 deg step at 90 km/h" }
-"manoeuvres.step.yaw_peak_time" = { value = 111.0, unit = "ms", case = "manoeuvres", min = 60.0, max = 300.0, basis = "est", source = "the yaw peak follows the response by about half a yaw period; a yaw mode near 1.5-3 Hz puts it within 0.3 s" }
-"manoeuvres.step.yaw_response_time" = { value = 60.00000000000006, unit = "ms", case = "manoeuvres", min = 30.0, max = 150.0, basis = "est", source = "a light, low-inertia single-seater on short-relaxation tires (0.35 m, ~16 ms at 80 km/h) answers the wheel within a tenth of a second or so; road cars are slower" }
-"manoeuvres.sweep.lateral_bandwidth" = { value = 2.5648275111782213, unit = "Hz", case = "manoeuvres" }
-"manoeuvres.sweep.lateral_phase_1hz" = { value = 18.17534462245762, unit = "deg", case = "manoeuvres", min = 0.0, max = 60.0, basis = "est", source = "lateral acceleration lags yaw rate by the sideslip's build-up; within 60 deg at 1 Hz for a quick single-seater" }
-"manoeuvres.sweep.yaw_gain_low" = { value = 0.9649853708786672, unit = "1/s", case = "manoeuvres" }
+"manoeuvres.steady.max_lateral" = { value = 1.3111330283269675, unit = "g", case = "manoeuvres", min = 1.2, max = 1.5, basis = "est", source = "validation target: no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad found)" }
+"manoeuvres.steady.roll_gradient" = { value = 0.8051678040990847, unit = "deg/g", case = "manoeuvres", min = 0.5, max = 2.0, basis = "est", source = "a wingless single-seater on steel springs and two bars rolls about 1-1.5 deg/g; well under a road car's several deg/g, more than a winged car's stiff set-up" }
+"manoeuvres.steady.sideslip_gradient" = { value = -0.5763232249594744, unit = "deg/g", case = "manoeuvres" }
+"manoeuvres.steady.steering_gradient" = { value = 26.055181939553, unit = "deg/g", case = "manoeuvres" }
+"manoeuvres.steady.understeer_gradient" = { value = 0.461779095421653, unit = "deg/g", case = "manoeuvres", min = 0.0, max = 1.5, basis = "est", source = "validation target: mild understeer, a stable club setup" }
+"manoeuvres.step.lateral_response_time" = { value = 128.0, unit = "ms", case = "manoeuvres", min = 40.0, max = 250.0, basis = "est", source = "lateral acceleration lags yaw rate by the time the sideslip takes to build; within a quarter second for a quick single-seater" }
+"manoeuvres.step.steady_yaw_gain" = { value = 0.962292796528008, unit = "1/s", case = "manoeuvres" }
+"manoeuvres.step.yaw_overshoot" = { value = 6.9071774233949945, unit = "%", case = "manoeuvres", min = 0.0, max = 30.0, basis = "est", source = "a well-damped yaw mode, as the validation target for the 3 deg step at 90 km/h" }
+"manoeuvres.step.yaw_peak_time" = { value = 112.0, unit = "ms", case = "manoeuvres", min = 60.0, max = 300.0, basis = "est", source = "the yaw peak follows the response by about half a yaw period; a yaw mode near 1.5-3 Hz puts it within 0.3 s" }
+"manoeuvres.step.yaw_response_time" = { value = 59.00000000000005, unit = "ms", case = "manoeuvres", min = 30.0, max = 150.0, basis = "est", source = "a light, low-inertia single-seater on short-relaxation tires (0.35 m, ~16 ms at 80 km/h) answers the wheel within a tenth of a second or so; road cars are slower" }
+"manoeuvres.sweep.lateral_bandwidth" = { value = 2.564288882187562, unit = "Hz", case = "manoeuvres" }
+"manoeuvres.sweep.lateral_phase_1hz" = { value = 18.17428978142771, unit = "deg", case = "manoeuvres", min = 0.0, max = 60.0, basis = "est", source = "lateral acceleration lags yaw rate by the sideslip's build-up; within 60 deg at 1 Hz for a quick single-seater" }
+"manoeuvres.sweep.yaw_gain_low" = { value = 0.9649787277366274, unit = "1/s", case = "manoeuvres" }
 "manoeuvres.sweep.yaw_gain_peak_hz" = { value = 2.5, unit = "Hz", case = "manoeuvres" }
-"manoeuvres.sweep.yaw_gain_peak_ratio" = { value = 1.045627479560285, unit = "-", case = "manoeuvres", min = 1.0, max = 1.5, basis = "est", source = "a well-damped yaw mode: the resonant peak at most 1.5 times the steady gain (a flat gain to the peak is ideal for a driver)" }
-"manoeuvres.sweep.yaw_phase_1hz" = { value = 9.910505756380603, unit = "deg", case = "manoeuvres", min = 0.0, max = 45.0, basis = "est", source = "at 1 Hz, well below a quick car's yaw mode, yaw rate lags the wheel by tens of degrees at most" }
+"manoeuvres.sweep.yaw_gain_peak_ratio" = { value = 1.045544868501225, unit = "-", case = "manoeuvres", min = 1.0, max = 1.5, basis = "est", source = "a well-damped yaw mode: the resonant peak at most 1.5 times the steady gain (a flat gain to the peak is ideal for a driver)" }
+"manoeuvres.sweep.yaw_phase_1hz" = { value = 9.909710054141131, unit = "deg", case = "manoeuvres", min = 0.0, max = 45.0, basis = "est", source = "at 1 Hz, well below a quick car's yaw mode, yaw rate lags the wheel by tens of degrees at most" }
 "manoeuvres.tire.front_peak_mu_x" = { value = 1.612223595073195, unit = "-", case = "manoeuvres", min = 1.572, max = 1.652, basis = "est", source = "the tire file's target at 750 N: the friction law (APE-168, APE-207) at 0.5 Fz0: a 10.6 % fall per doubling from 1.45 at Fz0; MF placeholder 1.49 [est]" }
 "manoeuvres.tire.front_peak_mu_y" = { value = 1.5663019138925265, unit = "-", case = "manoeuvres", min = 1.526, max = 1.606, basis = "est", source = "the tire file's target at 750 N: the friction law (APE-168, APE-207) at 0.5 Fz0: a 10.6 % fall per doubling from 1.40 at Fz0; MF placeholder 1.44 [est]" }
 "manoeuvres.tire.rear_peak_mu_x" = { value = 1.613975699576372, unit = "-", case = "manoeuvres", min = 1.574, max = 1.654, basis = "est", source = "the tire file's target at 1000 N: the friction law (APE-168, APE-207) at 0.5 Fz0: a 10.8 % fall per doubling from 1.45 at Fz0; MF placeholder 1.49 [est]" }
 "manoeuvres.tire.rear_peak_mu_y" = { value = 1.5705613862586008, unit = "-", case = "manoeuvres", min = 1.531, max = 1.611, basis = "est", source = "the tire file's target at 1000 N: the friction law (APE-168, APE-207) at 0.5 Fz0: a 10.8 % fall per doubling from 1.40 at Fz0; MF placeholder 1.44 [est]" }
 "manoeuvres.transfer.braking_vs_theory" = { value = 0.977016225779874, unit = "-", case = "manoeuvres", min = 0.95, max = 1.05, basis = "inf", source = "Newton: m ax h / L of load moves to the front axle under braking (no aero); pitch moving the CG gives a few per cent" }
-"manoeuvres.transfer.lateral_front_share" = { value = 48.34427464691607, unit = "%", case = "manoeuvres" }
-"manoeuvres.transfer.lateral_front_share_over_static" = { value = 8.34427464691607, unit = "points", case = "manoeuvres", min = 0.0, max = 12.0, basis = "est", source = "race-engineering rule of thumb (the 'magic number'): a balanced car carries its lateral load transfer distribution about 5 points ahead of its static front weight; a stable car sits at or above static" }
-"manoeuvres.transfer.lateral_vs_theory" = { value = 0.9992729391184052, unit = "-", case = "manoeuvres", min = 0.95, max = 1.05, basis = "inf", source = "Newton: in a steady turn the axles' transfers times their half-tracks add up to m ay h (h at rest); body roll moving the CG and the tires' lateral give a few per cent" }
+"manoeuvres.transfer.lateral_front_share" = { value = 48.34087242747033, unit = "%", case = "manoeuvres" }
+"manoeuvres.transfer.lateral_front_share_over_static" = { value = 8.34087242747033, unit = "points", case = "manoeuvres", min = 0.0, max = 12.0, basis = "est", source = "race-engineering rule of thumb (the 'magic number'): a balanced car carries its lateral load transfer distribution about 5 points ahead of its static front weight; a stable car sits at or above static" }
+"manoeuvres.transfer.lateral_vs_theory" = { value = 0.9992670404202156, unit = "-", case = "manoeuvres", min = 0.95, max = 1.05, basis = "inf", source = "Newton: in a steady turn the axles' transfers times their half-tracks add up to m ay h (h at rest); body roll moving the CG and the tires' lateral give a few per cent" }
 "manoeuvres.transfer.traction_vs_theory" = { value = 1.0243800831623382, unit = "-", case = "manoeuvres", min = 0.95, max = 1.05, basis = "inf", source = "Newton: m ax h / L of load moves to the rear axle under drive (no aero); pitch moving the CG and the wheels' spin-up give a few per cent" }
 # parking
 "parking.column_losses" = { value = 1.085381172443129, unit = "N m", case = "parking" }

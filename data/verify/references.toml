@@ -112,6 +112,27 @@ kind = "mixed"
 about = "the F4's lap-time band at Zandvoort (pub, FIA F4 best laps) and its robot lap windows on every library track; the robot at the car's full grip must lap inside the band (APE-508)"
 
 [[reference]]
+id = "f4_targets"
+path = "data/targets/validation/f4.toml"
+format = "file"
+kind = "mixed"
+about = "the F4 validation bands (mass, power, 0-100, lateral at 72 and 180 km/h, understeer, step steer, braking, top speed), each est from the spec sheet and the F4 class; chassis-rig's validation table for cars/f4.toml (APE-509; docs/VALIDATION.md)"
+
+[[reference]]
+id = "f4_validation_behaviours"
+path = "data/validation/f4.toml"
+format = "file"
+kind = "mixed"
+about = "what the F4's validation report judges: its behaviours, which envelope metrics speak for each and the data that would close each gap (APE-509; `cargo xtask validation --car f4`)"
+
+[[reference]]
+id = "f4_zero_steps"
+path = "data/sensitivity/f4_zero_steps.toml"
+format = "file"
+kind = "policy"
+about = "the absolute probe steps for the F4's zero-valued parameters (APE-509; `cargo xtask sensitivity --car f4`)"
+
+[[reference]]
 id = "f4_manoeuvre_bands"
 path = "data/targets/manoeuvres/f4.toml"
 format = "file"
@@ -124,6 +145,13 @@ path = "data/reference/ff1600_v1.toml"
 format = "file"
 kind = "mixed"
 about = "the FF1600 reference envelope v1: every rig, lap and scenario metric of the V1 car, its frozen inputs and conditions, bands tagged by basis (APE-372; `cargo xtask envelope`)"
+
+[[reference]]
+id = "f4_envelope"
+path = "data/reference/f4_v1.toml"
+format = "file"
+kind = "mixed"
+about = "the F4 reference envelope v1: every rig, lap and scenario metric of the F4 with its turbo and slicks (APE-508), its frozen inputs and conditions, bands tagged by basis (APE-509; `cargo xtask envelope --car f4`)"
 
 [[reference]]
 id = "scenario_specs"

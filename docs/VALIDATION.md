@@ -41,6 +41,15 @@ the id being the car file's name without `_placeholder`, and the file's
 `cargo run --release -p apex-chassis-rig` prints the table and exits non-zero
 on a FAIL.
 
+Every car's table also measures the ramp steer at 50 m/s (180 km/h),
+where downforce shows (`max_lateral_high_speed`; the FF1600, with none,
+holds 1.27 g there against 1.31 g at 20 m/s), and its top speed at full
+throttle from rest, upshifting 300 rpm short of its limiter (`top_speed`,
+`validation::upshift_rpm`, APE-515). The FF1600's targets leave both
+unbanded; the F4's (`data/targets/validation/f4.toml`, APE-509, every
+band est from the spec sheet and the class) band them, and its report is
+`cargo xtask validation --car f4` (`data/validation/f4.toml`).
+
 ## The validation report (APE-338)
 
 ```bash

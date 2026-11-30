@@ -1,0 +1,59 @@
+# The F4's steady-state cornering on the 40 m skidpad (APE-509), as
+# ff1600_skidpad: the lane holder keeps the centreline while the speed
+# rises slowly from 10 m/s, until the car can no longer hold the circle and
+# runs wide. The speed rises at the same 0.25 m/s every second, to 30 m/s
+# (2.3 g on 40 m) so the F4 reaches its limit, at ~25 m/s with
+# little downforce yet (~380 N).
+name = "f4_skidpad"
+about = "F4 round a 40 m-radius skidpad, the speed rising 0.25 m/s every second from 10 m/s until it runs 4 m wide: the most lateral g it holds the circle at"
+track = "scenarios/tracks/skidpad.toml"
+car = "cars/f4.toml"
+limit = 90.0
+
+[start]
+s = 0.0
+offset = "centre"
+speed = 10.0
+
+[[input]]
+t = 0.0
+lane = "centre"
+speed = 10.0
+shift_up_rpm = 6450.0
+shift_down_rpm = 3500.0
+
+[[input]]
+t = 2.0
+speed = 30.0
+ramp = 80.0
+
+[stop]
+when = "abs_offset >= 4"
+
+[[assert]]
+name = "max steady lateral"
+metric = "max"
+channel = "lat_g"
+smooth = 1.0
+when = "abs_offset <= 1"
+min = 1.4
+max = 1.75
+unit = "g"
+source = "estimated"
+note = "slicks at peak mu ~1.6 less load sensitivity, ~6 % of the weight in downforce at 25 m/s; data/targets/validation/f4.toml max_lateral"
+
+[[assert]]
+name = "speed at the limit"
+metric = "max"
+channel = "speed_kmh"
+when = "abs_offset <= 1"
+unit = "km/h"
+source = "estimated"
+note = "reported, not judged"
+
+[[assert]]
+name = "upright"
+metric = "min"
+channel = "upright"
+min = 1.0
+source = "policy"

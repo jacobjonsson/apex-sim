@@ -77,10 +77,14 @@ pub enum Metric {
     ThresholdBraking100,
     #[serde(rename = "threshold_decel")]
     ThresholdDecel,
+    #[serde(rename = "max_lateral_high_speed")]
+    MaxLateralHighSpeed,
+    #[serde(rename = "top_speed")]
+    TopSpeed,
 }
 
 impl Metric {
-    pub const ALL: [Metric; 14] = [
+    pub const ALL: [Metric; 16] = [
         Metric::Mass,
         Metric::PeakPower,
         Metric::ZeroTo100,
@@ -95,6 +99,8 @@ impl Metric {
         Metric::ZeroTo100Launched,
         Metric::ThresholdBraking100,
         Metric::ThresholdDecel,
+        Metric::MaxLateralHighSpeed,
+        Metric::TopSpeed,
     ];
 
     pub fn key(self) -> &'static str {
@@ -113,6 +119,8 @@ impl Metric {
             Metric::ZeroTo100Launched => "zero_to_100_launched",
             Metric::ThresholdBraking100 => "threshold_braking_100",
             Metric::ThresholdDecel => "threshold_decel",
+            Metric::MaxLateralHighSpeed => "max_lateral_high_speed",
+            Metric::TopSpeed => "top_speed",
         }
     }
 }
@@ -260,6 +268,8 @@ pub struct Measurements {
     pub zero_to_100_launched: f64,
     pub threshold_braking: Braking,
     pub threshold_pedal: f64,
+    pub high_speed_ramp: RampSteer,
+    pub top_speed: f64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -291,6 +301,8 @@ impl Measurements {
             Metric::ZeroTo100Launched => self.zero_to_100_launched,
             Metric::ThresholdBraking100 => self.threshold_braking.distance,
             Metric::ThresholdDecel => self.threshold_braking.mean_decel,
+            Metric::MaxLateralHighSpeed => self.high_speed_ramp.max_ay,
+            Metric::TopSpeed => self.top_speed * 3.6,
         }
     }
 }
@@ -345,6 +357,12 @@ pub fn peak_power(def: &CarDefinition) -> (f64, f64) {
         .fold((0.0, 0.0), |best, x| if x.0 > best.0 { x } else { best })
 }
 
+pub const UPSHIFT_SHORT_OF_LIMITER_RPM: f64 = 300.0;
+
+pub fn upshift_rpm(def: &CarDefinition) -> f64 {
+    def.params.engine.rev_limit_rpm - UPSHIFT_SHORT_OF_LIMITER_RPM
+}
+
 pub fn acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
     acceleration_with(Car::new(def.clone()), kmh, shift_rpm)
 }
@@ -362,6 +380,30 @@ pub fn acceleration_with(mut car: Car, kmh: f64, shift_rpm: f64) -> f64 {
         }
     }
     f64::NAN
+}
+
+pub fn top_speed(def: &CarDefinition) -> f64 {
+    const LIMIT_S: f64 = 120.0;
+    const WINDOW_S: f64 = 5.0;
+    const SETTLED_GAIN: f64 = 0.1;
+    let shift_rpm = upshift_rpm(def);
+    let mut car = Car::new(def.clone());
+    let window = (WINDOW_S / DT).round() as usize;
+    let mut window_start = 0.0;
+    for i in 1..=(LIMIT_S / DT).round() as usize {
+        let out = car.step(&Controls { throttle: 1.0, ..Default::default() }, DT);
+        if out.drivetrain.rpm > shift_rpm {
+            car.shift_up();
+        }
+        if i % window == 0 {
+            let v = car.body_velocity().x;
+            if v - window_start < SETTLED_GAIN {
+                return v;
+            }
+            window_start = v;
+        }
+    }
+    car.body_velocity().x
 }
 
 pub fn launched_acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
@@ -441,19 +483,25 @@ pub fn ramp_steer(def: &CarDefinition) -> RampSteer {
     ramp_steer_with(Car::new(def.clone()))
 }
 
-pub fn ramp_steer_with(mut car: Car) -> RampSteer {
-    const SPEED: f64 = 20.0;
+pub const RAMP_STEER_SPEED: f64 = 20.0;
+pub const HIGH_SPEED_RAMP_STEER_SPEED: f64 = 50.0;
+
+pub fn ramp_steer_with(car: Car) -> RampSteer {
+    ramp_steer_at(car, RAMP_STEER_SPEED)
+}
+
+pub fn ramp_steer_at(mut car: Car, speed: f64) -> RampSteer {
     const RATE: f64 = 8.0;
     let def = car.definition().clone();
     let p = &def.params;
-    car.set_speed(SPEED);
-    let kin = |ay_g: f64| (p.geometry.wheelbase * ay_g * GRAVITY / (SPEED * SPEED)).to_degrees();
+    car.set_speed(speed);
+    let kin = |ay_g: f64| (p.geometry.wheelbase * ay_g * GRAVITY / (speed * speed)).to_degrees();
     let mut r = RampSteer::default();
     let (mut lin, mut half, mut one) = (Vec::new(), None, None);
     let mut t = 0.0;
     while t < 20.0 && car.body_velocity().y.abs() < 5.0 {
         let sw = (RATE * t).to_radians();
-        let (throttle, brake) = hold_speed(&car, SPEED);
+        let (throttle, brake) = hold_speed(&car, speed);
         let out = car.step(&Controls { steering_wheel_angle: sw, throttle, brake, clutch: None }, DT);
         let ay = out.acceleration.y / GRAVITY;
         let tq = -out.steering_torque;
@@ -881,19 +929,22 @@ pub fn repeated_stops_car(mut car: Car, test: &FadeTest, mut each: impl FnMut(f6
 pub fn measure(def: &CarDefinition) -> Measurements {
     let (peak_power, peak_power_rpm) = peak_power(def);
     let (threshold_braking, threshold_pedal) = threshold_braking(def, 100.0);
+    let shift = upshift_rpm(def);
     Measurements {
         mass: def.params.mass.mass,
         peak_power,
         peak_power_rpm,
-        zero_to_100: acceleration(def, 100.0, 6500.0),
+        zero_to_100: acceleration(def, 100.0, shift),
         ramp: ramp_steer(def),
         step: step_steer(def),
         braking: braking(def, 100.0),
         on_power: OnPower { held: ramp_gradient(def, 0.0), pulled: ramp_gradient(def, 0.25) },
-        torque_steer: torque_steer(def, 100.0, 6500.0),
-        zero_to_100_launched: launched_acceleration(def, 100.0, 6500.0),
+        torque_steer: torque_steer(def, 100.0, shift),
+        zero_to_100_launched: launched_acceleration(def, 100.0, shift),
         threshold_braking,
         threshold_pedal,
+        high_speed_ramp: ramp_steer_at(Car::new(def.clone()), HIGH_SPEED_RAMP_STEER_SPEED),
+        top_speed: top_speed(def),
     }
 }
 
@@ -996,9 +1047,9 @@ mod tests {
     fn equal_half_shafts_do_not_steer_on_power() {
         let def = ff1600();
         let fwd = layout_variant(&def, DriveLayout::Front);
-        let unequal = torque_steer(&fwd, 100.0, 6500.0);
-        let equal = torque_steer(&with_half_shafts(fwd, [0.55, 0.55]), 100.0, 6500.0);
-        let rwd = torque_steer(&def, 100.0, 6500.0);
+        let unequal = torque_steer(&fwd, 100.0, upshift_rpm(&fwd));
+        let equal = torque_steer(&with_half_shafts(fwd.clone(), [0.55, 0.55]), 100.0, upshift_rpm(&fwd));
+        let rwd = torque_steer(&def, 100.0, upshift_rpm(&def));
         println!("torque steer: unequal {unequal:?}, equal {equal:?}, rwd {rwd:?}");
         assert!(equal.mean.abs() < 0.1 * unequal.mean.abs(), "equal {equal:?} vs unequal {unequal:?}");
         assert!(rwd.mean.abs() < 0.1 * unequal.mean.abs(), "rwd {rwd:?}");

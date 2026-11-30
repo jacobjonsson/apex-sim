@@ -34,6 +34,7 @@ pub struct Sample {
     pub roll_deg: f64,
     pub pitch_deg: f64,
     pub fz: [f64; 4],
+    pub downforce: [f64; 2],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -82,6 +83,7 @@ pub struct Suite {
     pub braking: Vec<Sample>,
     pub braking_pedal: f64,
     pub acceleration: Vec<Sample>,
+    pub upshift_rpm: f64,
     pub tires: Option<TireCurves>,
     pub static_front_share: f64,
     pub values: Vec<Value>,
@@ -126,16 +128,16 @@ pub fn run(def: &CarDefinition) -> Suite {
 
     let long_theory = p.mass.mass * p.mass.cg_height / p.geometry.wheelbase;
     let decel: Vec<&Sample> = braking.iter().filter(|s| s.speed * 3.6 <= 90.0 && s.speed * 3.6 >= 30.0).collect();
-    let dive = ratio_of_means(decel.iter().map(|s| (-s.ax_g * GRAVITY * long_theory, axle_load(s, true) - axle_load(&braking[0], true))));
-    add("transfer.braking_vs_theory", "braking load transfer to the front / m ax h / L (90-30 km/h)", "-", dive);
+    let dive = ratio_of_means(decel.iter().map(|s| (-s.ax_g * GRAVITY * long_theory, transfer_since_rest(s, &braking[0], true))));
+    add("transfer.braking_vs_theory", "braking load transfer to the front, less downforce, / m ax h / L (90-30 km/h)", "-", dive);
     add("braking.pitch_gradient", "braking pitch, nose down (90-30 km/h)", "deg/g", slope(decel.iter().map(|s| (-s.ax_g, braking[0].pitch_deg - s.pitch_deg))));
     add("braking.distance_100", "100-0 km/h, best constant pedal", "m", stop.distance);
     add("braking.mean_decel", "mean decel 90-20 km/h, best constant pedal", "g", stop.mean_decel);
     let drive: Vec<&Sample> = acceleration.iter().filter(|s| s.t >= 0.3 && s.ax_g > 0.05).collect();
-    let squat = ratio_of_means(drive.iter().map(|s| (s.ax_g * GRAVITY * long_theory, axle_load(s, false) - axle_load(&acceleration[0], false))));
-    add("transfer.traction_vs_theory", "traction load transfer to the rear / m ax h / L (0-100 km/h)", "-", squat);
+    let squat = ratio_of_means(drive.iter().map(|s| (s.ax_g * GRAVITY * long_theory, transfer_since_rest(s, &acceleration[0], false))));
+    add("transfer.traction_vs_theory", "traction load transfer to the rear, less downforce, / m ax h / L (0-100 km/h)", "-", squat);
     add("acceleration.pitch_gradient", "acceleration pitch, nose up", "deg/g", slope(drive.iter().map(|s| (s.ax_g, s.pitch_deg - acceleration[0].pitch_deg))));
-    add("acceleration.zero_to_100", "0-100 km/h", "s", validation::acceleration(def, 100.0, 6500.0));
+    add("acceleration.zero_to_100", "0-100 km/h", "s", validation::acceleration(def, 100.0, validation::upshift_rpm(def)));
 
     let first = step.iter().position(|s| s.steering_wheel_deg >= 0.5 * step_sw).map_or(0.0, |i| step[i].t);
     let r_steady = step.last().map_or(f64::NAN, |s| s.yaw_rate_deg);
@@ -166,7 +168,7 @@ pub fn run(def: &CarDefinition) -> Suite {
         add("tire.rear_peak_mu_x", "rear tire peak mu_x at its target load", "-", t.peak_mu_x[1]);
     }
 
-    Suite { steady, step, step_steering_wheel_deg: step_sw, sweep, braking, braking_pedal, acceleration, tires, static_front_share, values }
+    Suite { steady, step, step_steering_wheel_deg: step_sw, sweep, braking, braking_pedal, acceleration, upshift_rpm: validation::upshift_rpm(def), tires, static_front_share, values }
 }
 
 fn lateral_transfer(s: &Sample, front: bool) -> f64 {
@@ -176,6 +178,10 @@ fn lateral_transfer(s: &Sample, front: bool) -> f64 {
 
 fn axle_load(s: &Sample, front: bool) -> f64 {
     if front { s.fz[FL] + s.fz[FR] } else { s.fz[RL] + s.fz[RR] }
+}
+
+fn transfer_since_rest(s: &Sample, rest: &Sample, front: bool) -> f64 {
+    axle_load(s, front) - s.downforce[usize::from(!front)] - axle_load(rest, front)
 }
 
 fn crossing(x0: f64, y0: f64, x1: f64, y1: f64, y: f64) -> f64 {
@@ -235,16 +241,28 @@ fn sample(t: f64, car: &Car, c: &Controls, out: &CarOutput) -> Sample {
         roll_deg: q.rotate(Vec3::Y).z.pasin().to_degrees(),
         pitch_deg: q.rotate(Vec3::X).z.pasin().to_degrees(),
         fz: [FL, FR, RL, RR].map(|i| out.corners[i].fz),
+        downforce: out.aero.downforce,
     }
 }
+
+pub const SETTLE_MIN_S: f64 = 1.0;
+pub const SETTLE_MAX_S: f64 = 30.0;
+pub const SETTLED_SPEED_ERROR: f64 = 0.01;
+pub const SETTLED_ACCEL: f64 = 0.01;
 
 fn at_speed(def: &CarDefinition) -> (Car, SpeedHold) {
     let mut car = Car::new(def.clone());
     car.set_speed(TEST_SPEED);
     let mut hold = SpeedHold::new(TEST_SPEED);
-    for _ in 0..(1.0 / DT) as usize {
+    for i in 1..=(SETTLE_MAX_S / DT) as usize {
+        let before = car.body_velocity().x;
         let c = hold.controls(&car, 0.0);
         car.step(&c, DT);
+        let v = car.body_velocity().x;
+        let settled = (TEST_SPEED - v).abs() < SETTLED_SPEED_ERROR && ((v - before) / DT).abs() < SETTLED_ACCEL;
+        if i as f64 * DT >= SETTLE_MIN_S && settled {
+            break;
+        }
     }
     (car, hold)
 }
@@ -345,11 +363,12 @@ pub fn acceleration_trace(def: &CarDefinition) -> Vec<Sample> {
         out = car.step(&Controls { clutch: Some(1.0), ..rest }, DT);
     }
     let mut trace = vec![sample(0.0, &car, &rest, &out)];
+    let shift = validation::upshift_rpm(def);
     let mut t = DT;
     while car.body_velocity().x * 3.6 < 100.0 && t < 15.0 {
         let c = Controls { throttle: 1.0, ..Default::default() };
         let out = car.step(&c, DT);
-        if out.drivetrain.rpm > 6500.0 {
+        if out.drivetrain.rpm > shift {
             car.shift_up();
         }
         trace.push(sample(t, &car, &c, &out));
