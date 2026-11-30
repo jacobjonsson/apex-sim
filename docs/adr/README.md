@@ -325,6 +325,7 @@ decision, change its record in the same commit.
 - [The whole driveline is solved in closed form each step, implicit in the shafts' springs](vehicle/drivetrain-driveline-solve.md)
 - [A dead engine feels passive cylinder gas forces, and catches by its mean cranking speed over a firing interval](vehicle/drivetrain-engine-cranking-and-oil.md)
 - [A running engine's firing pulses swing about the torque curve's mean, and the ECU reads the mean speed](vehicle/drivetrain-firing-pulses.md)
+- [A turbo is one lumped boost state that lags an exhaust-flow target, capped by the wastegate at the torque curve's full boost](vehicle/drivetrain-turbo.md)
 - [Dog engagements are plastic impacts that bounce or ratchet above an energy limit, and flat shifts go through the closed clutch](vehicle/drivetrain-gearbox-dogs.md)
 - [The tire feels the road through Schmeitz's tandem elliptical cams on samples fixed to the ground](vehicle/envelope-tandem-cam-enveloping.md)
 - [The fuel is a box tank whose free surface sloshes as a damped first mode, with a pickup that can run dry](vehicle/fuel-tank-slosh-pickup.md)

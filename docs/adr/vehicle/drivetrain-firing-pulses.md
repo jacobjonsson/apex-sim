@@ -45,8 +45,9 @@ centre, so
 makes the cycle's work the indicated torque (the curve plus friction and
 pumping), so over a whole cycle the pulses add nothing and the mean is
 exactly the curve's. The step applies the pulse averaged over the angle the
-crank sweeps. A turbo's intake pressure follows the curve's torque share of
-its peak rather than a turbo model.
+crank sweeps. Without `[engine.turbo]` a boosted engine's intake pressure
+follows the curve's torque share of its peak; with one, the turbo's boost
+state (APE-510, drivetrain-turbo.md).
 
 **Crank angle.** Running, the crank's angle advances by its mean speed over
 the step (the trapezoid of start and end), the angle its kinetic energy
