@@ -295,6 +295,21 @@ impl Settings {
     }
 }
 
+pub const CAR_KEY: &str = "car";
+
+pub fn last_car(text: &str) -> Option<String> {
+    let t: Table = toml::from_str(text).ok()?;
+    get(&t, "", CAR_KEY).and_then(Value::as_str).map(str::to_string)
+}
+
+pub fn write_car(text: &str, file: &str) -> Result<String, String> {
+    let out = set_value(text, "", CAR_KEY, &Value::String(file.to_string()).to_string());
+    match last_car(&out) {
+        Some(back) if back == file => Ok(out),
+        back => Err(format!("the edited config reads the car back as {back:?}, not {file:?}")),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ControlsInfo {
     pub wheel: Option<String>,

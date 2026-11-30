@@ -331,6 +331,9 @@ fn track_screen(ui: &mut Ui, m: &Menu) {
     }
 }
 
+const SPEC_ROW: f32 = 74.0;
+const SPEC_COLUMN: f32 = 390.0;
+
 fn car_screen(ui: &mut Ui, m: &Menu) {
     header(ui, "SELECT", "Car");
     let (lx, ly, lw, lh) = (96.0, 200.0, 600.0, 768.0);
@@ -353,7 +356,9 @@ fn car_screen(ui: &mut Ui, m: &Menu) {
     ui.rect(lx + 28.0, top - 30.0, lw - 56.0, 1.0, RULE);
     engine_chart(ui, car, [lx + 40.0, top, lw - 80.0, ly + lh - 40.0 - top]);
 
-    let (x, y, w, h) = (1064.0, 496.0, 760.0, 472.0);
+    let rows = car.specs.len().div_ceil(2) as f32;
+    let h = 118.0 + SPEC_ROW * rows + 16.0;
+    let (x, y, w) = (1004.0, 968.0 - h, 820.0);
     ui.panel(x, y, w, h);
     ui.kicker(x + 36.0, y + 30.0, "SPECIFICATION", ACCENT);
     ui.text(x + 36.0, y + 58.0, ui.style(28.0, 0.14), &car.name, INK);
@@ -361,16 +366,16 @@ fn car_screen(ui: &mut Ui, m: &Menu) {
     let note = ui.style(12.0, 0.11);
     for (i, (label, v)) in car.specs.iter().enumerate() {
         let (col, row) = (i % 2, i / 2);
-        let sx = x + 36.0 + col as f32 * 360.0;
-        let sy = y + 118.0 + row as f32 * 66.0;
+        let sx = x + 36.0 + col as f32 * SPEC_COLUMN;
+        let sy = y + 118.0 + row as f32 * SPEC_ROW;
         ui.kicker(sx, sy, &label.to_uppercase(), SOFT);
         let (v, n) = v.split_once('\n').map_or((v.as_str(), None), |(v, n)| (v, Some(n)));
-        for line in wrapped(ui, value, v, 340.0, 1) {
+        for line in wrapped(ui, value, v, SPEC_COLUMN - 20.0, 1) {
             ui.text(sx, sy + 22.0, value, &line, INK);
         }
         if let Some(n) = n {
-            for line in wrapped(ui, note, n, 340.0, 1) {
-                ui.text(sx, sy + 47.0, note, &line, SOFT);
+            for line in wrapped(ui, note, n, SPEC_COLUMN - 20.0, 1) {
+                ui.text(sx, sy + 44.0, note, &line, SOFT);
             }
         }
     }
@@ -889,6 +894,17 @@ mod tests {
         let len = TextStyle::new(16.0).weight(0.12);
         for t in &m.tracks {
             assert!(font::text_width(&t.name, name) + font::text_width("9.99 km", len) < 600.0 - 76.0 - 20.0, "{}", t.name);
+        }
+        let (value, note) = (TextStyle::new(15.0).weight(0.115), TextStyle::new(12.0).weight(0.11));
+        assert!(m.cars.len() >= 2);
+        for c in &m.cars {
+            for (spec, text) in &c.specs {
+                let (v, n) = text.split_once('\n').unwrap_or((text, ""));
+                assert!(!n.contains('\n'), "{}: {spec} has one note line: {text:?}", c.name);
+                for (line, style) in [(v, value), (n, note)] {
+                    assert!(font::text_width(line, style) <= SPEC_COLUMN - 20.0, "{}: {spec} {line:?} is cut short", c.name);
+                }
+            }
         }
         let label = TextStyle::new(18.0).weight(0.12);
         for f in Field::ALL {
