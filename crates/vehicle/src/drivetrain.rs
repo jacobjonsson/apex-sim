@@ -1118,6 +1118,7 @@ pub struct DrivetrainOutput {
     pub centre_locked: bool,
     pub loss_power: f64,
     pub limiter: bool,
+    pub ignition_cut: bool,
     pub grinding: bool,
     pub stalled: bool,
     pub cranking: bool,
@@ -2037,6 +2038,7 @@ impl Drivetrain {
             dog_bounce: dogs.bounced && !ratchet,
             dog_ratchet: ratchet,
             limiter,
+            ignition_cut: cutting,
             grinding,
             cranking,
             ..Default::default()

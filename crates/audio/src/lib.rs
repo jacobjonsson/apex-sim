@@ -1,9 +1,19 @@
 #![deny(clippy::disallowed_types)]
 
 mod dsp;
+mod voice;
 pub mod wav;
 
 use dsp::{Bandpass, DcBlock, Decay, Noise, OnePole, Phase, pan, smoothstep};
+pub use voice::{EngineVoice, FORMANTS, IntakeVoice, MAX_CYLINDERS, PopVoice, TurboVoice};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TurboFrame {
+    pub boost: f64,
+    pub shaft: f64,
+    pub wastegate: f64,
+    pub blow_offs: f64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Ground {
@@ -35,6 +45,8 @@ pub struct AudioFrame {
     pub load: f64,
     pub throttle: f64,
     pub limiter: bool,
+    pub ignition_cut: bool,
+    pub turbo: TurboFrame,
     pub cranking: bool,
     pub stalled: bool,
     pub input_rpm: f64,
@@ -64,6 +76,9 @@ impl AudioFrame {
         f.speed = l(self.speed, other.speed);
         f.scrape = l(self.scrape, other.scrape);
         f.compression = l(self.compression, other.compression);
+        f.turbo.boost = l(self.turbo.boost, other.turbo.boost);
+        f.turbo.shaft = l(self.turbo.shaft, other.turbo.shaft);
+        f.turbo.wastegate = l(self.turbo.wastegate, other.turbo.wastegate);
         let turn = (other.crank_angle - self.crank_angle).rem_euclid(CYCLE);
         let turn = if turn > 0.5 * CYCLE { turn - CYCLE } else { turn };
         f.crank_angle = (self.crank_angle + turn * t).rem_euclid(CYCLE);
@@ -93,8 +108,8 @@ impl Default for Mix {
 
 const CYCLE: f64 = 4.0 * std::f64::consts::PI;
 
-const CYLINDER_TRIM: [f32; 4] = [1.0, 0.92, 1.07, 0.96];
-const EXHAUST_FORMANTS: [(f32, f32, f32); 4] = [(130.0, 1.6, 1.0), (390.0, 2.5, 0.75), (1050.0, 3.0, 0.32), (2500.0, 3.0, 0.12)];
+const BRIGHT_FORMANTS_FROM: usize = 2;
+const CUT_FIRING: f32 = 0.04;
 const MESH_TEETH: f32 = 23.0;
 const STARTER_RATIO: f32 = 11.0;
 const PLANK_START: f32 = 500.0;
@@ -136,6 +151,102 @@ impl TireVoice {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Tone {
+    cylinders: usize,
+    firing_intervals: [f32; MAX_CYLINDERS],
+    cylinder_trim: [f32; MAX_CYLINDERS],
+    formant_gains: [f32; FORMANTS],
+    pulse_share: f32,
+    body_hz: f32,
+    body_gain: f32,
+    loud_rpm: f32,
+    intake: IntakeVoice,
+    pops: PopVoice,
+}
+
+impl Tone {
+    fn of(v: &EngineVoice) -> Self {
+        Self {
+            cylinders: v.cylinders.clamp(1, MAX_CYLINDERS),
+            firing_intervals: EngineVoice::per_cylinder(&v.firing_intervals),
+            cylinder_trim: EngineVoice::per_cylinder(&v.cylinder_trim),
+            formant_gains: v.exhaust_formants.map(|[_, _, g]| g),
+            pulse_share: v.pulse_share,
+            body_hz: v.body_hz,
+            body_gain: v.body_gain,
+            loud_rpm: v.loud_rpm,
+            intake: v.intake,
+            pops: v.pops,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TurboSound {
+    voice: TurboVoice,
+    noise: Noise,
+    whistle: Phase,
+    hiss: Bandpass,
+    flutter: Phase,
+    flutter_tone: Bandpass,
+    blow_offs_seen: f64,
+    blow_off: Decay,
+    blow_off_tone: Bandpass,
+}
+
+impl TurboSound {
+    fn new(voice: TurboVoice, sr: f32) -> Self {
+        Self {
+            voice,
+            noise: Noise::new(0x7_0B0),
+            whistle: Phase::default(),
+            hiss: Bandpass::new(0.5 * voice.whistle_hz, 2.0, sr),
+            flutter: Phase::default(),
+            flutter_tone: Bandpass::new(900.0, 1.8, sr),
+            blow_offs_seen: 0.0,
+            blow_off: Decay::default(),
+            blow_off_tone: Bandpass::new(2800.0, 0.9, sr),
+        }
+    }
+
+    fn sample(&mut self, t: &TurboFrame, sr: f32) -> f32 {
+        let v = self.voice;
+        let shaft = (t.shaft as f32).clamp(0.0, 1.2);
+        let boost = (t.boost as f32).clamp(0.0, 1.5);
+        let gate = (t.wastegate as f32).clamp(0.0, 1.0);
+        let env = self.blow_off.next();
+        if shaft < 0.02 && gate <= 0.0 && env <= 0.0 {
+            return 0.0;
+        }
+        let pitch = v.whistle_hz * shaft;
+        self.whistle.advance(pitch, sr);
+        let spin = shaft * shaft;
+        let whistle = self.whistle.sin() * v.whistle_gain * spin * (0.35 + 0.65 * boost.min(1.0));
+        self.hiss.set((0.5 * pitch).max(200.0), 2.0, sr);
+        let hiss = self.hiss.process(self.noise.sample()) * v.hiss_gain * spin * boost;
+        let mut flutter = 0.0;
+        if gate > 0.0 {
+            self.flutter.advance(v.flutter_hz * (0.7 + 0.6 * shaft), sr);
+            let tap = (1.0 - self.flutter.fraction).powi(6);
+            flutter = self.flutter_tone.process(self.noise.sample()) * 6.0 * tap * gate * v.flutter_gain * (0.4 + 0.6 * shaft);
+        }
+        let mut whoosh = 0.0;
+        if env > 0.0 {
+            whoosh = self.blow_off_tone.process(self.noise.sample()) * 2.0 * env * v.blow_off_gain;
+        }
+        whistle + hiss + flutter + whoosh
+    }
+
+    fn events(&mut self, t: &TurboFrame, sr: f32) {
+        let lifts = t.blow_offs - self.blow_offs_seen;
+        self.blow_offs_seen = t.blow_offs;
+        if lifts > 0.0 {
+            self.blow_off.trigger(lifts.min(1.0) as f32, self.voice.blow_off_s / 3.0, sr);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Synth {
     sample_rate: f32,
@@ -143,14 +254,17 @@ pub struct Synth {
     prev: AudioFrame,
     first: bool,
     noise: Noise,
+    tone: Tone,
     firing: Phase,
     cylinder: usize,
     pulse: Decay,
-    formants: [Bandpass; 4],
+    formants: [Bandpass; FORMANTS],
     thump_lp: OnePole,
     pop: Decay,
+    crackle_noise: Noise,
     cut: u32,
     intake: Bandpass,
+    turbo: Option<TurboSound>,
     starter: Phase,
     starter_lp: OnePole,
     crank_tdc: f64,
@@ -188,22 +302,26 @@ pub struct Synth {
 impl Synth {
     pub const KERB_RIDGE_LENGTH: f64 = 0.5;
 
-    pub fn new(sample_rate: f32) -> Self {
+    pub fn new(sample_rate: f32, voice: &EngineVoice) -> Self {
         let sr = sample_rate;
+        let tone = Tone::of(voice);
         Self {
             sample_rate: sr,
             mix: Mix::default(),
             prev: AudioFrame::default(),
             first: true,
             noise: Noise::new(0x5EED),
+            tone,
             firing: Phase::default(),
             cylinder: 0,
             pulse: Decay::default(),
-            formants: EXHAUST_FORMANTS.map(|(f, q, _)| Bandpass::new(f, q, sr)),
+            formants: voice.exhaust_formants.map(|[f, q, _]| Bandpass::new(f, q, sr)),
             thump_lp: OnePole::default(),
             pop: Decay::default(),
+            crackle_noise: Noise::new(0x0C2A_CC1E),
             cut: 0,
-            intake: Bandpass::new(700.0, 1.5, sr),
+            intake: Bandpass::new(tone.intake.base_hz, tone.intake.q, sr),
+            turbo: voice.turbo.map(|t| TurboSound::new(t, sr)),
             starter: Phase::default(),
             starter_lp: OnePole::default(),
             crank_tdc: 0.0,
@@ -251,6 +369,9 @@ impl Synth {
             self.crank_tdc = (frame.crank_angle / std::f64::consts::PI).floor();
             self.impacts_seen = frame.impacts;
             self.plank_seen = frame.plank_energy;
+            if let Some(t) = &mut self.turbo {
+                t.blow_offs_seen = frame.turbo.blow_offs;
+            }
             for (v, t) in self.tires.iter_mut().zip(&frame.tires) {
                 v.bumps_seen = t.bumps;
             }
@@ -297,6 +418,9 @@ impl Synth {
         if hit > 0.5 {
             self.crash.trigger((hit / 8000.0).sqrt().clamp(0.08, 1.0) as f32, 0.09, sr);
         }
+        if let Some(t) = &mut self.turbo {
+            t.events(&f.turbo, sr);
+        }
         for (v, t) in self.tires.iter_mut().zip(&f.tires) {
             let b = t.bumps - v.bumps_seen;
             v.bumps_seen = t.bumps;
@@ -330,14 +454,17 @@ impl Synth {
         let rpm = f.rpm.max(0.0) as f32;
         let load = f.load as f32;
         let running = !f.stalled;
-        let firing_rate = rpm / 60.0 * 2.0;
-        let tdc = (f.crank_angle / std::f64::consts::PI).floor();
+        let tone = self.tone;
+        let cylinders = tone.cylinders;
+        let firing_rate = rpm / 60.0 * (cylinders as f32 / 2.0);
+        let tdc = (f.crank_angle / (CYCLE / cylinders as f64)).floor();
         let past_tdc = tdc != self.crank_tdc;
         self.crank_tdc = tdc;
-        let fires = if running { rpm > 30.0 && self.firing.advance(firing_rate, sr) } else { past_tdc && rpm > 5.0 };
+        let interval = tone.firing_intervals[self.cylinder];
+        let fires = if running { rpm > 30.0 && self.firing.advance(firing_rate / interval, sr) } else { past_tdc && rpm > 5.0 };
         if fires {
-            self.cylinder = (self.cylinder + 1) % 4;
-            let trim = CYLINDER_TRIM[self.cylinder];
+            self.cylinder = (self.cylinder + 1) % cylinders;
+            let trim = tone.cylinder_trim[self.cylinder];
             let period = 1.0 / firing_rate.max(1.0);
             let mut strength = if running {
                 if load >= 0.0 { 0.28 + 0.72 * load.min(1.2) } else { 0.16 }
@@ -346,30 +473,38 @@ impl Synth {
             };
             if running && f.limiter {
                 self.cut = self.cut.wrapping_add(1);
-                if (self.cut / 4) % 2 == 1 {
-                    strength = 0.04;
+                if (self.cut / cylinders as u32) % 2 == 1 {
+                    strength = CUT_FIRING;
                 }
             }
-            if running && load < -0.02 && rpm > 3500.0 && self.noise.unit() < 0.035 {
-                self.pop.trigger(0.9, 0.012, sr);
+            if running && load < -0.02 && rpm > tone.pops.min_rpm && self.noise.unit() < tone.pops.chance {
+                self.pop.trigger(tone.pops.level, 0.012, sr);
             }
-            self.pulse.trigger(strength * trim, (0.22 * period).clamp(0.0012, 0.008), sr);
+            if running && f.ignition_cut && tone.pops.cut_crackle > 0.0 {
+                strength = CUT_FIRING;
+                if self.crackle_noise.unit() < tone.pops.cut_crackle {
+                    let bang = 0.75 + 0.5 * self.crackle_noise.unit();
+                    self.pop.trigger(tone.pops.level * bang, 0.02, sr);
+                }
+            }
+            self.pulse.trigger(strength * trim, (tone.pulse_share * period).clamp(0.0012, 0.008), sr);
         }
         let env = self.pulse.next();
         let excite = env * (0.65 + 0.35 * self.noise.sample());
         let brightness = 0.55 + 0.6 * load.clamp(0.0, 1.0);
         let mut y = 0.0;
-        for (k, (bp, &(_, _, g))) in self.formants.iter_mut().zip(&EXHAUST_FORMANTS).enumerate() {
-            let gain = if k >= 2 { g * brightness } else { g };
+        for (k, (bp, &g)) in self.formants.iter_mut().zip(&tone.formant_gains).enumerate() {
+            let gain = if k >= BRIGHT_FORMANTS_FROM { g * brightness } else { g };
             y += gain * bp.process(excite);
         }
-        self.thump_lp.set_cutoff(260.0, sr);
-        y += 0.9 * self.thump_lp.process(excite);
+        self.thump_lp.set_cutoff(tone.body_hz, sr);
+        y += tone.body_gain * self.thump_lp.process(excite);
         let pop = self.pop.next();
         y += pop * self.noise.sample() * 0.8;
 
-        self.intake.set(500.0 + rpm * 0.12, 1.4, sr);
-        let roar = self.intake.process(self.noise.sample()) * (f.throttle as f32) * (rpm / 7000.0).min(1.2) * 0.35;
+        let intake = tone.intake;
+        self.intake.set(intake.base_hz + rpm * intake.hz_per_rpm, intake.q, sr);
+        let roar = self.intake.process(self.noise.sample()) * (f.throttle as f32) * (rpm / intake.full_rpm).min(1.2) * intake.gain;
 
         let mut starter = 0.0;
         if f.cranking {
@@ -378,8 +513,12 @@ impl Synth {
             let labour = (-f.compression as f32 / 80.0).clamp(0.0, 1.0);
             starter = self.starter_lp.process(self.starter.saw()) * 0.25 * (0.7 + 0.6 * labour);
         }
-        let level = 0.35 + 0.65 * (rpm / 6500.0).min(1.15);
-        (y * 2.2 + roar) * level + starter
+        let level = 0.35 + 0.65 * (rpm / tone.loud_rpm).min(1.15);
+        let voice = (y * 2.2 + roar) * level + starter;
+        match &mut self.turbo {
+            Some(t) => voice + t.sample(&f.turbo, sr),
+            None => voice,
+        }
     }
 
     fn gearbox(&mut self, f: &AudioFrame) -> f32 {
@@ -531,8 +670,32 @@ mod tests {
         AudioFrame { rpm: 1000.0, load: 0.15, ..Default::default() }
     }
 
-    fn render(frames: &[AudioFrame], block: usize) -> Vec<f32> {
-        let mut s = Synth::new(SR);
+    fn four() -> EngineVoice {
+        EngineVoice {
+            cylinders: 4,
+            firing_intervals: vec![1.0; 4],
+            cylinder_trim: vec![1.0, 0.92, 1.07, 0.96],
+            exhaust_formants: [[130.0, 1.6, 1.0], [390.0, 2.5, 0.75], [1050.0, 3.0, 0.32], [2500.0, 3.0, 0.12]],
+            pulse_share: 0.22,
+            body_hz: 260.0,
+            body_gain: 0.9,
+            loud_rpm: 6500.0,
+            intake: IntakeVoice { base_hz: 500.0, hz_per_rpm: 0.12, q: 1.4, gain: 0.35, full_rpm: 7000.0 },
+            pops: PopVoice { min_rpm: 3500.0, chance: 0.035, level: 0.9, cut_crackle: 0.0 },
+            turbo: None,
+        }
+    }
+
+    fn turbo_four() -> EngineVoice {
+        EngineVoice {
+            pops: PopVoice { cut_crackle: 0.6, ..four().pops },
+            turbo: Some(TurboVoice { whistle_hz: 6000.0, whistle_gain: 0.06, hiss_gain: 0.05, flutter_hz: 22.0, flutter_gain: 0.5, blow_off_gain: 0.6, blow_off_s: 0.3 }),
+            ..four()
+        }
+    }
+
+    fn render_with(voice: &EngineVoice, frames: &[AudioFrame], block: usize) -> Vec<f32> {
+        let mut s = Synth::new(SR, voice);
         let mut out = Vec::new();
         let mut buf = vec![0.0; block * 2];
         for f in frames {
@@ -542,9 +705,111 @@ mod tests {
         out
     }
 
-    fn hold(f: AudioFrame, seconds: f32) -> Vec<f32> {
+    fn render(frames: &[AudioFrame], block: usize) -> Vec<f32> {
+        render_with(&four(), frames, block)
+    }
+
+    fn hold_with(voice: &EngineVoice, f: AudioFrame, seconds: f32) -> Vec<f32> {
         let blocks = (seconds * SR / 480.0) as usize;
-        render(&vec![f; blocks], 480)
+        render_with(voice, &vec![f; blocks], 480)
+    }
+
+    fn hold(f: AudioFrame, seconds: f32) -> Vec<f32> {
+        hold_with(&four(), f, seconds)
+    }
+
+    #[test]
+    fn the_ff1600_file_states_the_four_this_synth_was_tuned_on() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/cars/ff1600_placeholder.toml");
+        let car: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let voice: EngineVoice = car["sound"].clone().try_into().unwrap();
+        assert_eq!(voice, four());
+        assert!(voice.validate().is_ok());
+    }
+
+    #[test]
+    fn a_voice_is_checked() {
+        assert!(four().validate().is_ok());
+        assert!(turbo_four().validate().is_ok());
+        let bad = [
+            EngineVoice { cylinders: 0, ..four() },
+            EngineVoice { cylinders: 6, ..four() },
+            EngineVoice { firing_intervals: vec![0.5, 1.0, 1.0, 1.0], ..four() },
+            EngineVoice { pulse_share: 0.0, ..four() },
+            EngineVoice { pops: PopVoice { cut_crackle: 2.0, ..four().pops }, ..four() },
+            EngineVoice { turbo: Some(TurboVoice { whistle_hz: 50.0, ..turbo_four().turbo.unwrap() }), ..four() },
+        ];
+        for v in bad {
+            assert!(v.validate().is_err(), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn firing_follows_the_cylinder_count() {
+        let six = EngineVoice { cylinders: 6, firing_intervals: vec![1.0; 6], cylinder_trim: vec![1.0; 6], ..four() };
+        let f = AudioFrame { rpm: 3000.0, load: 0.8, throttle: 0.8, ..Default::default() };
+        let x = hold_with(&six, f, 1.0);
+        assert!(tone(&x, 150.0) > 3.0 * tone(&x, 100.0) && tone(&x, 150.0) > 3.0 * tone(&x, 125.0), "{} vs {}", tone(&x, 150.0), tone(&x, 100.0));
+    }
+
+    #[test]
+    fn uneven_firing_adds_the_half_orders() {
+        let even = EngineVoice { cylinder_trim: vec![1.0; 4], ..four() };
+        let lumpy = EngineVoice { firing_intervals: vec![0.6, 1.4, 0.6, 1.4], ..even.clone() };
+        let f = AudioFrame { rpm: 3000.0, load: 0.8, throttle: 0.0, ..Default::default() };
+        let (a, b) = (hold_with(&even, f, 1.0), hold_with(&lumpy, f, 1.0));
+        assert!(tone(&b, 50.0) > 3.0 * tone(&a, 50.0), "{} vs {}", tone(&b, 50.0), tone(&a, 50.0));
+        assert!(b.iter().all(|v| v.is_finite() && v.abs() < 1.0));
+    }
+
+    #[test]
+    fn the_cut_crackles_only_where_the_car_says() {
+        let lift = AudioFrame { rpm: 6500.0, load: -0.2, throttle: 1.0, ..Default::default() };
+        let cut = AudioFrame { ignition_cut: true, ..lift };
+        assert_eq!(hold(cut, 0.3), hold(lift, 0.3));
+        let voice = turbo_four();
+        let (quiet, crackle) = (hold_with(&voice, lift, 0.3), hold_with(&voice, cut, 0.3));
+        let bright = |x: &[f32]| (2000..5000).step_by(250).map(|f| tone(x, f as f32)).sum::<f32>();
+        assert!(bright(&crackle) > 2.0 * bright(&quiet), "{} vs {}", bright(&crackle), bright(&quiet));
+    }
+
+    #[test]
+    fn no_turbo_ignores_the_turbo_frame() {
+        let f = AudioFrame { rpm: 5000.0, load: 0.9, throttle: 0.9, ..Default::default() };
+        let spooled = AudioFrame { turbo: TurboFrame { boost: 1.0, shaft: 0.9, wastegate: 1.0, blow_offs: 3.0 }, ..f };
+        assert_eq!(hold(f, 0.3), hold(spooled, 0.3));
+    }
+
+    #[test]
+    fn the_turbo_whistles_at_its_shaft_speed() {
+        let voice = turbo_four();
+        let f = AudioFrame { rpm: 5000.0, load: 0.9, throttle: 0.9, ..Default::default() };
+        let spooled = AudioFrame { turbo: TurboFrame { boost: 1.0, shaft: 0.75, ..Default::default() }, ..f };
+        let (off, on) = (hold_with(&voice, f, 0.5), hold_with(&voice, spooled, 0.5));
+        assert!(tone(&on, 4500.0) > 5.0 * tone(&off, 4500.0), "{} vs {}", tone(&on, 4500.0), tone(&off, 4500.0));
+        assert!(tone(&on, 4500.0) > 3.0 * tone(&on, 4000.0));
+    }
+
+    #[test]
+    fn the_wastegate_flutters_and_a_lift_blows_off() {
+        let voice = turbo_four();
+        let f = AudioFrame { rpm: 5000.0, load: -0.1, throttle: 0.0, turbo: TurboFrame { boost: 0.3, shaft: 0.75, ..Default::default() }, ..Default::default() };
+        let gate = AudioFrame { turbo: TurboFrame { wastegate: 1.0, ..f.turbo }, ..f };
+        let (shut, open) = (hold_with(&voice, f, 0.5), hold_with(&voice, gate, 0.5));
+        let added: Vec<f32> = open.iter().zip(&shut).map(|(a, b)| a - b).collect();
+        let windows: Vec<f32> = added.chunks(2 * 96).map(rms).collect();
+        assert!(rms(&added) > 0.03, "flutter {} under the engine {}", rms(&added), rms(&shut));
+        let (lo, hi) = windows.iter().fold((f32::MAX, 0.0f32), |(lo, hi), &w| (lo.min(w), hi.max(w)));
+        assert!(hi > 4.0 * lo, "flutter not modulated: {lo} .. {hi}");
+        let lifted = AudioFrame { rpm: 5000.0, load: -0.1, throttle: 0.0, turbo: TurboFrame { shaft: 0.6, ..Default::default() }, ..Default::default() };
+        let mut frames = vec![lifted; 2];
+        frames.extend(std::iter::repeat_n(AudioFrame { turbo: TurboFrame { blow_offs: 1.0, ..lifted.turbo }, ..lifted }, 60));
+        let (x, y) = (render_with(&voice, &frames, 480), render_with(&voice, &[lifted; 62], 480));
+        let whoosh = |x: &[f32]| (2400..3300).step_by(100).map(|h| tone(x, h as f32)).sum::<f32>();
+        assert!(whoosh(&x[2 * 960..12 * 960]) > 3.0 * whoosh(&y[2 * 960..12 * 960]), "{} vs {}", whoosh(&x[2 * 960..12 * 960]), whoosh(&y[2 * 960..12 * 960]));
+        let tail = 50 * 960;
+        let late: f32 = x[tail..].iter().zip(&y[tail..]).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+        assert!(late < 0.05, "blows on: {late}");
     }
 
     fn rms(x: &[f32]) -> f32 {

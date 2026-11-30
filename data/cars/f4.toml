@@ -418,3 +418,44 @@ points = [
 stiffness = 300000.0
 damping = 6000.0
 friction = 0.5
+
+# The engine's voice in the sound synth (APE-512, docs/adr/audio/
+# audio-engine-voice.md; the keys are described in the FF1600's file), set
+# by ear: a turbo four, evenly fired and closer-matched than the
+# Kent; the turbine damps the exhaust pulses, so a shorter, sharper pulse,
+# less low body and higher resonances; the compressor inlet in place of
+# carburettor roar; it pops more on the overrun and crackles while the
+# ignition is cut on a flat upshift. The turbo: the whistle (its pitch
+# at full shaft speed), the hiss, the wastegate's flutter and the
+# whoosh when the throttle is lifted on boost.
+[sound]
+cylinders = 4
+firing_intervals = [1.0, 1.0, 1.0, 1.0]
+cylinder_trim = [1.0, 0.97, 1.03, 0.98]
+exhaust_formants = [[160.0, 1.8, 0.8], [480.0, 2.8, 0.8], [1350.0, 3.2, 0.45], [3200.0, 3.5, 0.2]]
+pulse_share = 0.18
+body_hz = 220.0
+body_gain = 0.6
+loud_rpm = 6250.0
+
+[sound.intake]
+base_hz = 650.0
+hz_per_rpm = 0.16
+q = 1.8
+gain = 0.25
+full_rpm = 6750.0
+
+[sound.pops]
+min_rpm = 3000.0
+chance = 0.06
+level = 1.0
+cut_crackle = 0.5
+
+[sound.turbo]
+whistle_hz = 7000.0
+whistle_gain = 0.04
+hiss_gain = 0.05
+flutter_hz = 20.0
+flutter_gain = 0.5
+blow_off_gain = 0.5
+blow_off_s = 0.4

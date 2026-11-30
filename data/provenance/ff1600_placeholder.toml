@@ -540,6 +540,12 @@ note = "where the roll hoop, front roll bar, nose and gearbox meet the ground wh
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
+key = "sound"
+kind = "feel"
+note = "the engine's voice in the sound synth (APE-512): tuned by ear on the procedural synth (APE-30), not measured from a Kent; cylinders = 4 is the Kent's count (engine.compression.cylinders), evenly fired; cut_crackle 0: the Kent's ignition cut stays silent"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
 key = "rollover.stiffness"
 kind = "model"
 note = "contact spring per point: ~5 mm in under the car's weight on its roof, stiff enough to rest on, soft enough for the 1 ms step"

@@ -276,7 +276,7 @@ pub(crate) fn render_loop(
     );
     let sound_args = if args.volume_set { args.sound } else { sound::SoundArgs { volume: cfg.audio.volume as f32, ..args.sound } };
     let RenderIn { snapshot: mut snapshots, sound: sound_frames } = from_physics;
-    let audio = sound::start_output(sound_frames, sound_args);
+    let audio = sound::start_output(sound_frames, sound_args, &venue.def.params.sound);
     println!(
         "display: {} quality: MSAA {}x, shadows {}, AO {}, wet reflections {}, {}x anisotropic, scenery detail {:.2}, car detail {:.2}; HUD {}, auto exposure {}, {}",
         display.quality.name(),

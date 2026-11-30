@@ -43,6 +43,7 @@ pub struct CarParams {
     pub robot: Option<RobotParams>,
     #[serde(default)]
     pub visual: VisualParams,
+    pub sound: apex_audio::EngineVoice,
     #[serde(default)]
     pub traction_control: Option<crate::aids::TractionParams>,
     #[serde(default)]
@@ -649,6 +650,12 @@ impl CarParams {
     pub(crate) fn validate(&self) -> Result<(), String> {
         self.drivetrain().validate()?;
         self.steering.column.validate()?;
+        self.sound.validate()?;
+        if let Some(c) = &self.engine.compression
+            && c.cylinders as usize != self.sound.cylinders
+        {
+            return Err(format!("sound.cylinders ({}) must match engine.compression.cylinders ({})", self.sound.cylinders, c.cylinders));
+        }
         if let Some(a) = &self.steering.assist {
             a.validate()?;
         }
@@ -803,6 +810,18 @@ mod tests {
         for gain in [0.05, 0.5, 0.65, 1.0, 3.0] {
             assert_eq!((gain * parse("ffb_reference_torque = 9.6").unwrap()).to_bits(), f64::to_bits(gain));
         }
+    }
+
+    #[test]
+    fn the_engine_voice_has_the_engine_cylinders() {
+        let parse = |text: String| toml::from_str::<CarParams>(&text).map_err(|e| e.to_string()).and_then(|p| p.validate());
+        let ff1600 = FF1600.replace("\r\n", "\n");
+        assert_eq!(parse(ff1600.clone()), Ok(()));
+        let six = ff1600.replace("cylinders = 4\nfiring_intervals = [1.0, 1.0, 1.0, 1.0]\ncylinder_trim = [1.0, 0.92, 1.07, 0.96]", "cylinders = 6\nfiring_intervals = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]\ncylinder_trim = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]");
+        assert_ne!(six, ff1600);
+        assert!(parse(six).unwrap_err().contains("engine.compression.cylinders"));
+        assert!(parse(ff1600.replace("cut_crackle = 0.0", "cut_crackle = 1.5")).unwrap_err().contains("cut_crackle"));
+        assert!(parse(ff1600.replace("\n[sound]\n", "\n[unused]\n")).is_err());
     }
 
     #[test]

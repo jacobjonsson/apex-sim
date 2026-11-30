@@ -309,7 +309,7 @@ mod tests {
         if assisted {
             assert!(at_kick.1.abs() < at_kick.0.abs(), "{car_file}: rim {:.2} against rack {:.2}", at_kick.1, at_kick.0);
         }
-        let mut synth = apex_audio::Synth::new(48_000.0);
+        let mut synth = apex_audio::Synth::new(48_000.0, &car.definition().params.sound);
         let mut blocks = Vec::new();
         let mut buf = vec![0.0f32; 960];
         for f in &frames {
