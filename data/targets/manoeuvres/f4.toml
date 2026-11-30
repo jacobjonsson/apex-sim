@@ -14,9 +14,9 @@
 # acceleration.zero_to_100) are written here rather than taken
 # from_validation, which reads the FF1600's targets only.
 # The tires' peak friction is judged against each tire file's own [targets].
-# The longitudinal load transfers against m a h / L are printed, unjudged:
-# the measured axle loads include the downforce, which changes with speed
-# through the stop and the run, so the no-aero identity does not hold.
+# The longitudinal load transfers against m a h / L take each axle's
+# downforce out of its measured load at every sample (APE-514), so the
+# identity holds with aero as without.
 #
 # This file is governed (data/verify/references.toml): a change needs review.
 
@@ -51,6 +51,18 @@ metric = "transfer.lateral_front_share_over_static"
 range = [0.0, 12.0]
 basis = "est"
 source = "race-engineering rule of thumb (the 'magic number'): a balanced car carries its lateral load transfer distribution about 5 points ahead of its static front weight; a stable car sits at or above static"
+
+[[band]]
+metric = "transfer.braking_vs_theory"
+range = [0.95, 1.05]
+basis = "inf"
+source = "Newton: m ax h / L of load moves to the front axle under braking; each axle's downforce is taken out of its load at every sample (APE-514); pitch moving the CG gives a few per cent"
+
+[[band]]
+metric = "transfer.traction_vs_theory"
+range = [0.95, 1.05]
+basis = "inf"
+source = "Newton: m ax h / L of load moves to the rear axle under drive; each axle's downforce is taken out of its load at every sample (APE-514); pitch moving the CG and the wheels' spin-up give a few per cent"
 
 [[band]]
 metric = "braking.distance_100"

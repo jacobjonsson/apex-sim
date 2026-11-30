@@ -89,6 +89,13 @@ straight running to settle.
 | Acceleration | Full throttle from rest, upshift 300 rpm short of the limiter (`validation::upshift_rpm`: 6500 rpm on the FF1600), to 100 km/h | 0-100 km/h (`validation::acceleration`); rear load gain against `m ax h / L` (ratio of the means, while accelerating faster than 0.05 g after 0.3 s); nose-up pitch per g |
 | Tire slip curves | The car's brush tires in steady state (`Brush::steady_state`) at each tire file's target load: Fy/Fz over 0-15 deg of slip angle, Fx/Fz over -40 to +40 % slip ratio | peak μy and μx per axle (`targets::brush_peak`) |
 
+The longitudinal transfers take each axle's downforce out of its
+measured tire load at every sample (APE-514), against the loads at
+sample 0: at rest for the run, and for the stop one step after the car
+is set to 100 km/h from rest, before the suspension has taken up the
+downforce. With aero the identity then holds as without (F4: braking
+0.967, traction 1.031; before, 1.044 and 1.261).
+
 The step and sweep use a stepped sine rather than one continuous chirp.
 Each frequency runs to a steady state of its own, so a gain or phase
 does not depend on the sweep rate.
