@@ -1,0 +1,13 @@
+[package]
+name = "apex-anim"
+description = "Skeletal animation: skeletons, poses, inverse kinematics and grips."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+apex-core.workspace = true
+
+[lints]
+workspace = true

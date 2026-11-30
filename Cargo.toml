@@ -10,6 +10,7 @@ rust-version = "1.97"
 publish = false
 
 [workspace.dependencies]
+apex-anim = { path = "crates/anim" }
 apex-audio = { path = "crates/audio" }
 apex-core = { path = "crates/core" }
 apex-evidence = { path = "tools/evidence" }
