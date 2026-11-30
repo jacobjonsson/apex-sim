@@ -1,8 +1,8 @@
 # The robot's line is a minimum-curvature line and its speeds a two-pass profile on per-axle friction ellipses
 
 - Status: accepted
-- Code: `crates/track/src/racing_line.rs` (`RacingLine::minimum_curvature`, `solve_min_curvature`, `RacingLine::speed_profile`, `GripLimits`, `AxleGrip`, `MIN_LOAD`)
-- Issues: APE-215, APE-232, APE-442, APE-508
+- Code: `crates/track/src/racing_line.rs` (`RacingLine::minimum_curvature`, `solve_min_curvature`, `RacingLine::speed_profile`, `GripLimits`, `GripLimits::lateral_of`, `Fade`, `AxleGrip`, `MIN_LOAD`)
+- Issues: APE-215, APE-232, APE-442, APE-508, APE-523
 
 ## Context
 
@@ -83,6 +83,12 @@ least grip for its share sets the limit. Accelerating moves
 the other way; each axle's ellipse takes its lateral share first, and
 what is left drives (the driven axles) or brakes, and neither may leave
 an axle without the grip for its lateral share.
+
+**Fade** (APE-523). The lateral grip can fall with speed by a factor
+the caller measures (`Fade`, at 20, 30 .. 60 m/s, linear between and
+held beyond): the cornering limit, the ellipses' lateral share and the
+cornering drag all take `lateral * fade(v)`. Braking and traction keep
+their own grip; on a straight the fade does nothing.
 
 **Brake balance** (APE-442). With `brake_front` set, the front axle's
 share of the braking force is fixed by the brakes' balance; an axle
