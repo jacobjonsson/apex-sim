@@ -4,6 +4,8 @@ use crate::brush::Brush;
 use crate::mf::{MagicFormula, ParamError};
 use crate::targets::Targets;
 use crate::thermal::Thermal;
+use apex_core::fmath::PortableMath;
+use apex_core::surface::SurfaceProperties;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -84,12 +86,31 @@ impl Default for Enveloping {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Wet {
+    pub loss_scale: f64,
+}
+
+impl Default for Wet {
+    fn default() -> Self {
+        Self { loss_scale: 1.0 }
+    }
+}
+
+impl Wet {
+    pub fn grip_on(&self, surface: &SurfaceProperties) -> f64 {
+        surface.grip * surface.wet_grip.ppowf(self.loss_scale - 1.0)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Tire {
     pub mf: MagicFormula,
     pub structure: Structure,
     pub enveloping: Enveloping,
     pub thermal: Thermal,
+    pub wet: Wet,
     pub brush: Option<Brush>,
     pub targets: Option<Targets>,
 }
@@ -112,6 +133,10 @@ impl Tire {
             None => Thermal::default(),
         };
         thermal.validate().map_err(ParamError::Invalid)?;
+        let wet: Wet = match table.remove("wet") {
+            Some(w) => w.try_into().map_err(ParamError::Parse)?,
+            None => Wet::default(),
+        };
         let brush: Option<Brush> = match table.remove("brush") {
             Some(b) => {
                 let b: Brush = b.try_into().map_err(ParamError::Parse)?;
@@ -123,7 +148,7 @@ impl Tire {
         let targets = table.remove("targets").map(Targets::from_value).transpose()?;
         let mf: MagicFormula = toml::Value::Table(table).try_into().map_err(ParamError::Parse)?;
         mf.validate()?;
-        let tire = Self { mf, structure, enveloping, thermal, brush, targets };
+        let tire = Self { mf, structure, enveloping, thermal, wet, brush, targets };
         tire.validate()?;
         Ok(tire)
     }
@@ -137,6 +162,7 @@ impl Tire {
             (self.enveloping.shift >= 0.0, "enveloping.shift must be >= 0"),
             (self.enveloping.max_step > 0.0, "enveloping.max_step must be > 0"),
             (self.enveloping.sample_spacing > 0.0, "enveloping.sample_spacing must be > 0"),
+            (self.wet.loss_scale >= 0.0 && self.wet.loss_scale.is_finite(), "wet.loss_scale must be >= 0"),
         ];
         for (ok, msg) in checks {
             if !ok {
@@ -185,6 +211,18 @@ impl Tire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_larger_wet_loss_scale_keeps_less_of_the_dry_grip() {
+        let wet_asphalt = SurfaceProperties { grip: 0.70, wet_grip: 0.70, ..SurfaceProperties::ASPHALT };
+        let treaded = Wet::default().grip_on(&wet_asphalt);
+        let slick = Wet { loss_scale: 2.75 }.grip_on(&wet_asphalt);
+        assert_eq!(treaded, 0.70);
+        assert!((slick - 0.70f64.ppowf(2.75)).abs() < 1e-12 && slick < 0.38 && slick > 0.35, "{slick}");
+        for scale in [0.5, 1.0, 2.75] {
+            assert_eq!(Wet { loss_scale: scale }.grip_on(&SurfaceProperties::dry(0.9, 0.0)), 0.9, "dry at {scale}");
+        }
+    }
 
     #[test]
     fn rolling_loss_grows_with_speed_and_force() {

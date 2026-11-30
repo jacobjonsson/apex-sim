@@ -305,7 +305,7 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     let mut row = Vec::new();
     telemetry_row(&mut row, 0.0, &car, &CarOutput::default(), &c, FfbRow::command(0.0), None, &mut None);
     let channels = telemetry_channels();
-    assert_eq!(channels.len(), 104);
+    assert_eq!(channels.len(), 106);
     assert_eq!(row.len(), channels.len());
     let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
     assert!(at("ffb_final").is_nan() && at("ffb_soft_lock_peak").is_nan(), "no FFB thread behind a replayed row");
@@ -322,8 +322,9 @@ fn tires_start_at_ambient_and_survive_a_reset() {
     let at = |name: &str| row[channels.iter().position(|ch| ch.name == name).unwrap()];
     assert_eq!(at("rack_torque"), 3.0);
     assert_eq!(at("assist_torque"), 2.0);
-    let last: Vec<&str> = channels[channels.len() - 7..].iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(last, ["clutch_temperature", "clutch_power", "clutch_lining", "ffb_final", "ffb_final_min", "ffb_final_max", "ffb_soft_lock_peak"]);
+    let last: Vec<&str> = channels[channels.len() - 9..].iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(last, ["clutch_temperature", "clutch_power", "clutch_lining", "boost", "wastegate", "ffb_final", "ffb_final_min", "ffb_final_max", "ffb_soft_lock_peak"]);
+    assert_eq!((at("boost"), at("wastegate")), (0.0, 0.0), "no turbo on the FF1600");
     assert_eq!(at("clutch_temperature"), car.clutch_temperature() - ZERO_CELSIUS);
     assert_eq!(at("clutch_lining"), car.clutch_lining().unwrap() * 1e3);
 }

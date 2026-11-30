@@ -27,9 +27,15 @@ struct Stop {
 
 const V0: f64 = 25.0;
 
-fn stop_at(track: &Arc<Track>, pedal: f64) -> Stop {
+fn stop_with(track: &Arc<Track>, pedal: f64, wet_loss_scale: Option<f64>) -> Stop {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    let mut car = Car::new(CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car"));
+    let mut def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
+    if let Some(scale) = wet_loss_scale {
+        for tire in [&mut def.front_tire, &mut def.rear_tire] {
+            Arc::make_mut(tire).wet.loss_scale = scale;
+        }
+    }
+    let mut car = Car::new(def);
     car.set_surface(track.clone());
     car.place(100.0, 0.0, 0.0);
     let coast = Controls { clutch: Some(1.0), ..Default::default() };
@@ -53,11 +59,15 @@ fn stop_at(track: &Arc<Track>, pedal: f64) -> Stop {
 }
 
 fn stop_on(track: Track) -> Stop {
+    stop_on_tires(track, None)
+}
+
+fn stop_on_tires(track: Track, wet_loss_scale: Option<f64>) -> Stop {
     let track = Arc::new(track);
     let best = |pedals: Vec<f64>| {
         let stops: Vec<Stop> = std::thread::scope(|s| {
             let track = &track;
-            let runs: Vec<_> = pedals.iter().map(|&p| s.spawn(move || stop_at(track, p))).collect();
+            let runs: Vec<_> = pedals.iter().map(|&p| s.spawn(move || stop_with(track, p, wet_loss_scale))).collect();
             runs.into_iter().map(|r| r.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
         });
         pedals.into_iter().zip(stops).min_by(|a, b| a.1.distance.total_cmp(&b.1.distance)).unwrap()
@@ -104,4 +114,23 @@ fn braking_wet_is_longer_than_dry() {
     assert!((wet_blend(0.5) - 0.75).abs() < 1e-12);
     let c = SurfaceConditions::default();
     assert_eq!((c.line_grip, c.wetness), (0.9, 0.0));
+}
+
+#[test]
+fn a_slick_loses_more_grip_in_the_wet_than_the_treaded_ff1600_tire() {
+    const SLICK: f64 = 2.75;
+    let wet = || straight_track(10.0, "[surface]\nwetness = 1.0");
+    let treaded = stop_on(wet());
+    let reference = stop_on_tires(wet(), Some(1.0));
+    let slick = stop_on_tires(wet(), Some(SLICK));
+    let slick_dry = stop_on_tires(straight_track(10.0, ""), Some(SLICK));
+    let dry = stop_on(straight_track(10.0, ""));
+    println!(
+        "25 m/s to rest, fully wet: FF1600 tire {:.2} m, slick-like loss scale {SLICK} {:.2} m; dry {:.2} m and {:.2} m",
+        treaded.distance, slick.distance, dry.distance, slick_dry.distance
+    );
+    assert_eq!(treaded.distance, reference.distance, "loss scale 1.0 is the FF1600 tire's");
+    assert_eq!(dry.distance, slick_dry.distance, "the loss scale does nothing in the dry");
+    let r = slick.distance / treaded.distance;
+    assert!((1.6..2.4).contains(&r), "slick / treaded wet stopping distance {r:.3}");
 }

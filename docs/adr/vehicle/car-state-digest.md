@@ -35,7 +35,9 @@ drivetrain's text with the `thermal: None` parameter and the
 `friction: None` and `clutch_stuck` left out, one without lining wear
 (APE-469) with the three `None` wear parameters and `clutch_lining: None`
 left out
-(`DrivetrainParams::legacy_debug`, `Drivetrain::legacy_debug`).
+(`DrivetrainParams::legacy_debug`, `Drivetrain::legacy_debug`). A tire
+at the reference wet loss (`[wet] loss_scale = 1`, APE-504) prints
+without its `wet` field (`LegacyTire` in `wheel.rs`).
 
 The digest tests pin values taken before the moves (car: on main at
 b7ee364; aids: at 5a6f40f). They check the digest's form, not the car's

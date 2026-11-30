@@ -649,6 +649,12 @@ note = "a stiff one-sided sink standing in for an Arrhenius mass-loss rate that 
 
 [[param]]
 files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
+key = "wet.loss_scale"
+kind = "est"
+note = "1.0: the reference tire the surfaces' wet ratios are set for (asphalt 0.70, docs/adr/track/track-surface-grip.md), a treaded cross-ply racing tire on a wet, not flooded track; no wet data for the ACB10 (APE-504)"
+
+[[param]]
+files = ["tires/ff1600_front_placeholder.toml", "tires/ff1600_rear_placeholder.toml"]
 key = "brush"
 kind = "est"
 note = "the opt-in brush, fitted to the [est] MF (APE-195); its friction law's knobs by hand and by fit to [est] targets (APE-168, APE-207)"

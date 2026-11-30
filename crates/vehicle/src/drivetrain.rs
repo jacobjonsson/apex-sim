@@ -75,6 +75,58 @@ pub struct EngineParams {
     pub compression: Option<CompressionParams>,
     #[serde(default)]
     pub oil: OilParams,
+    #[serde(default)]
+    pub turbo: Option<TurboParams>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurboParams {
+    pub na_share: f64,
+    pub threshold_rpm: f64,
+    pub full_boost_rpm: f64,
+    pub spool_time: f64,
+    pub decay_time: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TurboState {
+    pub boost: f64,
+    pub wastegate: f64,
+}
+
+const MIN_EXHAUST_FLOW: f64 = 0.05;
+
+impl TurboParams {
+    pub fn torque_share(&self, boost: f64) -> f64 {
+        self.na_share + (1.0 - self.na_share) * boost
+    }
+
+    pub fn exhaust_flow(&self, rpm: f64, throttle: f64, boost: f64) -> f64 {
+        (rpm / self.full_boost_rpm).max(0.0) * throttle.clamp(0.0, 1.0) * self.torque_share(boost)
+    }
+
+    fn threshold_flow(&self) -> f64 {
+        self.na_share * self.threshold_rpm / self.full_boost_rpm
+    }
+
+    pub fn step(&self, state: &mut TurboState, rpm: f64, throttle: f64, dt: f64) {
+        let flow = self.exhaust_flow(rpm, throttle, state.boost);
+        let e0 = self.threshold_flow();
+        let target = ((flow - e0) / (1.0 - e0)).clamp(0.0, 1.0);
+        state.wastegate = if flow > 1.0 { 1.0 - 1.0 / flow } else { 0.0 };
+        let tau = if target > state.boost { self.spool_time / flow.max(MIN_EXHAUST_FLOW) } else { self.decay_time };
+        state.boost += (target - state.boost) * -(-dt / tau).pexp_m1();
+    }
+
+    fn validate(&self) -> bool {
+        (0.0..1.0).contains(&self.na_share)
+            && self.na_share > 0.0
+            && self.threshold_rpm > 0.0
+            && self.full_boost_rpm > self.threshold_rpm
+            && self.spool_time > 0.0
+            && self.decay_time > 0.0
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -888,6 +940,10 @@ impl DrivetrainParams {
                 "engine.compression needs 1-16 cylinders, displacement > 0, ratio > 1, loss in [0, 1), intake_pressure 1-5 bar and spark_advance -20..60 deg",
             ),
             (
+                e.turbo.as_ref().is_none_or(TurboParams::validate),
+                "engine.turbo needs na_share in (0, 1), 0 < threshold_rpm < full_boost_rpm and spool_time, decay_time > 0",
+            ),
+            (
                 {
                     let o = &self.engine.oil;
                     o.warm > ZERO_CELSIUS
@@ -1020,6 +1076,9 @@ impl DrivetrainParams {
         if self.gearbox.shift == ShiftMode::Either {
             text = text.replacen(", shift: Either", "", 1);
         }
+        if self.engine.turbo.is_none() {
+            text = text.replacen(", turbo: None", "", 1);
+        }
         text
     }
 
@@ -1062,6 +1121,8 @@ pub struct DrivetrainOutput {
     pub grinding: bool,
     pub stalled: bool,
     pub cranking: bool,
+    pub boost: f64,
+    pub wastegate: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1120,6 +1181,7 @@ pub struct Drivetrain {
     since_tdc: f64,
     wheel_friction: [f64; 4],
     charges: Charges,
+    turbo: TurboState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1334,6 +1396,7 @@ impl Drivetrain {
             since_tdc: 0.0,
             wheel_friction: [0.0; 4],
             charges,
+            turbo: TurboState::default(),
         }
     }
 
@@ -1360,7 +1423,14 @@ impl Drivetrain {
         if params.clutch.friction.is_none() {
             text = text.replacen(&format!(", clutch_stuck: {:?}", self.clutch_stuck), "", 1);
         }
+        if params.engine.turbo.is_none() {
+            text = text.replacen(&format!(", turbo: {:?}", self.turbo), "", 1);
+        }
         text
+    }
+
+    pub fn turbo(&self) -> TurboState {
+        self.turbo
     }
 
     pub fn set_clutch_temperature(&mut self, temperature: f64) {
@@ -1701,12 +1771,21 @@ impl Drivetrain {
             th = 0.0;
         }
         let friction = p.friction_torque(rpm) * p.engine.oil.friction_factor(self.oil_temperature);
-        let (engine_torque, indicated) = if self.engine == EngineState::Stalled {
+        let running = self.engine != EngineState::Stalled;
+        let boost = self.turbo.boost;
+        let (engine_torque, indicated) = if !running {
             (-friction * (self.omega / DRAG_SMOOTHING).ptanh(), 0.0)
         } else {
-            let indicated = th * (p.full_throttle_torque(rpm) + friction);
+            let curve = match &p.engine.turbo {
+                Some(t) => p.full_throttle_torque(rpm) * t.torque_share(boost),
+                None => p.full_throttle_torque(rpm),
+            };
+            let indicated = th * (curve + friction);
             (indicated - friction, indicated)
         };
+        if let Some(t) = &p.engine.turbo {
+            t.step(&mut self.turbo, rpm, if running { th } else { 0.0 }, dt);
+        }
         let compression = match &p.engine.compression {
             Some(c) if self.engine == EngineState::Stalled => Some(c.gas_torque(self.crank_angle, self.omega * dt, &self.charges)),
             _ => None,
@@ -1714,7 +1793,11 @@ impl Drivetrain {
         let firing = match &p.engine.compression {
             Some(c) if c.firing_pulses && self.engine != EngineState::Stalled => {
                 let peak = p.engine.torque_curve.iter().map(|q| q[1]).fold(0.0, f64::max);
-                let intake = c.intake(th, p.full_throttle_torque(rpm) / peak);
+                let share = match &p.engine.turbo {
+                    Some(_) => boost,
+                    None => p.full_throttle_torque(rpm) / peak,
+                };
+                let intake = c.intake(th, share);
                 c.firing_ripple(self.crank_angle, self.omega * dt, indicated, intake)
             }
             _ => 0.0,
@@ -2062,6 +2145,8 @@ impl Drivetrain {
         out.rpm = self.rpm();
         out.mean_rpm = self.mean_rpm(params);
         out.input_rpm = self.input_rpm();
+        out.boost = self.turbo.boost;
+        out.wastegate = self.turbo.wastegate;
         out
     }
 
@@ -4258,5 +4343,120 @@ blip_wait = -1.0")).unwrap_err().contains("barrel"));
         assert_eq!(gearbox(&|s| s.replace("shift = \"either\"", "")), Ok(ShiftMode::Either));
         assert!(gearbox(&set("paddles")).is_err());
         assert!(ShiftMode::HPattern.takes_shifter() && ShiftMode::Either.takes_shifter() && !ShiftMode::Sequential.takes_shifter());
+    }
+
+    const F4_LIKE_TURBO: TurboParams =
+        TurboParams { na_share: 0.55, threshold_rpm: 2400.0, full_boost_rpm: 3000.0, spool_time: 0.18, decay_time: 0.8 };
+
+    fn spool(t: &TurboParams, rpm: f64, throttle: f64, from: TurboState, seconds: f64) -> (TurboState, Option<f64>) {
+        let (mut state, mut t90, dt) = (from, None, 1e-3);
+        for k in 1..=(seconds / dt) as usize {
+            t.step(&mut state, rpm, throttle, dt);
+            if t90.is_none() && state.boost >= 0.9 {
+                t90 = Some(k as f64 * dt);
+            }
+        }
+        (state, t90)
+    }
+
+    #[test]
+    fn turbo_boost_lags_a_throttle_step_less_at_higher_rpm() {
+        let t = F4_LIKE_TURBO;
+        let rise = |rpm: f64| spool(&t, rpm, 1.0, TurboState::default(), 10.0);
+        let ((at_3500, t_3500), (at_4000, t_4000), (at_6000, t_6000)) = (rise(3500.0), rise(4000.0), rise(6000.0));
+        let (t_3500, t_4000, t_6000) = (t_3500.unwrap(), t_4000.unwrap(), t_6000.unwrap());
+        println!("to 90 % boost: {t_3500:.3} s at 3500 rpm, {t_4000:.3} s at 4000, {t_6000:.3} s at 6000");
+        assert!((0.3..0.5).contains(&t_4000), "{t_4000} s at 4000 rpm");
+        assert!(t_3500 > 1.2 * t_4000 && t_6000 < 0.8 * t_4000, "{t_3500} {t_4000} {t_6000}");
+        for held in [at_3500, at_4000, at_6000] {
+            assert!((held.boost - 1.0).abs() < 1e-9, "the wastegate holds full boost: {held:?}");
+        }
+        assert!(at_6000.wastegate > at_4000.wastegate && at_4000.wastegate > 0.0, "{at_4000:?} {at_6000:?}");
+        let (low, never) = spool(&t, 2000.0, 1.0, TurboState::default(), 10.0);
+        assert!(never.is_none() && low.boost == 0.0 && low.wastegate == 0.0, "below the threshold: {low:?}");
+        let (little, _) = spool(&t, 2500.0, 1.0, TurboState::default(), 30.0);
+        assert!(little.boost > 0.0 && little.boost < 0.2, "just over the threshold: {little:?}");
+        let (lifted, _) = spool(&t, 6000.0, 0.0, at_6000, 0.8);
+        assert!((lifted.boost - (-1.0f64).pexp()).abs() < 1e-6 && lifted.wastegate == 0.0, "spins down on decay_time: {lifted:?}");
+        let (part, _) = spool(&t, 6000.0, 0.4, TurboState::default(), 10.0);
+        assert!(part.boost > 0.0 && part.boost < 1.0, "part throttle, part boost: {part:?}");
+    }
+
+    #[test]
+    fn a_turbo_engine_makes_its_na_share_until_the_boost_builds() {
+        let mut turbo = smooth();
+        turbo.engine.turbo = Some(TurboParams { threshold_rpm: 2000.0, full_boost_rpm: 2500.0, ..F4_LIKE_TURBO });
+        let first = |p: DrivetrainParams| {
+            let mut dt = Drivetrain::new(p);
+            dt.set_lever(Some(NEUTRAL));
+            dt.omega = 4000.0 * RPM_TO_RAD_S;
+            dt.step(1.0, None, [0.0; 4], [0.0; 4], [1.0; 4], 1e-3)
+        };
+        let (with, without) = (first(turbo.clone()), first(smooth()));
+        let na = 0.55 * without.engine_torque;
+        assert!((with.engine_torque - na).abs() < 1e-9, "{} against {na}", with.engine_torque);
+        assert!(with.boost > 0.0 && without.boost == 0.0 && without.wastegate == 0.0);
+
+        let mass = 560.0;
+        let time = |p: DrivetrainParams| {
+            let g = p.overall_ratio(4);
+            let mut rig = Rig::new(p, 0.5 * mass * 0.3 * 0.3);
+            let w = 3000.0 * RPM_TO_RAD_S / g;
+            rig.dt.match_speed(w);
+            rig.dt.gear = 4;
+            rig.dt.omega = w * g;
+            rig.omegas = [w; 2];
+            let mut t = 0.0;
+            while 0.5 * (rig.omegas[0] + rig.omegas[1]) * g / RPM_TO_RAD_S < 5000.0 && t < 30.0 {
+                rig.step(1.0, None, [0.0; 2], 1e-3);
+                t += 1e-3;
+            }
+            (t, rig.dt.turbo())
+        };
+        let ((lagged, end), (instant, _)) = (time(turbo), time(smooth()));
+        println!("4th, 3000 -> 5000 rpm: {lagged:.3} s with the turbo's lag, {instant:.3} s with full boost at once");
+        assert!(lagged > instant + 0.1 && end.boost > 0.99, "{lagged} s vs {instant} s, {end:?}");
+    }
+
+    #[test]
+    fn a_turbo_feeds_its_boost_to_the_firing_pulses() {
+        let mut p = params();
+        p.engine.compression.as_mut().unwrap().intake_pressure = 2.0;
+        p.engine.turbo = Some(F4_LIKE_TURBO);
+        let c = p.engine.compression.clone().unwrap();
+        let pulse = |boost: f64| {
+            let mut dt = Drivetrain::new(p.clone());
+            dt.set_lever(Some(NEUTRAL));
+            dt.omega = 4000.0 * RPM_TO_RAD_S;
+            dt.crank_angle = 0.3;
+            dt.s.turbo.boost = boost;
+            dt.step(1.0, None, [0.0; 4], [0.0; 4], [1.0; 4], 1e-3).firing_torque
+        };
+        let swing = |boost: f64| {
+            let indicated = F4_LIKE_TURBO.torque_share(boost) * p.full_throttle_torque(4000.0);
+            c.firing_ripple(0.3, 4000.0 * RPM_TO_RAD_S * 1e-3, indicated, c.intake(1.0, boost))
+        };
+        assert!((c.intake(1.0, 0.5) - 1.5e5).abs() < 0.02e5 && c.intake(1.0, 0.0) < c.intake(1.0, 0.5));
+        assert!(pulse(1.0) != pulse(0.0) && swing(1.0) != swing(0.0), "{} {}", pulse(1.0), pulse(0.0));
+        assert_eq!(Drivetrain::new(params()).turbo(), TurboState::default(), "no turbo, no boost");
+    }
+
+    #[test]
+    fn turbo_parameters_are_checked() {
+        let mut p = params();
+        assert!(p.validate().is_ok());
+        for bad in [
+            TurboParams { na_share: 1.0, ..F4_LIKE_TURBO },
+            TurboParams { na_share: 0.0, ..F4_LIKE_TURBO },
+            TurboParams { threshold_rpm: 3000.0, ..F4_LIKE_TURBO },
+            TurboParams { spool_time: 0.0, ..F4_LIKE_TURBO },
+            TurboParams { decay_time: -1.0, ..F4_LIKE_TURBO },
+        ] {
+            p.engine.turbo = Some(bad);
+            assert!(p.validate().unwrap_err().contains("engine.turbo"), "{bad:?}");
+        }
+        let car = CAR.replace("[engine.compression]", "[engine.turbo]\nna_share = 0.55\nthreshold_rpm = 2400.0\nfull_boost_rpm = 3000.0\nspool_time = 0.18\ndecay_time = 0.8\n\n[engine.compression]");
+        let car: CarParams = toml::from_str(&car).unwrap();
+        assert_eq!(car.drivetrain().engine.turbo, Some(F4_LIKE_TURBO));
     }
 }
