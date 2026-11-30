@@ -17,7 +17,7 @@ QUICK = "--quick" in ARGS
 
 GRIP_TUBE = 0.0125
 JOINT_CIRCLE = 0.033
-CONTACT = 0.0006
+CONTACT = 0.0002
 PHALANGES = (0.044, 0.027, 0.021)
 FINGERS = (
     (0.0265, 0.95, 0.0088, -18.0),
@@ -25,12 +25,18 @@ FINGERS = (
     (-0.0090, 0.95, 0.0088, -13.0),
     (-0.0250, 0.80, 0.0078, -9.0),
 )
-THUMB = (((0.018, -0.018, -0.062), 0.0145), ((0.025, -0.010, -0.038), 0.0112), ((0.030, 0.0045, -0.0222), 0.0096), ((0.033, 0.0158, -0.0149), 0.0086))
-WRIST = (((0.0, -0.006, -0.088), 0.029), ((0.0, -0.003, -0.104), 0.027))
+THUMB_BASE = ((0.002, -0.022, -0.050), 0.0135)
+THUMB_KNUCKLE = (0.013, -65.0, 0.028, 0.0108)
+THUMB_PHALANGES = ((0.021, 0.016, 0.0100), (0.028, 0.013, 0.0092), (0.034, 0.012, 0.0084))
+WRIST = (((0.0, -0.006, -0.084), 0.023),)
+HAND_ROOT = ((0.0, -0.02, -0.07), 0.020)
+PALM_R = 0.0125
+KNUCKLE = 1.0
+KNUCKLE_PAD = 0.006
 CUFF_CHAIN = (((0.0, 0.0, -0.098), 0.031), ((0.0, 0.0, -0.125), 0.034), ((0.0, 0.0, -0.165), 0.037))
 HAND = 0.085
 PALM_Y = -0.029
-PALM_ON_GRIP = (-0.020, -0.025)
+PALM_ON_GRIP = (-0.018, -0.023)
 STRAP_Z = (-0.128, -0.108)
 SUEDE_REACH = 0.024
 STRAP_R = (0.0322, 0.0342)
@@ -46,14 +52,13 @@ def around(x, b):
     return Vector((x, -JOINT_CIRCLE * math.cos(b), JOINT_CIRCLE * math.sin(b)))
 
 
-def wrapped(x, scale, r, start):
-    u, v = JOINT_CIRCLE * math.cos(start), JOINT_CIRCLE * math.sin(start)
+def wrapped(d, start, bones, turn):
+    u, v = d * math.cos(start), d * math.sin(start)
     joints = []
-    for k, length in enumerate(PHALANGES):
-        touch = GRIP_TUBE + r * (0.96 - 0.1 * k) + CONTACT
-        on = math.atan2(v, u) + math.acos(min(touch / math.hypot(u, v), 1.0))
-        u, v = u - math.sin(on) * length * scale, v + math.cos(on) * length * scale
-        joints.append(Vector((x, -u, v)))
+    for x, length, r in bones:
+        on = math.atan2(v, u) + turn * math.acos(min((GRIP_TUBE + r + CONTACT) / math.hypot(u, v), 1.0))
+        u, v = u - turn * math.sin(on) * length, v + turn * math.cos(on) * length
+        joints.append((Vector((x, -u, v)), r))
     return joints
 
 
@@ -71,19 +76,23 @@ def skeleton():
     wrist = None
     for p, r in WRIST:
         wrist = add(p, r, wrist)
-    hand_root = add((0.0, -0.02, -0.07), 0.024, 0)
+    hand_root = add(*HAND_ROOT, 0)
     for x, scale, r, start in FINGERS:
         b = math.radians(start)
-        base = add((0.82 * x, PALM_Y, -0.05), 0.0135, hand_root)
-        base = add((0.92 * x, *PALM_ON_GRIP), 0.0135, base)
-        knuckle = add(around(x, b), 1.12 * r, base)
-        add(around(x, b) + Vector((0.0, -0.007, -0.002)), 0.0085, knuckle)
+        base = add((0.82 * x, PALM_Y, -0.05), PALM_R, hand_root)
+        base = add((0.92 * x, *PALM_ON_GRIP), PALM_R, base)
+        knuckle = add(around(x, b), KNUCKLE * r, base)
+        add(around(x, b) + Vector((0.0, -0.006, -0.002)), KNUCKLE_PAD, knuckle)
         joint = knuckle
-        for k, at in enumerate(wrapped(x, scale, r, b)):
-            joint = add(at, r * (0.96 - 0.1 * k), joint)
-    thumb = 0
-    for p, r in THUMB:
-        thumb = add(p, r, thumb)
+        bones = [(x, length * scale, r * (0.96 - 0.1 * k)) for k, length in enumerate(PHALANGES)]
+        for at, radius in wrapped(JOINT_CIRCLE, b, bones, 1.0):
+            joint = add(at, radius, joint)
+    joint = add(*THUMB_BASE, hand_root)
+    x, b, d, r = THUMB_KNUCKLE
+    b = math.radians(b)
+    joint = add((x, -d * math.cos(b), d * math.sin(b)), r, joint)
+    for at, radius in wrapped(d, b, THUMB_PHALANGES, -1.0):
+        joint = add(at, radius, joint)
     return verts, edges, radii
 
 
