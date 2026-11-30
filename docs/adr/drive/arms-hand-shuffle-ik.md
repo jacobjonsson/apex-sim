@@ -1,7 +1,7 @@
 # The driver's arms are two-bone IK to hands that shuffle round a round rim, or hold a wheel's grips, as a function of the steering angle alone
 
 - Status: accepted
-- Code: `tools/drive/src/arms.rs` (`pose`, `on_rim`, `hand`, `grip`, `REGRIP_STEP`, `REACH_UP`, `REGRIP_BLEND`, `MAX_REACH`, `ELBOW_DOWN`), `tools/drive/src/body.rs` (`Hold`, `[cockpit] grips_deg`)
+- Code: `tools/drive/src/arms.rs` (`pose`, `on_rim`, `hand`, `grip`, `gloves`, `on_forearm`, `REGRIP_STEP`, `REACH_UP`, `REGRIP_BLEND`, `MAX_REACH`, `ELBOW_DOWN`, `GLOVE_TUBE`), `tools/drive/src/body.rs` (`Hold`, `GripFit`, `[cockpit] grips_deg`), `tools/blender/gloves.py`, `data/visual/gloves.glb`
 - Issues: APE-518
 
 ## Context
@@ -15,6 +15,10 @@ The cockpit view shows the driver's arms and gloves on the steering wheel, from 
 - Where each hand is follows from the steering-wheel angle alone, with no state: a replay or a posed shot shows what the driving did, and since a sliding hand stays on the rim, a wheel held still at any angle (even mid-slide) has both hands on it.
 - **What the hands hold is the cockpit kit's, in the body file** (APE-518). A round rim that is all grip (the FF1600's `dash` kit; no `grips_deg`) takes the shuffle above. A wheel with grips (the F4's `display` kit: `[cockpit] grips_deg = [48, 132]`, each grip's ends in degrees off the rim's top) has its grips drawn from those numbers, and each hand holds the middle of its grip at every steering angle and never lets go, turning with the wheel: a driver of such a wheel keeps hold of the grips through a hairpin and crosses the arms past half a turn, since there is nothing else to hold. The kit and the hold are checked together when the body is read: the dash kit refuses grips, the display kit needs them. So the hands are wherever the drawn wheel has its grips, whichever wheel it is.
 - The right hand is the left mirrored (the right at angle a is the left at -a). The two hands take hold again at different angles, so one always holds on and the arms never cross.
+
+- **Where the grip is and how thick** (`GripFit`: the centreline's radius from the wheel's centre, its depth along the column, the tube's radius). The kits keep theirs: the dash rim at 112 mm and 13.5 mm, the display kit's grips at 112 mm, 8 mm deep and 19 mm (the hands moved onto the drawn grips' depth). A model's wheel marks its left grip (`grip_left`: centre and, as its scale, the tube's radius; the Tatuus F4's 96 mm, 6.7 mm deep, 12.6 mm), which replaces the kit's.
+- **The gloves are a model, not lofted fingers**: `tools/blender/gloves.py` builds one left glove in the grip's frame (the grip along x, the forearm coming from -z, the back of the hand outboard) from a skin-modifier skeleton (wrist, palm, four three-boned fingers, thumb, knuckle pads), fused by a voxel remesh into one surface and reduced to 9.5k triangles; leather back, suede where it touches the grip, a textile cuff and a strap, all baked into colour, ORM and normal images (`game_model._bake_atlas`). The phalanges stay straight and bend at joints on a circle round the grip, so the fingers close round a 12.5 mm grip as a fist does: knuckles on the outboard side, the fingers round the back of the grip (away from the driver, where the paddles are), the tips on its inboard side, the thumb across its front. From the eye that is what a driver sees: thumbs and the outer edge of the hand. The script stops if a finger goes into the grip. `data/visual/gloves.glb` is in the repo (0.5 MB, built into the binary with `include_bytes!`); the right glove is the left mirrored.
+- **One glove for every grip**: the glove is fitted to the grip at load by moving every vertex within 35 mm of the grip's axis out (or in) by the thickness difference, fading out to 50 mm, so the fingers keep their thickness and close on a 11..19 mm grip without being remodelled; the sleeve is the sim's, ending under the glove's cuff.
 
 ## Consequences
 

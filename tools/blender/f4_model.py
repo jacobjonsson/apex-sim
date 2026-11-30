@@ -33,6 +33,8 @@ SOURCE_LED_Z = 0.4138
 SOURCE_GEAR_SCREEN = Vector((0.5741, SOURCE_CENTRE_Y, 0.4053))
 LED_MARK_SCALE = 0.51
 DIGIT_MARK_SCALE = 0.37
+GRIP_BAND = 0.025
+GRIP_FROM_CENTRE = 0.084
 
 COLUMN_TILT_DEG = 24.0
 EYE_FROM_WHEEL = Vector((-0.39, 0.0, 0.17))
@@ -179,6 +181,14 @@ def empty(name, parent, world):
     return e
 
 
+def left_grip(steering):
+    band = [v.co for v in steering.data.vertices if abs(v.co.z) < GRIP_BAND and v.co.y > GRIP_FROM_CENTRE]
+    xs, ys = [v.x for v in band], [v.y for v in band]
+    centre = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), 0.0))
+    tube = 0.25 * ((max(xs) - min(xs)) + (max(ys) - min(ys)))
+    return centre, tube
+
+
 def materials(objects):
     seen = set()
     for obj in objects:
@@ -244,6 +254,10 @@ def main():
         o.name = f"shift_light_{i}"
     gear = retilt @ (place @ SOURCE_GEAR_SCREEN)
     empty("gear_digit", steering, Matrix.Translation(gear) @ marks_frame @ Matrix.Scale(DIGIT_MARK_SCALE, 4))
+    grip_at, grip_tube = left_grip(steering)
+    bpy.context.view_layer.update()
+    empty("grip_left", steering, steering.matrix_world @ Matrix.Translation(grip_at) @ Matrix.Scale(grip_tube, 4))
+    print(f"left grip at {tuple(round(c, 4) for c in grip_at)} in the wheel's frame, {grip_tube * 1e3:.1f} mm radius")
 
     eye = pivot + EYE_FROM_WHEEL
     empty("eye", None, Matrix.Translation(eye))

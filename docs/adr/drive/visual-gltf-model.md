@@ -40,6 +40,9 @@ Parts by node name (each node with everything under it):
   digit on the model's wheel, in its frame (the face towards the driver,
   -x); a node's scale sizes the lens or the digit (1: the display kit's,
   a 2.5 cm digit).
+- `grip_left` (an empty under `steering_wheel`, optional): the centre of
+  the left grip the hands hold, its scale the grip's radius; the arms
+  reach it and the gloves close on it (`GripFit`).
 
 ### What the sim still draws (the mixed mode)
 
@@ -131,6 +134,8 @@ The script rebuilds the `.glb` from the bought `.blend`:
 - Its steering wheel stands almost upright (2 deg); it is turned 26 deg
   about its centre onto the sim's 24 deg column, which the arms' reach and
   grips are built on, rather than giving the arms a second column.
+- Its left grip is measured from the wheel's mesh (the handle's vertices
+  within 25 mm of the wheel's centre height, past 84 mm out) and marked.
 - Its 16 LEDs and gear screen are marked (`shift_light_N`, `gear_digit`)
   from their measured places on the wheel; the `eye` is put at the body
   file's eye-to-wheel offset from its wheel (0.39 m behind, 0.17 m up),
