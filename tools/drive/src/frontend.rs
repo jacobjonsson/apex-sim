@@ -94,9 +94,9 @@ fn walk(long: bool) -> Vec<Step> {
     s.extend([Press(Down), Press(Right), Press(Down), Press(Right), Press(Right)]);
     s.extend([Wait(0.3), Shot("05_track_session")]);
     s.extend([Press(Up), Press(Up), Press(Up), Settle, Shot("06_track_{track}"), Press(Back), Wait(1.0), Shot("07_main_new_track")]);
-    s.extend([Press(Down), Press(Select), Wait(2.5), Shot("08_car")]);
+    s.extend([Press(Down), Press(Select), Wait(2.5), Shot("08_car"), Press(Down), Settle, Shot("08b_car_second")]);
     if long {
-        s.extend([Press(Down), Settle, Shot("08b_car_second"), Press(End), Settle, Shot("08c_car_last")]);
+        s.extend([Press(End), Settle, Shot("08c_car_last")]);
     }
     s.extend([Press(Back), Press(Down), Wait(1.5), Shot("09_main_settings_item")]);
     s.extend([Press(Select), Wait(1.0), Shot("10_settings")]);
@@ -275,7 +275,7 @@ impl Backdrop {
         let s = &self.snap;
         let (bearing, sway, distance, height, fx, fy) = match screen {
             Screen::Main => (0.85, 0.30, 6.4, 0.85, 0.66, 0.50),
-            Screen::Car => (0.70, 0.30, 6.2, 0.55, 0.69, 0.30),
+            Screen::Car => (0.70, 0.30, 6.6, 0.55, 0.69, 0.25),
             Screen::Settings | Screen::Controls | Screen::Calibrate => (1.6, 0.25, 6.5, 1.1, 0.75, 0.45),
             Screen::Track => match self.overview {
                 Some(mut c) => {
@@ -313,10 +313,6 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
     }
     let config_text = std::fs::read_to_string(&fe.config).ok();
     let mut menu = Menu::new(tracks, cars, config_text.as_deref(), fe.track_id.as_deref())?;
-    if let Some(i) = menu.cars.iter().position(|c| c.file == DEFAULT_CAR) {
-        menu.car = i;
-        menu.car_row = i;
-    }
     let mut window = Window::new("apex-sim", fe.size.0, fe.size.1)?;
     window.set_fullscreen_spans_all_monitors(fe.triple.is_some() && fe.span_all_monitors);
     let fov = match fe.triple {
@@ -425,6 +421,9 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
                 Outcome::Quit => return Ok(None),
                 Outcome::Drive(sel) => {
                     println!("menu: drive {} with {}, {}", sel.track_id, sel.car_file, sel.session());
+                    if let Some(message) = remember_car(&mut menu, &fe.config) {
+                        println!("menu: {message}");
+                    }
                     return Ok(Some(sel));
                 }
                 Outcome::SaveSettings => {
@@ -707,8 +706,6 @@ fn test_library(tracks: &mut Vec<crate::menu::TrackInfo>, cars: &mut Vec<crate::
     }
 }
 
-pub const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
-
 fn save_calibration(menu: &mut Menu, config: &Path, check: fn(&str) -> Result<(), String>) -> String {
     let Some(c) = &menu.calibration else {
         return "Nothing to save".into();
@@ -732,6 +729,25 @@ fn save_calibration(menu: &mut Menu, config: &Path, check: fn(&str) -> Result<()
         }
         Err(e) => format!("{label} not saved: {e}"),
     }
+}
+
+fn remember_car(menu: &mut Menu, config: &Path) -> Option<String> {
+    let file = menu.car_to_remember()?.to_string();
+    let Ok(text) = std::fs::read_to_string(config) else {
+        return Some(format!("{file} not remembered: no config yet"));
+    };
+    let written = crate::menu::settings::write_car(&text, &file).and_then(|out| {
+        let tmp = config.with_extension("toml.tmp");
+        std::fs::write(&tmp, out).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, config).map_err(|e| e.to_string())
+    });
+    Some(match written {
+        Ok(()) => {
+            menu.car_remembered();
+            format!("{file} remembered in {}", config.display().to_string().replace('\\', "/"))
+        }
+        Err(e) => format!("{file} not remembered: {e}"),
+    })
 }
 
 fn save_settings(menu: &mut Menu, config: &Path) -> String {

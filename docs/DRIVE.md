@@ -99,6 +99,10 @@ This is `drive`'s manual (APE-443: it was the header of `tools/drive/src/main.rs
                              main menu, track, car, settings and
                              controls, over the chosen track; Drive
                              starts `drive` on the chosen track and car.
+                             The cars are listed up the ladder (by
+                             power); the menu starts on the last car
+                             driven (`car = ...` in config/controls.toml,
+                             written on Drive), else the FF1600.
                              Reads every game controller (shared, no
                              force feedback) while the menus are up: the
                              wheel's buttons and hat drive them, and the

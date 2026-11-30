@@ -103,6 +103,8 @@ pub(crate) struct ControlsConfig {
     pub(crate) traction_control: bool,
     #[serde(default = "default_on")]
     pub(crate) stability_control: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) car: Option<String>,
     pub(crate) throttle: PedalAxis,
     pub(crate) brake: PedalAxis,
     pub(crate) clutch: Option<PedalAxis>,
@@ -549,6 +551,7 @@ pub(crate) fn render_only_config(cfg: Option<&ControlsConfig>) -> ControlsConfig
         abs: true,
         traction_control: true,
         stability_control: true,
+        car: None,
         throttle: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
         brake: PedalAxis { axis: 0, released: 0.0, pressed: 1.0 },
         clutch: None,
@@ -610,6 +613,17 @@ pressed = 0.4\n";
         assert_eq!(shifter_for_car(ShiftMode::Either, None), (None, None), "the FF1600's: paddles, as before");
         let (used, note) = shifter_for_car(ShiftMode::HPattern, None);
         assert!(used.is_none() && note.unwrap().contains("stand in"));
+    }
+
+    #[test]
+    fn the_menus_last_car_loads_and_survives_a_calibration_save() {
+        assert_eq!(parse(BEFORE_PADDLES).car, None);
+        let text = crate::menu::settings::write_car(BEFORE_PADDLES, "cars/f4.toml").unwrap();
+        let cfg = parse(&text);
+        assert_eq!(cfg.car.as_deref(), Some("cars/f4.toml"));
+        let saved = toml::to_string(&cfg).unwrap();
+        assert_eq!(parse(&saved).car.as_deref(), Some("cars/f4.toml"), "{saved}");
+        assert!(!toml::to_string(&parse(BEFORE_PADDLES)).unwrap().contains("car ="));
     }
 
     #[test]

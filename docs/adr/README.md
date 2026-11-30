@@ -109,6 +109,7 @@ decision, change its record in the same commit.
 - [barrier_hit_25 picks a tight bend that is not steeply banked](drive/list-barrier-hit-site.md)
 - [Liveries are invented two-colour schemes painted in the car's own coordinates](drive/livery-design.md)
 - [The marshal puts the robot back only after it has given up getting going itself](drive/marshal-rescue.md)
+- [The car menu lists the cars up the ladder and starts on the last car driven](drive/menu-car-choice.md)
 - [Only the driver's own sessions write the brake pads they end with](drive/pads-carried.md)
 - [The preview times input to force against a simulated wheel, and its run starts with the render loop's first frame](drive/preview-latency-run.md)
 - [The GPU may take half a 240 Hz frame at the 99th percentile, split into per-pass shares](drive/quality-gpu-budget.md)

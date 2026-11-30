@@ -145,6 +145,7 @@ pub(crate) fn calibrate(device: Option<&str>) -> AnyResult<()> {
             abs: true,
             traction_control: true,
             stability_control: true,
+            car: None,
             throttle: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
             brake: PedalAxis { axis: 0, released: 0.0, pressed: 0.0 },
             clutch: None,

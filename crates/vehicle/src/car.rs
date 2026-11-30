@@ -21,7 +21,7 @@ use apex_core::surface::{Surface, SurfaceContact};
 use apex_core::telemetry::Channel;
 use apex_tire::{Ambient, HeatInput, ThermalState};
 
-const AIR_DENSITY: f64 = 1.225;
+pub const AIR_DENSITY: f64 = 1.225;
 pub const UPRIGHT_COS: f64 = 0.5;
 
 pub const FL: usize = 0;

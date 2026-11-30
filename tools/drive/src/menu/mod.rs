@@ -4,7 +4,8 @@ pub mod input;
 pub mod settings;
 
 use apex_track::TrackLibrary;
-use apex_vehicle::CarDefinition;
+use apex_vehicle::{CarDefinition, GRAVITY};
+use apex_vehicle::car::AIR_DENSITY;
 use apex_vehicle::drivetrain::{DriveLayout, ShiftMode};
 use apex_vehicle::params::{AeroParams, CarParams};
 use calibrate::{Calibration, DeviceSample, Kind, Reply};
@@ -233,10 +234,14 @@ fn catmull_rom(p: [[f64; 3]; 4], t: f64) -> [f64; 3] {
     lerp(b1, b2, t1, t2)
 }
 
+pub const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
+pub const DOWNFORCE_SPEED_KMH: f64 = 200.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CarInfo {
     pub file: String,
     pub name: String,
+    pub power_kw: f64,
     pub specs: Vec<(String, String)>,
     pub torque_curve: Vec<[f64; 2]>,
     pub rev_limit_rpm: f64,
@@ -246,15 +251,16 @@ pub struct CarInfo {
 impl CarInfo {
     pub fn all(data: &Path) -> Result<Vec<CarInfo>, String> {
         let dir = data.join("cars");
-        let mut files: Vec<String> = std::fs::read_dir(&dir)
+        let files: Vec<String> = std::fs::read_dir(&dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.ends_with(".toml"))
             .map(|n| format!("cars/{n}"))
             .collect();
-        files.sort();
-        files.iter().map(|f| Self::load(data, f)).collect()
+        let mut cars = files.iter().map(|f| Self::load(data, f)).collect::<Result<Vec<_>, _>>()?;
+        ladder_order(&mut cars);
+        Ok(cars)
     }
 
     pub fn load(data: &Path, file: &str) -> Result<CarInfo, String> {
@@ -271,56 +277,78 @@ impl CarInfo {
         let peak_torque = e.torque_curve.iter().max_by(|a, b| a[1].total_cmp(&b[1])).copied().unwrap_or([0.0, 0.0]);
         let g = &p.gearbox;
         let radius = def.rear_tire.loaded_radius(def.static_load(false));
-        let top = g.ratios.last().map(|r| e.rev_limit_rpm * std::f64::consts::TAU / 60.0 / (r * g.final_drive) * radius * 3.6);
+        let top = g.ratios.last().map_or("none".to_string(), |r| format!("{:.0} km/h at the limiter", e.rev_limit_rpm * std::f64::consts::TAU / 60.0 / (r * g.final_drive) * radius * 3.6));
         let kw = power(&peak_power) / 1e3;
-        let mut specs = vec![
+        let specs = vec![
             ("Power".into(), format!("{kw:.0} kW ({:.0} PS) at {:.0} rpm", kw * 1.359_62, peak_power[0])),
             ("Torque".into(), format!("{:.0} N m at {:.0} rpm", peak_torque[1], peak_torque[0])),
             ("Rev limit".into(), format!("{:.0} rpm", e.rev_limit_rpm)),
+            ("Top speed".into(), top),
             ("Mass".into(), format!("{:.0} kg with driver", p.mass.mass)),
             ("Weight on the front".into(), format!("{:.0} %", p.mass.weight_front * 100.0)),
             ("Gearbox".into(), gearbox_spec(p)),
-            ("Wheelbase".into(), format!("{:.2} m", p.geometry.wheelbase)),
             ("Brake balance".into(), format!("{:.0} % front", p.brakes.front_bias() * 100.0)),
-            aero_spec(&p.aero),
+            downforce_spec(&p.aero),
+            ("Drag".into(), format!("CdA {:.2} m\u{b2}", p.aero.drag_area)),
+            ("Wheelbase".into(), format!("{:.2} m", p.geometry.wheelbase)),
+            tire_spec(def),
         ];
-        if let Some(top) = top {
-            specs.push(("Top speed".into(), format!("{top:.0} km/h at the limiter")));
-        }
-        CarInfo { file: file.into(), name: car_name(text, file), specs, torque_curve: e.torque_curve.clone(), rev_limit_rpm: e.rev_limit_rpm, gears: g.ratios.len() }
+        CarInfo { file: file.into(), name: car_name(text, file), power_kw: kw, specs, torque_curve: e.torque_curve.clone(), rev_limit_rpm: e.rev_limit_rpm, gears: g.ratios.len() }
     }
+}
+
+pub fn ladder_order(cars: &mut [CarInfo]) {
+    cars.sort_by(|a, b| a.power_kw.total_cmp(&b.power_kw).then_with(|| a.file.cmp(&b.file)));
 }
 
 fn gearbox_spec(p: &CarParams) -> String {
     let g = &p.gearbox;
     let gate = if g.dog_bounce_energy.is_some() { "H-pattern dog box" } else { "H-pattern manual" };
-    let kind = match g.shift {
-        ShiftMode::Sequential => "sequential, paddle shift".to_string(),
-        ShiftMode::HPattern => gate.to_string(),
-        ShiftMode::Either => format!("{gate}\nor sequential on the paddles"),
+    let (kind, shifting) = match g.shift {
+        ShiftMode::Sequential => ("sequential", Some("Paddle shift")),
+        ShiftMode::HPattern => (gate, None),
+        ShiftMode::Either => (gate, Some("or sequential on the paddles")),
     };
     let drive = match p.layout() {
-        DriveLayout::Rear => "",
-        DriveLayout::Front => "\nFront-wheel drive",
-        DriveLayout::All => "\nAll-wheel drive",
+        DriveLayout::Rear => None,
+        DriveLayout::Front => Some("Front-wheel drive"),
+        DriveLayout::All => Some("All-wheel drive"),
     };
-    format!("{}-speed {kind}{drive}", g.ratios.len())
+    let value = format!("{}-speed {kind}", g.ratios.len());
+    match (shifting, drive) {
+        (Some(s), Some(d)) => format!("{value}\n{s}, {}", d.to_lowercase()),
+        (Some(n), None) | (None, Some(n)) => format!("{value}\n{n}"),
+        (None, None) => value,
+    }
 }
 
-fn aero_spec(a: &AeroParams) -> (String, String) {
-    let cda = format!("CdA {:.2} m\u{b2}", a.drag_area);
+pub fn downforce_n(a: &AeroParams, speed_kmh: f64) -> f64 {
+    let v = speed_kmh / 3.6;
+    0.5 * AIR_DENSITY * v * v * a.downforce_area()
+}
+
+fn downforce_spec(a: &AeroParams) -> (String, String) {
+    let label = format!("Downforce at {DOWNFORCE_SPEED_KMH:.0} km/h");
     if a.downforce_area() <= 0.0 {
-        return ("Aero".into(), format!("No wings\n{cda}"));
+        return (label, "None\nNo wings".into());
     }
-    let downforce = format!("ClA {:.2} m\u{b2}, {:.0} % front", a.downforce_area(), a.front_share() * 100.0);
-    match a.map {
-        Some(_) => (AERO_MAP_LABEL.into(), format!("{downforce}\n{cda}; {AERO_MAP_NOTE}")),
-        None => ("Aero".into(), format!("{downforce}\n{cda}")),
-    }
+    let n = downforce_n(a, DOWNFORCE_SPEED_KMH);
+    let shape = format!("ClA {:.2} m\u{b2}, {:.0} % front", a.downforce_area(), a.front_share() * 100.0);
+    let note = match a.map {
+        Some(_) => format!("{shape}, at design height"),
+        None => shape,
+    };
+    (label, format!("{:.0} kg ({n:.0} N)\n{note}", n / GRAVITY))
 }
 
-pub const AERO_MAP_LABEL: &str = "Aero at design height";
-pub const AERO_MAP_NOTE: &str = "varies with ride height";
+fn tire_spec(def: &CarDefinition) -> (String, String) {
+    let mm = |m: f64| (m * 1e3).round();
+    let (front, rear) = (&def.front_tire, &def.rear_tire);
+    let widths = format!("{:.0} mm front, {:.0} mm rear", mm(front.structure.tread_width), mm(rear.structure.tread_width));
+    let (df, dr) = (mm(2.0 * front.mf.unloaded_radius), mm(2.0 * rear.mf.unloaded_radius));
+    let size = if df == dr { format!("{df:.0} mm tall") } else { format!("{df:.0} mm tall front, {dr:.0} mm rear") };
+    ("Tyres".into(), format!("{widths}\n{size}"))
+}
 
 fn car_name(text: &str, file: &str) -> String {
     let first = text.lines().next().and_then(|l| l.strip_prefix('#')).map(str::trim).unwrap_or("");
@@ -363,6 +391,7 @@ pub struct Menu {
     pub car_scroll: usize,
     pub track: usize,
     pub car: usize,
+    pub driven_car: Option<String>,
     pub fuel: u32,
     pub pads_carried: bool,
     pub fluid_months: u32,
@@ -378,6 +407,8 @@ impl Menu {
         }
         let settings = config.map(Settings::from_toml).transpose()?.unwrap_or_default();
         let track = track_id.and_then(|id| tracks.iter().position(|t| t.id == id)).unwrap_or(0);
+        let driven_car = config.and_then(settings::last_car);
+        let car = [driven_car.as_deref(), Some(DEFAULT_CAR)].into_iter().flatten().find_map(|file| cars.iter().position(|c| c.file == file)).unwrap_or(0);
         let mut menu = Self {
             screen: Screen::Main,
             controls: config.map(ControlsInfo::from_toml).unwrap_or_default(),
@@ -388,13 +419,14 @@ impl Menu {
             saved: settings,
             main_row: 0,
             track_row: track,
-            car_row: 0,
+            car_row: car,
             settings_row: 0,
             controls_row: 0,
             track_scroll: 0,
             car_scroll: 0,
             track,
-            car: 0,
+            car,
+            driven_car,
             fuel: 0,
             pads_carried: false,
             fluid_months: 0,
@@ -428,6 +460,15 @@ impl Menu {
             TrackOption::Pads => self.pads_carried = !self.pads_carried,
             TrackOption::Fluid => self.fluid_months = step(self.fluid_months, 0, MAX_FLUID_MONTHS, FLUID_STEP),
         }
+    }
+
+    pub fn car_to_remember(&self) -> Option<&str> {
+        let file = self.cars[self.car].file.as_str();
+        (self.driven_car.as_deref() != Some(file)).then_some(file)
+    }
+
+    pub fn car_remembered(&mut self) {
+        self.driven_car = Some(self.cars[self.car].file.clone());
     }
 
     pub fn settings_changed(&self) -> bool {
@@ -645,7 +686,7 @@ mod tests {
     }
 
     pub(crate) fn car(file: &str) -> CarInfo {
-        CarInfo { file: file.into(), name: file.into(), specs: Vec::new(), torque_curve: Vec::new(), rev_limit_rpm: 7000.0, gears: 4 }
+        CarInfo { file: file.into(), name: file.into(), power_kw: 80.0, specs: Vec::new(), torque_curve: Vec::new(), rev_limit_rpm: 7000.0, gears: 4 }
     }
 
     fn menu() -> Menu {
@@ -950,20 +991,106 @@ mod tests {
         assert_eq!(spec("Mass"), "500 kg with driver");
         assert_eq!(spec("Weight on the front"), "40 %");
         assert!(spec("Top speed").starts_with("19"), "{}", spec("Top speed"));
-        assert_eq!(spec("Aero"), "No wings\nCdA 0.55 m\u{b2}");
+        assert_eq!(spec("Downforce at 200 km/h"), "None\nNo wings");
+        assert_eq!(spec("Drag"), "CdA 0.55 m\u{b2}");
         assert_eq!(spec("Gearbox"), "4-speed H-pattern dog box\nor sequential on the paddles");
+        assert_eq!(spec("Tyres"), "152 mm front, 178 mm rear\n533 mm tall front, 559 mm rear");
         let mut p = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap().params;
         p.gearbox.shift = ShiftMode::Sequential;
         p.gearbox.ratios = vec![3.0, 2.2, 1.7, 1.4, 1.2, 1.05];
-        assert_eq!(gearbox_spec(&p), "6-speed sequential, paddle shift");
+        assert_eq!(gearbox_spec(&p), "6-speed sequential\nPaddle shift");
         p.gearbox.shift = ShiftMode::HPattern;
         p.gearbox.ratios.truncate(4);
         assert_eq!(gearbox_spec(&p), "4-speed H-pattern dog box");
         p.gearbox.dog_bounce_energy = None;
         assert_eq!(gearbox_spec(&p), "4-speed H-pattern manual");
         let names: Vec<&str> = cars.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["F4", "Formula Ford 1600 (Kent)"]);
+        assert_eq!(names, ["Formula Ford 1600 (Kent)", "F4"], "up the ladder by power");
         assert_eq!(car_name("# Something\n", "cars/my_car.toml"), "Something");
         assert_eq!(car_name("[mass]\n", "cars/my_car.toml"), "my car");
+    }
+
+    #[test]
+    fn the_f4_page_reads_its_aero_gearbox_and_tyres_from_its_file() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let cars = CarInfo::all(&data).unwrap();
+        let f4 = cars.iter().find(|c| c.file == "cars/f4.toml").unwrap();
+        let def = CarDefinition::load(&data, "cars/f4.toml").unwrap();
+        let spec = |label: &str| f4.specs.iter().find(|s| s.0 == label).map(|s| s.1.clone()).unwrap_or_else(|| panic!("no {label}"));
+        let n = 0.5 * AIR_DENSITY * (200.0f64 / 3.6).powi(2) * def.params.aero.downforce_area();
+        assert!((downforce_n(&def.params.aero, 200.0) / n - 1.0).abs() < 1e-12);
+        let downforce = spec("Downforce at 200 km/h");
+        let (value, note) = downforce.split_once('\n').unwrap();
+        assert_eq!(value, format!("{:.0} kg ({n:.0} N)", n / GRAVITY));
+        assert!((150.0..230.0).contains(&(n / GRAVITY)), "{value}");
+        assert!(note.starts_with(&format!("ClA {:.2} m\u{b2}", def.params.aero.downforce_area())) && note.ends_with("at design height"), "{note}");
+        assert_eq!(spec("Gearbox"), format!("{}-speed sequential\nPaddle shift", def.params.gearbox.ratios.len()));
+        assert_eq!(spec("Mass"), format!("{:.0} kg with driver", def.params.mass.mass));
+        let widths = format!("{:.0} mm front, {:.0} mm rear", def.front_tire.structure.tread_width * 1e3, def.rear_tire.structure.tread_width * 1e3);
+        assert_eq!(spec("Tyres").lines().next().unwrap(), widths);
+        assert!(spec("Power").starts_with(&format!("{:.0} kW", f4.power_kw)));
+        let top: f64 = spec("Top speed").split(' ').next().unwrap().parse().unwrap();
+        assert!(top > 200.0, "{top}");
+        assert_eq!(f4.specs.len() % 2, 0, "the grid's two columns are full");
+    }
+
+    fn ladder() -> Vec<CarInfo> {
+        let mut f4 = car("cars/f4.toml");
+        f4.power_kw = 120.0;
+        let mut cars = vec![f4, car(DEFAULT_CAR)];
+        ladder_order(&mut cars);
+        cars
+    }
+
+    fn two_cars(config: Option<&str>) -> Menu {
+        Menu::new(vec![track("a")], ladder(), config, None).unwrap()
+    }
+
+    #[test]
+    fn two_cars_go_up_the_ladder_and_the_menu_starts_on_the_ff1600() {
+        let m = two_cars(None);
+        assert_eq!(m.cars.iter().map(|c| c.file.as_str()).collect::<Vec<_>>(), [DEFAULT_CAR, "cars/f4.toml"]);
+        assert_eq!((m.car, m.car_row, m.driven_car.as_deref()), (0, 0, None));
+        let mut cars = ladder();
+        cars.reverse();
+        let m = Menu::new(vec![track("a")], cars, Some("ffb_gain = 0.5\n"), None).unwrap();
+        assert_eq!(m.cars[m.car].file, DEFAULT_CAR, "the FF1600 by file, wherever it is in the list");
+        let mut even = ladder();
+        even[1].power_kw = even[0].power_kw;
+        ladder_order(&mut even);
+        assert_eq!(even[0].file, "cars/f4.toml", "equal power: by file");
+    }
+
+    #[test]
+    fn the_menu_starts_on_the_last_car_driven_and_remembers_a_new_one() {
+        let config = "ffb_gain = 0.5\ncar = \"cars/f4.toml\"\n\n[display]\nhud = true\n";
+        let mut m = two_cars(Some(config));
+        assert_eq!((m.cars[m.car].file.as_str(), m.car_row), ("cars/f4.toml", 1));
+        assert_eq!(m.car_to_remember(), None, "driving the car it started on writes nothing");
+        let Outcome::Drive(sel) = m.input(Select) else { panic!() };
+        assert_eq!(sel.car_file, "cars/f4.toml");
+        press(&mut m, &[Down, Down, Select, Up, Select]);
+        assert_eq!(m.cars[m.car].file, DEFAULT_CAR);
+        assert_eq!(m.car_to_remember(), Some(DEFAULT_CAR));
+        let text = settings::write_car(config, m.car_to_remember().unwrap()).unwrap();
+        assert_eq!(text, config.replace("cars/f4.toml", DEFAULT_CAR), "the line rewritten in place");
+        m.car_remembered();
+        assert_eq!(m.car_to_remember(), None);
+        let again = two_cars(Some(&text));
+        assert_eq!(again.cars[again.car].file, DEFAULT_CAR);
+        assert_eq!(Settings::from_toml(&text).unwrap(), Settings::from_toml(config).unwrap(), "the settings untouched");
+    }
+
+    #[test]
+    fn a_saved_car_that_is_gone_falls_back_to_the_ff1600() {
+        let m = two_cars(Some("car = \"cars/f3.toml\"\n"));
+        assert_eq!((m.cars[m.car].file.as_str(), m.driven_car.as_deref()), (DEFAULT_CAR, Some("cars/f3.toml")));
+        assert_eq!(m.car_to_remember(), Some(DEFAULT_CAR), "driving it replaces the stale entry");
+        let m = two_cars(Some("car = 3\n"));
+        assert_eq!((m.cars[m.car].file.as_str(), m.driven_car.as_deref()), (DEFAULT_CAR, None));
+        let others = Menu::new(vec![track("a")], vec![car("cars/x.toml"), car("cars/y.toml")], Some("car = \"cars/gone.toml\"\n"), None).unwrap();
+        assert_eq!(others.car, 0, "no FF1600 either: the first car");
+        let text = settings::write_car("# mine\n[display]\nhud = true\n", "cars/f4.toml").unwrap();
+        assert_eq!(text, "# mine\ncar = \"cars/f4.toml\"\n\n[display]\nhud = true\n");
     }
 }

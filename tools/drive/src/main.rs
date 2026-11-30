@@ -147,7 +147,7 @@ mod app {
 
     pub(crate) type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-    const DEFAULT_CAR: &str = "cars/ff1600_placeholder.toml";
+    const DEFAULT_CAR: &str = crate::menu::DEFAULT_CAR;
     const DEFAULT_AIR_C: f64 = 20.0;
     const ROAD_ABOVE_AIR_C: f64 = 5.0;
     #[derive(Debug, Clone)]
