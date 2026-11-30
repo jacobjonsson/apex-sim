@@ -1,3 +1,4 @@
+use apex_vehicle::params::SteeringParams;
 use serde::Serialize;
 
 pub(crate) const WINDOW: usize = 10;
@@ -133,6 +134,16 @@ impl SteeringWatch {
 }
 
 impl SteeringLap {
+    pub(crate) fn ffb_text(&self, steering: &SteeringParams) -> String {
+        let scale = steering.ffb_scale();
+        format!(
+            "{}: peak {:.2} / p99 {:.2} N m at the wheel as the rig's gain sees them",
+            steering.ffb_scale_text(),
+            self.all.peak_nm * scale,
+            self.all.p99_nm * scale
+        )
+    }
+
     pub(crate) fn text(&self) -> String {
         let a = &self.all;
         let k = &self.kerb;

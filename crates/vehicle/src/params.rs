@@ -255,9 +255,27 @@ pub struct SteeringParams {
     pub stiffness: Option<SteeringStiffness>,
     #[serde(default)]
     pub assist: Option<AssistParams>,
+    #[serde(default = "ffb_reference_torque")]
+    pub ffb_reference_torque: f64,
+}
+
+pub const FFB_REFERENCE_TORQUE_NM: f64 = 9.6;
+
+pub const FFB_CAR_SCALE: [f64; 2] = [0.25, 2.0];
+
+fn ffb_reference_torque() -> f64 {
+    FFB_REFERENCE_TORQUE_NM
 }
 
 impl SteeringParams {
+    pub fn ffb_scale(&self) -> f64 {
+        FFB_REFERENCE_TORQUE_NM / self.ffb_reference_torque
+    }
+
+    pub fn ffb_scale_text(&self) -> String {
+        format!("car FFB scale {:.3} (the {FFB_REFERENCE_TORQUE_NM} N m reference over the car's {} N m)", self.ffb_scale(), self.ffb_reference_torque)
+    }
+
     pub fn felt_column(&self) -> ColumnParams {
         match &self.assist {
             None => self.column,
@@ -729,6 +747,10 @@ impl CarParams {
                 "sv_swing_arm_length must be > 0",
             ),
             (self.steering.ratio > 0.0, "steering.ratio must be > 0"),
+            (
+                (FFB_CAR_SCALE[0]..=FFB_CAR_SCALE[1]).contains(&self.steering.ffb_scale()),
+                "steering.ffb_reference_torque must keep the car's FFB scale (9.6 N m over it) within 0.25..=2",
+            ),
             ((0.0..=1.0).contains(&self.steering.ackermann), "steering.ackermann must be in [0, 1]"),
             (
                 self.steering.caster_deg.abs() < 30.0 && self.steering.kpi_deg.abs() < 30.0,
@@ -754,6 +776,24 @@ mod tests {
     use super::*;
 
     const FF1600: &str = include_str!("../../../data/cars/ff1600_placeholder.toml");
+
+    #[test]
+    fn the_ff1600_is_the_ffb_reference_and_a_car_file_cannot_scale_far_from_it() {
+        let parse = |reference: &str| {
+            let text = FF1600.replace("ffb_reference_torque = 9.6", reference);
+            toml::from_str::<CarParams>(&text).map_err(|e| e.to_string()).and_then(|p| p.validate().map(|()| p.steering.ffb_scale()))
+        };
+        assert_eq!(parse("ffb_reference_torque = 9.6"), Ok(1.0), "exactly: the FF1600's wheel output is unchanged");
+        assert_eq!(parse(""), Ok(1.0), "a car file without one is scaled as the reference");
+        assert_eq!(parse("ffb_reference_torque = 19.2"), Ok(0.5));
+        assert_eq!(parse("ffb_reference_torque = 4.8"), Ok(2.0));
+        for bad in ["4.7", "38.5", "0.0", "-9.6", "nan"] {
+            assert!(parse(&format!("ffb_reference_torque = {bad}")).unwrap_err().contains("ffb_reference_torque"), "{bad}");
+        }
+        for gain in [0.05, 0.5, 0.65, 1.0, 3.0] {
+            assert_eq!((gain * parse("ffb_reference_torque = 9.6").unwrap()).to_bits(), f64::to_bits(gain));
+        }
+    }
 
     #[test]
     fn cv_joints_load_and_are_checked() {

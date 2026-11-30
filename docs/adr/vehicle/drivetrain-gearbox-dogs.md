@@ -1,8 +1,8 @@
 # Dog engagements are plastic impacts that bounce or ratchet above an energy limit, and flat shifts go through the closed clutch
 
 - Status: accepted
-- Code: `crates/vehicle/src/drivetrain.rs` (`Drivetrain::engage_dogs`, `Drivetrain::can_engage`, `Drivetrain::shift_up`, `Drivetrain::set_lever`, `GearboxParams`, `BarrelParams`, `DOG_MATCH_RPM`, `SEQUENTIAL_LOCKOUT_SPEED`)
-- Issues: APE-230, APE-247
+- Code: `crates/vehicle/src/drivetrain.rs` (`Drivetrain::engage_dogs`, `Drivetrain::can_engage`, `Drivetrain::shift_up`, `Drivetrain::set_lever`, `GearboxParams`, `BarrelParams`, `ShiftMode`, `DOG_MATCH_RPM`, `SEQUENTIAL_LOCKOUT_SPEED`), `tools/drive/src/app/config.rs` (`shifter_for_car`), `tools/drive/src/cockpit.rs` (`ShiftControls`)
+- Issues: APE-230, APE-247, APE-503
 
 ## Context
 
@@ -31,6 +31,16 @@ the driveline as real ones do, and a too-hard one must not silently go in.
   out. The new gear goes in only if the clutch is disengaged or the speeds
   across the dogs already match (within `DOG_MATCH_RPM`); until then it
   grinds in neutral. Reverse (a sliding idler) only goes in nearly stopped.
+- Which one the driver gets is the car's (APE-503): `gearbox.shift` is
+  `"sequential"` (paddles and arrows only; the rig's calibrated `[shifter]`
+  is ignored and the cockpit draws paddles on the wheel, not a lever; it
+  needs a `[gearbox.barrel]`, since a paddle-shift box flat shifts),
+  `"h-pattern"` (the shifter; without one the paddles stand in, as they
+  must for the robot, which only shifts sequentially) or `"either"` (the
+  default and the FF1600's: the shifter when one is calibrated, else the
+  paddles). The choice is made once when a session starts
+  (`config::shifter_for_car`), so the physics has no mode of its own: a
+  lever set each step is the H-pattern, no lever is the sequential box.
 
 **Engagement.** When the dogs go in, the input shaft is snapped to the new
 gear's speed by an exact momentum exchange with the gear node:

@@ -26,7 +26,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use super::config::{ButtonMap, CONFIG_PATH, ControlsConfig, ShifterInput, ShifterMap, clutch_line, gear_label, parse_config, retired_key_notes};
+use super::config::{ButtonMap, CONFIG_PATH, ControlsConfig, ShifterInput, ShifterMap, clutch_line, shifter_for_car, gear_label, parse_config, retired_key_notes};
 use super::display::DisplayArgs;
 use super::AnyResult;
 use super::render_loop::render_loop;
@@ -193,6 +193,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         .ok_or_else(|| format!("pedals {:?} not found", cfg.pedal_device))?;
     let mut pedals = di.open(&pedal_info, Access::Shared)?;
     let steering = &def.params.steering;
+    let car_gain = cfg.car_ffb_gain(steering);
     let half_rotation = (cfg.wheel_rotation_deg / 2.0).to_radians();
     let car_lock = steering.lock();
     let mut streamer = start_stream(stream_port, true);
@@ -200,7 +201,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         device: DeviceSelector::ProductNameContains(cfg.wheel_device.clone()),
         max_output: cfg.ffb_max_output,
         soft_lock: Some(SoftLock::at_car_lock(car_lock, half_rotation)),
-        column: Some(column_feel(&steering.felt_column(), cfg.ffb_gain, cfg.base_max_torque_nm, half_rotation)),
+        column: Some(column_feel(&steering.felt_column(), car_gain, cfg.base_max_torque_nm, half_rotation)),
         output_tap: streamer.as_mut().and_then(|s| s.take_producer(FFB_LANE)),
         ..Default::default()
     })?;
@@ -214,7 +215,11 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     println!("wheel:  {} ({} deg rotation, car lock +-{:.0} deg)", ffb.device_name(), cfg.wheel_rotation_deg, car_lock.to_degrees());
     println!("pedals: {}", pedal_info.product_name);
     println!("clutch: {}", clutch_line(&cfg));
-    let mut shifter: Option<(&ShifterMap, ShifterInput)> = match &cfg.shifter {
+    let (car_shifter, shifter_note) = shifter_for_car(def.params.gearbox.shift, cfg.shifter.as_ref());
+    if let Some(note) = shifter_note {
+        println!("{note}");
+    }
+    let mut shifter: Option<(&ShifterMap, ShifterInput)> = match car_shifter {
         None => None,
         Some(map) if pedal_info.product_name.contains(&map.device) => Some((map, ShifterInput::Pedals)),
         Some(map) if ffb.device_name().contains(&map.device) => Some((map, ShifterInput::Wheel)),
@@ -237,8 +242,10 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
         println!("shifter: H-pattern on {:?} ({} gears{r}); paddles and arrows ignored", map.device, map.gears.len());
     }
     println!(
-        "ffb:    gain {} on a {} N m base, scaled to {:.0}% (and capped there); column friction {} N m, damping {} N m s/rad (car)",
+        "ffb:    gain {} x {} = {} on a {} N m base, scaled to {:.0}% (and capped there); column friction {} N m, damping {} N m s/rad (car)",
         cfg.ffb_gain,
+        steering.ffb_scale_text(),
+        car_gain,
         cfg.base_max_torque_nm,
         cfg.ffb_max_output * 100.0,
         steering.felt_column().friction,
@@ -403,7 +410,7 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
             let (impulse, scrape) = crate::walls::impulse_and_scrape(&barriers, &car, dt);
             sound_tap.touch(impulse, scrape);
             to_render.sound.publish(sound_tap.update(&car, &out, &controls, venue.track.as_deref(), dt));
-            let device = -out.steering_torque * cfg.ffb_gain / cfg.base_max_torque_nm;
+            let device = -out.steering_torque * car_gain / cfg.base_max_torque_nm;
             ffb_out = device;
             ffb.set_torque_stamped(device, input_stamp);
             profile_plot!("ffb command", device);

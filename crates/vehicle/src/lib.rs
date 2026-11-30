@@ -25,7 +25,7 @@ pub use brakes::{BrakeOutput, BrakeParams, BrakeTemperatures, PedalSensor};
 pub use car::{AeroOutput, Car, CarOutput, CarState, Controls, CornerOutput, FuelTankOutput, WheelRef};
 pub use model::{CarModel, ModelRef};
 pub use ground::Ground;
-pub use drivetrain::{CentreDiffParams, CompressionParams, DriveLayout, Drivetrain, DrivetrainOutput, DrivetrainParams, PerShaft};
+pub use drivetrain::{CentreDiffParams, CompressionParams, DriveLayout, Drivetrain, DrivetrainOutput, DrivetrainParams, PerShaft, ShiftMode};
 pub use params::{CarDefinition, CarParams};
 pub use quarter_car::Wheel;
 pub use wheel::{TireModel, WheelInput, WheelOutput, WheelParams, Wheels};

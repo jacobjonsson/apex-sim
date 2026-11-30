@@ -315,6 +315,12 @@ note = "rack travel, lock, Ackermann, caster, KPI, trail, scrub, stiffness; rati
 
 [[param]]
 files = ["cars/ff1600_placeholder.toml"]
+key = "steering.ffb_reference_torque"
+kind = "model"
+note = "the rim torque the rig's FFB gain is set for (APE-505): the FF1600's ramp-steer peak (chassis-rig, 9.6 N m), the reference itself, so its FFB scale is exactly 1; no property of the real car"
+
+[[param]]
+files = ["cars/ff1600_placeholder.toml"]
 key = "steering.column"
 kind = "est"
 note = "inertia from the parts; friction 0.3 and damping 0.5 N m s/rad set by feel on the wheel (2026-11-12) and the hands-off rig"

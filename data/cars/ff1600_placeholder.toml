@@ -201,6 +201,11 @@ mechanical_trail = 0.020   # m, steering axis meets the ground this far ahead of
 caster_deg = 7.0           # top of the steering axis rearward
 kpi_deg = 9.0              # top of the steering axis inboard
 scrub_radius = 0.025       # m, axis meets the ground this far inboard of the patch
+# The rim torque this car's force feedback is scaled for (APE-505,
+# docs/adr/drive/config-ffb-scaling.md): the wheel's command is the rig's
+# ffb_gain times 9.6 N m over this. 9.6 N m, the FF1600's ramp-steer peak
+# (chassis-rig), is the reference itself, so the FF1600 is scaled by 1.
+ffb_reference_torque = 9.6 # N m
 
 # How the steering yields to the kingpin moments between the rim and the
 # road wheels (APE-252, crates/vehicle/src/steering.rs) [est: none measured
@@ -468,6 +473,11 @@ sliding_by_slip_rpm = [[0.0, 1.0]]
 # drive are free [reg], so these are [est] (club-circuit gearing). The sim also
 # offers sequential (paddles/keys, with cut/blip aids) when no shifter is set.
 [gearbox]
+# How the driver shifts (APE-503): "h-pattern" (a calibrated shifter;
+# paddles stand in without one), "sequential" (paddles only, the rig's
+# shifter ignored; needs [gearbox.barrel]) or "either" (the shifter when
+# one is calibrated, else the paddles).
+shift = "either"
 ratios = [2.31, 1.62, 1.20, 0.92]
 reverse_ratio = 2.8 # overall 10.9
 final_drive = 3.9   # overall 9.0 / 6.3 / 4.7 / 3.6 -> ~195 km/h at the limiter on the 22.0 in rear

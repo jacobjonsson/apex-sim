@@ -66,7 +66,8 @@ pub(crate) fn play(path: &Path, speed: f64, display: &DisplayArgs, stream_port: 
         None => Vec::new(),
     };
     let cfg: Option<ControlsConfig> = read_config_file();
-    let device_scale = cfg.as_ref().map_or(PREVIEW_FFB_SCALE, |c| c.ffb_gain / c.base_max_torque_nm);
+    let steering = &venue.def.params.steering;
+    let device_scale = cfg.as_ref().map_or(PREVIEW_FFB_SCALE * steering.ffb_scale(), |c| c.car_ffb_command_per_nm(steering));
     let shared = Arc::new(Shared::default());
     let (mut to_render, from_physics) = handoffs();
     let lock_deg = steering_lock_deg(&venue.def);

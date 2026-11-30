@@ -408,7 +408,7 @@ pub(crate) fn render_loop(
     let mut car = CarMeshes::new(&mut renderer, model, 1)?;
     let shape = CarShape::new(&venue.def).with_view(car.eye(), car.mirror_face());
     car.set_rain_light(wetness > 0.0 || display.sky.rain > 0.0);
-    let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height, venue.def.params.gearbox.ratios.len(), Some(car.cockpit_layers()))?;
+    let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height, venue.def.params.gearbox.ratios.len(), venue.def.params.gearbox.shift, Some(car.cockpit_layers()))?;
     let car_done = car_started.elapsed().as_secs_f64();
     let textures_started = Instant::now();
     if let Some(job) = textures

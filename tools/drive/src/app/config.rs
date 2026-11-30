@@ -8,7 +8,8 @@ use apex_render::{Grade, TripleScreen};
 use apex_render::RenderOptions;
 use apex_render::sky::SkySettings;
 use apex_render::sun::{DateTime, TimeZone, sun_position};
-use apex_vehicle::{DriverAids, PedalSensor};
+use apex_vehicle::params::SteeringParams;
+use apex_vehicle::{DriverAids, PedalSensor, ShiftMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -40,7 +41,7 @@ impl PedalAxis {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShifterMap {
     pub(crate) device: String,
@@ -55,6 +56,14 @@ impl ShifterMap {
             return -1;
         }
         self.gears.iter().position(|&b| on(b)).map_or(0, |i| i as i32 + 1)
+    }
+}
+
+pub(crate) fn shifter_for_car(shift: ShiftMode, shifter: Option<&ShifterMap>) -> (Option<&ShifterMap>, Option<&'static str>) {
+    match (shift, shifter) {
+        (ShiftMode::Sequential, Some(_)) => (None, Some("shifter: ignored, the car's gearbox is sequential; paddles and arrows shift")),
+        (ShiftMode::HPattern, None) => (None, Some("shifter: none calibrated; paddles and arrows stand in for the car's H-pattern")),
+        (_, map) => (map, None),
     }
 }
 
@@ -426,6 +435,14 @@ impl ClutchSource {
 }
 
 impl ControlsConfig {
+    pub(crate) fn car_ffb_gain(&self, steering: &SteeringParams) -> f64 {
+        self.ffb_gain * steering.ffb_scale()
+    }
+
+    pub(crate) fn car_ffb_command_per_nm(&self, steering: &SteeringParams) -> f64 {
+        self.car_ffb_gain(steering) / self.base_max_torque_nm
+    }
+
     pub(crate) fn brake_pedal(&self) -> PedalSensor {
         if self.brake_long_pedal { PedalSensor::Travel { reserve: self.brake_pedal_reserve.clamp(0.0, 2.0) } } else { PedalSensor::Force }
     }
@@ -578,6 +595,21 @@ pressed = 0.4\n";
             a[i] = v;
         }
         a
+    }
+
+    #[test]
+    fn a_sequential_car_ignores_the_shifter_and_an_h_pattern_car_falls_back_to_the_paddles() {
+        let map = ShifterMap { device: "SHIFTER".into(), gears: vec![1, 2, 3, 4], reverse: None };
+        let (used, note) = shifter_for_car(ShiftMode::Sequential, Some(&map));
+        assert!(used.is_none() && note.unwrap().contains("sequential"));
+        assert_eq!(shifter_for_car(ShiftMode::Sequential, None), (None, None));
+        for mode in [ShiftMode::HPattern, ShiftMode::Either] {
+            let (used, note) = shifter_for_car(mode, Some(&map));
+            assert!(used.is_some_and(|m| m.device == "SHIFTER") && note.is_none(), "{mode:?}");
+        }
+        assert_eq!(shifter_for_car(ShiftMode::Either, None), (None, None), "the FF1600's: paddles, as before");
+        let (used, note) = shifter_for_car(ShiftMode::HPattern, None);
+        assert!(used.is_none() && note.unwrap().contains("stand in"));
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub(crate) const PREVIEW_LATENCY_PATH: &str = "out/drive/preview_latency.csv";
 pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream_port: Option<u16>, record: &Path, robot: Robot) -> AnyResult<(RenderReport, Vec<Check>)> {
     let gpu = apex_platform::gpu_lock::acquire("drive preview")?;
     let cfg: Option<ControlsConfig> = read_config_file();
-    let ffb_scale = cfg.as_ref().map(|c| c.ffb_gain / c.base_max_torque_nm);
+    let ffb_scale = cfg.as_ref().map(|c| c.car_ffb_command_per_nm(&venue.def.params.steering));
     let shared = Arc::new(Shared::default());
     let (mut to_render, from_physics) = handoffs();
     let lock_deg = steering_lock_deg(&venue.def);
@@ -55,7 +55,7 @@ pub(crate) fn preview(venue: &Venue, seconds: f64, display: &DisplayArgs, stream
                 eprintln!("warning: could not raise thread priority: {e}");
             }
             let sleeper = PreciseSleeper::new()?;
-            let device_scale = ffb_scale.unwrap_or(PREVIEW_FFB_SCALE);
+            let device_scale = ffb_scale.unwrap_or(PREVIEW_FFB_SCALE * venue.def.params.steering.ffb_scale());
             let mut car = venue.new_car();
             let mut sound_tap = SoundTap::new(&car);
             let mut tape = TapeWriter::new(&venue.replay_header("robot (drive preview)"));

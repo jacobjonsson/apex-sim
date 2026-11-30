@@ -578,6 +578,23 @@ pub struct GearboxParams {
     pub dog_bounce_energy: Option<f64>,
     #[serde(default)]
     pub barrel: Option<BarrelParams>,
+    #[serde(default)]
+    pub shift: ShiftMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShiftMode {
+    Sequential,
+    HPattern,
+    #[default]
+    Either,
+}
+
+impl ShiftMode {
+    pub fn takes_shifter(self) -> bool {
+        self != Self::Sequential
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -865,6 +882,7 @@ impl DrivetrainParams {
                 g.barrel.as_ref().is_none_or(|b| b.ratchet_energy > 0.0 && b.blip_wait >= 0.0),
                 "gearbox.barrel needs ratchet_energy > 0 and blip_wait >= 0",
             ),
+            (g.shift != ShiftMode::Sequential || g.barrel.is_some(), "gearbox.shift = \"sequential\" needs a [gearbox.barrel]"),
             (
                 compression_ok,
                 "engine.compression needs 1-16 cylinders, displacement > 0, ratio > 1, loss in [0, 1), intake_pressure 1-5 bar and spark_advance -20..60 deg",
@@ -998,6 +1016,9 @@ impl DrivetrainParams {
         text = text.replacen(", lining_mm: None, wear_mm_per_mj_by_temperature_c: None, clamp_by_wear_mm: None", "", 1);
         if self.clutch.friction.is_none() {
             text = text.replacen(", friction: None", "", 1);
+        }
+        if self.gearbox.shift == ShiftMode::Either {
+            text = text.replacen(", shift: Either", "", 1);
         }
         text
     }
@@ -4220,5 +4241,22 @@ mod tests {
         assert!(parse(&|s| s.replace("ratchet_energy = 80.0", "ratchet_energy = 0.0")).unwrap_err().contains("barrel"));
         assert!(parse(&|s| s.replace("ratchet_energy = 80.0", "ratchet_energy = 80.0
 blip_wait = -1.0")).unwrap_err().contains("barrel"));
+    }
+
+    #[test]
+    fn a_car_file_says_how_its_box_shifts() {
+        let gearbox = |edit: &dyn Fn(String) -> String| -> Result<ShiftMode, String> {
+            let car: crate::CarParams = toml::from_str(&edit(CAR.to_owned())).map_err(|e| e.to_string())?;
+            car.drivetrain().validate().map(|()| car.gearbox.shift)
+        };
+        let set = |mode: &'static str| move |s: String| s.replace("shift = \"either\"", &format!("shift = \"{mode}\""));
+        let no_barrel = |s: String| s.replace("\n[gearbox.barrel]", "\n").replace("ratchet_energy = 80.0 # J", "");
+        assert_eq!(gearbox(&|s| s), Ok(ShiftMode::Either));
+        assert_eq!(gearbox(&set("sequential")), Ok(ShiftMode::Sequential));
+        assert!(gearbox(&|s| no_barrel(set("sequential")(s))).unwrap_err().contains("sequential"));
+        assert_eq!(gearbox(&|s| no_barrel(set("h-pattern")(s))), Ok(ShiftMode::HPattern));
+        assert_eq!(gearbox(&|s| s.replace("shift = \"either\"", "")), Ok(ShiftMode::Either));
+        assert!(gearbox(&set("paddles")).is_err());
+        assert!(ShiftMode::HPattern.takes_shifter() && ShiftMode::Either.takes_shifter() && !ShiftMode::Sequential.takes_shifter());
     }
 }

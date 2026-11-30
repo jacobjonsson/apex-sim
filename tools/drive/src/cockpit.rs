@@ -3,6 +3,7 @@ use crate::car_model::{SKIN_SIZE, cowl_top};
 use crate::scene::{Snapshot, shift_light_rpm};
 use crate::skin::{Layout, Strokes, coverage, noise, uv_extent};
 use apex_core::math::{Quat, Transform, Vec3};
+use apex_vehicle::ShiftMode;
 use apex_render::mesh::{LoftSection, cuboid, lathe, lathe_uv, loft, sphere, superellipse, tube, z_to};
 use apex_render::mesh_textures::encode_normal;
 use apex_render::{Material, Mesh, MeshId, MeshInstance, MeshTextures, MeshVertex, font};
@@ -166,6 +167,7 @@ pub struct Parts {
     pub buckle: Mesh,
     pub lever: Mesh,
     pub knob: Mesh,
+    pub paddles: Mesh,
 }
 
 impl Parts {
@@ -193,6 +195,7 @@ impl Parts {
             ("buckle", &self.buckle),
             ("lever", &self.lever),
             ("knob", &self.knob),
+            ("paddles", &self.paddles),
         ]
     }
 }
@@ -334,6 +337,7 @@ pub fn parts(rev_limit: f64) -> Parts {
         buckle: buckle(),
         lever,
         knob,
+        paddles: paddles(),
     }
 }
 
@@ -597,6 +601,31 @@ fn lever() -> (Mesh, Mesh) {
     (rod, knob)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShiftControls {
+    Lever,
+    Paddles,
+}
+
+impl ShiftControls {
+    fn of(shift: ShiftMode) -> Self {
+        if shift.takes_shifter() { Self::Lever } else { Self::Paddles }
+    }
+}
+
+const PADDLE: Material = Material::carbon([0.045, 0.045, 0.05], 0.35);
+const PADDLE_SIZE: Vec3 = Vec3::new(0.004, 0.05, 0.032);
+const PADDLE_CENTRE: Vec3 = Vec3::new(DISH + 0.022, 0.086, 0.012);
+
+fn paddles() -> Mesh {
+    let mut m = Mesh::new();
+    for side in [1.0, -1.0] {
+        let at = Vec3::new(PADDLE_CENTRE.x, side * PADDLE_CENTRE.y, PADDLE_CENTRE.z);
+        m.append(&cuboid(PADDLE_SIZE).transformed(Quat::IDENTITY, at));
+    }
+    m
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Print {
     Rim,
@@ -724,6 +753,8 @@ pub struct CockpitMeshes {
     buckle: MeshId,
     lever: MeshId,
     knob: MeshId,
+    paddles: MeshId,
+    shift_controls: ShiftControls,
     cg_height: f64,
     gears: usize,
     suede: Material,
@@ -733,7 +764,7 @@ pub struct CockpitMeshes {
 
 impl CockpitMeshes {
     #[cfg(windows)]
-    pub fn new(renderer: &mut Renderer, rev_limit: f64, cg_height: f64, gears: usize, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn new(renderer: &mut Renderer, rev_limit: f64, cg_height: f64, gears: usize, shift: ShiftMode, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let p = parts(rev_limit);
         let ids = renderer.add_meshes(&[
             &p.rim,
@@ -757,8 +788,9 @@ impl CockpitMeshes {
             &p.buckle,
             &p.lever,
             &p.knob,
+            &p.paddles,
         ])?;
-        let [rim, spokes, boss, marker, panel, dial, glass, trim, column, needle, lens, segment, switches, caps, labels, deflector, deflector_trim, straps, buckle, lever, knob] = ids[..] else {
+        let [rim, spokes, boss, marker, panel, dial, glass, trim, column, needle, lens, segment, switches, caps, labels, deflector, deflector_trim, straps, buckle, lever, knob, paddles] = ids[..] else {
             return Err("cockpit: an id per mesh".into());
         };
         let printed = |plain: Material| match textures {
@@ -787,6 +819,8 @@ impl CockpitMeshes {
             buckle,
             lever,
             knob,
+            paddles,
+            shift_controls: ShiftControls::of(shift),
             cg_height,
             gears,
             suede: printed(SUEDE),
@@ -810,12 +844,16 @@ impl CockpitMeshes {
         out.push(fixed(self.deflector_trim, DEFLECTOR_TRIM));
         out.push(fixed(self.straps, self.webbing));
         out.push(fixed(self.buckle, SWITCH_METAL));
-        let tilt = q * lever_tilt(s.gear, self.gears);
-        out.push(MeshInstance::new(self.lever, world(LEVER_PIVOT), tilt, SWITCH_METAL));
-        out.push(MeshInstance::new(self.knob, world(LEVER_PIVOT), tilt, KNOB));
-
         let wheel = wheel_pose(s.steering_wheel_angle);
         let (at, rot) = (world(wheel.translation), q * wheel.rotation);
+        match self.shift_controls {
+            ShiftControls::Lever => {
+                let tilt = q * lever_tilt(s.gear, self.gears);
+                out.push(MeshInstance::new(self.lever, world(LEVER_PIVOT), tilt, SWITCH_METAL));
+                out.push(MeshInstance::new(self.knob, world(LEVER_PIVOT), tilt, KNOB));
+            }
+            ShiftControls::Paddles => out.push(MeshInstance::new(self.paddles, at, rot, PADDLE)),
+        }
         out.push(MeshInstance::new(self.column, at, q * column_frame(), COLUMN));
         out.push(MeshInstance::new(self.boss, at, q * column_frame(), BOSS));
         out.push(MeshInstance::new(self.rim, at, rot, self.suede));
@@ -1007,6 +1045,17 @@ mod tests {
     }
 
     #[test]
+    fn a_sequential_car_has_paddles_behind_the_rim_and_no_lever() {
+        assert_eq!(ShiftControls::of(ShiftMode::Sequential), ShiftControls::Paddles);
+        assert_eq!(ShiftControls::of(ShiftMode::Either), ShiftControls::Lever, "the FF1600's, as before");
+        assert_eq!(ShiftControls::of(ShiftMode::HPattern), ShiftControls::Lever);
+        let (lo, hi) = paddles().bounds();
+        assert!(lo.x > DISH, "behind the spokes, on the driver's far side: {lo:?}");
+        assert!(hi.y < RIM_RADIUS + GRIP_RADIUS && hi.y > RIM_RADIUS - 0.04 && close(lo.y, -hi.y, 1e-12), "one each side, at the fingers: {lo:?} .. {hi:?}");
+        assert!(hi.z < 0.05 && lo.z > -0.03);
+    }
+
+    #[test]
     fn gear_lever_follows_an_h_gate() {
         let knob = |g: i32, gears: usize| LEVER_PIVOT + lever_tilt(g, gears).rotate(Vec3::new(0.0, 0.0, LEVER_LENGTH));
         let n = knob(0, 4);
@@ -1092,7 +1141,7 @@ mod tests {
         };
         window.pump();
         let cg = 0.3;
-        let cockpit = CockpitMeshes::new(&mut renderer, 6800.0, cg, 4, None).unwrap();
+        let cockpit = CockpitMeshes::new(&mut renderer, 6800.0, cg, 4, ShiftMode::Either, None).unwrap();
         let origin = Vec3::new(-2100.0, 3300.0, 12.0 + cg);
         let back = 0.4;
         let axis = wheel_mount().rotate(Vec3::X);

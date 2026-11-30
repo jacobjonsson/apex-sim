@@ -13,8 +13,8 @@
 version = "ff1600 v1"
 car = "cars/ff1600_placeholder.toml"
 track = "zandvoort"
-saved = "2026-11-29"
-commit = "628c9a3"
+saved = "2026-11-30"
+commit = "71d5776"
 
 [conditions]
 air_c = 20.0
@@ -42,8 +42,8 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 
 # SHA-256 of each frozen input, CRLF read as LF.
 [inputs]
-"data/cars/ff1600_placeholder.toml" = "a52b7b2a4795b4cd344e73519662811a38694f1029856eb52ba8b3f169405374"
-"data/provenance/ff1600_placeholder.toml" = "75039ab5c69a57445d945ca15eabdb6813c823c585dc18c46e6c2b8542adba2f"
+"data/cars/ff1600_placeholder.toml" = "5d289a8dcffe6bba32a6ddb159c1190dbd7863fdfa5963ffd98e0efc0ed4b282"
+"data/provenance/ff1600_placeholder.toml" = "c7aaf1ac6cb753679bb7e8717899029e3c2066c2d3a9dce5058c4952a00290aa"
 "data/scenarios/ff1600_braking.toml" = "0555ed201cb7f06a9190fd44e3adcfc2b7183bd941c17750ff991a5491ba4a1b"
 "data/scenarios/ff1600_kerb.toml" = "b2b76f3c8ba6799f33a28ce12d284f19e5fab374a202b3ecec327c3025be7b25"
 "data/scenarios/ff1600_launch.toml" = "b64c0b718f0a1a4aca080431dd762a3e2537a2356bc344f18d0c16019c9ceafd"
@@ -96,7 +96,7 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "chassis.provenance.est" = { value = 442.0, unit = "count", case = "chassis" }
 "chassis.provenance.feel" = { value = 2.0, unit = "count", case = "chassis" }
 "chassis.provenance.inf" = { value = 19.0, unit = "count", case = "chassis" }
-"chassis.provenance.model" = { value = 23.0, unit = "count", case = "chassis" }
+"chassis.provenance.model" = { value = 24.0, unit = "count", case = "chassis" }
 "chassis.provenance.problems" = { value = 0.0, unit = "count", case = "chassis" }
 "chassis.provenance.pub" = { value = 13.0, unit = "count", case = "chassis" }
 "chassis.provenance.reg" = { value = 2.0, unit = "count", case = "chassis" }

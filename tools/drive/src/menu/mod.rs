@@ -5,7 +5,7 @@ pub mod settings;
 
 use apex_track::TrackLibrary;
 use apex_vehicle::CarDefinition;
-use apex_vehicle::drivetrain::DriveLayout;
+use apex_vehicle::drivetrain::{DriveLayout, ShiftMode};
 use apex_vehicle::params::{AeroParams, CarParams};
 use calibrate::{Calibration, DeviceSample, Kind, Reply};
 use input::Input;
@@ -293,7 +293,12 @@ impl CarInfo {
 
 fn gearbox_spec(p: &CarParams) -> String {
     let g = &p.gearbox;
-    let kind = if g.dog_bounce_energy.is_some() || g.barrel.is_some() { "dog box" } else { "manual" };
+    let gate = if g.dog_bounce_energy.is_some() { "H-pattern dog box" } else { "H-pattern manual" };
+    let kind = match g.shift {
+        ShiftMode::Sequential => "sequential, paddle shift".to_string(),
+        ShiftMode::HPattern => gate.to_string(),
+        ShiftMode::Either => format!("{gate}\nor sequential on the paddles"),
+    };
     let drive = match p.layout() {
         DriveLayout::Rear => "",
         DriveLayout::Front => "\nFront-wheel drive",
@@ -946,7 +951,16 @@ mod tests {
         assert_eq!(spec("Weight on the front"), "40 %");
         assert!(spec("Top speed").starts_with("19"), "{}", spec("Top speed"));
         assert_eq!(spec("Aero"), "No wings\nCdA 0.55 m\u{b2}");
-        assert_eq!(spec("Gearbox"), "4-speed dog box");
+        assert_eq!(spec("Gearbox"), "4-speed H-pattern dog box\nor sequential on the paddles");
+        let mut p = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap().params;
+        p.gearbox.shift = ShiftMode::Sequential;
+        p.gearbox.ratios = vec![3.0, 2.2, 1.7, 1.4, 1.2, 1.05];
+        assert_eq!(gearbox_spec(&p), "6-speed sequential, paddle shift");
+        p.gearbox.shift = ShiftMode::HPattern;
+        p.gearbox.ratios.truncate(4);
+        assert_eq!(gearbox_spec(&p), "4-speed H-pattern dog box");
+        p.gearbox.dog_bounce_energy = None;
+        assert_eq!(gearbox_spec(&p), "4-speed H-pattern manual");
         assert_eq!(cars.len(), 1, "the FF1600 is the only car");
         assert_eq!(car_name("# Something\n", "cars/my_car.toml"), "Something");
         assert_eq!(car_name("[mass]\n", "cars/my_car.toml"), "my car");
