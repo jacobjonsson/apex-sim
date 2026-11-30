@@ -599,6 +599,8 @@ mod tests {
         for (name, data) in [
             ("ff1600 front", DATA),
             ("ff1600 rear", include_str!("../../../data/tires/ff1600_rear_placeholder.toml")),
+            ("f4 front", include_str!("../../../data/tires/f4_front.toml")),
+            ("f4 rear", include_str!("../../../data/tires/f4_rear.toml")),
         ] {
             let t = crate::Tire::from_toml_str(data).unwrap().mf;
             for load in [0.5, 1.0, 2.0] {

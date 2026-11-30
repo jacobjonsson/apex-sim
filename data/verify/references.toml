@@ -99,6 +99,20 @@ kind = "mixed"
 about = "the FF1600's manoeuvre bands (steady state, step steer, frequency response, load transfer), tagged inf or est; `chassis-rig manoeuvres` judges the car against them (APE-337; docs/MANOEUVRES.md)"
 
 [[reference]]
+id = "f4_provenance"
+path = "data/provenance/f4.toml"
+format = "file"
+kind = "mixed"
+about = "where each F4 car, tire and wheel parameter comes from (pub, inf, est, feel, model) and the source registry (APE-506, APE-507)"
+
+[[reference]]
+id = "f4_manoeuvre_bands"
+path = "data/targets/manoeuvres/f4.toml"
+format = "file"
+kind = "mixed"
+about = "the F4's manoeuvre bands (steady state, braking, acceleration, step steer, frequency response, load transfer), tagged inf or est from the spec sheet; `chassis-rig manoeuvres cars/f4.toml` judges the car against them (APE-506)"
+
+[[reference]]
 id = "ff1600_envelope"
 path = "data/reference/ff1600_v1.toml"
 format = "file"

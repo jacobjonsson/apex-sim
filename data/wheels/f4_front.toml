@@ -1,0 +1,13 @@
+# F4 front wheel (APE-507): a 13 x 8 in forged aluminium rim, the 540 mm
+# slick, hub and a 278 mm steel disc. Where the numbers come from is in
+# data/provenance/f4.toml.
+
+inertia = 0.55 # kg m^2
+
+# Low-speed carcass damping, as the FF1600's scaled to this wheel: x near
+# critical for the spin mode (the wheel's inertia on the stiffer
+# longitudinal carcass spring), y for the ~120 kg front corner on the
+# lateral carcass spring. Both fade out by low_speed_threshold.
+low_speed_damping_x = 4100.0 # N s/m
+low_speed_damping_y = 8500.0 # N s/m
+low_speed_threshold = 3.0    # m/s

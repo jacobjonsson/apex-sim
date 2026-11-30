@@ -961,7 +961,8 @@ mod tests {
         assert_eq!(gearbox_spec(&p), "4-speed H-pattern dog box");
         p.gearbox.dog_bounce_energy = None;
         assert_eq!(gearbox_spec(&p), "4-speed H-pattern manual");
-        assert_eq!(cars.len(), 1, "the FF1600 is the only car");
+        let names: Vec<&str> = cars.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["F4", "Formula Ford 1600 (Kent)"]);
         assert_eq!(car_name("# Something\n", "cars/my_car.toml"), "Something");
         assert_eq!(car_name("[mass]\n", "cars/my_car.toml"), "my car");
     }

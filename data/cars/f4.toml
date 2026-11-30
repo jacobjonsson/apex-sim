@@ -1,0 +1,420 @@
+# F4
+# A made-up F4-class single-seater (APE-506), not a replica of any car: a
+# carbon tub with a halo, front and rear wings and a flat floor with a plank,
+# slicks on 13 in rims, a 1.4 l turbo four and a 6-speed sequential box.
+# Where every number comes from is in data/provenance/f4.toml, checked by
+# `cargo test`; nearly all are [est] (plausible for the class, NOT measured)
+# or [feel] (set for how the car drives). Paths are relative to data/.
+
+# The car as weighed: with its 80 kg driver, the tank empty.
+[mass]
+mass = 570.0
+cg_height = 0.29
+weight_front = 0.42
+# Scaled from the FF1600's (55 / 330 / 350) with the mass and the longer
+# wheelbase: roll with the track, pitch and yaw with the wheelbase squared.
+inertia = [60.0, 440.0, 470.0] # kg m^2 about CG: roll (x), pitch (y), yaw (z)
+
+# A foam-filled bag behind the seat back, ahead of the engine: 30-minute
+# races at ~30 l/h. Pump petrol (super unleaded), EN 228's 0.720-0.775. The
+# CG is 1.595 m behind the front axle; the tank just ahead of it. A turbo
+# engine run rich at full boost: ~280 g/kWh.
+[fuel]
+capacity_l = 40.0
+density_kg_per_l = 0.745
+from_front_axle = 1.50 # m, fuel CG
+height = 0.22          # m above the ground: low in the tub
+bsfc_g_per_kwh = 280.0
+
+# The tank as a box: 40 l fills it to 0.222 m. Injected: a swirl pot with
+# a lift pump holds ~0.3 l once the pickup sucks air.
+[fuel.tank]
+length = 0.30
+width = 0.60
+depth = 0.25
+slosh_damping = 0.3
+pickup_back = 0.10
+pickup_height = 0.004
+collector_l = 0.3
+refill_l_per_s = 0.08
+
+[geometry]
+wheelbase = 2.75
+track_front = 1.50
+track_rear = 1.45
+
+# Pushrod double wishbones front and rear. An aero car runs stiffer springs
+# than the FF1600 to hold the floor's ride height under the downforce: with
+# the slicks' vertical stiffness in series, ~3.4 Hz front and ~3.5 Hz rear on
+# the sprung corner masses (~104 / ~147 kg), ~11 mm of squat at 230 km/h at
+# each axle. Dampers ~0.4 of critical in bump, ~0.6 in rebound.
+[front]
+tire = "tires/f4_front.toml"
+wheel = "wheels/f4_front.toml"
+wheel_rate = 60000.0      # N/m at the wheel (motion ratio applied)
+bump_damping = 2000.0     # N s/m at the wheel
+rebound_damping = 3000.0
+anti_roll_rate = 25000.0  # N/m per wheel of left-right travel difference
+static_camber_deg = -3.0  # slicks want more than the FF1600's treaded tires
+static_toe_deg = -0.05    # a wheel, + = toe-in
+unsprung_mass = 16.0      # kg per corner: the wider wheel and slick, upright, brake
+roll_centre_height = 0.030
+fv_swing_arm_length = 2.0 # m -> camber gain 0.29 deg per 10 mm of bump
+sv_swing_arm_length = 3.0
+sv_ic_height = 0.10       # m -> anti-dive
+bump_steer_deg_per_m = 0.0
+# The bump rubber 18 mm into bump, before the 25 mm floor reaches the
+# ground; the damper tops out at 16 mm of droop (the spring's 1020 N preload
+# / 60 kN/m = 17 mm).
+bump_stop = { gap = 0.018, rate = 50000.0, progression = 0.008, hysteresis = 0.15, damping = 80.0 }
+droop_limit = 0.016
+
+# Rose joints throughout, steel wishbones on a carbon tub, as the FF1600's.
+[front.compliance]
+lateral_toe_deg_per_kn = 0.01
+braking_toe_deg_per_kn = 0.01
+lateral_camber_deg_per_kn = 0.03
+
+# Front-view wishbones, ball joints inside the 13 in rim; each wishbone
+# points at the instant centre above (short-long arms).
+[front.linkage]
+ball_joint_heights = [0.13, 0.37] # m above ground, lower / upper
+arm_lengths = [0.50, 0.36]        # m in the front view, lower / upper
+sweep_deg = [3.0, 3.0]            # lower / upper, + = front pivot inboard
+
+# The rack ahead of the axle on the front bulkhead, the steering arm reaching
+# forward from the upright (as the FF1600's: its joint set for the Ackermann
+# below at the lock, the rack end where the bump-steer curve is flattest).
+[front.linkage.tie_rod]
+outer = [0.075, 0.026, 0.20] # m: ahead of, inboard of the contact patch, above the ground
+inner = [0.075, 0.470]       # m: ahead, inboard (rack end 0.28 m off the centreline)
+
+[rear]
+tire = "tires/f4_rear.toml"
+wheel = "wheels/f4_rear.toml"
+wheel_rate = 95000.0
+bump_damping = 3000.0
+rebound_damping = 4500.0
+anti_roll_rate = 10000.0
+static_camber_deg = -2.0
+static_toe_deg = 0.15
+unsprung_mass = 18.0
+roll_centre_height = 0.050
+fv_swing_arm_length = 1.8   # m -> camber gain 0.32 deg per 10 mm
+sv_swing_arm_length = 3.0
+sv_ic_height = 0.30         # m -> anti-squat
+bump_steer_deg_per_m = 0.0
+bump_stop = { gap = 0.022, rate = 60000.0, progression = 0.008, hysteresis = 0.15, damping = 80.0 }
+droop_limit = 0.015         # spring loose at 1442 N / 95 kN/m = 15 mm
+
+[rear.compliance]
+lateral_toe_deg_per_kn = 0.01
+braking_toe_deg_per_kn = 0.01
+lateral_camber_deg_per_kn = 0.03
+
+[rear.linkage]
+ball_joint_heights = [0.11, 0.35]
+arm_lengths = [0.52, 0.42]
+kpi_deg = 4.0
+scrub_radius = 0.04
+
+# Toe link behind the axle at the lower wishbone, its chassis end on the
+# gearbox casing.
+[rear.linkage.tie_rod]
+outer = [-0.10, 0.09, 0.14]
+inner = [-0.10, 0.57]
+
+# A manual rack, no power steering: slower than the FF1600's for the
+# heavier front on slicks.
+[steering]
+rack_travel_per_rev = 0.050 # m of rack per steering-wheel turn
+ratio = 9.55                # steering-wheel angle / road-wheel angle, on centre (the rack and tie rods give 9.546)
+max_wheel_angle_deg = 22.0  # road-wheel lock
+ackermann = 0.5             # 0 = parallel steer, 1 = full Ackermann; at the lock
+mechanical_trail = 0.020    # m
+caster_deg = 6.0
+kpi_deg = 8.0
+scrub_radius = 0.020        # m: the wider 13 x 8 in rim's offset
+# The rim torque the rig's FFB gain is set for (APE-505): the F4's own
+# ramp-steer peak (chassis-rig), so its wheel is scaled by 9.6 / this
+# against the FF1600's.
+ffb_reference_torque = 11.5 # N m: the ramp-steer peak at 64 deg of wheel, 1.36 g
+
+[steering.stiffness]
+column = 700.0
+rack = 1.0e7
+tie_rod = 1.5e7
+
+[steering.column]
+inertia = 0.028       # kg m^2: rim and column, the wheels about the kingpins / 9^2
+friction = 0.3        # N m
+damping = 0.5         # N m s/rad
+friction_speed = 0.3  # rad/s
+
+# Unassisted, a pedal on a balance bar between two master cylinders, no ABS.
+# Four-pot calipers front and rear on ventilated cast-iron discs, 278 mm
+# front and 262 mm rear, race pads.
+[brakes.pedal]
+force = 800.0   # N at full pedal (82 kgf): a single-seater driver's hardest push
+ratio = 3.5     # pedal leverage
+balance = 0.42  # share of the push-rod force on the front master cylinder: the shortest 100-0 stop
+
+[brakes.fluid]
+dry_boiling_point_c = 312.0
+wet_boiling_point_c = 205.0
+water_percent = 0.0
+vapour_cm3_per_kelvin = 0.15
+
+[brakes.front]
+master_cylinder_mm = 17.78  # 0.70 in
+pistons_mm = [30.2, 34.9]   # a side, a pair of pistons
+effective_radius = 0.117    # m: 40 mm pads on a 278 mm disc
+master_cylinder_stroke_mm = 25.4
+full_pedal_cm3 = 2.6
+
+# Ventilated grey iron, 278 x 24 mm, ~3.2 kg x 500 J/(kg K); both faces, the
+# rim and the vanes cool it, ~2.5 times the solid FF1600 disc's convection.
+[brakes.front.disc]
+heat_capacity = 1600.0
+convection = [1.0, 1.4]
+radiating_area = 0.097
+emissivity = 0.55
+to_hub = 1.0
+
+# Race pads for iron discs: 0.40 cold, a 250-600 degC window at 0.50,
+# fading above it.
+[brakes.front.pad]
+heat_capacity = 250.0
+to_disc = 1.8
+convection = [0.18, 0.07]
+heat_share = 0.08
+mu_by_temperature_c = [[20.0, 0.40], [100.0, 0.44], [250.0, 0.50], [600.0, 0.50], [700.0, 0.46], [800.0, 0.38], [900.0, 0.30]]
+thickness_mm = 14.0
+wear_mm_per_mj_by_temperature_c = [[100.0, 0.04], [350.0, 0.05], [450.0, 0.15], [550.0, 0.5], [650.0, 1.5], [750.0, 4.0]]
+
+[brakes.front.caliper]
+heat_capacity = 450.0
+to_pad = 1.5
+convection = [0.25, 0.08]
+fluid_cm3 = 14.0
+
+[brakes.rear]
+master_cylinder_mm = 19.05  # 0.75 in
+pistons_mm = [25.4, 28.6]
+effective_radius = 0.112    # m: 36 mm pads on a 262 mm disc
+master_cylinder_stroke_mm = 25.4
+full_pedal_cm3 = 2.0
+
+[brakes.rear.disc]
+heat_capacity = 1300.0      # 262 x 20 mm ventilated, ~2.6 kg
+convection = [0.9, 1.2]
+radiating_area = 0.084
+emissivity = 0.55
+to_hub = 1.0
+
+[brakes.rear.pad]
+heat_capacity = 220.0
+to_disc = 1.6
+convection = [0.16, 0.06]
+heat_share = 0.08
+mu_by_temperature_c = [[20.0, 0.40], [100.0, 0.44], [250.0, 0.50], [600.0, 0.50], [700.0, 0.46], [800.0, 0.38], [900.0, 0.30]]
+thickness_mm = 14.0
+wear_mm_per_mj_by_temperature_c = [[100.0, 0.04], [350.0, 0.05], [450.0, 0.15], [550.0, 0.5], [650.0, 1.5], [750.0, 4.0]]
+
+[brakes.rear.caliper]
+heat_capacity = 400.0
+to_pad = 1.5
+convection = [0.22, 0.07]
+fluid_cm3 = 12.0
+
+# A 1.4 l turbo inline four. The curve is at full boost (the turbo itself,
+# its lag and boost build, is APE-510): 240 N m from 3000 to 4500 rpm, then
+# ~120 kW held to 6250 rpm (240 N m at 5000 rpm would already be 126 kW, so
+# the torque falls from 4500 to keep the class's ~120 kW). Rev limit 6750.
+[engine]
+inertia = 0.09          # kg m^2: crank, a light flywheel and the clutch cover
+idle_rpm = 1200.0
+rev_limit_rpm = 6750.0
+torque_curve = [
+  [1000.0, 90.0], [1500.0, 120.0], [2000.0, 170.0], [2500.0, 215.0], [3000.0, 240.0], [3500.0, 240.0],
+  [4000.0, 240.0], [4500.0, 240.0], [5000.0, 228.0], [5500.0, 208.0], [6000.0, 191.0], [6250.0, 184.0],
+  [6500.0, 172.0], [7000.0, 145.0],
+]
+friction = [10.0, 0.005] # closed-throttle drag: 10 + 0.005 * rpm N m (40 N m at 6000)
+
+[engine.starter]
+torque = 120.0
+free_rpm = 350.0
+fire_rpm = 100.0
+
+# 1398 cc (76.0 x 77.0 mm), 9.5:1 as a turbo engine runs.
+[engine.compression]
+cylinders = 4
+displacement = 1.398e-3 # m^3
+ratio = 9.5
+loss = 0.3
+firing_pulses = true
+
+# A twin-plate 140 mm sintered racing clutch, used only to pull away: the
+# barrel shifts flat.
+[clutch]
+max_torque = 480.0                 # N m, 2x peak engine torque
+auto_engage_rpm = [1600.0, 3000.0]
+pedal_travel = [0.3, 0.7]
+
+[clutch.thermal]
+heat_capacity = 1200.0
+cooling = [2.0, 0.075]
+mu_by_temperature_c = [[20.0, 0.38], [350.0, 0.38], [450.0, 0.35], [550.0, 0.30], [650.0, 0.24]]
+lining_mm = 1.2
+wear_mm_per_mj_by_temperature_c = [[20.0, 0.01], [300.0, 0.01], [400.0, 0.03], [500.0, 0.1], [600.0, 0.4]]
+clamp_by_wear_mm = [[0.0, 1.0], [0.4, 1.07], [0.8, 1.04], [1.2, 0.88]]
+
+[clutch.friction]
+static_ratio = 1.1
+sliding_by_slip_rpm = [[0.0, 1.0]]
+
+# A 6-speed sequential barrel box, paddles: ~80 km/h in 1st, ~235 at the
+# limiter in 6th on the 0.285 m loaded rear (overall 9.0 / 6.6 / 5.2 / 4.3 /
+# 3.6 / 3.1).
+[gearbox]
+shift = "sequential" # paddles only, through the barrel below
+ratios = [2.92, 2.12, 1.67, 1.38, 1.16, 1.00]
+reverse_ratio = 3.0
+final_drive = 3.09
+shift_time = 0.04   # s in neutral
+engage_time = 0.06  # s least time between shifts
+input_inertia = 0.005
+input_drag = [0.2, 0.001]
+dog_bounce_energy = 150.0 # J
+
+# The barrel's limit: above this the dogs ratchet; a little over the hardest
+# of the car's own flat shifts at the limiter with the higher torque.
+[gearbox.barrel]
+ratchet_energy = 150.0 # J
+
+[driveline]
+inertia = 0.07
+stiffness = 15000.0 # N m/rad, both half-shafts together
+damping = 25.0
+efficiency = 0.95
+drag = [1.2, 0.012]
+spider_inertia = 0.003
+
+# A clutch-pack limited-slip differential, mild.
+[lsd]
+preload = 30.0
+power_ramp = 0.3
+coast_ramp = 0.2
+
+# ClA 1.0 m^2 (~190 kg at 200 km/h), 40 % on the front at the design ride
+# height; CdA 0.75 m^2.
+[aero]
+drag_area = 0.75
+downforce_front = 0.40
+downforce_rear = 0.60
+drag_height = 0.40      # m: wings, wheels and body together
+
+# Aero map: the AV-21 map's shapes (ground-effect curves for a front wing and
+# a flat floor with a diffuser, J. Katz, "Race Car Aerodynamics", 1995), made
+# milder for an F4's small wings and flat floor. Ride heights at the axles,
+# ground to floor; factors on the [aero] coefficients.
+#   Design: 25 mm front, 45 mm rear at rest.
+#   Front (wing + front floor): (200 mm) / (hf + 175 mm), +0.5 %/mm as the
+#     nose comes down; stalls below 8 mm (-20 % by 0 mm); +0.15 %/mm of rear
+#     ride height (rake loads the front of the floor).
+#   Rear (wing + floor): (445 mm) / (hr + 400 mm), +0.22 %/mm as the tail
+#     comes down; stalls below 12 mm (-15 % by 0); +0.1 %/mm as the nose
+#     comes down.
+#   Drag: induced, +0.15 m^2 of CdA per m^2 of ClA gained.
+# 10 mm nose down and 10 mm tail up (braking) moves the balance from 40.0 %
+# to 41.9 % front; 10 mm up at both ends loses 3 % of the downforce.
+[aero.map]
+ride_height = [0.025, 0.045] # m at rest, front / rear
+front_heights = [0.000, 0.004, 0.008, 0.015, 0.020, 0.025, 0.035, 0.050, 0.070] # m, rows
+rear_heights = [0.000, 0.012, 0.025, 0.035, 0.045, 0.060, 0.080, 0.105] # m, columns
+front = [
+  [0.853, 0.869, 0.887, 0.901, 0.914, 0.935, 0.962, 0.997], # front  0 mm
+  [0.990, 1.009, 1.030, 1.046, 1.061, 1.085, 1.117, 1.157], # front  4 mm
+  [1.019, 1.039, 1.060, 1.077, 1.093, 1.117, 1.150, 1.191], # front  8 mm
+  [0.982, 1.001, 1.021, 1.037, 1.053, 1.076, 1.108, 1.147], # front 15 mm
+  [0.956, 0.975, 0.995, 1.010, 1.026, 1.049, 1.079, 1.118], # front 20 mm
+  [0.932, 0.951, 0.970, 0.985, 1.000, 1.022, 1.052, 1.090], # front 25 mm
+  [0.888, 0.905, 0.924, 0.938, 0.952, 0.974, 1.002, 1.038], # front 35 mm
+  [0.829, 0.845, 0.862, 0.876, 0.889, 0.909, 0.936, 0.969], # front 50 mm
+  [0.761, 0.776, 0.792, 0.804, 0.816, 0.835, 0.859, 0.890], # front 70 mm
+]
+rear = [
+  [0.969, 1.107, 1.073, 1.049, 1.025, 0.992, 0.950, 0.903], # front  0 mm
+  [0.965, 1.103, 1.069, 1.044, 1.021, 0.988, 0.947, 0.900], # front  4 mm
+  [0.962, 1.098, 1.065, 1.040, 1.017, 0.984, 0.943, 0.896], # front  8 mm
+  [0.955, 1.091, 1.058, 1.033, 1.010, 0.977, 0.936, 0.890], # front 15 mm
+  [0.950, 1.085, 1.052, 1.028, 1.005, 0.972, 0.932, 0.886], # front 20 mm
+  [0.946, 1.080, 1.047, 1.023, 1.000, 0.967, 0.927, 0.881], # front 25 mm
+  [0.936, 1.069, 1.037, 1.013, 0.990, 0.958, 0.918, 0.872], # front 35 mm
+  [0.922, 1.053, 1.021, 0.997, 0.975, 0.943, 0.904, 0.859], # front 50 mm
+  [0.903, 1.031, 1.000, 0.977, 0.955, 0.924, 0.885, 0.842], # front 70 mm
+]
+drag = [
+  [0.985, 1.002, 1.000, 0.998, 0.996, 0.994, 0.991, 0.988], # front  0 mm
+  [0.995, 1.013, 1.011, 1.009, 1.007, 1.005, 1.003, 1.001], # front  4 mm
+  [0.997, 1.015, 1.013, 1.011, 1.009, 1.007, 1.005, 1.003], # front  8 mm
+  [0.993, 1.011, 1.009, 1.007, 1.005, 1.003, 1.001, 0.999], # front 15 mm
+  [0.991, 1.008, 1.006, 1.004, 1.003, 1.001, 0.998, 0.996], # front 20 mm
+  [0.988, 1.006, 1.003, 1.002, 1.000, 0.998, 0.995, 0.993], # front 25 mm
+  [0.983, 1.001, 0.998, 0.997, 0.995, 0.993, 0.990, 0.988], # front 35 mm
+  [0.977, 0.994, 0.991, 0.990, 0.988, 0.986, 0.983, 0.981], # front 50 mm
+  [0.969, 0.986, 0.983, 0.982, 0.980, 0.978, 0.975, 0.972], # front 70 mm
+]
+
+# Yaw, as the AV-21's: a sliding open-wheel car loses downforce, the rear
+# (wing in the body's wake, the floor unsealing) more than the front.
+[aero.map.yaw]
+angles_deg = [0.0, 2.0, 5.0, 10.0, 20.0, 90.0]
+front = [1.0, 0.99, 0.96, 0.89, 0.72, 0.20]
+rear = [1.0, 0.98, 0.93, 0.82, 0.62, 0.15]
+drag = [1.0, 1.01, 1.04, 1.12, 1.40, 3.00]
+
+[aero.map.roll]
+angles_deg = [0.0, 1.0, 2.0, 4.0]
+front = [1.0, 0.995, 0.98, 0.94]
+rear = [1.0, 0.995, 0.98, 0.94]
+
+# Skid blocks in the plank under the floor, on the centreline, flush with
+# the floor's underside (25 mm at the front axle rising to 45 mm at the
+# rear), from the front of the floor to ahead of the diffuser. Each is the
+# block, the plank and its mounts in series; titanium on asphalt slides at
+# ~0.4.
+[plank]
+skids = [[0.15, 0.0, 0.0261], [1.40, 0.0, 0.0352], [2.60, 0.0, 0.0439]] # m: behind the front axle, left, above the ground at rest
+stiffness = 1.5e6
+damping = 1.0e4
+friction = 0.4
+wear_mm3_per_n_m = 5.0e-4
+skid_area_mm2 = 2400.0
+wear_limit_mm = 1.0
+
+# The structure a car on its roof or side rests on: points on an F4-shaped
+# body (the procedural FF1600 body draws it until the F4's model lands,
+# APE-511). x behind the front axle, y to the left, height above the ground
+# at rest (m): the roll hoop's top either side (0.98 m, 1.95 m back), the
+# halo's top either side and its front pillar, the front wing's endplates,
+# the nose, the rear wing's endplates and the crash structure behind the
+# gearbox.
+[rollover]
+points = [
+  [1.95, 0.10, 0.98],
+  [1.95, -0.10, 0.98],
+  [1.62, 0.18, 0.86],
+  [1.62, -0.18, 0.86],
+  [1.15, 0.0, 0.72],
+  [-0.82, 0.84, 0.24],
+  [-0.82, -0.84, 0.24],
+  [-0.75, 0.0, 0.22],
+  [3.42, 0.40, 0.92],
+  [3.42, -0.40, 0.92],
+  [3.38, 0.0, 0.32],
+]
+stiffness = 300000.0
+damping = 6000.0
+friction = 0.5
