@@ -21,6 +21,7 @@
 
 car = "cars/f4.toml"
 files = [
+  "cars/f4.toml",
   "tires/f4_front.toml",
   "tires/f4_rear.toml",
   "wheels/f4_front.toml",
@@ -35,6 +36,20 @@ title = "J. Y. Wong, Theory of Ground Vehicles, 4th ed., Wiley 2008, chapter 1 (
 url = "https://catalogimages.wiley.com/images/db/pdf/9780470170380.excerpt.pdf"
 kind = "secondary"
 access = "textbook, section 1.2: rolling resistance of radial car tires at rated load and pressure fr = 0.0136 + 0.40e-7 V^2 (V km/h, eq. 1.2); bias-ply 0.0169 + 0.19e-6 V^2"
+
+[[source]]
+id = "S2"
+title = "EN 228 unleaded petrol: density at 15 degC 720-775 kg/m^3 (Inver Energy product sheet, IS EN 228:2012)"
+url = "https://inverenergy.ie/wp-content/uploads/2019/11/Petrol.pdf"
+kind = "standard"
+access = "supplier's public sheet quoting the standard's limits (the standard itself is sold by CEN members)"
+
+[[source]]
+id = "S3"
+title = "Motul RBF 600 Factory Line technical data sheet (en-ZA, 2025-09-11)"
+url = "https://azupim01.motul.com/media/motulData/DO/base/rbf_600_factory_line_en_za_motul_48100_20250911.pdf"
+kind = "datasheet"
+access = "manufacturer PDF: dry boiling point 312 degC, wet 205 degC (3 % water)"
 
 # ---------------------------------------------------------------- tires
 
@@ -149,3 +164,86 @@ files = ["wheels/f4_front.toml", "wheels/f4_rear.toml"]
 key = "*"
 kind = "model"
 note = "low-speed carcass damping that settles the wheel at rest, faded out by low_speed_threshold; the FF1600's scaled to these wheels' inertia, carcass and corner mass"
+
+# ---------------------------------------------------------------- car
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "*"
+kind = "est"
+note = "the made-up F4-class car (APE-506) from the shared spec sheet: mass, CG, split, geometry, engine, gearbox, aero and its map, suspension, brakes, plank and rollover points, each plausible for the class, none measured on a real car"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "fuel.density_kg_per_l"
+kind = "pub"
+sources = ["S2"]
+note = "0.745 kg/l, the middle of EN 228's 0.720-0.775"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "brakes.fluid.dry_boiling_point_c"
+kind = "pub"
+sources = ["S3"]
+note = "Motul RBF 600 Factory Line: 312 degC dry"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "brakes.fluid.wet_boiling_point_c"
+kind = "pub"
+sources = ["S3"]
+note = "Motul RBF 600 Factory Line: 205 degC wet"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "brakes.pedal.balance"
+kind = "feel"
+note = "set as a driver sets it: the bar with the shortest 100-0 stop at the best constant pedal (0.42: 23.2 m; 0.40 23.6 m, 0.44 24.0 m, 0.46 24.8 m), the fronts locking first at full pedal; 55.8 % of the torque on the front"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "*.anti_roll_rate"
+kind = "feel"
+note = "bars for a stable car: the front share of the lateral load transfer 5 points over the static front weight (the race engineer's 'magic number'); the bars hardly move the car's peak lateral (1.51 g either way), its stiff springs carry most of the roll"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "steering.column.friction"
+kind = "feel"
+note = "the FF1600's, set by feel on the wheel (2026-11-12)"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "steering.column.damping"
+kind = "feel"
+note = "the FF1600's, set by feel on the wheel and the hands-off rig"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "engine.compression.firing_pulses"
+kind = "model"
+note = "switch for the per-cylinder gas torque about the mean (APE-245)"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "clutch.auto_engage_rpm"
+kind = "model"
+note = "the sim's automatic clutch when no pedal is found"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "rollover.stiffness"
+kind = "model"
+note = "contact spring per point, as the FF1600's: stiff enough to rest on, soft enough for the 1 ms step"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "rollover.damping"
+kind = "model"
+note = "contact damping per point, as the FF1600's"
+
+[[param]]
+files = ["cars/f4.toml"]
+key = "steering.ffb_reference_torque"
+kind = "model"
+note = "the rim torque the rig's FFB gain is set for (APE-505): the F4's ramp-steer peak (chassis-rig, 11.5 N m at 1.36 g), so its wheel is scaled by 9.6 / 11.5 = 0.83 against the FF1600's; no property of the real car"
