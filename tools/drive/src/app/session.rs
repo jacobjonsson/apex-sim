@@ -26,7 +26,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use super::config::{ButtonMap, CONFIG_PATH, ControlsConfig, ShifterInput, ShifterMap, clutch_line, gear_label, parse_config, retired_key_notes};
+use super::config::{ButtonMap, CONFIG_PATH, ControlsConfig, ShifterInput, ShifterMap, clutch_line, shifter_for_car, gear_label, parse_config, retired_key_notes};
 use super::display::DisplayArgs;
 use super::AnyResult;
 use super::render_loop::render_loop;
@@ -214,7 +214,11 @@ fn physics(cfg: ControlsConfig, venue: &Venue, car_file: &str, shared: &Arc<Shar
     println!("wheel:  {} ({} deg rotation, car lock +-{:.0} deg)", ffb.device_name(), cfg.wheel_rotation_deg, car_lock.to_degrees());
     println!("pedals: {}", pedal_info.product_name);
     println!("clutch: {}", clutch_line(&cfg));
-    let mut shifter: Option<(&ShifterMap, ShifterInput)> = match &cfg.shifter {
+    let (car_shifter, shifter_note) = shifter_for_car(def.params.gearbox.shift, cfg.shifter.as_ref());
+    if let Some(note) = shifter_note {
+        println!("{note}");
+    }
+    let mut shifter: Option<(&ShifterMap, ShifterInput)> = match car_shifter {
         None => None,
         Some(map) if pedal_info.product_name.contains(&map.device) => Some((map, ShifterInput::Pedals)),
         Some(map) if ffb.device_name().contains(&map.device) => Some((map, ShifterInput::Wheel)),

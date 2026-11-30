@@ -468,6 +468,11 @@ sliding_by_slip_rpm = [[0.0, 1.0]]
 # drive are free [reg], so these are [est] (club-circuit gearing). The sim also
 # offers sequential (paddles/keys, with cut/blip aids) when no shifter is set.
 [gearbox]
+# How the driver shifts (APE-503): "h-pattern" (a calibrated shifter;
+# paddles stand in without one), "sequential" (paddles only, the rig's
+# shifter ignored; needs [gearbox.barrel]) or "either" (the shifter when
+# one is calibrated, else the paddles).
+shift = "either"
 ratios = [2.31, 1.62, 1.20, 0.92]
 reverse_ratio = 2.8 # overall 10.9
 final_drive = 3.9   # overall 9.0 / 6.3 / 4.7 / 3.6 -> ~195 km/h at the limiter on the 22.0 in rear
