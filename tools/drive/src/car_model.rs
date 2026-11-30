@@ -1496,7 +1496,7 @@ mod tests {
         let p = &mut d.params;
         (p.geometry.wheelbase, p.geometry.track_front, p.geometry.track_rear) = (2.75, 1.50, 1.45);
         (p.mass.weight_front, p.mass.cg_height) = (0.42, 0.29);
-        for (tire, radius, tread) in [(&mut d.front_tire, 0.272, 0.188), (&mut d.rear_tire, 0.287, 0.225)] {
+        for (tire, radius, tread) in [(&mut d.front_tire, 0.270, 0.205), (&mut d.rear_tire, 0.290, 0.245)] {
             let t = std::sync::Arc::make_mut(tire);
             (t.mf.unloaded_radius, t.structure.tread_width) = (radius, tread);
         }

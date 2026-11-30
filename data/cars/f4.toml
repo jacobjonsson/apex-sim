@@ -394,27 +394,25 @@ wear_mm3_per_n_m = 5.0e-4
 skid_area_mm2 = 2400.0
 wear_limit_mm = 1.0
 
-# The structure a car on its roof or side rests on: points on an F4-shaped
-# body (the procedural FF1600 body draws it until the F4's model lands,
-# APE-511). x behind the front axle, y to the left, height above the ground
-# at rest (m): the roll hoop's top either side (0.98 m, 1.95 m back), the
-# halo's top either side and its front pillar, the front wing's endplates,
-# the nose, the rear wing's endplates and the crash structure behind the
-# gearbox.
+# The structure a car on its roof or side rests on: points on the F4's
+# drawn body (data/visual/bodies/f4.toml, APE-511), each within 5 cm of it
+# (tools/drive car_model tests). x behind the front axle, y to the left,
+# height above the ground at rest (m): the airbox's top over the driver
+# (1.03 m, 1.90 m back), the halo's front over its pillar and its rear legs
+# either side of the cockpit, the nose's tip and the crash structure's end.
 [rollover]
 points = [
-  [1.95, 0.10, 0.98],
-  [1.95, -0.10, 0.98],
-  [1.62, 0.18, 0.86],
-  [1.62, -0.18, 0.86],
-  [1.15, 0.0, 0.72],
-  [-0.82, 0.84, 0.24],
-  [-0.82, -0.84, 0.24],
-  [-0.75, 0.0, 0.22],
-  [3.42, 0.40, 0.92],
-  [3.42, -0.40, 0.92],
-  [3.38, 0.0, 0.32],
+  [1.90, 0.0, 1.03],
+  [1.115, 0.0, 0.944],
+  [1.815, 0.27, 0.62],
+  [1.815, -0.27, 0.62],
+  [-0.865, 0.0, 0.25],
+  [3.345, 0.0, 0.40],
 ]
 stiffness = 300000.0
 damping = 6000.0
 friction = 0.5
+
+# The procedural body the renderer draws (APE-511).
+[visual]
+body = "visual/bodies/f4.toml"
