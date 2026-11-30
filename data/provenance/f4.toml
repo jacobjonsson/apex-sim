@@ -51,6 +51,20 @@ url = "https://azupim01.motul.com/media/motulData/DO/base/rbf_600_factory_line_e
 kind = "datasheet"
 access = "manufacturer PDF: dry boiling point 312 degC, wet 205 degC (3 % water)"
 
+[[source]]
+id = "S4"
+title = "ADAC Motorsport, ADAC Formula 4 2021 round 2, Zandvoort, 9 Jul 2021: Bearman's Q2 pole lap 1:34.407, the fastest lap of the day"
+url = "https://adac-motorsport.de/en/adac-formel-4/news/2021/van-amersfoort-driver-bearman-secures-both-pole-positions"
+kind = "results"
+access = "series organiser's public report of its qualifying classification (the result lists are on res.cloudinary.com/adacmkv, ADAC Motorsport/Ergebnisse/2021/ADAC Formel 4/02 Zandvoort)"
+
+[[source]]
+id = "S5"
+title = "British F4 Championship, Zandvoort event page: qualifying lap record 1:37.073 (2025), race lap record 1:36.815 (2024), race best laps from 1:39.1"
+url = "https://www.fiaformula4.com/events/zandvoort"
+kind = "results"
+access = "series organiser's public event page with the session classifications"
+
 # ---------------------------------------------------------------- tires
 
 [[param]]

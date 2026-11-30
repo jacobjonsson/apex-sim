@@ -1,6 +1,7 @@
 # 100-0 km/h at the best constant pedal on Zandvoort's main straight, the
 # steering holding the centreline: the chassis rig's braking test
-# (FF1600_TARGETS ThresholdBraking100 and ThresholdDecel) on the real
+# (data/targets/validation/ff1600.toml threshold_braking_100 and
+# threshold_decel) on the real
 # track's surface. The pedal is the rig's best constant one (0.85, the
 # rig's `validation.threshold_pedal`); before APE-375 the stop was at full
 # pedal, which with the bar balanced locks all four wheels and measures
@@ -50,7 +51,7 @@ min = 26.0
 max = 36.0
 unit = "m"
 source = "estimated"
-note = "v^2 / (2 mu g) with mu 1.1-1.5; FF1600_TARGETS ThresholdBraking100, docs/VALIDATION.md"
+note = "v^2 / (2 mu g) with mu 1.1-1.5; data/targets/validation/ff1600.toml threshold_braking_100, docs/VALIDATION.md"
 
 [[assert]]
 name = "speed at the pedal"
@@ -73,7 +74,7 @@ min = -1.55
 max = -1.1
 unit = "g"
 source = "estimated"
-note = "tire mu, no downforce; FF1600_TARGETS ThresholdDecel (as deceleration, so negative here)"
+note = "tire mu, no downforce; data/targets/validation/ff1600.toml threshold_decel (as deceleration, so negative here)"
 
 [[assert]]
 name = "heading held"

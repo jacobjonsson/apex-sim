@@ -684,6 +684,7 @@ struct Timeline {
     noted: usize,
     lane_i: f64,
     lane_t: Option<f64>,
+    hold: SpeedHold,
     seed: u64,
 }
 
@@ -706,6 +707,37 @@ fn reset(cx: &mut Ctx<'_>) {
 }
 
 const LOOK_AHEAD: f64 = 15.0;
+const HOLD_THROTTLE_GUESS: f64 = 0.3;
+const HOLD_THROTTLE_PER_MS: f64 = 1.0;
+const HOLD_LEARN_PER_MS_S: f64 = 1.0;
+const HOLD_BRAKE_PER_MS: f64 = 0.2;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpeedHold {
+    level_throttle: f64,
+    last_t: Option<f64>,
+}
+
+impl Default for SpeedHold {
+    fn default() -> Self {
+        Self { level_throttle: HOLD_THROTTLE_GUESS, last_t: None }
+    }
+}
+
+impl SpeedHold {
+    fn pedals(&mut self, short: f64, t: f64) -> (f64, f64) {
+        let dt = self.last_t.map_or(0.0, |t0| t - t0);
+        self.last_t = Some(t);
+        let push = HOLD_THROTTLE_PER_MS * short;
+        let throttle = self.level_throttle + push;
+        let saturated = (throttle >= 1.0 && short > 0.0) || (throttle <= 0.0 && short < 0.0);
+        if !saturated {
+            self.level_throttle = (self.level_throttle + HOLD_LEARN_PER_MS_S * short * dt).clamp(0.0, 1.0);
+        }
+        ((self.level_throttle + push).clamp(0.0, 1.0), (-HOLD_BRAKE_PER_MS * short).clamp(0.0, 1.0))
+    }
+}
+
 const LANE_KI: f64 = 0.02;
 const LANE_I_MAX: f64 = 0.1;
 const KERB_BLEND: f64 = 30.0;
@@ -746,6 +778,7 @@ impl Timeline {
             if k.reset == Some(true) {
                 reset(cx);
                 (self.lane_i, self.lane_t) = (0.0, None);
+                self.hold = SpeedHold::default();
             }
             if k.engine_off == Some(true) {
                 cx.car.stop_engine();
@@ -803,10 +836,12 @@ impl Timeline {
                         Speed::At(_) => value_at(keys, t, |k| if let Some(Speed::At(v)) = k.speed { Some(v) } else { None }, 0.0),
                         Speed::Line(_) => cx.site.line_at(loc.s).1,
                     };
-                let err = want - vx;
-                ((0.3 + 0.2 * err).clamp(0.0, 1.0), (-0.2 * err).clamp(0.0, 1.0))
+                self.hold.pedals(want - vx, t)
             }
-            _ => (value_at(keys, t, |k| k.throttle, 0.0), value_at(keys, t, |k| k.brake, 0.0)),
+            _ => {
+                self.hold = SpeedHold::default();
+                (value_at(keys, t, |k| k.throttle, 0.0), value_at(keys, t, |k| k.brake, 0.0))
+            }
         };
         let clutch = value_at(keys, t, |k| k.clutch, -1.0);
         let mut c = Controls { steering_wheel_angle, throttle, brake, clutch: (clutch >= 0.0).then(|| clutch.min(1.0)) };
@@ -934,7 +969,7 @@ fn set_up(site: &Arc<Site>, spec: &Spec, params: &Params, seed: u64) -> Result<(
         car.set_tire_temperatures(air.air);
         car.set_brake_temperatures(air.air);
     }
-    let mut timeline = Timeline { keys: spec.inputs.clone(), kerb, half_track, noted: 0, lane_i: 0.0, lane_t: None, seed };
+    let mut timeline = Timeline { keys: spec.inputs.clone(), kerb, half_track, noted: 0, lane_i: 0.0, lane_t: None, hold: SpeedHold::default(), seed };
     s.marshal_scripted(spec.marshal);
     s.script(move |cx| timeline.controls(cx));
     Ok((s, where_))
@@ -1374,6 +1409,41 @@ mod tests {
         assert_eq!(th(6.5), 0.0);
         assert_eq!(value_at(&keys, 4.9, |k| k.brake, 0.0), 0.0);
         assert_eq!(value_at(&keys, 5.0, |k| k.brake, 0.0), 1.0);
+    }
+
+    fn held_after(level: f64, authority: f64, seconds: f64) -> (f64, f64) {
+        let mut hold = SpeedHold::default();
+        let (want, dt) = (27.7778, 0.002);
+        let mut v = want;
+        let mut throttle = 0.0;
+        for i in 0..(seconds / dt) as usize {
+            let (th, brake) = hold.pedals(want - v, i as f64 * dt);
+            throttle = th;
+            v += authority * (th - level - brake) * dt;
+        }
+        (want - v, throttle)
+    }
+
+    #[test]
+    fn the_speed_hold_learns_the_throttle_that_holds_the_speed() {
+        for level in [0.1, 0.3, 0.38, 0.7] {
+            for authority in [2.0, 6.0] {
+                let (short, throttle) = held_after(level, authority, 10.0);
+                assert!(short.abs() < 1e-3, "{level} {authority}: {short} m/s short");
+                assert!((throttle - level).abs() < 1e-3, "{level} {authority}: throttle {throttle}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_speed_hold_does_not_wind_up_while_the_throttle_is_flat_out() {
+        let mut hold = SpeedHold::default();
+        for i in 0..1000 {
+            hold.pedals(20.0, i as f64 * 0.01);
+        }
+        assert_eq!(hold.level_throttle, HOLD_THROTTLE_GUESS);
+        let (throttle, brake) = hold.pedals(-0.5, 10.0);
+        assert!(throttle == 0.0 && brake > 0.0, "{throttle} {brake}");
     }
 
     #[test]

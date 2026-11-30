@@ -5,10 +5,9 @@
 # constant one for the F4 (0.80, `validation.threshold_pedal` of
 # `chassis-rig cars/f4.toml`). The car holds its speed for a second before
 # the pedal goes down, and the stop is measured from the pedal; it ends
-# well before the start line, whose paint grips less. The hold asks for
-# 28.0 m/s, not 27.78: the timeline's speed hold is proportional
-# (throttle 0.3 + 0.2 per m/s short), and the F4 off boost needs more than
-# 0.3 to hold 100 km/h in 4th, so a 27.78 m/s hold sags to 99.4 km/h.
+# well before the start line, whose paint grips less. The timeline's speed
+# hold learns the throttle that holds the speed (about 0.38 for the F4 in
+# 4th, APE-521), so the hold asks for 100 km/h itself.
 name = "f4_braking"
 about = "F4 holding 100 km/h 150 m into Zandvoort's main straight, then the best constant brake pedal to a stop"
 track = "zandvoort"
@@ -23,7 +22,7 @@ speed = 27.7778
 
 [[input]]
 t = 0.0
-speed = 28.0
+speed = 27.7778
 lane = "centre"
 
 [[input]]

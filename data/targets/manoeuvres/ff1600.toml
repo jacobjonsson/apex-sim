@@ -13,7 +13,7 @@
 # are not tuned to the car's numbers: a car outside a band gets an issue.
 #
 # from_validation: bands taken as they are from the validation targets
-# (crates/vehicle/src/validation.rs, FF1600_TARGETS), not repeated here.
+# (data/targets/validation/ff1600.toml), not repeated here.
 # The tires' peak friction is judged against each tire file's own [targets]
 # (value +- tolerance at the target load nearest the static corner load).
 # Metrics the suite measures without a band here are printed, unjudged.
