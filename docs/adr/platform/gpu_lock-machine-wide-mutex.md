@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Code: `crates/platform/src/gpu_lock.rs` (`acquire`, `acquire_with`, `GpuLock`, `DriveLive`, `Names`, `Holder`)
-- Issues: none
+- Issues: APE-524
 
 ## Context
 
@@ -14,8 +14,11 @@ tests, sharing the one GPU skew each other's timings.
 
 - `acquire` queues them on a machine-wide (`Global\`) Windows named
   mutex, waited on until the holder lets go. A holder that crashes or is
-  killed releases it as it dies (the next waiter sees it abandoned and
-  says so), so a dead run never leaves the GPU locked.
+  killed releases it as it dies, so a dead run never leaves the GPU
+  locked. A run already waiting holds the mutex open, sees it abandoned
+  and says so. With nobody waiting, the dead holder's handle was the
+  last one: the mutex goes with it, and the next run creates it afresh
+  and sees nothing abandoned (APE-524).
 - The holder writes who it is (PID, label, command line, start time,
   directory) to `%TEMP%/apex-sim-gpu.holder.txt`; a waiter prints it. The
   file is removed before the mutex is released: the next holder writes
@@ -36,4 +39,7 @@ tests, sharing the one GPU skew each other's timings.
 ## Consequences
 
 Tests use their own lock names, so they run beside real previews and
-benches without waiting on them.
+benches without waiting on them. A test of the abandoned case must kill
+the holder only after the waiter has said it is waiting (its "waiting
+for the GPU" line), not after a sleep: under load a waiter that starts
+late finds a fresh mutex (APE-524).
