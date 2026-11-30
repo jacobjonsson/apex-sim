@@ -1,6 +1,6 @@
 use apex_core::fmath::PortableMath;
 use crate::body::{GripFit, Hold};
-use crate::cockpit::{WHEEL_CENTRE, wheel_pose};
+use crate::cockpit::WHEEL_CENTRE;
 use crate::visual::{Piece, Reader};
 use apex_core::math::{Mat3, Quat, Vec3};
 use apex_render::gltf::Gltf;
@@ -74,16 +74,15 @@ fn on_rim(side: f64, steering_wheel_angle: f64, hold: Hold) -> f64 {
     }
 }
 
-fn grip(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit) -> (Vec3, Vec3) {
-    let mount = wheel_pose(0.0).rotation;
+fn grip(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit, mount: Quat) -> (Vec3, Vec3) {
     let (s, c) = rim_angle.psin_cos();
     let at = WHEEL_CENTRE + wheel_shift + mount.rotate(Vec3::new(fit.depth, fit.circle * s, fit.circle * c));
     let along = mount.rotate(Vec3::new(0.0, -c, s) * side);
     (at, along)
 }
 
-pub fn pose(steering_wheel_angle: f64, hold: Hold, wheel_shift: Vec3, fit: GripFit) -> [ArmPose; 2] {
-    [1.0, -1.0].map(|side| arm(side, on_rim(side, steering_wheel_angle, hold), wheel_shift, fit))
+pub fn pose(steering_wheel_angle: f64, hold: Hold, wheel_shift: Vec3, fit: GripFit, column: Quat) -> [ArmPose; 2] {
+    [1.0, -1.0].map(|side| arm(side, on_rim(side, steering_wheel_angle, hold), wheel_shift, fit, column))
 }
 
 fn frame(x: Vec3, z: Vec3) -> Quat {
@@ -92,14 +91,14 @@ fn frame(x: Vec3, z: Vec3) -> Quat {
 
 const WRIST_PASSES: usize = 6;
 
-fn arm(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit) -> ArmPose {
-    let (grip, along) = grip(side, rim_angle, wheel_shift, fit);
+fn arm(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit, column: Quat) -> ArmPose {
+    let (grip, along) = grip(side, rim_angle, wheel_shift, fit, column);
     let across = |from: Vec3, last: Vec3| {
         let v = grip - from;
         (v - along * v.dot(along)).try_normalize().unwrap_or(last)
     };
     let home = Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
-    let mut hz = across(home, wheel_pose(0.0).rotation.rotate(Vec3::X));
+    let mut hz = across(home, column.rotate(Vec3::X));
     for _ in 0..WRIST_PASSES {
         hz = across(reach(side, grip - hz * HAND, false).1, hz);
     }
@@ -282,7 +281,7 @@ pub fn forearm_right(detail: Detail) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cockpit::{GRIP_RADIUS, RIM_RADIUS};
+    use crate::cockpit::{GRIP_RADIUS, RIM_RADIUS, wheel_mount, wheel_pose};
 
     const RIM: GripFit = GripFit { circle: RIM_RADIUS, depth: 0.0, tube: GRIP_RADIUS };
     const WRIST_MOST: f64 = 90.0;
@@ -295,7 +294,7 @@ mod tests {
         let mut jumps = 0;
         for k in -950..=950 {
             let a = f64::from(k) * 0.005;
-            let now = pose(a, body.cockpit.hold(), body.cockpit.wheel_shift(), fit);
+            let now = pose(a, body.cockpit.hold(), body.cockpit.wheel_shift(), fit, body.cockpit.column());
             for arm in &now {
                 assert!(arm.hand.rotate(Vec3::Z).dot(arm.hand.rotate(Vec3::X)).abs() < 1e-9);
                 let wrist_side = (arm.wrist - arm.grip).dot(arm.hand.rotate(Vec3::X));
@@ -320,7 +319,7 @@ mod tests {
 
     fn merged_on(steering_wheel_angle: f64, hold: Hold, wheel_shift: Vec3, fit: GripFit, detail: Detail, gloved: bool) -> Mesh {
         let mut m = Mesh::new();
-        for (a, side) in pose(steering_wheel_angle, hold, wheel_shift, fit).into_iter().zip([1.0, -1.0]) {
+        for (a, side) in pose(steering_wheel_angle, hold, wheel_shift, fit, wheel_mount()).into_iter().zip([1.0, -1.0]) {
             m.append(&upper_arm(detail).transformed(a.upper_arm(), a.shoulder));
             if gloved {
                 m.append(&sleeve(side).transformed(a.forearm, a.wrist));
@@ -414,17 +413,17 @@ mod tests {
                 assert!((arm.upper_arm().rotate(Vec3::Z) * UPPER_ARM + arm.shoulder - arm.elbow).length() < 1e-9);
             }
         }
-        let [l, r] = pose(0.0, Hold::Shuffle, Vec3::ZERO, RIM);
+        let [l, r] = pose(0.0, Hold::Shuffle, Vec3::ZERO, RIM, wheel_mount());
         assert!((l.grip - (WHEEL_CENTRE + Vec3::new(0.0, RIM_RADIUS, 0.0))).length() < 1e-12);
         assert!((r.grip - (WHEEL_CENTRE - Vec3::new(0.0, RIM_RADIUS, 0.0))).length() < 1e-12);
         assert!((l.shoulder - SHOULDER).length() < 1e-12);
         assert!(l.hand.rotate(Vec3::X).z > 0.9 && r.hand.rotate(Vec3::X).z > 0.9, "fists up the rim");
-        let [l, r] = pose(0.6, Hold::Shuffle, Vec3::ZERO, RIM);
+        let [l, r] = pose(0.6, Hold::Shuffle, Vec3::ZERO, RIM, wheel_mount());
         assert!(l.grip.z < WHEEL_CENTRE.z - 0.05 && r.grip.z > WHEEL_CENTRE.z + 0.05);
     }
 
     fn pose_of(a: f64) -> [(ArmPose, f64); 2] {
-        let [l, r] = pose(a, Hold::Shuffle, Vec3::ZERO, RIM);
+        let [l, r] = pose(a, Hold::Shuffle, Vec3::ZERO, RIM, wheel_mount());
         [(l, 1.0), (r, -1.0)]
     }
 
@@ -522,7 +521,7 @@ mod tests {
         let middle = 0.5 * (from + to);
         for a in three_quarters_of_a_turn_each_way() {
             let pose = wheel_pose(a);
-            for (arm, side) in super::pose(a, hold, shift, fit).into_iter().zip([1.0, -1.0]) {
+            for (arm, side) in super::pose(a, hold, shift, fit, body.cockpit.column()).into_iter().zip([1.0, -1.0]) {
                 assert!(((arm.elbow - arm.shoulder).length() - UPPER_ARM).abs() < 1e-9, "upper arm at {a}");
                 assert!(((arm.wrist - arm.elbow).length() - FOREARM).abs() < 1e-9, "forearm at {a}");
                 assert!(((arm.grip - arm.wrist).length() - HAND).abs() < 1e-9, "hand at {a}");
