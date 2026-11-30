@@ -38,7 +38,9 @@ converts to camera-relative `f32` at the boundary.
 - Surface grip is relative to the surface the tire data was measured on
   (1.0 = dry racing asphalt) and scales peak forces only (MF lambda_mu).
   Wetness runs 0 (dry) .. 1 (fully wet, no standing water) and lowers it
-  by material (`apex_track::wet_blend`).
+  by material (`apex_track::wet_blend`) and by tire: the material's wet
+  ratio is the FF1600 tire's, and a tire's `[wet] loss_scale` raises the
+  grip it keeps to that power (`apex_tire::Wet`, 1 = the FF1600's).
 
 ## Tire slip
 

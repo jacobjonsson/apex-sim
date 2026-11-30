@@ -244,7 +244,8 @@ impl<const N: usize> Wheels<N> {
         let slip_velocity_x = self.omega[i] * r_eff - input.vx;
 
         let thermal_grip = self.thermal_grip(i, tire);
-        let grip = input.surface.grip * self.applied_grip(i, tire, thermal_grip);
+        let surface_grip = tire.wet.grip_on(&input.surface);
+        let grip = surface_grip * self.applied_grip(i, tire, thermal_grip);
         let mut out = WheelOutput {
             loaded_radius: r_loaded,
             effective_radius: r_eff,
@@ -263,7 +264,7 @@ impl<const N: usize> Wheels<N> {
                     forces
                 }
             };
-            out.bore_torque = self.patch_twist(i, tire, input, fz, input.surface.grip * thermal_grip, dt);
+            out.bore_torque = self.patch_twist(i, tire, input, fz, surface_grip * thermal_grip, dt);
             out.forces.mz += out.bore_torque;
         } else {
             self.deflection_x[i] = 0.0;
@@ -430,7 +431,7 @@ impl<const N: usize> Wheels<N> {
         #[derive(Debug)]
         #[allow(dead_code)]
         struct Wheel<'a> {
-            tire: &'a Tire,
+            tire: LegacyTire<'a>,
             params: &'a WheelParams,
             omega: f64,
             deflection_x: f64,
@@ -444,7 +445,7 @@ impl<const N: usize> Wheels<N> {
             brush: &'a BrushState,
         }
         Wheel {
-            tire,
+            tire: LegacyTire(tire),
             params,
             omega: self.omega[i],
             deflection_x: self.deflection_x[i],
@@ -457,6 +458,20 @@ impl<const N: usize> Wheels<N> {
             model: self.model[i],
             brush: &self.brush[i],
         }
+    }
+}
+
+struct LegacyTire<'a>(&'a Tire);
+
+impl fmt::Debug for LegacyTire<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let t = self.0;
+        let mut s = f.debug_struct("Tire");
+        s.field("mf", &t.mf).field("structure", &t.structure).field("enveloping", &t.enveloping).field("thermal", &t.thermal);
+        if t.wet != apex_tire::Wet::default() {
+            s.field("wet", &t.wet);
+        }
+        s.field("brush", &t.brush).field("targets", &t.targets).finish()
     }
 }
 

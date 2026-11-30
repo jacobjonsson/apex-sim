@@ -281,11 +281,11 @@ impl Material {
     pub fn properties(self) -> SurfaceProperties {
         match self {
             Self::Asphalt => SurfaceProperties::ASPHALT,
-            Self::Line => SurfaceProperties { grip: DEFAULT_LINE_GRIP, rolling_resistance: 0.0 },
-            Self::Kerb => SurfaceProperties { grip: 0.85, rolling_resistance: 0.0 },
-            Self::Grass => SurfaceProperties { grip: 0.55, rolling_resistance: 0.04 },
-            Self::Gravel => SurfaceProperties { grip: 0.45, rolling_resistance: 0.25 },
-            Self::RunoffAsphalt => SurfaceProperties { grip: 0.95, rolling_resistance: 0.0 },
+            Self::Line => SurfaceProperties::dry(DEFAULT_LINE_GRIP, 0.0),
+            Self::Kerb => SurfaceProperties::dry(0.85, 0.0),
+            Self::Grass => SurfaceProperties::dry(0.55, 0.04),
+            Self::Gravel => SurfaceProperties::dry(0.45, 0.25),
+            Self::RunoffAsphalt => SurfaceProperties::dry(0.95, 0.0),
         }
     }
 
@@ -320,7 +320,8 @@ fn material_table(conditions: &SurfaceConditions) -> [SurfaceProperties; Materia
         if m == Material::Line {
             p.grip = conditions.line_grip;
         }
-        p.grip *= 1.0 - blend * (1.0 - m.wet_ratio());
+        p.wet_grip = 1.0 - blend * (1.0 - m.wet_ratio());
+        p.grip *= p.wet_grip;
         p
     })
 }

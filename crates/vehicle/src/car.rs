@@ -1918,7 +1918,7 @@ pub(crate) mod tests {
     }
 
     fn ice() -> Ground {
-        Ground::Plane { grade: 0.0, properties: apex_core::surface::SurfaceProperties { grip: 1e-6, rolling_resistance: 0.0 } }
+        Ground::Plane { grade: 0.0, properties: apex_core::surface::SurfaceProperties::dry(1e-6, 0.0) }
     }
 
     fn potential_energy(car: &Car, out: &CarOutput) -> f64 {
@@ -2929,7 +2929,7 @@ pub(crate) mod tests {
 
     fn on(grade: f64, grip: f64, rolling_resistance: f64) -> Car {
         let mut car = new_car();
-        let properties = apex_core::surface::SurfaceProperties { grip, rolling_resistance };
+        let properties = apex_core::surface::SurfaceProperties::dry(grip, rolling_resistance);
         car.set_surface(Ground::Plane { grade, properties });
         car.place(0.0, 0.0, 0.0);
         car
@@ -3646,6 +3646,16 @@ pub(crate) mod tests {
         let d1 = bare.state_digest();
         bare.set_clutch_temperature(bare.clutch_temperature() + 50.0);
         assert_eq!(bare.state_digest(), d1, "no clutch heat model: the digest text as before");
+    }
+
+    #[test]
+    fn a_tire_wet_loss_scale_is_in_the_digest_where_not_the_reference() {
+        let mut def = new_car().definition().clone();
+        let d0 = Car::new(def.clone()).state_digest();
+        let mut slick = (*def.front_tire).clone();
+        slick.wet.loss_scale = 2.75;
+        def.front_tire = slick.into();
+        assert_ne!(Car::new(def).state_digest(), d0);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # Surface grip is a dry value per material scaled towards a wet ratio by a quadratic wetness blend
 
 - Status: accepted
-- Code: `crates/track/src/lib.rs` (`Material::properties`, `Material::wet_ratio`, `wet_blend`, `material_table`, `DEFAULT_LINE_GRIP`, `LINE_WET_RATIO`)
+- Code: `crates/track/src/lib.rs` (`Material::properties`, `Material::wet_ratio`, `wet_blend`, `material_table`, `DEFAULT_LINE_GRIP`, `LINE_WET_RATIO`), `crates/core/src/surface.rs` (`SurfaceProperties::wet_grip`), `crates/tire/src/tire.rs` (`Wet`), `crates/vehicle/src/wheel.rs` (`WheelState::contact`)
+- Issues: APE-504
 
 ## Context
 
@@ -42,6 +43,33 @@ micro-texture the rubber keys into); deeper water adds less: a damp track
 (w = 0.5) has gone 75 % of the way to fully wet. Standing water and
 aquaplaning are not modelled. Rolling resistance does not change with
 water.
+
+**The tire's share of the wet loss** (APE-504) [est]. The wet ratios
+above are for one reference tire, the FF1600's treaded cross-ply. A
+slick has no tread to clear the water film and loses much more; a full
+wet tire loses less. Each tire file carries `[wet] loss_scale` (1.0 by
+default, the reference) and keeps
+
+```text
+tire grip = dry * wet_grip ^ loss_scale
+wet_grip  = 1 - wet_blend(w) * (1 - wet_ratio)   (the reference tire's share)
+```
+
+The surface hands the tire `grip` (the reference tire's, `dry *
+wet_grip`, as before) and `wet_grip` (1 in the dry) in its
+`SurfaceProperties`, and the wheel takes
+`grip * wet_grip ^ (loss_scale - 1)`. The scale works on the log of the grip kept, not on the loss
+itself: `dry * (1 - s * loss)` goes below zero on wet grass (0.30 / 0.55
+kept) for any s over 2.2, while the power law keeps every surface's grip
+positive and ordered as the reference tire's, and leaves the dry
+untouched for any scale. A slick at 2.5-3 keeps 0.41-0.34 of its dry
+grip on fully wet asphalt (rain-tire testing puts slicks on a wet,
+not flooded track at roughly a third to a half of dry, est), wet lines
+0.26-0.20, wet grass 0.22-0.17; gravel, which drains, barely moves
+(0.75-0.70 of its dry 0.45). At 1.0 the factor is `x ^ 0 = 1` exactly,
+so the reference tire's numbers are the same bits as before (the FF1600
+envelope). The power is one `libm` pow per wheel per step
+(`apex_core::fmath`).
 
 **Gravel** [est]: loose rounded stones (5-16 mm) deep enough to sink
 into. They roll under the tread (grip 0.45, less than grass), and the

@@ -94,6 +94,12 @@ decomposition_temperature_c = 285.0 # [est]
 decomposition_conductance = 5000.0 # W/K over the onset [model]
 
 
+[wet] # grip on a wet surface (apex_tire::Wet, APE-504): the surface's wet ratio
+# (apex_track, asphalt 0.70) is this treaded tire's; a tire keeps
+# wet_grip^loss_scale of its dry grip, so a slick (no tread to clear the
+# water) sits at ~2.5-3 (0.41-0.34 on fully wet asphalt).
+loss_scale = 1.0 # the reference: the surfaces' wet ratios are set for this tire [est]
+
 [brush] # discretised brush on the carcass springs (apex_tire::brush), opt-in
 # (`--tire-model brush`); the car runs on the MF above by default. Fitted to
 # that MF from 0.5 to 2 x Fz0 (`tire-rig fit-brush TIRE 1.0 2`, APE-195):

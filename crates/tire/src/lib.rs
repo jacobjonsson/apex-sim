@@ -12,4 +12,4 @@ pub use mf::{MagicFormula, ParamError, TireForces, TireInput};
 pub use brush::{Brush, BrushInput, BrushOutput, BrushState, Carcass};
 pub use friction::FrictionLaw;
 pub use thermal::{Ambient, HeatFlows, HeatInput, Thermal, ThermalState};
-pub use tire::{Enveloping, Structure, Tire};
+pub use tire::{Enveloping, Structure, Tire, Wet};

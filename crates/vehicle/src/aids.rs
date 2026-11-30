@@ -628,7 +628,7 @@ min_speed_kmh = 20.0
         for _ in 0..2500 {
             count(&car.step(&Controls { brake: 1.0, steering_wheel_angle: 0.05, ..Default::default() }, 1e-3).aids);
         }
-        let road = |grip| Ground::Plane { grade: 0.0, properties: SurfaceProperties { grip, rolling_resistance: 0.0 } };
+        let road = |grip| Ground::Plane { grade: 0.0, properties: SurfaceProperties::dry(grip, 0.0) };
         car.set_surface(road(0.3));
         for _ in 0..3000 {
             count(&car.step(&Controls { throttle: 1.0, ..Default::default() }, 1e-3).aids);

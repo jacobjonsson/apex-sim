@@ -6,10 +6,15 @@ use crate::math::Vec3;
 pub struct SurfaceProperties {
     pub grip: f64,
     pub rolling_resistance: f64,
+    pub wet_grip: f64,
 }
 
 impl SurfaceProperties {
-    pub const ASPHALT: Self = Self { grip: 1.0, rolling_resistance: 0.0 };
+    pub const ASPHALT: Self = Self::dry(1.0, 0.0);
+
+    pub const fn dry(grip: f64, rolling_resistance: f64) -> Self {
+        Self { grip, rolling_resistance, wet_grip: 1.0 }
+    }
 }
 
 impl Default for SurfaceProperties {
