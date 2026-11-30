@@ -60,6 +60,7 @@ fn shoot(renderer: &mut Renderer) -> Screenshot {
         camera: Camera { position: origin() + Vec3::new(0.0, 0.0, EYE), orientation, vertical_fov: FOV },
         boxes: &[],
         meshes: &[],
+        skins: &[],
         paved_ground: true,
         screens: &[],
         overlay: &overlay,

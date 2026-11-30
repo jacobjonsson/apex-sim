@@ -53,6 +53,7 @@ fn lamps_keep_their_colour_through_the_tone_curve() {
         camera: Camera { position: origin, orientation: Quat::IDENTITY, vertical_fov: FOV },
         boxes: &[],
         meshes: &meshes,
+        skins: &[],
         paved_ground: true,
         screens: &[],
         overlay: &overlay,

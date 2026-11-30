@@ -2797,3 +2797,108 @@ void ps_shadow_cut_out(PSCutShadowIn i)
     if (cut_away(i.uv))
         discard;
 }
+
+struct SkinSource
+{
+    float3 position;
+    float3 normal;
+    float3 color;
+    float2 uv;
+    uint2 joints;
+    float4 weights;
+};
+
+struct SkinJoint
+{
+    float4 rotation;
+    float4 translation;
+};
+
+struct SkinOut
+{
+    float3 position;
+    float3 normal;
+    float3 color;
+    float2 uv;
+};
+
+struct SkinParams
+{
+    uint vertices;
+    uint joint_base;
+    uint dual;
+    uint unused;
+};
+
+ConstantBuffer<SkinParams> skin_params : register(b0, space1);
+StructuredBuffer<SkinSource> skin_sources : register(t0, space1);
+StructuredBuffer<SkinJoint> skin_joints : register(t1, space1);
+RWStructuredBuffer<SkinOut> skin_out : register(u0, space1);
+
+float3 quat_rotate(float4 q, float3 v)
+{
+    float3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+float4 quat_mul(float4 a, float4 b)
+{
+    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+[numthreads(64, 1, 1)]
+void cs_skin(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= skin_params.vertices)
+    {
+        return;
+    }
+    SkinSource s = skin_sources[id.x];
+    uint joint[4] = { s.joints.x & 0xffff, s.joints.x >> 16, s.joints.y & 0xffff, s.joints.y >> 16 };
+    float weight[4] = { s.weights.x, s.weights.y, s.weights.z, s.weights.w };
+    float3 position = 0.0;
+    float3 normal = 0.0;
+    if (skin_params.dual != 0)
+    {
+        float4 real = 0.0;
+        float4 dual = 0.0;
+        float4 lead = skin_joints[skin_params.joint_base + joint[0]].rotation;
+        [unroll]
+        for (uint k = 0; k < 4; k++)
+        {
+            if (weight[k] > 0.0)
+            {
+                SkinJoint j = skin_joints[skin_params.joint_base + joint[k]];
+                float w = dot(lead, j.rotation) < 0.0 ? -weight[k] : weight[k];
+                real += w * j.rotation;
+                dual += w * 0.5 * quat_mul(float4(j.translation.xyz, 0.0), j.rotation);
+            }
+        }
+        float len = length(real);
+        real /= len;
+        dual /= len;
+        float3 t = 2.0 * quat_mul(dual, float4(-real.xyz, real.w)).xyz;
+        position = quat_rotate(real, s.position) + t;
+        normal = quat_rotate(real, s.normal);
+    }
+    else
+    {
+        [unroll]
+        for (uint k = 0; k < 4; k++)
+        {
+            if (weight[k] > 0.0)
+            {
+                SkinJoint j = skin_joints[skin_params.joint_base + joint[k]];
+                position += weight[k] * (quat_rotate(j.rotation, s.position) + j.translation.xyz);
+                normal += weight[k] * quat_rotate(j.rotation, s.normal);
+            }
+        }
+    }
+    float n = length(normal);
+    SkinOut o;
+    o.position = position;
+    o.normal = n > 1e-12 ? normal / n : s.normal;
+    o.color = s.color;
+    o.uv = s.uv;
+    skin_out[id.x] = o;
+}

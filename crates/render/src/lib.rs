@@ -6,7 +6,7 @@ mod d3d12;
 #[cfg(windows)]
 pub use d3d12::{DrawStats, FrameWaits, MAX_DECALS, PackedGroundMap, PackedTrackMap, PreparedSky, PresentTiming, RenderOptions, Renderer, Resources, Screenshot};
 #[cfg(windows)]
-pub use upload::{MeshPacker, PackedMeshes, PackedStatics, STAGING_BYTES, UploadedMeshTextures};
+pub use upload::{MeshPacker, PackedMeshes, PackedSkin, PackedStatics, STAGING_BYTES, UploadedMeshTextures};
 pub mod effects;
 pub mod font;
 pub mod mesh;
@@ -23,10 +23,13 @@ pub mod sky;
 mod png;
 mod json;
 pub mod gltf;
+pub mod skin;
 pub mod bc;
 mod jpeg;
 #[cfg(windows)]
 mod upload;
+#[cfg(windows)]
+mod skin_gpu;
 #[cfg(windows)]
 mod dxil;
 #[cfg(windows)]
@@ -396,6 +399,7 @@ pub struct Scene<'a> {
     pub camera: Camera,
     pub boxes: &'a [BoxInstance],
     pub meshes: &'a [MeshInstance],
+    pub skins: &'a [skin::SkinPose<'a>],
     pub paved_ground: bool,
     pub screens: &'a [ScreenRect],
     pub overlay: &'a Overlay,
@@ -977,6 +981,7 @@ mod tests {
             camera: cam,
             boxes: &[],
             meshes: &[],
+            skins: &[],
             paved_ground: false,
             screens: &screens,
             overlay: &overlay,

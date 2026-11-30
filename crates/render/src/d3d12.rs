@@ -12,7 +12,9 @@ use crate::sky::{
 use crate::texture::{Layer, MACRO_TILE, SurfaceTextures};
 use crate::pipeline_cache::{self, Pipelines};
 use crate::dxil;
-use crate::upload::{MeshPacker, PackedMeshes, PackedStatics, Part, UploadedMeshTextures};
+use crate::upload::{MeshPacker, PackedMeshes, PackedSkin, PackedStatics, Part, UploadedMeshTextures};
+use crate::skin::SkinnedMesh;
+use crate::skin_gpu::{self, SkinPass};
 use crate::{
     Alpha, Wear, CUBE_INDICES, CUBE_VERTICES, Camera, Decal, Detail, Grade, GroundMap, Mat4, Material, Mesh, MeshId, MeshTextures, MeshVertex, QUAD_INDICES, Scene, StaticMesh,
     TrackMap, Vertex, box_world, frustum_planes, geometry, instance_world, in_draw_range, invert, mesh_world, normal_scale, sphere_in_frustum, views,
@@ -700,6 +702,7 @@ struct OverlayVertex {
 #[derive(Debug, Clone)]
 struct GpuMesh {
     _buffer: ID3D12Resource,
+    _source: Option<ID3D12Resource>,
     vbv: D3D12_VERTEX_BUFFER_VIEW,
     ibv: D3D12_INDEX_BUFFER_VIEW,
     index_count: u32,
@@ -722,6 +725,29 @@ impl GpuMesh {
             center: part.center,
             radius: part.radius,
             _buffer: buffer.clone(),
+            _source: None,
+        }
+    }
+
+    fn skinned(packed: &PackedSkin) -> Self {
+        // SAFETY: querying the addresses of buffers we own.
+        let (output, source) = unsafe { (packed.output.GetGPUVirtualAddress(), packed.source.GetGPUVirtualAddress()) };
+        Self {
+            vbv: D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: output,
+                SizeInBytes: packed.vertex_count * size_of::<MeshVertex>() as u32,
+                StrideInBytes: size_of::<MeshVertex>() as u32,
+            },
+            ibv: D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: source + packed.index_offset,
+                SizeInBytes: packed.index_count * size_of::<u32>() as u32,
+                Format: DXGI_FORMAT_R32_UINT,
+            },
+            index_count: packed.index_count,
+            center: packed.bounds.0,
+            radius: packed.bounds.1,
+            _buffer: packed.output.clone(),
+            _source: Some(packed.source.clone()),
         }
     }
 }
@@ -1100,6 +1126,7 @@ pub struct Renderer {
     allocators: Vec<ID3D12CommandAllocator>,
     list: ID3D12GraphicsCommandList,
     root_signature: ID3D12RootSignature,
+    skin: SkinPass,
     view_psos: ScenePipelines,
     mirror_psos: ScenePipelines,
     spokes_pso: ID3D12PipelineState,
@@ -1306,7 +1333,9 @@ impl Renderer {
             list.Close()?;
 
             let samples = supported_samples(&device, options.msaa_samples);
-            let (root_signature, root_bytes) = create_root_signature(&device, options.anisotropy.clamp(1, 16))?;
+            let (root_signature, mut root_bytes) = create_root_signature(&device, options.anisotropy.clamp(1, 16))?;
+            let (skin_root, skin_root_bytes) = skin_gpu::create_root_signature(&device)?;
+            root_bytes.extend_from_slice(&skin_root_bytes);
             let packer = MeshPacker::new(&device)?;
             let _ = packer_to_sky.send(packer.clone());
             steps.step("root signature");
@@ -1412,6 +1441,7 @@ impl Renderer {
             let overlay_pso = take("overlay")?;
             let visor_pso = take("visor")?;
             let shadow_psos = if options.shadows { Some((take("shadow")?, take("leaves shadow")?, take("cut out shadow")?)) } else { None };
+            let skin = SkinPass::new(&device, &pipelines, skin_root, samples, FRAME_COUNT)?;
             steps.step(&pipelines.finish());
 
             let (vertices, indices) = geometry();
@@ -1592,6 +1622,7 @@ impl Renderer {
                 allocators,
                 list,
                 root_signature,
+                skin,
                 view_psos,
                 mirror_psos,
                 spokes_pso,
@@ -2191,8 +2222,39 @@ impl Renderer {
             .collect()
     }
 
+    pub fn add_skinned_mesh(&mut self, mesh: &SkinnedMesh) -> Result<MeshId> {
+        let packed = self.packer.pack_skinned(mesh)?;
+        Ok(self.add_packed_skin(packed))
+    }
+
+    pub fn add_packed_skin(&mut self, packed: PackedSkin) -> MeshId {
+        let gpu = Some(GpuMesh::skinned(&packed));
+        let id = match self.free_meshes.pop() {
+            Some(slot) => {
+                self.meshes[slot as usize] = gpu;
+                slot
+            }
+            None => {
+                self.meshes.push(gpu);
+                (self.meshes.len() - 1) as u32
+            }
+        };
+        self.skin.add(id, &packed);
+        MeshId(id)
+    }
+
+    pub fn skinned_meshes(&self) -> usize {
+        self.skin.len()
+    }
+
+    pub fn read_skinned_vertices(&mut self, id: MeshId) -> Result<Option<Vec<MeshVertex>>> {
+        self.wait_idle()?;
+        self.skin.read(&self.device, &self.queue, id.0)
+    }
+
     pub fn remove_meshes(&mut self, ids: &[MeshId]) -> Result<()> {
         for id in ids {
+            self.skin.remove(id.0);
             if (id.0 as usize) < self.meshes.len() && !self.free_meshes.contains(&id.0) {
                 if let Some(gpu) = self.meshes[id.0 as usize].take() {
                     self.retire(gpu);
@@ -2821,6 +2883,10 @@ impl Renderer {
                 let barriers: Vec<_> =
                     fresh.iter().map(|t| transition(t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)).collect();
                 list.ResourceBarrier(&barriers);
+            }
+            let skinned = self.skin.record(list, idx, scene.skins)?;
+            if self.skin.dispatched() {
+                list.SetPipelineState(&self.view_psos.boxes);
             }
             list.SetGraphicsRootSignature(&self.root_signature);
             list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
@@ -3455,7 +3521,7 @@ impl Renderer {
             let with_shadows = self.shadow.is_some();
             let counts = &mut self.draw_counts;
             counts.frames += 1;
-            counts.upload_bytes += uploaded;
+            counts.upload_bytes += uploaded + skinned;
             counts.draws += draws.get();
             counts.triangles += triangles.get();
             counts.shadow_draws += shadow_counts.0;

@@ -81,7 +81,7 @@ fn shoot_after(r: &mut Renderer, wetness: f32, frames: usize, step: f64) -> Scre
     let meshes = [MeshInstance::new(lamp, origin() + Vec3::new(-8.0, 0.0, 0.75), Quat::IDENTITY, Material::emissive([3.0, 0.05, 0.05]))];
     let overlay = Overlay::new();
     let effects = Effects { weather: Weather { wetness, rain: 0.0 }, time: 12.3, ..Effects::default() };
-    let scene = Scene { camera: camera(), boxes: &[], meshes: &meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects };
+    let scene = Scene { camera: camera(), boxes: &[], meshes: &meshes, skins: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects };
     for k in 0..frames {
         let back = Vec3::new(step * (frames - k) as f64, 0.0, 0.0);
         r.render(&Scene { camera: Camera { position: camera().position - back, ..camera() }, ..scene }).unwrap();

@@ -570,6 +570,7 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
             camera: c,
             boxes: &[],
             meshes: &meshes,
+            skins: &[],
             paved_ground: false,
             screens: screens.as_ref().map_or(&[], |s| s.as_slice()),
             overlay: &overlay,

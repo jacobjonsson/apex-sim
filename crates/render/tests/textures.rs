@@ -47,6 +47,7 @@ fn shoot(renderer: &mut Renderer, meshes: &[MeshInstance]) -> Screenshot {
         camera: Camera { position: Vec3::new(0.0, 0.0, 1.5), orientation: Quat::IDENTITY, vertical_fov: 0.6 },
         boxes: &[],
         meshes,
+        skins: &[],
         paved_ground: true,
         screens: &[],
         overlay: &overlay,

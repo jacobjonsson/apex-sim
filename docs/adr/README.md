@@ -204,6 +204,7 @@ decision, change its record in the same commit.
 - [Track and ground surfaces are shaded from tiling world-mapped texture arrays, scans optional, without visible repetition](render/shaders-surface-detail.md)
 - [Wet ground darkens early, holds standing water in low spots and ripples in the rain](render/shaders-wet-ground.md)
 - [The sun's shadow map has three reverse-Z cascades fitted round the car, drawn from closed casters' back faces and read with a 3x3 PCF](render/shadow-cascades.md)
+- [Skinned meshes are skinned on the GPU by a compute pass that writes a vertex buffer every other pass draws](render/skin-gpu-compute.md)
 - [The sky lights the scene through a prefiltered cubemap and SH9, and its clouds are a model the shaders repeat](render/sky-environment-and-clouds.md)
 - [The sun's position comes from the Astronomical Almanac's formula and a fixed table of time zones](render/sun-solar-position.md)
 - [Meshes and textures go to GPU memory on a copy queue from any thread, through a bounded staging buffer](render/upload-copy-queue.md)

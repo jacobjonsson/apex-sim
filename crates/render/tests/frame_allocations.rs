@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
-use apex_core::math::{Quat, Vec3};
+use apex_core::math::{Quat, Transform, Vec3};
+use apex_render::skin::{Influence, SkinBlend, SkinPose, SkinnedMesh};
 use apex_platform::alloc_count::{self, CountingAlloc};
 use apex_platform::window::Window;
 use apex_render::{
@@ -71,8 +72,12 @@ fn a_steady_frame_allocates_nothing() {
         StaticMesh { shadow_only: true, ..square(ahead(15.0, 0.0, 3.0), 5.0, Material::default()) },
     ];
     r.add_static_meshes(&statics).unwrap();
+    let bent = cube();
     let cube = r.add_mesh(&cube()).unwrap();
+    let influences = bent.vertices.iter().map(|v| if v.position[2] > 0.0 { Influence::one(1) } else { Influence::one(0) }).collect();
+    let bent = r.add_skinned_mesh(&SkinnedMesh { mesh: bent, influences, joint_count: 2, blend: SkinBlend::DualQuaternion, bounds: (Vec3::ZERO, 2.0) }).unwrap();
     let meshes = [
+        MeshInstance::new(bent, ahead(5.0, -0.8, 0.5), Quat::IDENTITY, Material::glossy([0.1, 0.8, 0.1], 0.3)),
         MeshInstance::new(cube, ahead(5.0, 0.0, -0.7), Quat::IDENTITY, Material::glossy([0.8, 0.1, 0.1], 0.3)),
         MeshInstance::new(cube, ahead(5.0, 1.5, -0.7), Quat::IDENTITY, Material::glossy([0.8; 3], 0.5).spokes(0.3, 5, 0.2)),
     ];
@@ -97,10 +102,13 @@ fn a_steady_frame_allocates_nothing() {
     overlay.text(20.0, 12.0, 14.0, "1:23.456", [1.0; 4]);
     let camera = Camera { position: eye, orientation: Quat::IDENTITY, vertical_fov: 1.0 };
     let frame = |r: &mut Renderer, k: u32| {
+        let pose = [Transform::IDENTITY, Transform { translation: Vec3::ZERO, rotation: Quat::from_axis_angle(Vec3::X, 0.05 * f64::from(k)) }];
+        let skins = [SkinPose { mesh: bent, joints: &pose }];
         let scene = Scene {
             camera: Camera { position: eye + Vec3::new(0.01 * f64::from(k), 0.0, 0.0), ..camera },
             boxes: &boxes,
             meshes: &meshes,
+            skins: &skins,
             paved_ground: false,
             screens: &screens,
             overlay: &overlay,

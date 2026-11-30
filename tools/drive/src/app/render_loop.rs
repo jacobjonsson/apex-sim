@@ -642,6 +642,7 @@ pub(crate) fn render_loop(
             camera,
             boxes: &boxes,
             meshes: &meshes,
+            skins: &[],
             paved_ground: venue.track.is_none(),
             screens: screens.as_ref().map_or(&[], |s| s.as_slice()),
             overlay: &overlay,

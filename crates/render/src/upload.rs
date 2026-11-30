@@ -1,6 +1,7 @@
 use crate::d3d12::card_reach;
 use crate::shadow::bounding_sphere;
 use crate::texture::BlockArray;
+use crate::skin::{self, SkinBlend, SkinnedMesh};
 use crate::{Material, Mesh, MeshVertex, PackedMeshTextures, StaticMesh};
 use apex_core::math::Vec3;
 use std::ffi::c_void;
@@ -79,6 +80,25 @@ impl PackedStatics {
     }
 }
 
+#[derive(Debug)]
+pub struct PackedSkin {
+    pub(crate) source: ID3D12Resource,
+    pub(crate) output: ID3D12Resource,
+    pub(crate) vertex_count: u32,
+    pub(crate) index_offset: u64,
+    pub(crate) index_count: u32,
+    pub(crate) joint_count: u32,
+    pub(crate) blend: SkinBlend,
+    pub(crate) bounds: (Vec3, f64),
+}
+
+impl PackedSkin {
+    pub fn bytes(&self) -> u64 {
+        // SAFETY: reading the descriptions of buffers we own.
+        unsafe { self.source.GetDesc().Width + self.output.GetDesc().Width }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MeshPacker {
     device: ID3D12Device,
@@ -108,6 +128,34 @@ impl MeshPacker {
             .map(|m| StaticInfo { origin: m.origin, material: m.material, draw_range: m.draw_range, cast_shadows: m.cast_shadows, shadow_only: m.shadow_only, reach: card_reach(m) })
             .collect();
         Ok(PackedStatics { meshes: packed, info })
+    }
+
+    pub fn pack_skinned(&self, mesh: &SkinnedMesh) -> Result<PackedSkin> {
+        mesh.check().map_err(|e| Error::new(HRESULT(-1), e))?;
+        if mesh.mesh.indices.is_empty() {
+            return Err(Error::new(HRESULT(-1), "skinned mesh: no triangles"));
+        }
+        let sources = skin::sources(mesh);
+        let source_bytes = as_bytes(&sources);
+        let index_offset = (source_bytes.len() as u64).div_ceil(ALIGN) * ALIGN;
+        let size = index_offset + std::mem::size_of_val(mesh.mesh.indices.as_slice()) as u64;
+        let source = create_buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COMMON)?;
+        let mut copy = Copier::new(self, &source, size.min(STAGING_BYTES))?;
+        copy.write_at(0, source_bytes)?;
+        copy.write_at(index_offset, as_bytes(&mesh.mesh.indices))?;
+        copy.finish()?;
+        let out_bytes = (mesh.mesh.vertices.len() * std::mem::size_of::<MeshVertex>()) as u64;
+        let output = create_buffer_with(&self.device, D3D12_HEAP_TYPE_DEFAULT, out_bytes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
+        Ok(PackedSkin {
+            source,
+            output,
+            vertex_count: mesh.mesh.vertices.len() as u32,
+            index_offset,
+            index_count: mesh.mesh.indices.len() as u32,
+            joint_count: mesh.joint_count as u32,
+            blend: mesh.blend,
+            bounds: mesh.bounds,
+        })
     }
 
     fn pack(&self, meshes: &[(&[MeshVertex], &[u32])]) -> Result<PackedMeshes> {
@@ -360,6 +408,10 @@ impl Drop for Copier<'_> {
 }
 
 fn create_buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
+    create_buffer_with(device, heap, size, state, D3D12_RESOURCE_FLAG_NONE)
+}
+
+fn create_buffer_with(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS) -> Result<ID3D12Resource> {
     let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -369,6 +421,7 @@ fn create_buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, size: u64, state:
         MipLevels: 1,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
         ..Default::default()
     };
     let mut buffer: Option<ID3D12Resource> = None;

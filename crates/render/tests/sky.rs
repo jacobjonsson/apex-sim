@@ -86,7 +86,7 @@ fn shoot(renderer: &mut Renderer, window: &mut Window, camera: Camera, boxes: &[
     window.pump();
     let overlay = Overlay::new();
     let scene =
-        Scene { camera, boxes, meshes: &[], paved_ground: false, screens: &[], overlay: &overlay, shadow_focus: Some(camera.position), effects: Default::default() };
+        Scene { camera, boxes, meshes: &[], skins: &[], paved_ground: false, screens: &[], overlay: &overlay, shadow_focus: Some(camera.position), effects: Default::default() };
     renderer.request_screenshot();
     renderer.render(&scene).unwrap();
     renderer.take_screenshot().unwrap().expect("no screenshot")
