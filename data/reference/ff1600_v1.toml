@@ -14,7 +14,7 @@ version = "ff1600 v1"
 car = "cars/ff1600_placeholder.toml"
 track = "zandvoort"
 saved = "2026-11-30"
-commit = "1de7548"
+commit = "3e45f98"
 
 [conditions]
 air_c = 20.0
@@ -28,7 +28,7 @@ robot = "the default robot driver and racing line"
 laps = 3
 scenarios = ["ff1600_launch", "ff1600_braking", "ff1600_skidpad", "ff1600_kerb"]
 
-# What each case runs (FILE, DIR, OUT_DIR: under out/envelope/run-N).
+# What each case runs (FILE, DIR, OUT_DIR: under out/envelope/<id>/run-N).
 [cases]
 chassis = "cargo run --release -p apex-chassis-rig -- cars/ff1600_placeholder.toml --summary FILE"
 hands_off = "cargo run --release -p apex-ffb-replay -- hands-off --car cars/ff1600_placeholder.toml --summary FILE"
@@ -42,8 +42,8 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 
 # SHA-256 of each frozen input, CRLF read as LF.
 [inputs]
-"data/cars/ff1600_placeholder.toml" = "5d289a8dcffe6bba32a6ddb159c1190dbd7863fdfa5963ffd98e0efc0ed4b282"
-"data/provenance/ff1600_placeholder.toml" = "e8ca02c70d3f9fec0b7609f3f0ce1a782f966d1f04e95cb7836b5b5b5c426593"
+"data/cars/ff1600_placeholder.toml" = "814d04eb4293a09ac2caddadfed3de06f63443a8675edd5183f8d5a097b8c228"
+"data/provenance/ff1600_placeholder.toml" = "72405cd86d2e2e5dfc3a0f223727b6bb6dd9464a68f4030978d85d7490f5b9a4"
 "data/scenarios/ff1600_braking.toml" = "0555ed201cb7f06a9190fd44e3adcfc2b7183bd941c17750ff991a5491ba4a1b"
 "data/scenarios/ff1600_kerb.toml" = "b2b76f3c8ba6799f33a28ce12d284f19e5fab374a202b3ecec327c3025be7b25"
 "data/scenarios/ff1600_launch.toml" = "b64c0b718f0a1a4aca080431dd762a3e2537a2356bc344f18d0c16019c9ceafd"
@@ -94,7 +94,7 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "chassis.kinematics.wheel_hop_front" = { value = 19.72310758761273, unit = "Hz", case = "chassis" }
 "chassis.kinematics.wheel_hop_rear" = { value = 18.662571333300676, unit = "Hz", case = "chassis" }
 "chassis.provenance.est" = { value = 444.0, unit = "count", case = "chassis" }
-"chassis.provenance.feel" = { value = 2.0, unit = "count", case = "chassis" }
+"chassis.provenance.feel" = { value = 19.0, unit = "count", case = "chassis" }
 "chassis.provenance.inf" = { value = 19.0, unit = "count", case = "chassis" }
 "chassis.provenance.model" = { value = 24.0, unit = "count", case = "chassis" }
 "chassis.provenance.problems" = { value = 0.0, unit = "count", case = "chassis" }
