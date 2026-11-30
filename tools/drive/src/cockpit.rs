@@ -1,4 +1,5 @@
 use apex_core::fmath::PortableMath;
+use crate::body::{Body, Kit};
 use crate::car_model::{SKIN_SIZE, cowl_top};
 use crate::scene::{Snapshot, shift_light_rpm};
 use crate::skin::{Layout, Strokes, coverage, noise, uv_extent};
@@ -262,7 +263,7 @@ pub fn box_uv(mut mesh: Mesh) -> Mesh {
     mesh
 }
 
-pub fn parts(rev_limit: f64) -> Parts {
+pub fn parts(body: &Body, rev_limit: f64) -> Parts {
     let (_, spokes, marker) = wheel_parts(64, 14);
     let layout = print_layout();
     let mut printed = print_meshes().into_iter().enumerate().map(|(k, (_, m))| layout.map(k, &m));
@@ -272,7 +273,7 @@ pub fn parts(rev_limit: f64) -> Parts {
     for tape in printed {
         labels.append(&tape);
     }
-    let (deflector, deflector_trim) = deflector();
+    let (deflector, deflector_trim) = deflector(body);
     let (lever, knob) = lever();
 
     let plate = |x0: f64, x1: f64, y: f64, z: f64, a: f64, b: f64, e: f64| {
@@ -479,20 +480,20 @@ const DEFLECTOR_THICKNESS: f64 = 0.003;
 const DEFLECTOR: Material = Material::glass(0.04);
 const DEFLECTOR_TRIM: Material = Material::glossy([0.02, 0.02, 0.022], 0.6);
 
-fn deflector_foot(y: f64) -> (Vec3, f64) {
+fn deflector_foot(body: &Body, y: f64) -> (Vec3, f64) {
     let x = 0.45 + 0.5 * y * y;
     let t = y / DEFLECTOR_HALF_WIDTH;
-    (Vec3::new(x, y, cowl_top(x, y) - 0.004), DEFLECTOR_HEIGHT * (1.0 - 0.45 * t * t) + 0.004)
+    (Vec3::new(x, y, cowl_top(body, x, y) - 0.004), DEFLECTOR_HEIGHT * (1.0 - 0.45 * t * t) + 0.004)
 }
 
-fn deflector() -> (Mesh, Mesh) {
+fn deflector(body: &Body) -> (Mesh, Mesh) {
     const N: usize = 13;
     let ys: Vec<f64> = (0..N).map(|k| -DEFLECTOR_HALF_WIDTH + 2.0 * DEFLECTOR_HALF_WIDTH * k as f64 / (N - 1) as f64).collect();
     let lean = DEFLECTOR_LEAN.ptan();
     let rings: Vec<[Vec3; 4]> = ys
         .iter()
         .map(|&y| {
-            let (foot, h) = deflector_foot(y);
+            let (foot, h) = deflector_foot(body, y);
             let (t, back) = (DEFLECTOR_THICKNESS, -Vec3::X);
             let top = foot + back * (h * lean) + Vec3::Z * h;
             [foot, foot + back * t, top + back * t, top]
@@ -502,7 +503,7 @@ fn deflector() -> (Mesh, Mesh) {
     let top: Vec<Vec3> = ys
         .iter()
         .map(|&y| {
-            let (foot, h) = deflector_foot(y);
+            let (foot, h) = deflector_foot(body, y);
             foot + Vec3::new(-(h * lean + 0.5 * DEFLECTOR_THICKNESS), 0.0, h)
         })
         .collect();
@@ -731,7 +732,7 @@ pub fn print_textures() -> MeshTextures {
     MeshTextures { size: n, color: vec![color], orm: vec![orm], normal: vec![normal] }
 }
 
-pub struct CockpitMeshes {
+pub struct DashCockpit {
     rim: MeshId,
     spokes: MeshId,
     boss: MeshId,
@@ -756,16 +757,40 @@ pub struct CockpitMeshes {
     paddles: MeshId,
     shift_controls: ShiftControls,
     cg_height: f64,
+    at: Vec3,
+    wheel_shift: Vec3,
     gears: usize,
     suede: Material,
     webbing: Material,
     label: Material,
 }
 
+pub enum CockpitMeshes {
+    Dash(Box<DashCockpit>),
+    Display(DisplayCockpit),
+}
+
 impl CockpitMeshes {
     #[cfg(windows)]
-    pub fn new(renderer: &mut Renderer, rev_limit: f64, cg_height: f64, gears: usize, shift: ShiftMode, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let p = parts(rev_limit);
+    pub fn new(renderer: &mut Renderer, body: &Body, rev_limit: f64, cg_height: f64, gears: usize, shift: ShiftMode, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        match body.cockpit.kit {
+            Kit::Dash => DashCockpit::new(renderer, body, rev_limit, cg_height, gears, shift, textures).map(|c| Self::Dash(Box::new(c))),
+            Kit::Display => DisplayCockpit::new(renderer, body, cg_height, textures).map(Self::Display),
+        }
+    }
+
+    pub fn instances(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
+        match self {
+            Self::Dash(c) => c.instances(s, out),
+            Self::Display(c) => c.instances(s, out),
+        }
+    }
+}
+
+impl DashCockpit {
+    #[cfg(windows)]
+    fn new(renderer: &mut Renderer, body: &Body, rev_limit: f64, cg_height: f64, gears: usize, shift: ShiftMode, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let p = parts(body, rev_limit);
         let ids = renderer.add_meshes(&[
             &p.rim,
             &p.spokes,
@@ -822,6 +847,8 @@ impl CockpitMeshes {
             paddles,
             shift_controls: ShiftControls::of(shift),
             cg_height,
+            at: body.driver.at(),
+            wheel_shift: body.cockpit.wheel_shift(),
             gears,
             suede: printed(SUEDE),
             webbing: printed(WEBBING_PLAIN),
@@ -833,7 +860,8 @@ impl CockpitMeshes {
         let q = s.orientation;
         let pose = s.pose();
         let lift = Vec3::new(0.0, 0.0, -self.cg_height);
-        let world = |p: Vec3| pose.transform_point(p + lift);
+        let at = self.at;
+        let world = |p: Vec3| pose.transform_point(p + at + lift);
         let fixed = |id, mat| MeshInstance::new(id, world(Vec3::ZERO), q, mat);
         out.push(fixed(self.panel, PANEL));
         out.push(fixed(self.dial, DIAL));
@@ -845,7 +873,7 @@ impl CockpitMeshes {
         out.push(fixed(self.straps, self.webbing));
         out.push(fixed(self.buckle, SWITCH_METAL));
         let wheel = wheel_pose(s.steering_wheel_angle);
-        let (at, rot) = (world(wheel.translation), q * wheel.rotation);
+        let (at, rot) = (world(wheel.translation + self.wheel_shift), q * wheel.rotation);
         match self.shift_controls {
             ShiftControls::Lever => {
                 let tilt = q * lever_tilt(s.gear, self.gears);
@@ -883,6 +911,226 @@ impl CockpitMeshes {
     }
 }
 
+pub struct DisplayParts {
+    pub plate: Mesh,
+    pub grips: Mesh,
+    pub screen: Mesh,
+    pub readouts: Mesh,
+    pub buttons: Mesh,
+    pub accents: Mesh,
+    pub rotaries: Mesh,
+    pub paddles: Mesh,
+    pub boss: Mesh,
+    pub column: Mesh,
+    pub lens: Mesh,
+    pub segment: Mesh,
+    pub straps: Mesh,
+    pub buckle: Mesh,
+}
+
+impl DisplayParts {
+    #[cfg(test)]
+    pub fn all(&self) -> Vec<(&'static str, &Mesh)> {
+        vec![
+            ("plate", &self.plate),
+            ("grips", &self.grips),
+            ("screen", &self.screen),
+            ("readouts", &self.readouts),
+            ("buttons", &self.buttons),
+            ("accents", &self.accents),
+            ("rotaries", &self.rotaries),
+            ("paddles", &self.paddles),
+            ("boss", &self.boss),
+            ("column", &self.column),
+            ("lens", &self.lens),
+            ("segment", &self.segment),
+            ("straps", &self.straps),
+            ("buckle", &self.buckle),
+        ]
+    }
+}
+
+const PLATE_FACE: f64 = -0.004;
+const PLATE_BACK: f64 = 0.024;
+const PLATE: (f64, f64, f64, f64) = (0.099, 0.066, 0.004, 5.0);
+const GRIP_ARC: (f64, f64) = (48.0 * PI / 180.0, 132.0 * PI / 180.0);
+const GRIP_THICKNESS: f64 = 0.019;
+const SCREEN: (f64, f64, f64) = (0.080, 0.044, 0.012);
+const SCREEN_FACE: f64 = PLATE_FACE - 0.003;
+const WHEEL_DIGIT: (f64, f64, f64, f64) = (0.0, 0.012, 0.0075, 0.0125);
+const WHEEL_LIGHTS: (f64, f64, f64) = (0.056, 0.009, 0.5);
+const BUTTONS: [(f64, f64); 4] = [(0.068, 0.034), (-0.068, 0.034), (0.068, -0.004), (-0.068, -0.004)];
+const ACCENTS: [(f64, f64); 2] = [(0.068, -0.040), (-0.068, -0.040)];
+const ROTARIES: [(f64, f64); 2] = [(0.032, -0.044), (-0.032, -0.044)];
+const DISPLAY_PADDLE: (f64, f64, f64) = (0.045, 0.11, 0.012);
+
+pub const CARBON: Material = Material::carbon([0.04, 0.04, 0.045], 0.35);
+const SCREEN_GLASS: Material = Material::glossy([0.008, 0.009, 0.011], 0.12);
+const READOUT: Material = Material::emissive([0.05, 0.065, 0.07]);
+const BUTTON: Material = Material::glossy([0.03, 0.03, 0.033], 0.45);
+const ACCENT: Material = Material::glossy([0.55, 0.03, 0.02], 0.35);
+
+pub fn wheel_light_position(i: u32) -> Vec3 {
+    let (z, pitch, _) = WHEEL_LIGHTS;
+    Vec3::new(PLATE_FACE, 4.5 * pitch - pitch * f64::from(i), z)
+}
+
+fn wheel_segment_boxes() -> [(Vec3, Vec3); 7] {
+    let (y, z, w, h) = WHEEL_DIGIT;
+    let t = 0.0028;
+    let x = SCREEN_FACE - 0.001;
+    let horizontal = Vec3::new(0.002, 2.0 * w, t);
+    let vertical = Vec3::new(0.002, t, h);
+    let at = |dy: f64, dz: f64, size| (Vec3::new(x, y + dy, z + dz), size);
+    [
+        at(0.0, h, horizontal),
+        at(-w, 0.5 * h, vertical),
+        at(-w, -0.5 * h, vertical),
+        at(0.0, -h, horizontal),
+        at(w, -0.5 * h, vertical),
+        at(w, 0.5 * h, vertical),
+        at(0.0, 0.0, horizontal),
+    ]
+}
+
+fn cap(radius: f64, height: f64) -> Mesh {
+    lathe(&[[0.0, 0.0], [radius, 0.0], [radius, 0.7 * height], [0.8 * radius, height], [0.0, height]], 20, false).transformed(z_to(-Vec3::X), Vec3::ZERO)
+}
+
+fn on_face(list: &[(f64, f64)], mesh: &Mesh) -> Mesh {
+    let mut m = Mesh::new();
+    for &(y, z) in list {
+        m.append(&mesh.clone().transformed(Quat::IDENTITY, Vec3::new(PLATE_FACE, y, z)));
+    }
+    m
+}
+
+fn grips() -> Mesh {
+    let mut m = Mesh::new();
+    let (from, to) = GRIP_ARC;
+    for side in [1.0, -1.0] {
+        let arc: Vec<Vec3> = (0..=8)
+            .map(|k| {
+                let t = from + (to - from) * f64::from(k) / 8.0;
+                let (s, c) = t.psin_cos();
+                Vec3::new(0.008, side * RIM_RADIUS * s, RIM_RADIUS * c)
+            })
+            .collect();
+        for w in arc.windows(2) {
+            m.append(&tube(w[0], w[1], GRIP_THICKNESS, 16));
+        }
+        for &p in &arc {
+            m.append(&sphere(GRIP_THICKNESS, 16).transformed(Quat::IDENTITY, p));
+        }
+    }
+    m
+}
+
+fn readouts() -> Mesh {
+    let (sw, _, sz) = SCREEN;
+    let mut m = Mesh::new();
+    for side in [1.0, -1.0] {
+        for row in 0..3 {
+            let z = sz + 0.013 - 0.013 * f64::from(row);
+            let width = if row == 1 { 0.016 } else { 0.022 };
+            let y = side * (0.5 * sw - 0.006 - 0.5 * width);
+            m.append(&cuboid(Vec3::new(0.001, width, 0.003)).transformed(Quat::IDENTITY, Vec3::new(SCREEN_FACE - 0.0006, y, z)));
+        }
+    }
+    m
+}
+
+pub fn display_parts() -> DisplayParts {
+    let (a, b, zc, e) = PLATE;
+    let section = |x: f64| LoftSection { center: Vec3::new(x, 0.0, zc), outline: superellipse(a, b, e, 48) };
+    let plate = loft(&[section(PLATE_FACE), section(PLATE_BACK)], true);
+    let (sw, sh, sz) = SCREEN;
+    let screen = cuboid(Vec3::new(PLATE_FACE - SCREEN_FACE + 0.001, sw, sh)).transformed(Quat::IDENTITY, Vec3::new(0.5 * (PLATE_FACE + SCREEN_FACE) + 0.0005, 0.0, sz));
+    let mut rotaries = on_face(&ROTARIES, &cap(0.0085, 0.009));
+    rotaries.append(&on_face(&ROTARIES, &cap(0.0035, 0.012)));
+    let (px, py, pz) = DISPLAY_PADDLE;
+    let mut paddles = Mesh::new();
+    for side in [1.0, -1.0] {
+        paddles.append(&cuboid(Vec3::new(0.005, 0.085, 0.07)).transformed(Quat::from_axis_angle(Vec3::X, side * 0.2), Vec3::new(px, side * py, pz)));
+    }
+    let axis = wheel_mount().rotate(Vec3::X);
+    let column_start = DISH + 0.05;
+    let column_end = (DASH_FACE + 0.006 - WHEEL_CENTRE.x) / axis.x;
+    let column = lathe(&[[0.0, column_start], [0.016, column_start], [0.016, column_end], [0.0, column_end]], 24, false);
+    let lens = lathe(&[[0.0, 0.0], [LENS_RADIUS, 0.0], [LENS_RADIUS, 0.003], [0.6 * LENS_RADIUS, 0.0055], [0.0, 0.006]], 20, false).transformed(z_to(-Vec3::X), Vec3::ZERO);
+    let layout = print_layout();
+    let straps = print_meshes().into_iter().enumerate().find(|(_, (p, _))| *p == Print::Webbing).map(|(k, (_, m))| layout.map(k, &m)).expect("the webbing");
+    DisplayParts {
+        plate,
+        grips: grips(),
+        screen,
+        readouts: readouts(),
+        buttons: on_face(&BUTTONS, &cap(0.0065, 0.005)),
+        accents: on_face(&ACCENTS, &cap(0.0065, 0.005)),
+        rotaries,
+        paddles,
+        boss: boss(),
+        column,
+        lens,
+        segment: cuboid(Vec3::new(1.0, 1.0, 1.0)),
+        straps,
+        buckle: buckle(),
+    }
+}
+
+pub struct DisplayCockpit {
+    ids: [MeshId; 14],
+    cg_height: f64,
+    at: Vec3,
+    wheel_shift: Vec3,
+    webbing: Material,
+}
+
+impl DisplayCockpit {
+    #[cfg(windows)]
+    fn new(renderer: &mut Renderer, body: &Body, cg_height: f64, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let p = display_parts();
+        let meshes = [&p.plate, &p.grips, &p.screen, &p.readouts, &p.buttons, &p.accents, &p.rotaries, &p.paddles, &p.boss, &p.column, &p.lens, &p.segment, &p.straps, &p.buckle];
+        let ids: [MeshId; 14] = renderer.add_meshes(&meshes)?.try_into().map_err(|_| "cockpit: an id per mesh")?;
+        let webbing = match textures {
+            Some(t) => Material::glossy([1.0; 3], 1.0).textured(t),
+            None => WEBBING_PLAIN,
+        };
+        Ok(Self { ids, cg_height, at: body.driver.at(), wheel_shift: body.cockpit.wheel_shift(), webbing })
+    }
+
+    pub fn instances(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
+        let [plate, grips, screen, readouts, buttons, accents, rotaries, paddles, boss, column, lens, segment, straps, buckle] = self.ids;
+        let q = s.orientation;
+        let pose = s.pose();
+        let lift = Vec3::new(0.0, 0.0, -self.cg_height);
+        let at = self.at;
+        let world = |p: Vec3| pose.transform_point(p + at + lift);
+        out.push(MeshInstance::new(straps, world(Vec3::ZERO), q, self.webbing));
+        out.push(MeshInstance::new(buckle, world(Vec3::ZERO), q, SWITCH_METAL));
+        let wheel = wheel_pose(s.steering_wheel_angle);
+        let shift = self.wheel_shift;
+        let (centre, rot) = (world(wheel.translation + shift), q * wheel.rotation);
+        out.push(MeshInstance::new(column, centre, q * column_frame(), COLUMN));
+        out.push(MeshInstance::new(boss, centre, q * column_frame(), BOSS));
+        for (id, mat) in [(plate, CARBON), (grips, SUEDE), (screen, SCREEN_GLASS), (readouts, READOUT), (buttons, BUTTON), (accents, ACCENT), (rotaries, ANODISED), (paddles, CARBON)] {
+            out.push(MeshInstance::new(id, centre, rot, mat));
+        }
+        let scale = WHEEL_LIGHTS.2;
+        for i in 0..10 {
+            let mat = if light_lit(s.rpm, s.rev_limit, i) { Material::emissive(light_color(i)) } else { LENS_OFF };
+            let mut inst = MeshInstance::new(lens, world(wheel.transform_point(wheel_light_position(i)) + shift), rot, mat);
+            inst.scale = Vec3::new(scale, scale, scale);
+            out.push(inst);
+        }
+        for (on, (c, size)) in gear_pattern(s.gear).iter().zip(wheel_segment_boxes()) {
+            let mut inst = MeshInstance::new(segment, world(wheel.transform_point(c) + shift), rot, if *on { SEGMENT_ON } else { SEGMENT_OFF });
+            inst.scale = size;
+            out.push(inst);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,7 +1143,8 @@ mod tests {
 
     #[test]
     fn every_part_is_closed_with_unit_outward_normals() {
-        let p = parts(6800.0);
+        let body = Body::standard();
+        let p = parts(&body, 6800.0);
         for (name, m) in p.all() {
             assert!(m.triangle_count() > 0, "{name}: empty");
             assert!(m.signed_volume() > 0.0, "{name} inside out");
@@ -905,6 +1154,40 @@ mod tests {
             assert_eq!(m.open_edges(), 0, "{name}: not closed");
             assert!(m.vertices.iter().all(|v| v.position.iter().chain(&v.normal).all(|c| c.is_finite())), "{name}: not finite");
         }
+    }
+
+    #[test]
+    fn the_display_wheel_is_closed_and_shows_its_lights_and_gear_to_the_driver() {
+        let p = display_parts();
+        for (name, m) in p.all() {
+            assert!(m.triangle_count() > 0, "{name}: empty");
+            assert!(m.signed_volume() > 0.0, "{name} inside out");
+            assert!(m.min_normal_agreement() > 0.0, "{name}: a normal points inwards");
+            assert_eq!(m.open_edges(), 0, "{name}: not closed");
+        }
+        let body = Body::parse(include_str!("../../../data/visual/bodies/f4.toml")).unwrap();
+        assert_eq!(body.cockpit.kit, Kit::Display);
+        let (eye, shift) = (body.eye() - body.driver.at(), body.cockpit.wheel_shift());
+        let pose = wheel_pose(0.0);
+        let (gy, gz, _, gh) = WHEEL_DIGIT;
+        let targets: Vec<Vec3> = (0..10).map(wheel_light_position).chain([Vec3::new(SCREEN_FACE, gy, gz + gh), Vec3::new(SCREEN_FACE, gy, gz - gh)]).collect();
+        for local in targets {
+            let target = pose.transform_point(local) + shift;
+            let d = target - eye;
+            let down = (-d.z).patan2(d.x).to_degrees();
+            assert!((8.0..24.0).contains(&down), "{local:?} {down:.1} deg below the eye: under the visor's edge or above the cowl");
+            let (from, to) = GRIP_ARC;
+            let clear = (0..=200).all(|k| {
+                let q = pose.inverse_transform_point(eye + d * (f64::from(k) / 200.0) - shift);
+                let r = q.y.phypot(q.z);
+                let a = q.y.abs().patan2(q.z);
+                !(a > from && a < to && (r - RIM_RADIUS).phypot(q.x - 0.008) < GRIP_THICKNESS)
+            });
+            assert!(clear, "{local:?} hidden by a grip");
+        }
+        let (lo, _) = p.paddles.bounds();
+        assert!(lo.x > PLATE_BACK, "the paddles behind the wheel");
+        assert!(wheel_light_position(0).y > wheel_light_position(9).y, "first light on the driver's left");
     }
 
     #[test]
@@ -946,7 +1229,8 @@ mod tests {
 
     #[test]
     fn wheel_and_dash_fit_the_cockpit_and_the_view() {
-        let p = parts(6800.0);
+        let body = Body::standard();
+        let p = parts(&body, 6800.0);
         let diameter = 2.0 * (RIM_RADIUS + GRIP_RADIUS);
         assert!((0.25..=0.30).contains(&diameter), "wheel {diameter} m across");
         let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(f64::MIN, f64::MIN, f64::MIN));
@@ -996,8 +1280,8 @@ mod tests {
             assert!(clear_of_rim(target, 0.0), "{target:?} hidden by the rim");
             for k in 0..=100 {
                 let p = EYE + (target - EYE) * (f64::from(k) / 100.0);
-                if p.x > crate::car_model::SCUTTLE_X {
-                    assert!(p.z > crate::car_model::nose_top(p.x), "{target:?} hidden by the nose at x {:.3}", p.x);
+                if p.x > crate::car_model::scuttle_x(&body) {
+                    assert!(p.z > crate::car_model::nose_top(&body, p.x), "{target:?} hidden by the nose at x {:.3}", p.x);
                 }
             }
         }
@@ -1075,7 +1359,8 @@ mod tests {
 
     #[test]
     fn switches_and_labels_fit_the_dash_and_the_view() {
-        let p = parts(6800.0);
+        let body = Body::standard();
+        let p = parts(&body, 6800.0);
         let (plo, phi) = p.panel.bounds();
         for s in &SWITCHES {
             let w = tape_width(s.label);
@@ -1119,9 +1404,10 @@ mod tests {
                 Print::Webbing => assert!(texels.iter().all(|c| c[0] > 2 * c[1]), "webbing not red"),
             }
         }
-        let p = parts(6800.0);
+        let body = Body::standard();
+        let p = parts(&body, 6800.0);
         let (lo, hi) = p.deflector.bounds();
-        assert!(lo.z < crate::car_model::cowl_top(0.45, 0.0) && hi.z > 0.77 && hi.z < 0.80, "deflector {lo:?} .. {hi:?}");
+        assert!(lo.z < crate::car_model::cowl_top(&body, 0.45, 0.0) && hi.z > 0.77 && hi.z < 0.80, "deflector {lo:?} .. {hi:?}");
         assert!(lo.x > DASH_FACE && hi.y < 0.135 && lo.y > -0.135);
     }
 
@@ -1141,7 +1427,7 @@ mod tests {
         };
         window.pump();
         let cg = 0.3;
-        let cockpit = CockpitMeshes::new(&mut renderer, 6800.0, cg, 4, ShiftMode::Either, None).unwrap();
+        let cockpit = CockpitMeshes::new(&mut renderer, &Body::standard(), 6800.0, cg, 4, ShiftMode::Either, None).unwrap();
         let origin = Vec3::new(-2100.0, 3300.0, 12.0 + cg);
         let back = 0.4;
         let axis = wheel_mount().rotate(Vec3::X);

@@ -296,7 +296,7 @@ mod tests {
     fn skin_cost() {
         use crate::car_model::{CarModel, skin_layout, skin_textures};
         let def = apex_vehicle::CarDefinition::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"), "cars/ff1600_placeholder.toml").unwrap();
-        let m = CarModel::new(&def);
+        let m = CarModel::new(&def).unwrap();
         for n in [1u32, 24] {
             let numbers: Vec<u32> = (1..=n).collect();
             let t0 = std::time::Instant::now();

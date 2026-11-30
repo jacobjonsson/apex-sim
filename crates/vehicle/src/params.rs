@@ -54,6 +54,8 @@ pub struct CarParams {
 pub struct VisualParams {
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -378,6 +380,7 @@ pub struct CarDefinition {
     pub front_wheel: WheelParams,
     pub rear_wheel: WheelParams,
     pub visual_model: Option<std::path::PathBuf>,
+    pub visual_body: Option<std::path::PathBuf>,
 }
 
 pub fn car_id(car_file: &str) -> &str {
@@ -408,6 +411,7 @@ impl CarDefinition {
             front_wheel: wheel(&params.front.wheel)?,
             rear_wheel: wheel(&params.rear.wheel)?,
             visual_model: params.visual.model.as_ref().map(|m| data_dir.join(m)),
+            visual_body: params.visual.body.as_ref().map(|b| data_dir.join(b)),
             params,
         };
         for (front, name) in [(true, "front"), (false, "rear")] {

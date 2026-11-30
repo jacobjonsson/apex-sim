@@ -132,3 +132,31 @@ weather = { clouds = 0.3 }
 settings = { auto_exposure = true }
 size = [1280, 720]
 sequence = { frames = 8, dt = 0.032, roll = { speed = 25 } }
+
+[[scene]]
+name = "f4_front34"
+about = "the F4 from the front left on the main straight: high nose, two-element front wing, halo, sidepods, livery"
+car = "cars/f4.toml"
+at = { s = 4200 }
+camera = { kind = "orbit", bearing_deg = 37, distance = 5.2, height = 0.6, target = [0.3, 0.0, -0.1] }
+
+[[scene]]
+name = "f4_side"
+about = "the F4 side on, low: its length, the airbox over the driver, the floor, the rear wing"
+car = "cars/f4.toml"
+at = { s = 4200 }
+camera = { kind = "orbit", bearing_deg = 90, distance = 6.0, height = 0.2, target = [0.1, 0.0, -0.05] }
+
+[[scene]]
+name = "f4_rear34"
+about = "the F4 from behind on the right: rear wing and endplates, crash structure, rain light, fin"
+car = "cars/f4.toml"
+at = { s = 4200 }
+camera = { kind = "orbit", bearing_deg = 214, distance = 5.0, height = 0.8, target = [-0.4, 0.0, -0.05] }
+
+[[scene]]
+name = "f4_cockpit"
+about = "the F4 driver's view down the main straight: halo, the display wheel and its shift lights, mirrors"
+car = "cars/f4.toml"
+at = { s = 4150 }
+camera = { kind = "cockpit" }

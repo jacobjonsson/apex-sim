@@ -1,0 +1,166 @@
+# The FF1600's drawn body (APE-511, docs/adr/drive/body-data.md): the
+# procedural car the renderer builds once at load, in the car's ground frame
+# (x forward, y left, z up, m; origin on the ground under the CG at design
+# ride height). A car file picks a body with [visual] body = "visual/bodies/..";
+# one without draws this one. The wheels, the suspension and the tyres come
+# from the car file; everything here is drawn to fit round them.
+
+# The wheels' rims and their five spokes.
+[rims]
+inches = 13.0
+spokes = 5
+spoke_half_width = 0.019
+spoke_from = 0.045
+
+# The driver, seat, harness, steering wheel and instruments, moved as one
+# block from the cockpit frame (tools/drive/src/cockpit.rs) by `at`. The eye
+# is in the helmet; the arms reach the wheel in that frame.
+[driver]
+at = [0.0, 0.0, 0.0]
+
+# dash: round suede wheel, a tachometer and shift lights on a carbon dash,
+# toggle switches, an H-gate lever, a wind deflector on the cowl.
+# display: a single-seater wheel with a display and shift lights on it,
+# paddles, a bare dash cover, no lever, no deflector.
+[cockpit]
+kit = "dash"
+
+# The mirror glass's centre (left mirror; the right is its image), half
+# width and height, the direction it shows the driver, and where its stalk
+# leaves the body.
+[mirrors]
+face = [0.1915, 0.45, 0.61]
+half = [0.039, 0.019]
+aim = [-1.0, 0.06, -0.02]
+stalk_from = [0.20, 0.30, 0.55]
+
+# Where the suspension's springs meet the body (y, height; m, the left
+# side): the front rocker's pivot under the scuttle, the rear coil-overs'
+# tops on the gearbox's frame.
+[suspension]
+front_rocker = [0.17, 0.36]
+rear_spring_top = [0.42, 0.47]
+
+# The exhaust: down the right of the engine (path, m), then the last bend
+# and the tailpipe placed from the rear axle (x behind it, m).
+[exhaust]
+path = [[-0.70, -0.20, 0.33], [-0.86, -0.255, 0.30], [-1.10, -0.235, 0.28]]
+tail = [-0.45, -0.17, 0.30]
+tip = [-0.56, -0.165, 0.31]
+radius = 0.03
+tip_radius = 0.036
+
+# Where the livery goes on the panels: the nose and engine cover's seams
+# (x, m), the race number on the nose (x of the roundel's centre) and on the
+# sidepods (x, height), and the sponsors' names (centre x and height, the
+# letters' height, the panel and the weight).
+[livery]
+nose_seam_x = 1.32
+engine_cover_seam_x = -0.62
+nose_number_x = 1.0
+side_number = [-0.36, 0.205]
+decals = [
+  { centre = [1.56, 0.215], height = 0.055, panel = "nose", weight = "bold" },
+  { centre = [-0.20, 0.465], height = 0.04, panel = "cockpit_side", weight = "bold" },
+  { centre = [-0.66, 0.195], height = 0.028, panel = "sidepod", weight = "regular" },
+]
+
+# The parts. A part's finish is a painted panel (nose, tub, engine_cover,
+# cowl, cockpit_side, sidepod, plain: the livery's body colour) or a bare
+# material (dark, kit: carbon, frame: steel tube, casting, exhaust). A
+# mirrored part is drawn at -y and +y. Painted and bare parts are built in
+# this order: the parts drawn once, then the right side's mirrored ones,
+# then the left's.
+#
+# loft:  sections along x, each [x, half width, bottom, top, superellipse
+#        exponent] (m), centred at y.
+# wing:  an aerofoil across the car: leading edge at x, z; chord (m) back
+#        from it, angle (deg, trailing edge up +), thickness and camber
+#        (fractions of the chord; camber + bows the chord line down, as a
+#        wing pressing the car down does), span (m) centred at y.
+# plate: a flat plate in the x-z plane at y: its outline [[x, z], ..] (a
+#        shape every point of which sees its centre) and thickness.
+# tubes: a tube through points, of radius; segments caps its roundness.
+
+[[part]]
+shape = "loft"
+finish = "nose"
+sections = [
+  [0.22, 0.30, 0.035, 0.60, 3.2],
+  [0.45, 0.295, 0.035, 0.585, 3.2],
+  [0.75, 0.28, 0.04, 0.52, 3.0],
+  [1.05, 0.27, 0.045, 0.45, 2.9],
+  [1.35, 0.255, 0.05, 0.40, 2.8],
+  [1.60, 0.23, 0.06, 0.35, 2.7],
+  [1.80, 0.19, 0.07, 0.31, 2.6],
+  [1.95, 0.14, 0.085, 0.275, 2.5],
+  [2.05, 0.095, 0.10, 0.25, 2.4],
+  [2.12, 0.05, 0.12, 0.225, 2.2],
+]
+
+[[part]]
+shape = "loft"
+finish = "tub"
+sections = [[-0.60, 0.31, 0.035, 0.33, 4.0], [0.25, 0.31, 0.035, 0.33, 4.0]]
+
+[[part]]
+shape = "loft"
+finish = "engine_cover"
+sections = [
+  [-1.25, 0.15, 0.17, 0.42, 2.6],
+  [-1.10, 0.20, 0.12, 0.52, 2.8],
+  [-0.90, 0.24, 0.08, 0.64, 3.0],
+  [-0.72, 0.27, 0.06, 0.70, 3.2],
+  [-0.62, 0.29, 0.05, 0.68, 3.4],
+  [-0.55, 0.30, 0.05, 0.64, 3.4],
+]
+
+[[part]]
+shape = "loft"
+finish = "cowl"
+sections = [[0.405, 0.15, 0.45, 0.745, 3.0], [0.55, 0.145, 0.45, 0.70, 3.0], [0.78, 0.11, 0.42, 0.53, 2.8]]
+
+[[part]]
+shape = "loft"
+finish = "cockpit_side"
+mirror = true
+y = 0.275
+sections = [[-0.60, 0.04, 0.28, 0.55, 3.0], [-0.40, 0.04, 0.28, 0.56, 3.0], [0.0, 0.04, 0.28, 0.57, 3.0], [0.25, 0.04, 0.28, 0.58, 3.0]]
+
+[[part]]
+shape = "loft"
+finish = "sidepod"
+mirror = true
+y = 0.41
+sections = [
+  [-0.85, 0.07, 0.08, 0.26, 2.6],
+  [-0.60, 0.11, 0.05, 0.34, 3.0],
+  [-0.20, 0.12, 0.04, 0.37, 3.2],
+  [0.00, 0.115, 0.045, 0.35, 3.2],
+  [0.06, 0.10, 0.06, 0.31, 3.0],
+]
+
+# The radiator inlets in the sidepods' noses.
+[[part]]
+shape = "loft"
+finish = "dark"
+mirror = true
+y = 0.41
+sections = [[0.055, 0.085, 0.075, 0.295, 3.0], [0.07, 0.085, 0.075, 0.295, 3.0]]
+
+# The roll hoop behind the driver (its top 1.02 m up, over 5 cm above the
+# helmet) and its two stays back to the engine bay. The car file's
+# [rollover] points sit on its top, the scuttle, the nose and the gearbox.
+[[part]]
+shape = "tubes"
+finish = "frame"
+radius = 0.018
+points = [[-0.62, -0.24, 0.50], [-0.63, -0.20, 0.95], [-0.635, -0.12, 1.02], [-0.635, 0.12, 1.02], [-0.63, 0.20, 0.95], [-0.62, 0.24, 0.50]]
+
+[[part]]
+shape = "tubes"
+finish = "frame"
+mirror = true
+radius = 0.014
+segments = 12
+points = [[-0.635, 0.12, 1.02], [-0.98, 0.15, 0.55]]

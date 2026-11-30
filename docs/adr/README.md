@@ -89,6 +89,7 @@ decision, change its record in the same commit.
 - [The robot's line may run onto a kerb: its band widens only where there is one, ramped at the kerb's ends, and is the default line to the bit without kerbs](drive/autopilot-kerb-line.md)
 - [The racing robot steers by feedforward curvature with damped path feedback, and drives its pedals from the plan with traction and lock control](drive/autopilot-racing-controls.md)
 - [The robot driver has a racing-line mode and a centreline mode, turns itself round after a spin, and learns its speeds lap to lap](drive/autopilot-robot-driver.md)
+- [A car's drawn body is a data file of parts, and its driver and cockpit move with it as one block](drive/body-data.md)
 - [Front-end calibration sees only device polls and takes buttons on a press](drive/calibrate-front-end.md)
 - [The drawn car is built once in a ground frame at one level of detail, sized from the car file, and prepared off the render thread](drive/car_model-ground-frame-and-detail.md)
 - [The clutch is the largest of a pedal, a master paddle and a bite paddle scaled to the bite point, read from the rim through the FFB thread](drive/config-clutch-paddles.md)
