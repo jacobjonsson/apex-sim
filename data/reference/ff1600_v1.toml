@@ -14,7 +14,7 @@ version = "ff1600 v1"
 car = "cars/ff1600_placeholder.toml"
 track = "zandvoort"
 saved = "2026-11-30"
-commit = "650aaa2"
+commit = "6218257"
 
 [conditions]
 air_c = 20.0
@@ -44,12 +44,12 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 [inputs]
 "data/cars/ff1600_placeholder.toml" = "814d04eb4293a09ac2caddadfed3de06f63443a8675edd5183f8d5a097b8c228"
 "data/provenance/ff1600_placeholder.toml" = "72405cd86d2e2e5dfc3a0f223727b6bb6dd9464a68f4030978d85d7490f5b9a4"
-"data/scenarios/ff1600_braking.toml" = "0555ed201cb7f06a9190fd44e3adcfc2b7183bd941c17750ff991a5491ba4a1b"
+"data/scenarios/ff1600_braking.toml" = "a911d6a6c19946503949bbf247729894b51a01c83a3f7d166be93b67793ed1a8"
 "data/scenarios/ff1600_kerb.toml" = "b2b76f3c8ba6799f33a28ce12d284f19e5fab374a202b3ecec327c3025be7b25"
-"data/scenarios/ff1600_launch.toml" = "b64c0b718f0a1a4aca080431dd762a3e2537a2356bc344f18d0c16019c9ceafd"
-"data/scenarios/ff1600_skidpad.toml" = "27d83540131bf2ee6b2aa71b27be908e50501910dc3d9267896aece7b1c44671"
+"data/scenarios/ff1600_launch.toml" = "789e514da692e4c443657f8d4bb7ef747dde0582f702c292e1bc93b659056e96"
+"data/scenarios/ff1600_skidpad.toml" = "865c1e8791f39d00b99d67a682016f5d6d9958535856220af886ecea04802ae9"
 "data/scenarios/tracks/skidpad.toml" = "a4b68f8a424e33cc17cd9a7f51577ad869aed48228d3cad241b8c6e77ed00c5c"
-"data/targets/manoeuvres/ff1600.toml" = "b52258cffbdbe156afcddb9ede51920e5b5a0f4ccd9c279434837da79f269f3c"
+"data/targets/manoeuvres/ff1600.toml" = "c14a93c4d7ab7bdf2922e43edd7940c9e7c8f27a02e9a1c0e619e88cffadb7b3"
 "data/tires/ff1600_front_placeholder.toml" = "789d8d5872e142b0a5eccceeae6bc77cd4596d5f84ae8f388465fd3dbcf8536c"
 "data/tires/ff1600_rear_placeholder.toml" = "5d2630cfecb724f7d086e2efe252b7cb3d48e4ed22bb3ff3eec7fedd277612e6"
 "data/tracks/zandvoort.ground" = "ef28668870a6feea55a89919623c007f2643c3a5260e5e5f97be8cbbdc1854cf"
@@ -479,33 +479,33 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "parking.deg_25.out" = { value = -8.627995613209823, unit = "N m", case = "parking" }
 "parking.peak_out" = { value = 13.385417545895436, unit = "N m", case = "parking" }
 # scenarios
-"scenarios.ff1600_braking.100_0_km_h_stopping_distance" = { value = 27.61543331946505, unit = "m", case = "scenarios", min = 26.0, max = 36.0, basis = "est", source = "data/scenarios/ff1600_braking.toml#100-0 km/h stopping distance: v^2 / (2 mu g) with mu 1.1-1.5; FF1600_TARGETS ThresholdBraking100, docs/VALIDATION.md" }
-"scenarios.ff1600_braking.drift_across" = { value = 0.025443473077668893, unit = "m", case = "scenarios" }
-"scenarios.ff1600_braking.heading_held" = { value = 0.07227269575271397, unit = "deg", case = "scenarios", max = 5.0, basis = "policy", source = "data/scenarios/ff1600_braking.toml#heading held: a straight stop does not turn the car (0 under 1 m/s)" }
+"scenarios.ff1600_braking.100_0_km_h_stopping_distance" = { value = 27.585444137533536, unit = "m", case = "scenarios", min = 26.0, max = 36.0, basis = "est", source = "data/scenarios/ff1600_braking.toml#100-0 km/h stopping distance: v^2 / (2 mu g) with mu 1.1-1.5; data/targets/validation/ff1600.toml threshold_braking_100, docs/VALIDATION.md" }
+"scenarios.ff1600_braking.drift_across" = { value = 0.025433839475101343, unit = "m", case = "scenarios" }
+"scenarios.ff1600_braking.heading_held" = { value = 0.0722270191591709, unit = "deg", case = "scenarios", max = 5.0, basis = "policy", source = "data/scenarios/ff1600_braking.toml#heading held: a straight stop does not turn the car (0 under 1 m/s)" }
 "scenarios.ff1600_braking.max_impulse" = { value = 0.0, unit = "N s", case = "scenarios" }
-"scenarios.ff1600_braking.mean_decel_90_20_km_h" = { value = -1.4498407724060531, unit = "g", case = "scenarios", min = -1.55, max = -1.1, basis = "est", source = "data/scenarios/ff1600_braking.toml#mean decel 90-20 km/h: tire mu, no downforce; FF1600_TARGETS ThresholdDecel (as deceleration, so negative here)" }
+"scenarios.ff1600_braking.mean_decel_90_20_km_h" = { value = -1.4498104847950395, unit = "g", case = "scenarios", min = -1.55, max = -1.1, basis = "est", source = "data/scenarios/ff1600_braking.toml#mean decel 90-20 km/h: tire mu, no downforce; data/targets/validation/ff1600.toml threshold_decel (as deceleration, so negative here)" }
 "scenarios.ff1600_braking.no_spin" = { value = 0.0, unit = "count", case = "scenarios", max = 0.0, basis = "policy", source = "data/scenarios/ff1600_braking.toml#no spin" }
-"scenarios.ff1600_braking.simulated" = { value = 3.46, unit = "s", case = "scenarios" }
-"scenarios.ff1600_braking.speed_at_the_pedal" = { value = 100.08246145776542, unit = "km/h", case = "scenarios", min = 99.5, max = 100.5, basis = "policy", source = "data/scenarios/ff1600_braking.toml#speed at the pedal: the stop starts at 100 km/h: the hold before it keeps the speed" }
+"scenarios.ff1600_braking.simulated" = { value = 3.459, unit = "s", case = "scenarios" }
+"scenarios.ff1600_braking.speed_at_the_pedal" = { value = 100.02414566512071, unit = "km/h", case = "scenarios", min = 99.5, max = 100.5, basis = "policy", source = "data/scenarios/ff1600_braking.toml#speed at the pedal: the stop starts at 100 km/h: the hold before it keeps the speed" }
 "scenarios.ff1600_kerb.max_impulse" = { value = 0.0, unit = "N s", case = "scenarios" }
 "scenarios.ff1600_kerb.no_spin" = { value = 0.0, unit = "count", case = "scenarios", max = 0.0, basis = "policy", source = "data/scenarios/ff1600_kerb.toml#no spin" }
 "scenarios.ff1600_kerb.peak_bump_stop_force" = { value = 0.0, unit = "N", case = "scenarios" }
-"scenarios.ff1600_kerb.peak_wheel_load" = { value = 2122.6186668152077, unit = "N", case = "scenarios" }
+"scenarios.ff1600_kerb.peak_wheel_load" = { value = 2158.259304439158, unit = "N", case = "scenarios" }
 "scenarios.ff1600_kerb.rides_the_kerb" = { value = 2.0, unit = "count", case = "scenarios", min = 1.0, basis = "policy", source = "data/scenarios/ff1600_kerb.toml#rides the kerb: the scenario happened: a wheel on the kerb" }
-"scenarios.ff1600_kerb.simulated" = { value = 6.929, unit = "s", case = "scenarios" }
+"scenarios.ff1600_kerb.simulated" = { value = 6.917, unit = "s", case = "scenarios" }
 "scenarios.ff1600_kerb.time_with_a_wheel_on_the_grass" = { value = 0.0, unit = "s", case = "scenarios", max = 0.05, basis = "policy", source = "data/scenarios/ff1600_kerb.toml#time with a wheel on the grass: riding the kerb, not beyond it (a wheel may brush the grass where the kerb tapers at its ends)" }
 "scenarios.ff1600_kerb.upright" = { value = 1.0, unit = "", case = "scenarios", min = 1.0, basis = "policy", source = "data/scenarios/ff1600_kerb.toml#upright" }
 "scenarios.ff1600_kerb.wheels_on_the_kerb_longest" = { value = 2.0, unit = "count", case = "scenarios" }
-"scenarios.ff1600_launch.0_100_km_h" = { value = 5.144, unit = "s", case = "scenarios", min = 4.8, max = 6.5, basis = "pub", source = "data/scenarios/ff1600_launch.toml#0-100 km/h: secondary listings ~6.0 s (low confidence); FF1600_TARGETS ZeroTo100, docs/VALIDATION.md" }
+"scenarios.ff1600_launch.0_100_km_h" = { value = 5.144, unit = "s", case = "scenarios", min = 4.8, max = 6.5, basis = "pub", source = "data/scenarios/ff1600_launch.toml#0-100 km/h: secondary listings ~6.0 s (low confidence); data/targets/validation/ff1600.toml zero_to_100, docs/VALIDATION.md" }
 "scenarios.ff1600_launch.0_60_km_h" = { value = 2.99, unit = "s", case = "scenarios" }
 "scenarios.ff1600_launch.drives_straight" = { value = 0.1396994529267514, unit = "m", case = "scenarios", max = 0.5, basis = "policy", source = "data/scenarios/ff1600_launch.toml#drives straight: the lane holder keeps a launch within half a metre of the centreline" }
 "scenarios.ff1600_launch.max_impulse" = { value = 0.0, unit = "N s", case = "scenarios" }
 "scenarios.ff1600_launch.no_spin" = { value = 0.0, unit = "count", case = "scenarios", max = 0.0, basis = "policy", source = "data/scenarios/ff1600_launch.toml#no spin" }
 "scenarios.ff1600_launch.simulated" = { value = 6.682, unit = "s", case = "scenarios" }
 "scenarios.ff1600_skidpad.max_impulse" = { value = 0.0, unit = "N s", case = "scenarios" }
-"scenarios.ff1600_skidpad.max_steady_lateral" = { value = 1.3012653380549668, unit = "g", case = "scenarios", min = 1.2, max = 1.5, basis = "est", source = "data/scenarios/ff1600_skidpad.toml#max steady lateral: no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad); FF1600_TARGETS MaxLateral, docs/VALIDATION.md" }
-"scenarios.ff1600_skidpad.simulated" = { value = 58.870000000000005, unit = "s", case = "scenarios" }
-"scenarios.ff1600_skidpad.speed_at_the_limit" = { value = 82.51833517945279, unit = "km/h", case = "scenarios" }
+"scenarios.ff1600_skidpad.max_steady_lateral" = { value = 1.299201115096895, unit = "g", case = "scenarios", min = 1.2, max = 1.5, basis = "est", source = "data/scenarios/ff1600_skidpad.toml#max steady lateral: no aero; treaded cross-ply mu ~1.3-1.45 (no published FF1600 skidpad); data/targets/validation/ff1600.toml max_lateral, docs/VALIDATION.md" }
+"scenarios.ff1600_skidpad.simulated" = { value = 56.009, unit = "s", case = "scenarios" }
+"scenarios.ff1600_skidpad.speed_at_the_limit" = { value = 82.73210781779645, unit = "km/h", case = "scenarios" }
 "scenarios.ff1600_skidpad.upright" = { value = 1.0, unit = "", case = "scenarios", min = 1.0, basis = "policy", source = "data/scenarios/ff1600_skidpad.toml#upright" }
 # tire_front
 "tire_front.aligning.fz_1500.mz_peak" = { value = 34.17582584891867, unit = "N m", case = "tire_front" }
