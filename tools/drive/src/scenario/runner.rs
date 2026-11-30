@@ -17,6 +17,7 @@ pub struct Batch {
     pub data: PathBuf,
     pub files: Vec<PathBuf>,
     pub inject: Option<apex_vehicle::invariants::Inject>,
+    pub car: Option<String>,
 }
 
 pub fn check_set(scenarios: &[&'static Scenario], set: &[(String, f64)]) -> Result<(), String> {
@@ -40,7 +41,7 @@ pub fn run_batch(batch: &Batch) -> Result<bool, String> {
         .iter()
         .flat_map(|&s| batch.seeds.iter().map(move |&k| (s, k)))
         .map(|(scenario, seed)| {
-            let mut params = Params::of(scenario, &batch.set);
+            let mut params = Params::of(scenario, &batch.set).with_car(batch.car.as_deref());
             params.inject = batch.inject;
             Job { scenario, seed, params }
         })
@@ -73,10 +74,25 @@ pub struct Job {
     pub params: Params,
 }
 
+impl Job {
+    pub fn car(&self) -> &str {
+        car_of(self.scenario, &self.params)
+    }
+}
+
+pub fn car_of<'a>(scenario: &'a Scenario, params: &'a Params) -> &'a str {
+    params.car_or(scenario.spec.map_or(super::CAR, |l| l.spec.car.as_str()))
+}
+
 pub fn run_jobs(jobs: Vec<Job>, workers: usize, data: &Path) -> Result<Vec<Run>, String> {
     let workers = workers.clamp(1, jobs.len().max(1));
-    if let Ok(def) = apex_vehicle::CarDefinition::load(data, super::CAR) {
-        crate::autopilot::CarFeel::of(&def);
+    let mut cars: Vec<&str> = jobs.iter().map(Job::car).collect();
+    cars.sort_unstable();
+    cars.dedup();
+    for car in cars {
+        if let Ok(def) = apex_vehicle::CarDefinition::load(data, car) {
+            crate::autopilot::CarFeel::of(&def);
+        }
     }
     let next = Arc::new(AtomicUsize::new(0));
     let results: Arc<Mutex<Vec<Option<Run>>>> = Arc::new(Mutex::new((0..jobs.len()).map(|_| None).collect()));
@@ -174,6 +190,9 @@ pub fn trace_text(r: &Run) -> String {
             let params: Vec<String> = r.scenario.params.iter().map(|p| format!("{}={}", p.key, r.params.get(p.key))).collect();
             let _ = writeln!(s, "# params {}{}", params.join(" "), if r.params.set.is_empty() { String::new() } else { format!(" (set: {})", r.params.changed()) });
         }
+    }
+    if let Some(car) = &r.params.car {
+        let _ = writeln!(s, "# car {car} (--car)");
     }
     for line in &r.roster {
         let _ = writeln!(s, "# {line}");
@@ -279,6 +298,7 @@ fn write_files(batch: &Batch, runs: &[Run], table: &str, started_utc: &str, wall
             let set: Vec<(String, f64)> = r.params.set.iter().map(|k| (k.clone(), r.params.get(k))).collect();
             let mut args = vec!["--file".to_string(), r.scenario.spec.map_or(String::new(), |l| l.file.clone()), "--seed".into(), r.seed.to_string()];
             args.extend(set_args(&set));
+            args.extend(car_args(r.params.car.as_deref()));
             if let Some(i) = r.params.inject {
                 args.extend(["--inject".into(), i.to_string()]);
             }
@@ -289,7 +309,7 @@ fn write_files(batch: &Batch, runs: &[Run], table: &str, started_utc: &str, wall
     fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     fs::write(root.join("summary.txt"), table).map_err(|e| e.to_string())?;
     fs::write(root.join("summary.jsonl"), lines.join("\n") + "\n").map_err(|e| e.to_string())?;
-    let config = serde_json::json!({ "scenarios": batch.scenarios.iter().map(|s| s.name).collect::<Vec<_>>(), "seeds": batch.seeds, "jobs": batch.jobs, "set": batch.set.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>() });
+    let config = serde_json::json!({ "scenarios": batch.scenarios.iter().map(|s| s.name).collect::<Vec<_>>(), "car": batch.car, "seeds": batch.seeds, "jobs": batch.jobs, "set": batch.set.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>() });
     let mut report = Report::new("drive scenario", batch_command(batch), started_utc.to_string(), (wall * 10.0).round() / 10.0, config, Provenance::collect("main"), checks);
     for c in &mut report.checks {
         c.evidence.push(Artifact::new("summary", root.join("summary.txt")));
@@ -308,6 +328,10 @@ pub fn command<S: AsRef<str>>(args: &[S]) -> String {
     let mut all: Vec<String> = ["cargo", "run", "--release", "-p", "apex-drive", "--", "scenario"].iter().map(|s| s.to_string()).collect();
     all.extend(args.iter().map(|a| a.as_ref().to_string()));
     shell_join(&all)
+}
+
+pub fn car_args(car: Option<&str>) -> Vec<String> {
+    car.map(|c| vec!["--car".to_string(), c.to_string()]).unwrap_or_default()
 }
 
 pub fn set_args(set: &[(String, f64)]) -> Vec<String> {
@@ -330,6 +354,7 @@ fn batch_command(batch: &Batch) -> String {
         s => a.extend(["--seed".into(), s.iter().map(u64::to_string).collect::<Vec<_>>().join(",")]),
     }
     a.extend(set_args(&batch.set));
+    a.extend(car_args(batch.car.as_deref()));
     if let Some(i) = batch.inject {
         a.extend(["--inject".into(), i.to_string()]);
     }
@@ -350,8 +375,8 @@ fn check(r: &Run, trace: &Path, csv: Option<&Path>) -> Check {
     let set: Vec<(String, f64)> = r.params.set.iter().map(|k| (k.clone(), r.params.get(k))).collect();
     let set_map = set.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>();
     c.inputs = match r.scenario.spec {
-        Some(l) => serde_json::json!({ "track": l.spec.track, "car": l.spec.car, "spec": l.file, "spec_sha256": l.sha256, "set": set_map }),
-        None => serde_json::json!({ "track": r.scenario.track, "car": super::CAR, "set": set_map }),
+        Some(l) => serde_json::json!({ "track": l.spec.track, "car": car_of(r.scenario, &r.params), "spec": l.file, "spec_sha256": l.sha256, "set": set_map }),
+        None => serde_json::json!({ "track": r.scenario.track, "car": car_of(r.scenario, &r.params), "set": set_map }),
     };
     c.assertions = r.verdicts.iter().map(|(n, ok, what)| Assertion { name: n.to_string(), pass: *ok, detail: what.clone() }).collect();
     c.metrics = vec![Metric::info("simulated", Some(r.t), "s"), Metric::info("max_impulse", Some(r.max_impulse()), "N s")];
@@ -369,6 +394,7 @@ fn check(r: &Run, trace: &Path, csv: Option<&Path>) -> Check {
     c.failure = r.error.clone().or_else(|| (!failed.is_empty()).then(|| failed.join("\n")));
     let mut args = vec![r.scenario.name.to_string(), "--seed".into(), r.seed.to_string()];
     args.extend(set_args(&set));
+    args.extend(car_args(r.params.car.as_deref()));
     if let Some(i) = r.params.inject {
         args.extend(["--inject".into(), i.to_string()]);
     }

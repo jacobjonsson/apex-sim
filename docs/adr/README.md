@@ -298,7 +298,7 @@ decision, change its record in the same commit.
 - [The JPEG decoder follows libjpeg's defaults where they show in the pixels](track-import/jpeg-libjpeg-match.md)
 - [Kerbs are found in the aerial photo as paint beside white along the asphalt's edge](track-import/kerbs-photo-measurement.md)
 - [The lap is the loop of raceway ways from the start/finish node that a layout hint picks](track-import/lap-finding.md)
-- [A build rewrites only its own track's block in the library and keeps its robot_lap line](track-import/library-upsert.md)
+- [A build rewrites only its own track's block in the library](track-import/library-upsert.md)
 - [The asphalt's edges are found in a warmth-and-brightness band of the aerial photo](track-import/photo-asphaltness.md)
 - [Generated files keep the words "track-import" in their header so a rebuild is byte for byte the same](track-import/pipeline-generated-header.md)
 - [The pit lane is OpenStreetMap's longest pit chain between lap nodes, kept clear of the lap and the garages](track-import/pit-lane.md)

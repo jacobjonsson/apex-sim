@@ -747,8 +747,8 @@ where the best valid lap sits ("lap band at zandvoort: ..."; `lap_band_s`
 in `--summary`), and `cargo test -p apex-drive` (the library track test)
 drives the car at `--pace grip:1` and fails if its best lap of three
 leaves the band. The default robot lap is 3.3 s over it, as it is meant
-to be: it keeps a margin, and its `robot_lap` window in the track library
-is the regression check for it.
+to be: it keeps a margin, and its robot lap window (`[[robot_lap]]` in
+`data/targets/ff1600.toml`) is the regression check for it.
 
 What the gap means. At the car's full grip the robot laps 1:56.459,
 inside the band and 4.6 s off the fastest RF88; its plan for the same

@@ -131,5 +131,5 @@ Agency's LiDAR intensity takes its place there.
 5. **Recipe** (`data/tracks/import/<id>.toml`): `terrain = "..."`, the
    lap's OpenStreetMap ways, `photo`, notes with every source and licence,
    a `[library]` table. `fetch --dry-run`, fetch, build, read the
-   overlays and `report.txt`, then `drive lap 3 --track <id>` for the
-   library's `robot_lap` window.
+   overlays and `report.txt`, then `drive lap 3 --track <id>` for each
+   car's robot lap window (`[[robot_lap]]` in `data/targets/<car>.toml`).

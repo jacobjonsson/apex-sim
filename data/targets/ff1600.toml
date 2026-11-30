@@ -23,3 +23,31 @@ track = "zandvoort"
 lap_s = [111.5, 117.5]
 basis = "pub"
 source = "2023 Historic Monoposto Racing, Zandvoort GP 4259 m, FF1600 Division 3 (Van Diemen RF87/RF88) best laps 1:51.890-1:57.286 over 3 meetings (Time Service BV timing sheets, getraceresults.com)"
+
+# The robot's lap windows (APE-502; moved here from data/tracks/library.toml):
+# where the robot's own flying lap must land per track, lap 2 of
+# `drive lap --car` with this car at the robot's default pace, 20 degC. Not a
+# target: a regression check on the robot and the car. `cargo test -p
+# apex-drive` and `drive lap --summary` check it; update it (and say why) when
+# a change is meant to alter the robot's laps. A car with any window needs one
+# for every library track.
+#
+# Per window:
+#   track   the track library id
+#   lap_s   [fastest, slowest] lap 2 [s]
+
+[[robot_lap]]
+track = "zandvoort"
+lap_s = [120.81, 121.81] # measured 2:01.306 (APE-485, the refinement keeps no bump harder to steer; 2:00.572 at APE-459)
+
+[[robot_lap]]
+track = "magny_cours"
+lap_s = [125.92, 126.92] # measured 2:06.422 (rebuilt with APE-479's fanned Adelaide and APE-448's IGN kerb levels; 2:05.742 at APE-485)
+
+[[robot_lap]]
+track = "nurburgring_gp"
+lap_s = [144.41, 145.41] # measured 2:24.905 (rebuilt with APE-479's T1 at its painted width; 2:24.395 at APE-485)
+
+[[robot_lap]]
+track = "paul_ricard"
+lap_s = [151.32, 152.32] # measured 2:31.822 (APE-485, the refinement keeps no bump harder to steer; 2:30.787 at APE-459)

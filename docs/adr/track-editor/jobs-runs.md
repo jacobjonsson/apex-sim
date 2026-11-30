@@ -14,7 +14,7 @@ through server-sent events and through `wait`.
 ## Decision
 
 - Robot laps on the current build name the track by its file relative to
-  `data/`, so `drive` finds it in the library with its `robot_lap` window;
+  `data/`, so `drive` finds it in the library and the cars' robot lap windows;
   a preview build is named by its absolute path.
 - A lap job's replay path carries the `{job}` placeholder (`JOB`),
   replaced by the job's start time and id (`20261118T210405-j3`) when it

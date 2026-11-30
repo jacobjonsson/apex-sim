@@ -755,7 +755,7 @@ pub fn recipe_text(i: &RecipeInput, s: Source, today: &str) -> Result<String, St
         if i.far.is_some() { ", the far land" } else { "" }
     )));
     t.push_str(&format!("#\n#   cargo run --release -p apex-track-editor -- fetch {id}\n#\n"));
-    t.push_str(&comment("(OpenStreetMap data changes; the build prints the ways it chained, and writes overlays, plots and a checklist to out/track-import/ to check.) A new track in the library needs a robot_lap window from `drive lap 3` before `cargo test` passes."));
+    t.push_str(&comment("(OpenStreetMap data changes; the build prints the ways it chained, and writes overlays, plots and a checklist to out/track-import/ to check.) A new track in the library needs a robot lap window per car (data/targets/<car>.toml, [[robot_lap]]) from `drive lap 3` before `cargo test` passes."));
     if let Some(n) = i.notes.as_deref().filter(|n| !n.trim().is_empty()) {
         t.push_str("#\n");
         t.push_str(&comment(&format!("Chosen in the wizard: {}", n.trim())));
@@ -1193,7 +1193,7 @@ pub const NEW_USAGE: &str = "usage: track-editor new STEP ... (a new circuit, th
                                               unless --replace-far)
   new recipe --from-json FILE                 the same from the API's JSON body (POST /api/wizard/recipe)
 Then: track-editor fetch ID --dry-run (the downloads; fetch them only with Jacob's OK), track-editor build ID
-(a preview), track-editor build ID --apply (with his OK), drive lap 3 --track ID (its robot_lap window).";
+(a preview), track-editor build ID --apply (with his OK), drive lap 3 --track ID (a robot lap window per car in data/targets).";
 
 fn metres(a: [f64; 2], b: [f64; 2]) -> f64 {
     let lat = (0.5 * (a[0] + b[0])).to_radians();

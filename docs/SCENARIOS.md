@@ -247,6 +247,19 @@ Every number in a file is a `--set` key by its path: `limit`,
 (arrays by index). The run's result lists what was set, and the trace's
 header the file's SHA-256.
 
+## `--car`
+
+`drive scenario ... --car FILE` and `drive campaign ... --car FILE`
+(a car file relative to `data/`, `cars/NAME.toml`) run every scenario of
+the run with that car (APE-502): the scenarios in code, which otherwise
+drive the FF1600, and the spec files too, whose own `car =` it
+overrides. One flag for the whole run, so a second car is checked
+against the same starts, timelines and bands as the first; a band that
+was set for the FF1600 judges the other car by the FF1600's numbers, so
+read a failure there as a difference, not necessarily a fault. The
+result's inputs name the car; with `--car`, so do the trace's header and
+every rerun and repro line.
+
 ## Governance
 
 The specs' bands are governed references (`scenario_specs` in

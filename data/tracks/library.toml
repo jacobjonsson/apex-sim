@@ -20,11 +20,8 @@
 #             each with its summer time)
 #   credits   where the data comes from
 #   licence   the licence of the track file and its data files
-#   robot_lap where the robot's flying lap must land, [fastest, slowest] [s]:
-#             lap 2 of `drive lap` (default car and pace, 20 degC). The
-#             per-track tests in apex-drive check it; update it (and say why)
-#             when a change is meant to alter the robot's laps.
-# The first entry is the default track.
+# The first entry is the default track. Each car's robot lap window per
+# track is in its targets file (data/targets/<car>.toml, [[robot_lap]]).
 
 [[track]]
 id = "zandvoort"
@@ -38,7 +35,6 @@ true_north_deg = 0.67
 time_zone = "Europe/Amsterdam"
 credits = "Terrain and surface: Actueel Hoogtebestand Nederland (AHN4, flown 2020-2022), 0.5 m DTM and DSM, via PDOK, CC0 1.0. Asphalt edges: aerial photo Luchtfoto 2024 Ortho 8 cm RGB (c) Beeldmateriaal Nederland, via PDOK, CC BY 4.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start line placed by hand from the aerial photo."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: CC0 1.0 (Actueel Hoogtebestand Nederland). Aerial photo: Creative Commons Attribution 4.0 (Beeldmateriaal Nederland)."
-robot_lap = [120.81, 121.81] # measured 2:01.306 (APE-485, the refinement keeps no bump harder to steer; 2:00.572 at APE-459)
 
 [[track]]
 id = "magny_cours"
@@ -52,7 +48,6 @@ true_north_deg = -0.12
 time_zone = "Europe/Paris"
 credits = "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0. Asphalt edges: aerial photo IGN BD ORTHO 2023, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; start line placed by hand from the aerial photo."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Licence Ouverte / Open Licence 2.0 (Etalab; IGN). Aerial photo: Licence Ouverte / Open Licence 2.0 (Etalab; IGN)."
-robot_lap = [125.92, 126.92] # measured 2:06.422 (rebuilt with APE-479's fanned Adelaide and APE-448's IGN kerb levels; 2:05.742 at APE-485)
 
 [[track]]
 id = "nurburgring_gp"
@@ -66,7 +61,6 @@ true_north_deg = 1.58
 time_zone = "Europe/Berlin"
 credits = "Terrain and surface: LVermGeo RLP DGM1 and DOM1 (2025), 1 m, ©GeoBasis-DE / LVermGeoRP (2026), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet]. Asphalt edges: aerial photo DOP20 (2023), 20 cm RGB, ©GeoBasis-DE / LVermGeoRP (2026), dl-de/by-2-0, http://www.lvermgeo.rlp.de [Daten bearbeitet]. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; the ground under three bridges filled from the surface model."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Datenlizenz Deutschland - Namensnennung - Version 2.0 (GeoBasis-DE / LVermGeoRP). Aerial photo: Datenlizenz Deutschland - Namensnennung - Version 2.0 (GeoBasis-DE / LVermGeoRP)."
-robot_lap = [144.41, 145.41] # measured 2:24.905 (rebuilt with APE-479's T1 at its painted width; 2:24.395 at APE-485)
 
 [[track]]
 id = "paul_ricard"
@@ -80,4 +74,3 @@ true_north_deg = -1.91
 time_zone = "Europe/Paris"
 credits = "Terrain and surface: IGN, LiDAR HD, 0.5 m MNT and MNS, via the Geoplateforme, Licence Ouverte Etalab 2.0. Asphalt edges: aerial photo IGN BD ORTHO 2026, 20 cm RGB, via the Geoplateforme, Licence Ouverte Etalab 2.0. Outline: (c) OpenStreetMap contributors. Built by track-import; approximate, not a survey; pit lane drawn by hand from the aerial photo."
 licence = "Track file and .height file: Open Database License 1.0 (derived from OpenStreetMap). Terrain data: Licence Ouverte / Open Licence 2.0 (Etalab; IGN). Aerial photo: Licence Ouverte / Open Licence 2.0 (Etalab; IGN)."
-robot_lap = [151.32, 152.32] # measured 2:31.822 (APE-485, the refinement keeps no bump harder to steer; 2:30.787 at APE-459)

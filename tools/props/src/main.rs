@@ -20,14 +20,25 @@ struct Options {
     out: PathBuf,
     case: Option<PathBuf>,
     kept: bool,
+    car: Option<String>,
+}
+
+impl Options {
+    fn car(&self) -> &str {
+        self.car.as_deref().unwrap_or(apex_props::CAR)
+    }
+
+    fn car_args(&self) -> Vec<String> {
+        self.car.iter().flat_map(|c| ["--car".to_string(), c.clone()]).collect()
+    }
 }
 
 fn usage() -> &'static str {
-    "usage: props list | props run [NAME[,NAME..]|all] [--cases N] [--seed S] [--jobs N] [--inject KIND@STEP] [--no-shrink] [--out DIR] | props run --case FILE | props kept"
+    "usage: props list | props run [NAME[,NAME..]|all] [--cases N] [--seed S] [--jobs N] [--inject KIND@STEP] [--no-shrink] [--out DIR] [--car FILE] | props run --case FILE [--car FILE] | props kept [--car FILE]"
 }
 
 fn parse(args: &[String]) -> Result<Option<Options>, String> {
-    let mut o = Options { props: PROPERTIES.iter().collect(), cases: 40, seed: 1, jobs: std::thread::available_parallelism().map_or(4, |n| n.get()), inject: None, shrink: true, out: PathBuf::from("out/props"), case: None, kept: false };
+    let mut o = Options { props: PROPERTIES.iter().collect(), cases: 40, seed: 1, jobs: std::thread::available_parallelism().map_or(4, |n| n.get()), inject: None, shrink: true, out: PathBuf::from("out/props"), case: None, kept: false, car: None };
     let mut it = args.iter();
     match it.next().map(String::as_str) {
         Some("list") => {
@@ -36,10 +47,7 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
             }
             return Ok(None);
         }
-        Some("kept") => {
-            o.kept = true;
-            return Ok(Some(o));
-        }
+        Some("kept") => o.kept = true,
         Some("run") => {}
         _ => return Err(usage().into()),
     }
@@ -55,6 +63,8 @@ fn parse(args: &[String]) -> Result<Option<Options>, String> {
             "--no-shrink" => o.shrink = false,
             "--out" => o.out = PathBuf::from(value("a directory")?),
             "--case" => o.case = Some(PathBuf::from(value("a case file")?)),
+            "--car" => o.car = Some(value("a car file (cars/NAME.toml)")?.replace('\\', "/")),
+            x if o.kept => return Err(format!("unexpected {x:?}: props kept takes only --car\n{}", usage())),
             x if x.starts_with('-') => return Err(format!("unknown option {x:?}\n{}", usage())),
             x if !named => {
                 named = true;
@@ -86,6 +96,7 @@ fn rerun(p: &Property, o: &Options, seed: u64, cases: u64) -> String {
     if let Some(i) = o.inject {
         a.extend(["--inject".into(), format!("{}@{}", i.fault.word(), i.step)]);
     }
+    a.extend(o.car_args());
     cargo_props(&a)
 }
 
@@ -94,7 +105,7 @@ fn keep_failure(lab: &Lab, p: &Property, o: &Options, case: &apex_props::Case, f
     let path = o.out.join(p.name).join(format!("{}.toml", case.seed));
     let note = format!("seed {} of `props run {}`{}, shrunk in {tried} tries from {:.2} s and {} segments", case.seed, p.name, o.inject.map_or(String::new(), |i| format!(" --inject {}@{}", i.fault.word(), i.step)), case.duration(), case.segments.len());
     let file = CaseFile { property: p.name.to_string(), note, case: small };
-    let text = file.text(p, Some(&sf), &cargo_props(&["--case".into(), apex_evidence::slash(&path)]));
+    let text = file.text(p, Some(&sf), &cargo_props(&[vec!["--case".into(), apex_evidence::slash(&path)], o.car_args()].concat()));
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -136,7 +147,7 @@ fn schema_check(p: &Property, o: &Options, runs: &[Outcome], seconds: f64) -> Ch
     let source = |what: &str| Source::new(SourceKind::Policy, format!("tools/props/src/lib.rs#{}", p.name)).note(what.to_string());
     c.seconds = Some((seconds * 100.0).round() / 100.0);
     c.seed = Some(o.seed);
-    c.inputs = serde_json::json!({ "car": apex_props::CAR, "ground": "flat", "seeds": [o.seed, o.seed + o.cases - 1], "cases": o.cases, "assumes": p.assumes, "inject": o.inject.map(|i| format!("{}@{}", i.fault.word(), i.step)) });
+    c.inputs = serde_json::json!({ "car": o.car(), "ground": "flat", "seeds": [o.seed, o.seed + o.cases - 1], "cases": o.cases, "assumes": p.assumes, "inject": o.inject.map(|i| format!("{}@{}", i.fault.word(), i.step)) });
     c.metrics = vec![Metric::info("cases", Some(runs.len() as f64), "count"), Metric::info("outside the assumptions", Some(outside as f64), "count"), Metric::judged("failed", Some(failed.len() as f64), "count", Threshold::at_most(0.0, source("every case holds")))];
     if p.tolerance > 0.0 {
         c.metrics.push(Metric::judged("worst error", Some(worst), p.unit, Threshold::at_most(p.tolerance, source("the property's tolerance"))));
@@ -156,7 +167,7 @@ fn schema_check(p: &Property, o: &Options, runs: &[Outcome], seconds: f64) -> Ch
     };
     c.failure = (!failed.is_empty()).then(|| failed.iter().take(5).map(|r| format!("seed {}: {}", r.seed, r.written.as_ref().map_or_else(|| r.result.as_ref().err().map(|f| f.to_string()).unwrap_or_default(), |w| format!("{} (minimal case: {})", w.1, apex_evidence::slash(&w.0))))).collect::<Vec<_>>().join("\n"));
     c.rerun = Some(match failed.first().and_then(|r| r.written.as_ref()) {
-        Some(w) => cargo_props(&["--case".into(), apex_evidence::slash(&w.0)]),
+        Some(w) => cargo_props(&[vec!["--case".into(), apex_evidence::slash(&w.0)], o.car_args()].concat()),
         None => rerun(p, o, o.seed, o.cases),
     });
     c.settle(!failed.is_empty());
@@ -174,7 +185,7 @@ fn main() -> ExitCode {
         }
     };
     let data = Path::new("data");
-    let lab = match Lab::load(data) {
+    let lab = match Lab::load(data, o.car()) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("props: {e}");
@@ -245,11 +256,12 @@ fn main() -> ExitCode {
         }
         checks.push(schema_check(p, &o, &runs, secs));
     }
-    let config = serde_json::json!({ "properties": o.props.iter().map(|p| p.name).collect::<Vec<_>>(), "cases": o.cases, "seed": o.seed, "jobs": o.jobs, "inject": o.inject.map(|i| format!("{}@{}", i.fault.word(), i.step)), "shrink": o.shrink });
+    let config = serde_json::json!({ "properties": o.props.iter().map(|p| p.name).collect::<Vec<_>>(), "car": o.car(), "cases": o.cases, "seed": o.seed, "jobs": o.jobs, "inject": o.inject.map(|i| format!("{}@{}", i.fault.word(), i.step)), "shrink": o.shrink });
     let mut cmd = vec![o.props.iter().map(|p| p.name).collect::<Vec<_>>().join(","), "--cases".into(), o.cases.to_string(), "--seed".into(), o.seed.to_string()];
     if let Some(i) = o.inject {
         cmd.extend(["--inject".into(), format!("{}@{}", i.fault.word(), i.step)]);
     }
+    cmd.extend(o.car_args());
     let mut report = Report::new("props", cargo_props(&cmd), started_utc, (started.elapsed().as_secs_f64() * 10.0).round() / 10.0, config, Provenance::collect("main"), checks);
     let _ = std::fs::create_dir_all(&o.out);
     match apex_evidence::bundle::write(&mut report, Path::new("."), Path::new("out/evidence"), "props", apex_evidence::bundle::keep()) {

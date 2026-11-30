@@ -6,7 +6,7 @@ use super::cli::parsed;
 #[derive(Debug, Clone)]
 pub(crate) enum Action {
     List,
-    Run(runner::Batch),
+    Run(Box<runner::Batch>),
 }
 
 pub(crate) fn parse(args: &[String]) -> Result<Action, String> {
@@ -17,6 +17,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Action, String> {
     let mut set = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
     let mut inject = None;
+    let mut car = None;
     let data = scenario::default_data();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -34,6 +35,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Action, String> {
             "--trace" => trace = Some(PathBuf::from(value("a file or directory")?)),
             "--file" => files.push(PathBuf::from(value("a spec file (.toml)")?)),
             "--inject" => inject = Some(apex_vehicle::invariants::Inject::parse(value("KIND@STEP")?)?),
+            "--car" => car = Some(car_file(&data, value("a car file (cars/NAME.toml)")?)?),
             "--set" => {
                 let kv = value("KEY=VALUE")?;
                 let (k, v) = kv.split_once('=').ok_or(format!("--set {kv:?}: expected KEY=VALUE"))?;
@@ -67,7 +69,15 @@ pub(crate) fn parse(args: &[String]) -> Result<Action, String> {
         scenarios.push(s);
     }
     runner::check_set(&scenarios, &set)?;
-    Ok(Action::Run(runner::Batch { scenarios, seeds, jobs, set, trace, data, files, inject }))
+    Ok(Action::Run(Box::new(runner::Batch { scenarios, seeds, jobs, set, trace, data, files, inject, car })))
+}
+
+fn car_file(data: &std::path::Path, file: &str) -> Result<String, String> {
+    let file = file.replace('\\', "/");
+    match data.join(&file).is_file() {
+        true => Ok(file),
+        false => Err(format!("--car {file}: no such car file in {} (give it from there, cars/NAME.toml)", data.display())),
+    }
 }
 
 pub(crate) fn command(action: &Action) -> AnyResult<()> {
@@ -99,7 +109,7 @@ pub(crate) fn parse_campaign(args: &[String]) -> Result<CampaignAction, String> 
         };
     }
     let mut names: Option<&str> = None;
-    let mut o = campaign::Options { seeds: None, jobs: std::thread::available_parallelism().map_or(4, |n| n.get()), out: campaign::default_out(), data: data.clone() };
+    let mut o = campaign::Options { seeds: None, jobs: std::thread::available_parallelism().map_or(4, |n| n.get()), out: campaign::default_out(), data: data.clone(), car: None };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().map(String::as_str).filter(|v| !v.starts_with("--")).ok_or(format!("{a} needs {what}"));
@@ -113,6 +123,7 @@ pub(crate) fn parse_campaign(args: &[String]) -> Result<CampaignAction, String> 
             }
             "--jobs" => o.jobs = parsed::<usize>(a, value("a number of threads")?, "a number of threads")?.max(1),
             "--out" => o.out = PathBuf::from(value("a directory")?),
+            "--car" => o.car = Some(car_file(&data, value("a car file (cars/NAME.toml)")?)?),
             other if other.starts_with('-') => return Err(format!("unknown option {other:?} for drive campaign")),
             other if names.is_none() => names = Some(other),
             other => return Err(format!("unexpected argument {other:?}: give campaigns as one list, NAME,NAME")),

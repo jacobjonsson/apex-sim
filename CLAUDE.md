@@ -113,7 +113,7 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- audio [SECONDS]`: the car's
     sound to `out/audio/robot.wav` (or `audio FILE` for a replay)
   - `cargo run --release -p apex-drive -- scenario NAME|all|list
-    [--seeds N] [--jobs N] [--trace PATH] [--set KEY=VALUE]`: named
+    [--seeds N] [--jobs N] [--trace PATH] [--set KEY=VALUE] [--car FILE]`: named
     headless scenarios (barrier_hit_25, spin_recovery, and the TOML specs
     in `data/scenarios/`: ff1600_launch, ff1600_braking, ff1600_skidpad,
     ff1600_kerb; docs/SCENARIOS.md), each checked, scenarios x seeds on
@@ -133,7 +133,7 @@ We track the project in Linear, team **APE**
     and dry, each run twice and compared; a failing run
     leaves `<seed>.min.trace`
   - `cargo run --release -p apex-drive -- campaign NAME|all|list
-    [--seeds N]`: seeded sweeps of a scenario over `--set` values
+    [--seeds N] [--car FILE]`: seeded sweeps of a scenario over `--set` values
     (`data/campaigns/`, docs/SCENARIOS.md): per cell the incidents, laps
     and peak slip, the limit along the first sweep, and a `drive
     scenario ... --set` line for every run that was not clean, in
@@ -142,9 +142,10 @@ We track the project in Linear, team **APE**
   - `cargo run --release -p apex-drive -- tracks`: lists the track
     library (`data/tracks/library.toml`) and exits; touches no devices.
     `cargo test` checks every library track (loads, no self-overlap,
-    centreline on asphalt, 3 valid robot laps with lap 2 inside its
-    `robot_lap` window and lap 3 no slower, as the robot learns); a new
-    track needs a `robot_lap` entry
+    centreline on asphalt, 3 valid robot laps with lap 2 inside the
+    car's robot lap window and lap 3 no slower, as the robot learns); a
+    new track needs a `[[robot_lap]]` window in the targets file
+    (`data/targets/<car>.toml`) of every car that has windows
   - `cargo run --release -p apex-drive -- textures`: lists the
     photo-scanned texture sets (`data/textures/manifest.toml`) and
     whether they are in `data/raw/textures`; `textures standin` writes
@@ -160,7 +161,7 @@ We track the project in Linear, team **APE**
     `sheet DIR OUT`; `fixtures BASE NOW OUT` (two `drive fixtures`
     runs). Rects in pixels or fractions (`0.4,0.3,0.2,0.2`,
     `0,0,1,1`; `px` forces pixels)
-  - `cargo run --release -p apex-props -- run all [--cases N]`: property
+  - `cargo run --release -p apex-props -- run all [--cases N] [--car FILE]`: property
     and metamorphic tests of the car's physics (docs/PROPERTIES.md):
     seeded random cases on the flat proving ground, the invariants every
     step (finite state, physical bounds), mirror, translation, rotation,
@@ -183,7 +184,7 @@ We track the project in Linear, team **APE**
     look at the overlays (Read the PNGs) before trusting an import.
     `build TRACK --apply` writes into `data/`: the track, `.scenery.toml`,
     the far land and its entry in `data/tracks/library.toml` (a new entry
-    still needs a `robot_lap` window from `drive lap 3`), diagnostics in
+    still needs a robot lap window per car from `drive lap 3`), diagnostics in
     `out/track-import/<track>/`. Never `--apply` without Jacob's OK: it
     changes the FF1600 envelope's frozen track inputs (Zandvoort), and the
     other tracks' edits files hold proposals for him

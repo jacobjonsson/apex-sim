@@ -75,8 +75,8 @@ impl Entry {
         }
     }
 
-    fn block(&self, extra: &[&str]) -> String {
-        let mut b = format!(
+    fn block(&self) -> String {
+        format!(
             "[[track]]\nid = {}\nfile = {}\nname = {}\nlayout = {}\nlength_m = {}\ncountry = {}\nlocation = [{:.5}, {:.5}]\ntrue_north_deg = {:.2}\ntime_zone = {}\ncredits = {}\nlicence = {}\n",
             quote(&self.id),
             quote(&self.file),
@@ -90,12 +90,7 @@ impl Entry {
             quote(self.time_zone),
             quote(&self.credits),
             quote(&self.licence)
-        );
-        for l in extra {
-            b.push_str(l);
-            b.push('\n');
-        }
-        b
+        )
     }
 }
 
@@ -144,8 +139,7 @@ pub fn upsert(text: &str, entry: &Entry) -> Result<(String, Change), String> {
     let found = blocks.iter().position(|b| b.lines().any(|l| l.trim() == id_line));
     let change = match found {
         Some(k) => {
-            let kept: Vec<&str> = blocks[k].lines().filter(|l| l.trim_start().starts_with("robot_lap")).collect();
-            let new = entry.block(&kept);
+            let new = entry.block();
             if new == blocks[k] {
                 Change::Unchanged
             } else {
@@ -154,7 +148,7 @@ pub fn upsert(text: &str, entry: &Entry) -> Result<(String, Change), String> {
             }
         }
         None => {
-            blocks.push(entry.block(&[]));
+            blocks.push(entry.block());
             Change::Added
         }
     };
@@ -172,7 +166,7 @@ pub fn upsert(text: &str, entry: &Entry) -> Result<(String, Change), String> {
 mod tests {
     use super::*;
 
-    const LIB: &str = "# The track library.\n# (header comments)\n\n[[track]]\nid = \"club\"\nfile = \"tracks/club.toml\"\nname = \"Club\"\nlayout = \"Club\"\nlength_m = 1871\ncountry = \"--\"\ncredits = \"Original\"\nlicence = \"Ours\"\nrobot_lap = [57.71, 58.71] # measured 0:58.210\n\n[[track]]\nid = \"kent_indy\"\nfile = \"tracks/kent_indy.toml\"\nname = \"Brands Hatch\"\nlayout = \"Indy\"\nlength_m = 1900\ncountry = \"GB\"\ncredits = \"old\"\nlicence = \"old\"\nrobot_lap = [56.87, 57.87] # measured 0:57.373\n";
+    const LIB: &str = "# The track library.\n# (header comments)\n\n[[track]]\nid = \"club\"\nfile = \"tracks/club.toml\"\nname = \"Club\"\nlayout = \"Club\"\nlength_m = 1871\ncountry = \"--\"\ncredits = \"Original\"\nlicence = \"Ours\"\n\n[[track]]\nid = \"kent_indy\"\nfile = \"tracks/kent_indy.toml\"\nname = \"Brands Hatch\"\nlayout = \"Indy\"\nlength_m = 1900\ncountry = \"GB\"\ncredits = \"old\"\nlicence = \"old\"\n";
 
     const BRANDS: (f64, f64) = (557_450.4, 164_775.6);
 
@@ -193,7 +187,7 @@ mod tests {
         assert!(both.licence.contains("Terrain and intensity data"));
         assert!((both.location[0] - 51.357).abs() < 0.01 && (both.location[1] - 0.262).abs() < 0.01, "{:?}", both.location);
         assert!((both.true_north_deg + 1.77).abs() < 0.05, "{}", both.true_north_deg);
-        assert!(both.block(&[]).contains("\nlocation = [51.36023, 0.26009]\ntrue_north_deg = -1.77\ntime_zone = \"Europe/London\"\n"), "{}", both.block(&[]));
+        assert!(both.block().contains("\nlocation = [51.36023, 0.26009]\ntrue_north_deg = -1.77\ntime_zone = \"Europe/London\"\n"), "{}", both.block());
     }
 
     #[test]
@@ -202,9 +196,9 @@ mod tests {
         let (out, change) = upsert(LIB, &e).unwrap();
         assert_eq!(change, Change::Updated);
         assert!(out.starts_with("# The track library.\n# (header comments)\n\n[[track]]\nid = \"club\""));
-        assert!(out.contains("robot_lap = [57.71, 58.71] # measured 0:58.210\n\n[[track]]\nid = \"kent_indy\""));
+        assert!(out.contains("licence = \"Ours\"\n\n[[track]]\nid = \"kent_indy\""));
         assert!(out.contains("length_m = 1931\n") && !out.contains("credits = \"old\""));
-        assert!(out.ends_with("robot_lap = [56.87, 57.87] # measured 0:57.373\n"), "{out}");
+        assert!(out.ends_with(&e.block()), "{out}");
         let (again, change) = upsert(&out, &e).unwrap();
         assert_eq!((again.as_str(), change), (out.as_str(), Change::Unchanged));
         let new = Entry::new("kent_gp", "tracks/kent_gp.toml", &Info { layout: "Grand Prix".into(), ..info(None) }, 3903.0, &Sources::default(), BRANDS);

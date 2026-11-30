@@ -22,4 +22,4 @@ The robot drives `drive preview`, `drive lap`, the bench and the scenarios: the 
 
 ## Consequences
 
-Lap times from the racing robot move with every change to the car, its plan and its learning; the centreline robot's are a steadier reference for surface tests. The `robot_lap` windows in the track library are judged against the racing robot.
+Lap times from the racing robot move with every change to the car, its plan and its learning; the centreline robot's are a steadier reference for surface tests. The robot lap windows (`[[robot_lap]]` in each car's targets file) are judged against the racing robot.

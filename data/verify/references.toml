@@ -10,7 +10,8 @@
 #   path    the file, from the workspace root
 #   format  how a change is classified: perf_baseline (per machine, track
 #           and metric: tightened = a better number, loosened = a worse
-#           one accepted), robot_lap (per track window: narrower =
+#           one accepted), robot_lap (a directory of car target files,
+#           each car's [[robot_lap]] window per track: narrower =
 #           tightened, wider = loosened, moved = shifted), rust_items
 #           (the named items' text), file (any line), scenario_specs
 #           (a directory of scenario specs: each assertion's band, narrower
@@ -47,10 +48,10 @@ about = "how far each perf metric may drift from its baseline, and how busy the 
 
 [[reference]]
 id = "robot_lap_windows"
-path = "data/tracks/library.toml"
+path = "data/targets"
 format = "robot_lap"
 kind = "baseline"
-about = "where the robot's flying lap must land per track (`drive lap`, the track tests)"
+about = "where the robot's flying lap must land, per car and track ([[robot_lap]] in each car's targets file; `drive lap`, the track tests; APE-502)"
 
 [[reference]]
 id = "gpu_budget"

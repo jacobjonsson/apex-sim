@@ -12,7 +12,7 @@
 #
 # (OpenStreetMap data changes; the build prints the ways it chained, and
 # writes overlays, plots and a checklist to out/track-import/ to check.) A
-# new track in the library needs a robot_lap window from `drive lap 3`
+# new track in the library needs a robot lap window per car from `drive lap 3`
 # before `cargo test` passes.
 #
 # Chosen in the wizard: The 1A-V2 layout (5.770 km published: the full
