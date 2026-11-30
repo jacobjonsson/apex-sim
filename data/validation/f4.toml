@@ -2,11 +2,13 @@
 # --car f4`, tools/xtask/src/validation.rs; the format is
 # data/validation/ff1600.toml's).
 #
-# The F4 is a made-up car of the class: its bands are estimates (est) from
-# the shared spec sheet and the F4 class, so a value inside one is
-# plausible only, never validated. No band is reg or pub, so no [[trace]]
-# entry is needed: the registry (data/provenance/f4.toml, [[source]]) has
-# no F4 car to cite. A trace goes here when a band gets a real source.
+# The F4 is a made-up car of the class: its car bands are estimates (est)
+# from the shared spec sheet and the F4 class, so a value inside one is
+# plausible only, never validated. The one pub band, the lap at full grip
+# (data/targets/f4.toml: FIA F4 timing sheets at Zandvoort), names its
+# sources in text, not in the registry (data/provenance/f4.toml,
+# [[source]]), so it reads weakly sourced until they are registered and
+# traced here.
 #
 # [[behaviour]]: what the model does, and which of the envelope's metrics
 # speak for it (`*` matches anything). A behaviour is as validated as its
