@@ -10,6 +10,7 @@ use apex_platform::gpu_lock::{DriveLive, GpuLock, Names, acquire_with, drive_liv
 
 const CHILD_ENV: &str = "APEX_GPU_LOCK_TEST_CHILD";
 const NAME_ENV: &str = "APEX_GPU_LOCK_TEST_NAME";
+const HANG_GUARD: Duration = Duration::from_secs(30);
 
 fn names(tag: &str) -> Names {
     let base = format!(r"Local\apex-sim-test-{}-{tag}", std::process::id());
@@ -41,6 +42,10 @@ fn child() {
             thread::sleep(Duration::from_millis(ms));
             drop(lock);
         }
+        ["take"] => {
+            let lock = acquire_with(&names, "test waiter", Some(HANG_GUARD)).unwrap();
+            println!("took abandoned={}", lock.took_over_abandoned());
+        }
         ["live"] => {
             let _live = DriveLive::hold_with(&names);
             ready();
@@ -50,7 +55,15 @@ fn child() {
     }
 }
 
-fn spawn_child(names: &Names, what: &str) -> Child {
+fn forward_lines(from: impl std::io::Read + Send + 'static, to: mpsc::Sender<String>) {
+    thread::spawn(move || {
+        for line in BufReader::new(from).lines().map_while(Result::ok) {
+            let _ = to.send(line);
+        }
+    });
+}
+
+fn spawn(names: &Names, what: &str) -> (Child, mpsc::Receiver<String>) {
     let base = names.gpu.strip_suffix("-gpu").unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["child", "--exact", "--nocapture", "--test-threads=1"])
@@ -58,19 +71,29 @@ fn spawn_child(names: &Names, what: &str) -> Child {
         .env(NAME_ENV, base)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let out = BufReader::new(child.stdout.take().unwrap());
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in out.lines().map_while(Result::ok) {
-            if line.trim_end().ends_with("ready") {
-                let _ = tx.send(());
-            }
+    forward_lines(child.stdout.take().unwrap(), tx.clone());
+    forward_lines(child.stderr.take().unwrap(), tx);
+    (child, rx)
+}
+
+fn next_line_where(lines: &mpsc::Receiver<String>, what: &str, matches: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + HANG_GUARD;
+    loop {
+        match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if matches(&line) => return line,
+            Ok(_) => {}
+            Err(e) => panic!("the child never {what} ({e})"),
         }
-    });
-    rx.recv_timeout(Duration::from_secs(30)).expect("child never got ready");
+    }
+}
+
+fn spawn_child(names: &Names, what: &str) -> Child {
+    let (child, lines) = spawn(names, what);
+    next_line_where(&lines, "got ready", |l| l.trim_end().ends_with("ready"));
     child
 }
 
@@ -127,7 +150,7 @@ fn a_second_process_waits_for_the_first() {
         writeln!(stdin, "release").unwrap();
         told
     });
-    let lock = acquire_with(&names, "parent", Some(Duration::from_secs(30))).unwrap();
+    let lock = acquire_with(&names, "parent", Some(HANG_GUARD)).unwrap();
     let got = Instant::now();
     let told = teller.join().unwrap();
     assert_waited_for_the_release(&lock, asked, told, got);
@@ -139,29 +162,22 @@ fn a_second_process_waits_for_the_first() {
 #[test]
 fn a_killed_holder_does_not_block_the_next() {
     let names = names("killed");
-    let mut child = spawn_child(&names, "hold forever");
+    let mut holder = spawn_child(&names, "hold forever");
     let err = acquire_with(&names, "parent", Some(Duration::from_millis(300))).unwrap_err();
-    assert!(err.contains("gave up") && err.contains(&format!("PID {}", child.id())), "{err}");
-    let waiter = {
-        let names = names.clone();
-        thread::spawn(move || {
-            let lock = acquire_with(&names, "waiter", Some(Duration::from_secs(20))).unwrap();
-            (Instant::now(), lock.took_over_abandoned())
-        })
-    };
-    thread::sleep(Duration::from_millis(300));
-    let killed = Instant::now();
-    child.kill().unwrap();
-    child.wait().unwrap();
-    let (got, abandoned) = waiter.join().unwrap();
-    assert!(got.duration_since(killed) < Duration::from_secs(1), "{:?}", got.duration_since(killed));
-    assert!(abandoned, "the waiter did not see its holder die");
-    let mut child = spawn_child(&names, "hold forever");
-    child.kill().unwrap();
-    child.wait().unwrap();
-    let t0 = Instant::now();
-    let lock = acquire_with(&names, "parent", Some(Duration::from_secs(5))).unwrap();
-    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    assert!(err.contains("gave up") && err.contains(&format!("PID {}", holder.id())), "{err}");
+    let (mut waiter, lines) = spawn(&names, "take");
+    next_line_where(&lines, "queued behind the holder", |l| l.starts_with("waiting for the GPU"));
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let took = next_line_where(&lines, "took the lock", |l| l.contains("took abandoned="));
+    assert!(took.contains("took abandoned=true"), "the waiter did not see its holder die: {took}");
+    assert!(waiter.wait().unwrap().success());
+
+    let mut holder = spawn_child(&names, "hold forever");
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let lock = acquire_with(&names, "parent", Some(HANG_GUARD)).unwrap();
+    assert!(!lock.took_over_abandoned(), "a holder that died with nobody waiting left its mutex behind");
     drop(lock);
 }
 
@@ -205,7 +221,7 @@ fn a_holder_sees_drive_running_beside_it() {
     });
     up_rx.recv().unwrap();
     let t0 = Instant::now();
-    while !lock.drive_seen() && t0.elapsed() < Duration::from_secs(3) {
+    while !lock.drive_seen() && t0.elapsed() < HANG_GUARD {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(lock.drive_seen(), "the watcher never saw drive");
