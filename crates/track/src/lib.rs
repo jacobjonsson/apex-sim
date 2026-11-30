@@ -21,7 +21,7 @@ pub mod validate;
 pub use library::{Selection, TrackEntry, TrackLibrary};
 pub use runoff::{Runoff, RunoffProfile};
 pub use min_time::Refinement;
-pub use racing_line::{AxleGrip, GripLimits, RacingLine, Scrub, SpeedProfile, SCRUB_POINTS};
+pub use racing_line::{AxleGrip, Fade, GripLimits, RacingLine, Scrub, SpeedProfile, FADE_POINTS, SCRUB_POINTS};
 pub use region::GroundRegion;
 pub use scenery::Scenery;
 pub use terrain::{HEIGHTMAP_FADE, Terrain};

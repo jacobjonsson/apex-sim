@@ -32,6 +32,7 @@ pub struct GripLimits {
     pub transfer: f64,
     pub brake_front: Option<f64>,
     pub scrub: Scrub,
+    pub fade: Fade,
 }
 
 pub const SCRUB_POINTS: usize = 11;
@@ -55,6 +56,36 @@ impl Scrub {
         let i = (x.floor() as usize).min(SCRUB_POINTS - 2);
         let slip = self.slip[i] + (x - i as f64) * (self.slip[i + 1] - self.slip[i]);
         slip + self.rolling[0] + self.rolling[1] * v * v
+    }
+}
+
+pub const FADE_POINTS: usize = 5;
+pub const FADE_FROM: f64 = 20.0;
+pub const FADE_STEP: f64 = 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fade {
+    pub at: [f64; FADE_POINTS],
+}
+
+impl Fade {
+    pub const NONE: Self = Self { at: [1.0; FADE_POINTS] };
+
+    pub fn speed(k: usize) -> f64 {
+        FADE_FROM + FADE_STEP * k as f64
+    }
+
+    pub fn of(&self, v: f64) -> f64 {
+        let last = (FADE_POINTS - 1) as f64;
+        let x = ((v - FADE_FROM) / FADE_STEP).clamp(0.0, last);
+        let i = (x.floor() as usize).min(FADE_POINTS - 2);
+        self.at[i] + (x - i as f64) * (self.at[i + 1] - self.at[i])
+    }
+}
+
+impl Default for Fade {
+    fn default() -> Self {
+        Self::NONE
     }
 }
 
@@ -84,7 +115,7 @@ fn bank_into(line: &RacingLine, i: usize) -> f64 {
 impl GripLimits {
     pub fn uniform(lateral: f64, braking: f64, traction: f64, top_speed: f64, downforce: f64) -> Self {
         let axle = AxleGrip { downforce, ..AxleGrip::PLAIN };
-        Self { lateral, braking, traction, top_speed, front: axle, rear: axle, weight_front: 0.5, drive_front: 0.0, crest: 1.0, transfer: 0.0, brake_front: None, scrub: Scrub::NONE }
+        Self { lateral, braking, traction, top_speed, front: axle, rear: axle, weight_front: 0.5, drive_front: 0.0, crest: 1.0, transfer: 0.0, brake_front: None, scrub: Scrub::NONE, fade: Fade::NONE }
     }
 
     pub fn loads(&self, line: &RacingLine, i: usize, v: f64) -> [f64; 2] {
@@ -96,10 +127,15 @@ impl GripLimits {
         [self.front, self.rear].map(|a| (body + a.downforce_at(v) / GRAVITY).max(MIN_LOAD))
     }
 
+    pub fn lateral_of(&self, v: f64) -> f64 {
+        self.lateral * self.fade.of(v)
+    }
+
     pub fn lateral_at(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
         let [f, r] = self.loads(line, i, v);
         let into = bank_into(line, i);
-        ((self.lateral * self.front.grip(f).min(self.rear.grip(r)) + GRAVITY * into.psin()) / into.pcos()).max(MIN_LOAD * self.lateral)
+        let mu = self.lateral_of(v);
+        ((mu * self.front.grip(f).min(self.rear.grip(r)) + GRAVITY * into.psin()) / into.pcos()).max(MIN_LOAD * mu)
     }
 
     fn demand(&self, line: &RacingLine, i: usize, v: f64) -> f64 {
@@ -113,11 +149,12 @@ impl GripLimits {
         [(f - moved / self.weight_front).max(MIN_LOAD), (r + moved / (1.0 - self.weight_front)).max(MIN_LOAD)]
     }
 
-    fn left(&self, loads: [f64; 2], ay: f64) -> Option<[f64; 2]> {
+    fn left(&self, loads: [f64; 2], ay: f64, v: f64) -> Option<[f64; 2]> {
+        let mu = self.lateral_of(v);
         let mut out = [0.0; 2];
         for (k, axle) in [self.front, self.rear].iter().enumerate() {
             let grip = axle.grip(loads[k]);
-            let used = ay / (self.lateral * grip);
+            let used = ay / (mu * grip);
             if used > 1.0 + 1e-9 {
                 return None;
             }
@@ -149,7 +186,7 @@ impl GripLimits {
         let ay = self.demand(line, i, v);
         let wf = self.weight_front;
         Self::largest(4.0 * self.braking, |b| {
-            self.left(self.loads_at(line, i, v, -b), ay).is_some_and(|[f, r]| match self.brake_front {
+            self.left(self.loads_at(line, i, v, -b), ay, v).is_some_and(|[f, r]| match self.brake_front {
                 Some(bf) => bf * b <= self.braking * wf * f && (1.0 - bf) * b <= self.braking * (1.0 - wf) * r,
                 None => b <= self.braking * (wf * f + (1.0 - wf) * r),
             })
@@ -160,7 +197,7 @@ impl GripLimits {
         let ay = self.demand(line, i, v);
         let df = self.drive_front;
         Self::largest(4.0 * self.traction, |a| {
-            self.left(self.loads_at(line, i, v, a), ay).is_some_and(|[f, r]| a <= self.traction * (df * f + (1.0 - df) * r))
+            self.left(self.loads_at(line, i, v, a), ay, v).is_some_and(|[f, r]| a <= self.traction * (df * f + (1.0 - df) * r))
         })
     }
 
@@ -170,7 +207,7 @@ impl GripLimits {
             return 0.0;
         }
         let [f, r] = self.loads(line, i, v);
-        let held = self.lateral * self.front.grip(f).min(self.rear.grip(r));
+        let held = self.lateral_of(v) * self.front.grip(f).min(self.rear.grip(r));
         demand * self.scrub.per_lateral(demand / held.max(1e-9), v)
     }
 
@@ -641,6 +678,24 @@ mod tests {
         let forward = GripLimits { brake_front: Some(0.7), ..g }.braking_at(&straight, 0, 20.0);
         assert!((matched - ideal).abs() < 0.01 * ideal, "matched {matched} vs ideal {ideal}");
         assert!(forward < 0.95 * ideal, "too far forward {forward} vs {ideal}");
+    }
+
+    #[test]
+    fn a_grip_fade_lowers_only_the_fast_corners() {
+        let fade = Fade { at: [1.0, 1.0, 0.98, 0.96, 0.94] };
+        assert_eq!(fade.of(10.0), 1.0);
+        assert!((fade.of(45.0) - 0.97).abs() < 1e-12);
+        assert_eq!(fade.of(90.0), 0.94);
+        let d = AxleGrip { downforce: 0.001, ..AxleGrip::PLAIN };
+        let plain = GripLimits { top_speed: 120.0, front: d, rear: d, ..grip(1.3) };
+        let faded = GripLimits { fade, ..plain };
+        let speed = |g: &GripLimits, r: f64| ring(r).speed_profile(g, |_| 50.0, |_| 0.0).speed[0];
+        let (slow, fast) = (40.0, 400.0);
+        assert!(speed(&plain, slow) < 25.0 && (speed(&faded, slow) - speed(&plain, slow)).abs() < 1e-9, "a slow corner keeps its speed");
+        let (v, v_faded) = (speed(&plain, fast), speed(&faded, fast));
+        assert!(v > 60.0 && v_faded < v, "fast corner {v_faded} against {v}");
+        let held = |g: &GripLimits, v: f64| g.lateral_of(v) * g.front.grip(1.0 + g.front.downforce_at(v) / GRAVITY);
+        assert!((v_faded * v_faded / fast - held(&faded, v_faded)).abs() < 1e-6, "the faded grip holds the corner");
     }
 
     #[test]

@@ -38,16 +38,16 @@ source = "2023 Historic Monoposto Racing, Zandvoort GP 4259 m, FF1600 Division 3
 
 [[robot_lap]]
 track = "zandvoort"
-lap_s = [118.06, 119.06] # measured 1:58.561 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 1:58.604 before)
+lap_s = [117.93, 118.93] # measured 1:58.436 (APE-523: the robot brakes at the plan's point on a straight, level road and the plan's grip at speed follows the car's at its full grip; 1:58.561 before)
 
 [[robot_lap]]
 track = "magny_cours"
-lap_s = [125.37, 126.37] # measured 2:05.866 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 2:05.641 before)
+lap_s = [125.24, 126.24] # measured 2:05.747 (APE-523: the robot brakes at the plan's point on a straight, level road and the plan's grip at speed follows the car's at its full grip; 2:05.866 before)
 
 [[robot_lap]]
 track = "nurburgring_gp"
-lap_s = [142.94, 143.94] # measured 2:23.440 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 2:23.513 before)
+lap_s = [142.84, 143.84] # measured 2:23.346 (APE-523: the robot brakes at the plan's point on a straight, level road and the plan's grip at speed follows the car's at its full grip; 2:23.440 before)
 
 [[robot_lap]]
 track = "paul_ricard"
-lap_s = [150.81, 151.81] # measured 2:31.305 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 2:31.270 before)
+lap_s = [150.62, 151.62] # measured 2:31.121 (APE-523: the robot brakes at the plan's point on a straight, level road and the plan's grip at speed follows the car's at its full grip; 2:31.305 before)

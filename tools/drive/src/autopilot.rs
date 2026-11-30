@@ -3,7 +3,7 @@ use crate::learn::{Learning, Sight};
 use crate::replay::CarInputs;
 use crate::trace::{self, Slot, What};
 use apex_core::math::Vec3;
-use apex_track::{AxleGrip, GripLimits, RacingLine, Refinement, Scrub, SpeedProfile, Track, SCRUB_POINTS};
+use apex_track::{AxleGrip, Fade, GripLimits, RacingLine, Refinement, Scrub, SpeedProfile, Track, FADE_POINTS, SCRUB_POINTS};
 use apex_vehicle::{Car, CarDefinition, CarOutput, Controls, DriveLayout, GRAVITY};
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +32,7 @@ pub struct CarFeel {
     pub drive: Arc<[f64]>,
     pub grip: f64,
     pub scrub: [f64; SCRUB_POINTS],
+    pub fade: [f64; FADE_POINTS],
 }
 
 const FEEL_SPEED: f64 = 20.0;
@@ -47,13 +48,15 @@ impl CarFeel {
         let static_front = 0.5 * def.params.mass.mass * GRAVITY * def.params.mass.weight_front;
         let ramp = apex_vehicle::validation::ramp_steer(def);
         let grip = ramp.max_ay;
+        let growth = downforce_growth(def);
         let feel = Self {
             understeer: understeer_gradient(def, deg_per_g_to_rad_per_accel(ramp.understeer_gradient)),
-            growth: downforce_growth(def),
+            growth,
             front_peak_slip: peak_slip(&def.front_tire, static_front),
             drive: drive_curve(def).into(),
             grip,
             scrub: scrub_curve(def, grip),
+            fade: grip_fade(def, growth, grip),
         };
         MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((key, feel.clone()));
         feel
@@ -170,6 +173,31 @@ fn slip_at_share(seen: &[(f64, f64)], share: f64) -> f64 {
     let ((u0, a0), (u1, a1)) = (seen[k - 1], seen[k]);
     let along = if u1 > u0 { (share - u0) / (u1 - u0) } else { 1.0 };
     (a0 + along * (a1 - a0)).max(0.0)
+}
+
+fn grip_fade(def: &CarDefinition, growth: [f64; 2], grip: f64) -> [f64; FADE_POINTS] {
+    let [front, rear] = axles(def, growth, def.params.mass.mass);
+    let planned = |v: f64| {
+        let [f, r] = [front, rear].map(|a| 1.0 + a.downforce_at(v) / GRAVITY);
+        front.grip(f).min(rear.grip(r))
+    };
+    let base = Fade::speed(0);
+    std::array::from_fn(|k| {
+        let v = Fade::speed(k);
+        let held = if k == 0 { grip } else { apex_vehicle::validation::ramp_steer_at(Car::new(def.clone()), v).max_ay };
+        (held / grip / (planned(v) / planned(base))).min(1.0)
+    })
+}
+
+fn axles(def: &CarDefinition, growth: [f64; 2], m: f64) -> [AxleGrip; 2] {
+    let p = &def.params;
+    let wf = p.mass.weight_front;
+    let axle = |area: f64, growth: f64, share: f64, tire: &apex_tire::Tire| AxleGrip {
+        downforce: 0.5 * AIR_DENSITY * area / (m * share),
+        growth,
+        sensitivity: load_sensitivity(tire, 0.5 * m * GRAVITY * share),
+    };
+    [axle(p.aero.downforce_front, growth[0], wf, &def.front_tire), axle(p.aero.downforce_rear, growth[1], 1.0 - wf, &def.rear_tire)]
 }
 
 fn hysteresis_drag(def: &CarDefinition) -> [f64; 2] {
@@ -289,13 +317,7 @@ impl Plan {
         let p = &def.params;
         let m = mass;
         let wf = p.mass.weight_front;
-        let axle = |area: f64, growth: f64, share: f64, tire: &apex_tire::Tire| AxleGrip {
-            downforce: 0.5 * AIR_DENSITY * area / (m * share),
-            growth,
-            sensitivity: load_sensitivity(tire, 0.5 * m * GRAVITY * share),
-        };
-        let front = axle(p.aero.downforce_front, feel.growth[0], wf, &def.front_tire);
-        let rear = axle(p.aero.downforce_rear, feel.growth[1], 1.0 - wf, &def.rear_tire);
+        let [front, rear] = axles(def, feel.growth, m);
         let heavier = m / p.mass.mass - 1.0;
         let mu = pace_g * GRAVITY * (1.0 + (wf * front.sensitivity + (1.0 - wf) * rear.sensitivity) * heavier);
         let (traction, drive_front) = match p.layout() {
@@ -309,7 +331,7 @@ impl Plan {
         let true_share = pace_g / feel.grip;
         let felt = Scrub { slip: feel.scrub, rolling: [0.0; 2] };
         let scrub = Scrub { slip: std::array::from_fn(|k| felt.per_lateral(true_share * k as f64 / (SCRUB_POINTS - 1) as f64, 0.0)), rolling: hysteresis_drag(def) };
-        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, front, rear, weight_front: wf, drive_front, crest: CREST, transfer: p.mass.cg_height / p.geometry.wheelbase, brake_front: Some(p.brakes.front_bias()), scrub };
+        let grip = GripLimits { lateral: mu, braking: mu, traction, top_speed, front, rear, weight_front: wf, drive_front, crest: CREST, transfer: p.mass.cg_height / p.geometry.wheelbase, brake_front: Some(p.brakes.front_bias()), scrub, fade: Fade { at: feel.fade.map(|f| (f * feel.grip / pace_g).min(1.0)) } };
         with(&grip, &power, &drag)
     }
 
@@ -322,6 +344,23 @@ impl Plan {
             }
             _ => (v, a),
         }
+    }
+
+    pub fn feed_at(&self, u: f64, per_second: f64, fuel: Option<f64>) -> f64 {
+        let (_, ahead) = self.speed_at(u + FEED_LEAD * per_second, fuel);
+        let (_, onset) = self.speed_at(u + BRAKE_LEAD * per_second, fuel);
+        if ahead < 0.0 && onset >= 0.0 && self.straight_and_level(u + BRAKE_LEAD * per_second, u + FEED_LEAD * per_second) { onset } else { ahead }
+    }
+
+    fn straight_and_level(&self, from: f64, to: f64) -> bool {
+        let n = self.profile.speed.len();
+        (from.floor() as i64..=to.ceil() as i64).all(|k| {
+            let i = k.rem_euclid(n as i64) as usize;
+            let v = self.profile.speed[i];
+            let lateral = v * v * self.line.curvature[i].abs() / self.grip.lateral_at(&self.line, i, v).max(1e-9);
+            let lift = v * v * self.line.vertical_curvature[i].abs() / GRAVITY;
+            lateral < STRAIGHT_BRAKING && lift < LEVEL_BRAKING
+        })
     }
 
     pub fn predicted_lap(&self) -> f64 {
@@ -582,7 +621,7 @@ impl Autopilot {
         let steering_wheel_angle = self.steer;
 
         let (v_plan, _) = plan.speed_at(u + SPEED_LEAD * speed / ds, car.fuel());
-        let (_, a_plan) = plan.speed_at(u + FEED_LEAD * speed / ds, car.fuel());
+        let a_plan = plan.feed_at(u, speed / ds, car.fuel());
         let learned = self.learning.factor_at(loc.s + SPEED_LEAD * speed);
         let target = v_plan * learned;
         let a_ff = a_plan.min(-0.0);
@@ -888,6 +927,9 @@ const LEAD: f64 = 0.12;
 const HAND: f64 = 0.03;
 const SPEED_LEAD: f64 = 0.08;
 const FEED_LEAD: f64 = 0.3;
+const BRAKE_LEAD: f64 = 0.05;
+const STRAIGHT_BRAKING: f64 = 0.3;
+const LEVEL_BRAKING: f64 = 0.3;
 const SLOW_IN_BRAKING: f64 = 5.0;
 
 fn shift(inputs: &mut impl CarInputs, last: &CarOutput, throttle: f64, brake: f64) {
@@ -978,6 +1020,7 @@ mod traction_tests {
         assert!((2f64.to_radians()..10f64.to_radians()).contains(&ff.front_peak_slip), "{ff:?}");
         assert!((0.025..0.032).contains(&ff.scrub[6]), "{ff:?}");
         assert!(ff.scrub.windows(2).all(|w| w[1] > w[0]) && ff.scrub[10] > 2.0 * ff.scrub[6], "{ff:?}");
+        assert!(ff.fade[0] == 1.0 && ff.fade.iter().all(|&f| (0.9..=1.0).contains(&f)) && ff.fade[4] < 0.99, "{ff:?}");
     }
 
     #[test]
@@ -1413,6 +1456,69 @@ mod racing_tests {
         let track = Arc::new(Track::load(&data, "tracks/zandvoort.toml").expect("track"));
         let def = CarDefinition::load(&data, "cars/ff1600_placeholder.toml").expect("car");
         (track, def)
+    }
+
+    #[test]
+    fn braking_over_a_bump_is_still_fed_early() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let track = Track::load(&data, "tracks/nurburgring_gp.toml").unwrap();
+        let def = CarDefinition::load(&data, "cars/f4.toml").unwrap();
+        let plan = Plan::new(&track, &def, Autopilot::grip_of(&def), RACING_MARGIN);
+        let n = plan.profile.speed.len();
+        let ds = track.length() / n as f64;
+        let a = &plan.profile.accel;
+        let i = ((3000.0 / ds) as usize..(3150.0 / ds) as usize).find(|&i| a[i - 1] >= 0.0 && a[i] < -5.0).expect("the braking point before the chicane");
+        let lift = (i..i + (10.0 / ds) as usize).map(|k| plan.profile.speed[k].powi(2) * plan.line.vertical_curvature[k].abs() / GRAVITY).fold(0.0, f64::max);
+        let per_second = plan.profile.speed[i] / ds;
+        let before = plan.feed_at(i as f64 - 0.2 * per_second, per_second, None);
+        println!("s = {:.0} m: the plan brakes at {:.1} m/s^2 over a bump of {lift:.2} g; fed {before:.1} m/s^2 0.2 s before", i as f64 * ds, a[i]);
+        assert!(lift > LEVEL_BRAKING && before < -1.0, "lift {lift}, fed {before}");
+    }
+
+    #[test]
+    fn braking_on_a_straight_starts_at_the_plans_own_point() {
+        let (track, def) = venue();
+        let plan = Plan::new(&track, &def, Autopilot::grip_of(&def), RACING_MARGIN);
+        let n = plan.profile.speed.len();
+        let ds = track.length() / n as f64;
+        let a = &plan.profile.accel;
+        let (mut straight, mut turning) = (Vec::new(), Vec::new());
+        for i in 1..n {
+            let hard = (i..i + (30.0 / ds) as usize).any(|k| a[k % n] < -5.0);
+            if !(a[i - 1] >= 0.0 && a[i] < 0.0 && hard) {
+                continue;
+            }
+            let per_second = plan.profile.speed[i] / ds;
+            let before = plan.feed_at(i as f64 - 0.2 * per_second, per_second, None);
+            let after = plan.feed_at(i as f64 + 0.03 * per_second, per_second, None);
+            assert!(after < -1.0, "s = {:.0} m: {after} m/s^2 just past the plan's braking point", i as f64 * ds);
+            if before >= 0.0 { straight.push(i as f64 * ds) } else { turning.push(i as f64 * ds) }
+        }
+        println!("braking at the plan's point at s = {straight:?} m, fed {FEED_LEAD} s early at {turning:?} m");
+        assert!(straight.len() >= 2 && !turning.is_empty(), "straight {straight:?}, turning {turning:?}");
+    }
+
+    #[test]
+    fn at_the_full_grip_the_plan_corners_at_speed_as_the_car_holds() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let def = CarDefinition::load(&data, "cars/f4.toml").unwrap();
+        let feel = CarFeel::of(&def);
+        let planned = |pace: f64, v: f64| {
+            Plan::limits(&def, pace, &feel, def.params.mass.mass, |g, _, _| {
+                let [f, r] = [g.front, g.rear].map(|a| 1.0 + a.downforce_at(v) / GRAVITY);
+                g.lateral_of(v) * g.front.grip(f).min(g.rear.grip(r))
+            })
+        };
+        let held = |v: f64| apex_vehicle::validation::ramp_steer_at(Car::new(def.clone()), v).max_ay;
+        println!("F4 fade {:?}", feel.fade);
+        assert!(feel.fade[0] == 1.0 && feel.fade[3] < 0.995 && feel.fade.iter().all(|&f| f <= 1.0), "{:?}", feel.fade);
+        for v in [40.0, 50.0] {
+            let (plan, car) = (planned(feel.grip, v) / planned(feel.grip, FEEL_SPEED), held(v) / held(FEEL_SPEED));
+            println!("{v} m/s: plan {plan:.4}, car {car:.4} of their grip at {FEEL_SPEED} m/s");
+            assert!((plan - car).abs() < 1e-3, "{v} m/s: plan {plan:.4} against the car's {car:.4}");
+        }
+        let unfaded = Plan::limits(&def, Autopilot::RACING_PACE, &feel, def.params.mass.mass, |g, _, _| g.fade);
+        assert_eq!(unfaded, Fade::NONE, "at the reference pace the car holds more than the plan asks");
     }
 
     #[test]
