@@ -1,9 +1,11 @@
-# The F4's standing start on Zandvoort's main straight (APE-509), as
-# ff1600_launch: full throttle on the automatic clutch, upshifts 300 rpm
-# short of its 6750 rpm limiter (6450 rpm, as the chassis rig's 0-100 km/h,
-# validation::upshift_rpm), the steering holding the centreline.
+# The F4's standing start on Zandvoort's main straight (APE-509), driven
+# by the reference robot on the automatic clutch, its throttle and shifts
+# its own. Not ff1600_launch's flat-out timeline: in 1st the F4's full boost
+# puts ~7 kN through the rears against ~6 kN of grip, so full throttle
+# spins the warm slicks at 50 km/h as the boost arrives (1.1 s) and the car
+# turns round into the wall, as a driver who floors it would.
 name = "f4_launch"
-about = "F4 standing start, full throttle, upshifts at 6450 rpm, 20 m into Zandvoort's main straight: 0-100 km/h"
+about = "F4 standing start by the robot, 20 m into Zandvoort's main straight: 0-100 km/h"
 car = "cars/f4.toml"
 track = "zandvoort"
 limit = 15.0
@@ -16,9 +18,7 @@ speed = 0.0
 
 [[input]]
 t = 0.0
-throttle = 1.0
-lane = "centre"
-shift_up_rpm = 6450.0
+robot = true
 
 [stop]
 when = "speed_kmh >= 120"
@@ -42,13 +42,13 @@ source = "estimated"
 note = "reported, not judged"
 
 [[assert]]
-name = "drives straight"
+name = "no slide"
 metric = "max"
-channel = "abs_offset"
-max = 0.5
-unit = "m"
+channel = "abs_slip"
+max = 3.0
+unit = "deg"
 source = "policy"
-note = "the lane holder keeps a launch within half a metre of the centreline"
+note = "a launch on the throttle the rears can take does not slide the car"
 
 [[assert]]
 name = "no spin"

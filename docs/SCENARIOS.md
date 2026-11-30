@@ -32,8 +32,8 @@ the band's source.
 | `ff1600_skidpad` | a 40 m skidpad (`data/scenarios/tracks/skidpad.toml`), speed rising until the car runs wide | 1.2..1.5 g [est] |
 | `ff1600_kerb` | Tarzan at 80 % of the robot's speed, the right wheels 0.4 m onto the raised apex kerb | rides it, upright, < 0.05 s on the grass, no spin [policy] |
 | `ff1600_rollover` | dropped on its roof on the main straight at 5 m/s, full throttle, the robot from 1 s (APE-484) | rear wheels <= 10 N and no faster than dropped on its roof, the robot off the pedals with no spin recovery, <= 4 s on its roof, righted by the marshal [policy] |
-| `f4_launch` | the F4's standing start, as `ff1600_launch`, upshifts at 6450 rpm (300 short of its limiter) (APE-509) | 0-100 km/h 3.3..4.5 s [est] |
-| `f4_braking` | the F4 at 100 km/h for 1 s, then its best constant pedal (0.80) to a stop | 20.5..26 m [est], mean 90-20 km/h -1.85..-1.5 g [est] |
+| `f4_launch` | the F4's standing start, the robot on the pedals and paddles (flat out in 1st its full boost spins the rears) (APE-509) | 0-100 km/h 3.3..4.5 s [est], no slide over 3 deg, no spin [policy] |
+| `f4_braking` | the F4 at 100 km/h for 1 s (the hold asks 28.0 m/s), then its best constant pedal (0.80) to a stop | 20.5..26 m [est], mean 90-20 km/h -1.85..-1.5 g [est] |
 | `f4_skidpad` | the F4 on the 40 m skidpad, the speed rising to 30 m/s | 1.4..1.75 g [est] |
 | `f4_kerb` | the F4 through Tarzan at 80 % of its robot's speed, the right wheels 0.4 m onto the apex kerb | rides it, upright, < 0.05 s on the grass, no spin [policy] |
 | `wall_burnout` | into the fence after the back straight, held at full throttle: the inside rear spins at the limiter | tire surface <= 300 degC pinned (from 30 s), <= 320 degC through the spin [est] (APE-369) |
