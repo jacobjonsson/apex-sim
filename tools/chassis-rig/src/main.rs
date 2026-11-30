@@ -219,8 +219,8 @@ fn driver_aids(def: &CarDefinition) {
     println!("  the same at 360 Hz: {:.2} m, ABS {:.1} cycles/s", slow.braking.distance, slow.cycle_hz);
     println!(
         "  0-100 km/h, full throttle: {:.2} s aids on, {:.2} s off",
-        validation::acceleration_with(with(DriverAids::default()), 100.0, 6500.0),
-        validation::acceleration_with(with(off), 100.0, 6500.0)
+        validation::acceleration_with(with(DriverAids::default()), 100.0, validation::upshift_rpm(def)),
+        validation::acceleration_with(with(off), 100.0, validation::upshift_rpm(def))
     );
     println!("  split-friction stop from 100 km/h, 1.0 left / 0.3 right:");
     let abs_only = DriverAids { abs: true, tc: false, esc: false };
@@ -252,7 +252,7 @@ fn driver_aids(def: &CarDefinition) {
 fn torque_steer(def: &CarDefinition) {
     let p = &def.params;
     let Some(cv) = p.front.cv_joints.filter(|_| p.layout().drives(0)) else { return };
-    let shift = p.engine.rev_limit_rpm - 300.0;
+    let shift = validation::upshift_rpm(def);
     let rest = settled(def);
     let angles = [FL, FR].map(|i| rest.corners[i].half_shaft.unwrap_or_default());
     let radius = def.front_tire.loaded_radius(def.static_load(true));
@@ -849,7 +849,7 @@ fn braking(mut car: Car) -> Recorder {
 }
 
 fn acceleration(mut car: Car) -> Recorder {
-    let shift_rpm = car.definition().params.engine.rev_limit_rpm - 300.0;
+    let shift_rpm = validation::upshift_rpm(car.definition());
     let dt = FixedStep::from_rate_hz(PHYSICS_HZ, 1).dt();
     let layout = car.definition().params.layout();
     let driven = layout.corners();

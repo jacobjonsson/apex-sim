@@ -82,6 +82,7 @@ pub struct Suite {
     pub braking: Vec<Sample>,
     pub braking_pedal: f64,
     pub acceleration: Vec<Sample>,
+    pub upshift_rpm: f64,
     pub tires: Option<TireCurves>,
     pub static_front_share: f64,
     pub values: Vec<Value>,
@@ -135,7 +136,7 @@ pub fn run(def: &CarDefinition) -> Suite {
     let squat = ratio_of_means(drive.iter().map(|s| (s.ax_g * GRAVITY * long_theory, axle_load(s, false) - axle_load(&acceleration[0], false))));
     add("transfer.traction_vs_theory", "traction load transfer to the rear / m ax h / L (0-100 km/h)", "-", squat);
     add("acceleration.pitch_gradient", "acceleration pitch, nose up", "deg/g", slope(drive.iter().map(|s| (s.ax_g, s.pitch_deg - acceleration[0].pitch_deg))));
-    add("acceleration.zero_to_100", "0-100 km/h", "s", validation::acceleration(def, 100.0, 6500.0));
+    add("acceleration.zero_to_100", "0-100 km/h", "s", validation::acceleration(def, 100.0, validation::upshift_rpm(def)));
 
     let first = step.iter().position(|s| s.steering_wheel_deg >= 0.5 * step_sw).map_or(0.0, |i| step[i].t);
     let r_steady = step.last().map_or(f64::NAN, |s| s.yaw_rate_deg);
@@ -166,7 +167,7 @@ pub fn run(def: &CarDefinition) -> Suite {
         add("tire.rear_peak_mu_x", "rear tire peak mu_x at its target load", "-", t.peak_mu_x[1]);
     }
 
-    Suite { steady, step, step_steering_wheel_deg: step_sw, sweep, braking, braking_pedal, acceleration, tires, static_front_share, values }
+    Suite { steady, step, step_steering_wheel_deg: step_sw, sweep, braking, braking_pedal, acceleration, upshift_rpm: validation::upshift_rpm(def), tires, static_front_share, values }
 }
 
 fn lateral_transfer(s: &Sample, front: bool) -> f64 {
@@ -345,11 +346,12 @@ pub fn acceleration_trace(def: &CarDefinition) -> Vec<Sample> {
         out = car.step(&Controls { clutch: Some(1.0), ..rest }, DT);
     }
     let mut trace = vec![sample(0.0, &car, &rest, &out)];
+    let shift = validation::upshift_rpm(def);
     let mut t = DT;
     while car.body_velocity().x * 3.6 < 100.0 && t < 15.0 {
         let c = Controls { throttle: 1.0, ..Default::default() };
         let out = car.step(&c, DT);
-        if out.drivetrain.rpm > 6500.0 {
+        if out.drivetrain.rpm > shift {
             car.shift_up();
         }
         trace.push(sample(t, &car, &c, &out));

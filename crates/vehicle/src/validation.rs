@@ -345,6 +345,12 @@ pub fn peak_power(def: &CarDefinition) -> (f64, f64) {
         .fold((0.0, 0.0), |best, x| if x.0 > best.0 { x } else { best })
 }
 
+pub const UPSHIFT_SHORT_OF_LIMITER_RPM: f64 = 300.0;
+
+pub fn upshift_rpm(def: &CarDefinition) -> f64 {
+    def.params.engine.rev_limit_rpm - UPSHIFT_SHORT_OF_LIMITER_RPM
+}
+
 pub fn acceleration(def: &CarDefinition, kmh: f64, shift_rpm: f64) -> f64 {
     acceleration_with(Car::new(def.clone()), kmh, shift_rpm)
 }
@@ -881,17 +887,18 @@ pub fn repeated_stops_car(mut car: Car, test: &FadeTest, mut each: impl FnMut(f6
 pub fn measure(def: &CarDefinition) -> Measurements {
     let (peak_power, peak_power_rpm) = peak_power(def);
     let (threshold_braking, threshold_pedal) = threshold_braking(def, 100.0);
+    let shift = upshift_rpm(def);
     Measurements {
         mass: def.params.mass.mass,
         peak_power,
         peak_power_rpm,
-        zero_to_100: acceleration(def, 100.0, 6500.0),
+        zero_to_100: acceleration(def, 100.0, shift),
         ramp: ramp_steer(def),
         step: step_steer(def),
         braking: braking(def, 100.0),
         on_power: OnPower { held: ramp_gradient(def, 0.0), pulled: ramp_gradient(def, 0.25) },
-        torque_steer: torque_steer(def, 100.0, 6500.0),
-        zero_to_100_launched: launched_acceleration(def, 100.0, 6500.0),
+        torque_steer: torque_steer(def, 100.0, shift),
+        zero_to_100_launched: launched_acceleration(def, 100.0, shift),
         threshold_braking,
         threshold_pedal,
     }
@@ -996,9 +1003,9 @@ mod tests {
     fn equal_half_shafts_do_not_steer_on_power() {
         let def = ff1600();
         let fwd = layout_variant(&def, DriveLayout::Front);
-        let unequal = torque_steer(&fwd, 100.0, 6500.0);
-        let equal = torque_steer(&with_half_shafts(fwd, [0.55, 0.55]), 100.0, 6500.0);
-        let rwd = torque_steer(&def, 100.0, 6500.0);
+        let unequal = torque_steer(&fwd, 100.0, upshift_rpm(&fwd));
+        let equal = torque_steer(&with_half_shafts(fwd.clone(), [0.55, 0.55]), 100.0, upshift_rpm(&fwd));
+        let rwd = torque_steer(&def, 100.0, upshift_rpm(&def));
         println!("torque steer: unequal {unequal:?}, equal {equal:?}, rwd {rwd:?}");
         assert!(equal.mean.abs() < 0.1 * unequal.mean.abs(), "equal {equal:?} vs unequal {unequal:?}");
         assert!(rwd.mean.abs() < 0.1 * unequal.mean.abs(), "rwd {rwd:?}");
