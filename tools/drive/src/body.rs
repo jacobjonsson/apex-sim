@@ -377,6 +377,19 @@ impl Body {
         let (c, r) = crate::car_model::HELMET;
         (c + self.driver.at(), r)
     }
+
+    pub fn seated(&self, eye: Option<Vec3>, wheel: Option<Vec3>) -> Body {
+        let mut b = self.clone();
+        if let Some(eye) = eye {
+            let at = eye - crate::cockpit::EYE;
+            b.driver.at = [at.x, at.y, at.z];
+        }
+        if let Some(w) = wheel {
+            let shift = w - crate::cockpit::WHEEL_CENTRE - b.driver.at();
+            b.cockpit.wheel = [shift.x, shift.z];
+        }
+        b
+    }
 }
 
 #[cfg(test)]

@@ -426,9 +426,14 @@ stiffness = 300000.0
 damping = 6000.0
 friction = 0.5
 
-# The procedural body the renderer draws (APE-511).
+# The procedural body the renderer draws (APE-511), and the Tatuus F4
+# model drawn over it where it is on disk (data/raw, a bought model kept out
+# of the repo; tools/blender/f4_model.py converts it): the body file then
+# seats the sim's driver and harness, the model's eye and steering wheel
+# place him. Without the file the procedural body is drawn.
 [visual]
 body = "visual/bodies/f4.toml"
+model = "raw/models/tatuus_f4/f4.glb"
 
 # The engine's voice in the sound synth (APE-512, docs/adr/audio/
 # audio-engine-voice.md; the keys are described in the FF1600's file), set

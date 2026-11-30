@@ -33,8 +33,8 @@ Parts by node name (each node with everything under it):
   positive to the left.
 - `mirror_left`, `mirror_right`: the mirrors' glass; on the driver's car
   their faces towards the eye show the mirror images.
-- `eye`: the driver's eye, for the cockpit camera, read only with a
-  `driver` node.
+- `eye`: the driver's eye, for the cockpit camera. With the sim's driver
+  it seats him: his block moves so his eye is there (`Body::seated`).
 - `shift_light_0` .. `shift_light_N`, `gear_digit` (empties under
   `steering_wheel`, optional): the places of the shift lights and the gear
   digit on the model's wheel, in its frame (the face towards the driver,
@@ -49,12 +49,13 @@ moves or carries its state. So a model draws what it has and the sim
 draws the rest, per part:
 
 - No `driver`: the sim's driver (helmet, visor and its trim, suit, HANS,
-  the arms on the wheel) and his harness, placed by the car's body file
-  (`[driver] at`, `[cockpit] wheel` and its grips: the body file still
-  says where the man sits and holds the wheel, its `[[part]]`s are not
-  drawn). The cockpit camera's eye is then the body file's, inside the
-  helmet; a model's `eye` is not used, as the helmet's culling needs the
-  eye inside it.
+  the arms on the wheel) and his harness. The model seats him: its `eye`
+  moves his block (the body file's `[driver] at`) so the eye is there, and
+  its `steering_wheel` moves the wheel his hands hold (`[cockpit] wheel`)
+  onto its pivot; without them the body file's places stand. The body
+  file's grips (`grips_deg`) and its `[[part]]`s' absence: only its
+  driver, cockpit and suspension mounts are used. The camera's eye is the
+  seated driver's, inside his helmet, so the helmet's culling holds.
 - No `suspension`: the sim's moving links, uprights, springs and discs
   between the body file's pivots. A model's static arms would not follow
   the wheels' travel, so a converted model leaves them out.
@@ -63,9 +64,9 @@ draws the rest, per part:
   shift lights). With one: the model's wheel turns with the steering, the
   sim lights its marked shift lights (any number, spread over the same
   rpm window and colours as the kit's ten, `strip_light`) and shows the
-  gear on its marked digit; the hands still hold the grips the body file
-  says, so loading warns when the model's wheel is over 3 cm from there
-  or its column over 5 deg off (`fit_warnings`).
+  gear on its marked digit. The arms turn the wheel about the sim's
+  column (24 deg), so loading warns when the model's column is over 5 deg
+  off it or its wheel off the centreline (`fit_warnings`).
 - The livery's skin is built whenever the sim draws its driver (his
   helmet and suit carry it).
 
@@ -107,3 +108,34 @@ Blender, comes out as bright as the procedural car's lit lamp (3).
 
 A model author must follow these node names and frames; anything else is
 ignored with a warning.
+
+### The F4's model (`tools/blender/f4_model.py`)
+
+The F4 is drawn from a bought Tatuus F4 model (CGTrader, royalty-free
+licence, a personal project that is not published), kept with its
+converted `.glb` in `data/raw/models/tatuus_f4/` (gitignored); the car
+file names the `.glb`, so a checkout without it draws the procedural F4.
+The script rebuilds the `.glb` from the bought `.blend`:
+
+- One skinned mesh is split by its bones' vertex groups: the body (and
+  the rear suspension modelled into it), the front uprights and pushrods
+  (`suspension`: drawn rigid, so the sim's moving links are not drawn and
+  not doubled), the left wheels (`wheel_front`, `wheel_rear`; the sim
+  poses all four from them), the steering wheel, the mirrors' glass by
+  side. Faces of its glass material hidden inside the body are dropped.
+- Scaled by our wheelbase over its own (2.75 / 2.30 m, x1.196: 4.63 m
+  long, 1.52 m front track against our 1.50), turned to face +x, its
+  front axle at the car file's, its axles at our tyres' mean radius. Each
+  wheel is scaled to its tyre file's radius and section (its tyres were one
+  size, 0.30 m at that scale).
+- Its steering wheel stands almost upright (2 deg); it is turned 26 deg
+  about its centre onto the sim's 24 deg column, which the arms' reach and
+  grips are built on, rather than giving the arms a second column.
+- Its 16 LEDs and gear screen are marked (`shift_light_N`, `gear_digit`)
+  from their measured places on the wheel; the `eye` is put at the body
+  file's eye-to-wheel offset from its wheel (0.39 m behind, 0.17 m up),
+  where the arms reach the grips as on the procedural F4.
+- Images are halved to 2048 px (the sim reads them at that size).
+- Its tyre sidewalls and wheel hub carry real brands (Goodyear, Lotus),
+  unlike the procedural cars; not removed so far, as the project is not
+  published (Jacob, 2026-11-30); they would have to go before it is.
