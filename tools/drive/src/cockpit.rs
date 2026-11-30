@@ -1,4 +1,5 @@
 use apex_core::fmath::PortableMath;
+use crate::body::Body;
 use crate::car_model::{SKIN_SIZE, cowl_top};
 use crate::scene::{Snapshot, shift_light_rpm};
 use crate::skin::{Layout, Strokes, coverage, noise, uv_extent};
@@ -262,7 +263,7 @@ pub fn box_uv(mut mesh: Mesh) -> Mesh {
     mesh
 }
 
-pub fn parts(rev_limit: f64) -> Parts {
+pub fn parts(body: &Body, rev_limit: f64) -> Parts {
     let (_, spokes, marker) = wheel_parts(64, 14);
     let layout = print_layout();
     let mut printed = print_meshes().into_iter().enumerate().map(|(k, (_, m))| layout.map(k, &m));
@@ -272,7 +273,7 @@ pub fn parts(rev_limit: f64) -> Parts {
     for tape in printed {
         labels.append(&tape);
     }
-    let (deflector, deflector_trim) = deflector();
+    let (deflector, deflector_trim) = deflector(body);
     let (lever, knob) = lever();
 
     let plate = |x0: f64, x1: f64, y: f64, z: f64, a: f64, b: f64, e: f64| {
@@ -479,20 +480,20 @@ const DEFLECTOR_THICKNESS: f64 = 0.003;
 const DEFLECTOR: Material = Material::glass(0.04);
 const DEFLECTOR_TRIM: Material = Material::glossy([0.02, 0.02, 0.022], 0.6);
 
-fn deflector_foot(y: f64) -> (Vec3, f64) {
+fn deflector_foot(body: &Body, y: f64) -> (Vec3, f64) {
     let x = 0.45 + 0.5 * y * y;
     let t = y / DEFLECTOR_HALF_WIDTH;
-    (Vec3::new(x, y, cowl_top(x, y) - 0.004), DEFLECTOR_HEIGHT * (1.0 - 0.45 * t * t) + 0.004)
+    (Vec3::new(x, y, cowl_top(body, x, y) - 0.004), DEFLECTOR_HEIGHT * (1.0 - 0.45 * t * t) + 0.004)
 }
 
-fn deflector() -> (Mesh, Mesh) {
+fn deflector(body: &Body) -> (Mesh, Mesh) {
     const N: usize = 13;
     let ys: Vec<f64> = (0..N).map(|k| -DEFLECTOR_HALF_WIDTH + 2.0 * DEFLECTOR_HALF_WIDTH * k as f64 / (N - 1) as f64).collect();
     let lean = DEFLECTOR_LEAN.ptan();
     let rings: Vec<[Vec3; 4]> = ys
         .iter()
         .map(|&y| {
-            let (foot, h) = deflector_foot(y);
+            let (foot, h) = deflector_foot(body, y);
             let (t, back) = (DEFLECTOR_THICKNESS, -Vec3::X);
             let top = foot + back * (h * lean) + Vec3::Z * h;
             [foot, foot + back * t, top + back * t, top]
@@ -502,7 +503,7 @@ fn deflector() -> (Mesh, Mesh) {
     let top: Vec<Vec3> = ys
         .iter()
         .map(|&y| {
-            let (foot, h) = deflector_foot(y);
+            let (foot, h) = deflector_foot(body, y);
             foot + Vec3::new(-(h * lean + 0.5 * DEFLECTOR_THICKNESS), 0.0, h)
         })
         .collect();
@@ -756,6 +757,7 @@ pub struct CockpitMeshes {
     paddles: MeshId,
     shift_controls: ShiftControls,
     cg_height: f64,
+    at: Vec3,
     gears: usize,
     suede: Material,
     webbing: Material,
@@ -764,8 +766,8 @@ pub struct CockpitMeshes {
 
 impl CockpitMeshes {
     #[cfg(windows)]
-    pub fn new(renderer: &mut Renderer, rev_limit: f64, cg_height: f64, gears: usize, shift: ShiftMode, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let p = parts(rev_limit);
+    pub fn new(renderer: &mut Renderer, body: &Body, rev_limit: f64, cg_height: f64, gears: usize, shift: ShiftMode, textures: Option<TextureLayers>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let p = parts(body, rev_limit);
         let ids = renderer.add_meshes(&[
             &p.rim,
             &p.spokes,
@@ -822,6 +824,7 @@ impl CockpitMeshes {
             paddles,
             shift_controls: ShiftControls::of(shift),
             cg_height,
+            at: body.driver.at(),
             gears,
             suede: printed(SUEDE),
             webbing: printed(WEBBING_PLAIN),
@@ -833,7 +836,8 @@ impl CockpitMeshes {
         let q = s.orientation;
         let pose = s.pose();
         let lift = Vec3::new(0.0, 0.0, -self.cg_height);
-        let world = |p: Vec3| pose.transform_point(p + lift);
+        let at = self.at;
+        let world = |p: Vec3| pose.transform_point(p + at + lift);
         let fixed = |id, mat| MeshInstance::new(id, world(Vec3::ZERO), q, mat);
         out.push(fixed(self.panel, PANEL));
         out.push(fixed(self.dial, DIAL));
@@ -895,7 +899,8 @@ mod tests {
 
     #[test]
     fn every_part_is_closed_with_unit_outward_normals() {
-        let p = parts(6800.0);
+        let body = Body::standard();
+        let p = parts(&body, 6800.0);
         for (name, m) in p.all() {
             assert!(m.triangle_count() > 0, "{name}: empty");
             assert!(m.signed_volume() > 0.0, "{name} inside out");
@@ -946,7 +951,8 @@ mod tests {
 
     #[test]
     fn wheel_and_dash_fit_the_cockpit_and_the_view() {
-        let p = parts(6800.0);
+        let body = Body::standard();
+        let p = parts(&body, 6800.0);
         let diameter = 2.0 * (RIM_RADIUS + GRIP_RADIUS);
         assert!((0.25..=0.30).contains(&diameter), "wheel {diameter} m across");
         let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(f64::MIN, f64::MIN, f64::MIN));
@@ -996,8 +1002,8 @@ mod tests {
             assert!(clear_of_rim(target, 0.0), "{target:?} hidden by the rim");
             for k in 0..=100 {
                 let p = EYE + (target - EYE) * (f64::from(k) / 100.0);
-                if p.x > crate::car_model::SCUTTLE_X {
-                    assert!(p.z > crate::car_model::nose_top(p.x), "{target:?} hidden by the nose at x {:.3}", p.x);
+                if p.x > crate::car_model::scuttle_x(&body) {
+                    assert!(p.z > crate::car_model::nose_top(&body, p.x), "{target:?} hidden by the nose at x {:.3}", p.x);
                 }
             }
         }
@@ -1075,7 +1081,8 @@ mod tests {
 
     #[test]
     fn switches_and_labels_fit_the_dash_and_the_view() {
-        let p = parts(6800.0);
+        let body = Body::standard();
+        let p = parts(&body, 6800.0);
         let (plo, phi) = p.panel.bounds();
         for s in &SWITCHES {
             let w = tape_width(s.label);
@@ -1119,9 +1126,10 @@ mod tests {
                 Print::Webbing => assert!(texels.iter().all(|c| c[0] > 2 * c[1]), "webbing not red"),
             }
         }
-        let p = parts(6800.0);
+        let body = Body::standard();
+        let p = parts(&body, 6800.0);
         let (lo, hi) = p.deflector.bounds();
-        assert!(lo.z < crate::car_model::cowl_top(0.45, 0.0) && hi.z > 0.77 && hi.z < 0.80, "deflector {lo:?} .. {hi:?}");
+        assert!(lo.z < crate::car_model::cowl_top(&body, 0.45, 0.0) && hi.z > 0.77 && hi.z < 0.80, "deflector {lo:?} .. {hi:?}");
         assert!(lo.x > DASH_FACE && hi.y < 0.135 && lo.y > -0.135);
     }
 
@@ -1141,7 +1149,7 @@ mod tests {
         };
         window.pump();
         let cg = 0.3;
-        let cockpit = CockpitMeshes::new(&mut renderer, 6800.0, cg, 4, ShiftMode::Either, None).unwrap();
+        let cockpit = CockpitMeshes::new(&mut renderer, &Body::standard(), 6800.0, cg, 4, ShiftMode::Either, None).unwrap();
         let origin = Vec3::new(-2100.0, 3300.0, 12.0 + cg);
         let back = 0.4;
         let axis = wheel_mount().rotate(Vec3::X);

@@ -403,12 +403,13 @@ pub(crate) fn render_loop(
         None
     };
     let car_started = Instant::now();
-    let model = CarModel::new(&venue.def);
+    let model = CarModel::new(&venue.def)?;
     let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]], display.quality, cfg.vertical_fov_deg.to_radians());
+    let body = model.body.clone();
     let mut car = CarMeshes::new(&mut renderer, model, 1)?;
-    let shape = CarShape::new(&venue.def).with_view(car.eye(), car.mirror_face());
+    let shape = CarShape::new(&venue.def, car.eye(), car.mirror_face());
     car.set_rain_light(wetness > 0.0 || display.sky.rain > 0.0);
-    let cockpit = CockpitMeshes::new(&mut renderer, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height, venue.def.params.gearbox.ratios.len(), venue.def.params.gearbox.shift, Some(car.cockpit_layers()))?;
+    let cockpit = CockpitMeshes::new(&mut renderer, &body, venue.def.params.engine.rev_limit_rpm, venue.def.params.mass.cg_height, venue.def.params.gearbox.ratios.len(), venue.def.params.gearbox.shift, Some(car.cockpit_layers()))?;
     let car_done = car_started.elapsed().as_secs_f64();
     let textures_started = Instant::now();
     if let Some(job) = textures

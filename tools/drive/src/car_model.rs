@@ -1,4 +1,5 @@
 use apex_core::fmath::PortableMath;
+use crate::body::{Body, Finish, LiveryPlaces, Part as BodyPart, Plate, Rims, Tubes, Wing};
 use crate::livery::{WEAR_LAYER, paint_material, suit_material, tire_material};
 use crate::skin::{self, Layout};
 use crate::visual::{MirrorFace, Shading};
@@ -13,21 +14,13 @@ use apex_render::{MeshPacker, PackedMeshes, Renderer, UploadedMeshTextures};
 use apex_vehicle::CarDefinition;
 use apex_vehicle::suspension::{CornerKinematics, LinkagePoints, SolvedLinkage};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::sync::Arc;
 
-pub const RIM_RADIUS: f64 = 0.5 * 13.0 * 0.0254;
-const SPOKES: u32 = 5;
-const SPOKE_HALF_WIDTH: f64 = 0.019;
-const SPOKE_FROM: f64 = 0.045;
 pub const BLUR_FROM: f64 = 0.12;
-const MIRROR_FACE: Vec3 = Vec3::new(0.1915, 0.45, 0.61);
-const MIRROR_HALF: (f64, f64) = (0.039, 0.019);
-const MIRROR_AIM: Vec3 = Vec3::new(-1.0, 0.06, -0.02);
 
 const SECTION_OVER_TREAD: f64 = 1.09;
 
 pub const HELMET: (Vec3, f64) = (Vec3::new(-0.40, 0.0, 0.84), 0.125);
-
-const HOOP_TOP: f64 = 1.02;
 
 const PAINT: Material = Material::paint([0.02, 0.11, 0.42], 0.35);
 const DARK: Material = Material::glossy([0.025, 0.025, 0.028], 0.75);
@@ -62,6 +55,7 @@ pub struct CarModel {
     pivots: [Option<[[Vec3; 2]; 2]>; 4],
     caster: f64,
     pub visual: Option<std::path::PathBuf>,
+    pub body: Arc<Body>,
 }
 
 fn side(corner: usize) -> f64 {
@@ -69,15 +63,17 @@ fn side(corner: usize) -> f64 {
 }
 
 impl CarModel {
-    pub fn new(def: &CarDefinition) -> Self {
+    pub fn new(def: &CarDefinition) -> Result<Self, String> {
+        let body = Body::for_car(def.visual_body.as_deref())?;
         let p = &def.params;
         let wb = p.geometry.wheelbase;
+        let rim_radius = body.rims.radius();
         let tire = |t: &apex_tire::Tire| {
             let tread = if t.structure.tread_width > 0.0 { t.structure.tread_width } else { 0.16 };
-            TireShape { outer_radius: t.mf.unloaded_radius, rim_radius: RIM_RADIUS, width: SECTION_OVER_TREAD * tread }
+            TireShape { outer_radius: t.mf.unloaded_radius, rim_radius, width: SECTION_OVER_TREAD * tread }
         };
         let kin = |front: bool, left: bool| def.axle_geometry(front).corner(front, left);
-        Self {
+        Ok(Self {
             axle_x: [wb * (1.0 - p.mass.weight_front), -wb * p.mass.weight_front],
             track: [p.geometry.track_front, p.geometry.track_rear],
             cg_height: p.mass.cg_height,
@@ -92,7 +88,8 @@ impl CarModel {
             }),
             caster: p.steering.caster_deg.to_radians(),
             visual: def.visual_model.clone(),
-        }
+            body: Arc::new(body),
+        })
     }
 
     pub fn design_patch(&self, corner: usize) -> Vec3 {
@@ -449,26 +446,24 @@ fn tube_path(points: &[Vec3], radius: f64, segments: usize) -> Mesh {
     m
 }
 
-const NOSE: [Section; 10] = [
-    sec(0.22, 0.30, 0.035, 0.60, 3.2),
-    sec(0.45, 0.295, 0.035, 0.585, 3.2),
-    sec(0.75, 0.28, 0.04, 0.52, 3.0),
-    sec(1.05, 0.27, 0.045, 0.45, 2.9),
-    sec(1.35, 0.255, 0.05, 0.40, 2.8),
-    sec(1.60, 0.23, 0.06, 0.35, 2.7),
-    sec(1.80, 0.19, 0.07, 0.31, 2.6),
-    sec(1.95, 0.14, 0.085, 0.275, 2.5),
-    sec(2.05, 0.095, 0.10, 0.25, 2.4),
-    sec(2.12, 0.05, 0.12, 0.225, 2.2),
-];
+fn sections(rows: &[[f64; 5]]) -> Vec<Section> {
+    rows.iter().map(|r| sec(r[0], r[1], r[2], r[3], r[4])).collect()
+}
+
+fn loft_sections(body: &Body, finish: Finish) -> Option<(Vec<Section>, f64)> {
+    body.first_loft(finish).map(|l| (sections(&l.sections), l.y))
+}
 
 #[cfg(test)]
-pub const SCUTTLE_X: f64 = NOSE[0].x;
+pub fn scuttle_x(body: &Body) -> f64 {
+    loft_sections(body, Finish::Nose).map_or(f64::MAX, |(s, _)| s[0].x)
+}
 
 #[cfg(test)]
-pub fn nose_top(x: f64) -> f64 {
-    let i = NOSE.windows(2).position(|w| x <= w[1].x).unwrap_or(NOSE.len() - 2);
-    let (a, b) = (NOSE[i], NOSE[i + 1]);
+pub fn nose_top(body: &Body, x: f64) -> f64 {
+    let (nose, _) = loft_sections(body, Finish::Nose).expect("a nose");
+    let i = nose.windows(2).position(|w| x <= w[1].x).unwrap_or(nose.len() - 2);
+    let (a, b) = (nose[i], nose[i + 1]);
     let t = ((x - a.x) / (b.x - a.x)).clamp(0.0, 1.0);
     a.top + (b.top - a.top) * t + 0.008
 }
@@ -488,8 +483,8 @@ fn loft_top(sections: &[Section], x: f64, y: f64) -> f64 {
     0.5 * (s.top + s.bottom) + b * (1.0 - t.ppowf(s.exponent)).max(0.0).ppowf(1.0 / s.exponent)
 }
 
-pub fn cowl_top(x: f64, y: f64) -> f64 {
-    loft_top(&COWL, x, y)
+pub fn cowl_top(body: &Body, x: f64, y: f64) -> f64 {
+    loft_sections(body, Finish::Cowl).map_or(0.0, |(cowl, _)| loft_top(&cowl, x, y))
 }
 
 #[cfg(test)]
@@ -506,43 +501,44 @@ pub enum NumberPanel {
     Side(f64),
 }
 
-const NOSE_NUMBER_X: f64 = 1.0;
-const SIDE_NUMBER: (f64, f64) = (-0.36, 0.205);
-
 impl NumberPanel {
     pub const ALL: [NumberPanel; 3] = [Self::Nose, Self::Side(1.0), Self::Side(-1.0)];
 
     #[cfg(test)]
-    fn surface(self, u: f64, v: f64) -> Vec3 {
+    fn surface(self, body: &Body, u: f64, v: f64) -> Vec3 {
+        let places = &body.livery;
         match self {
             Self::Nose => {
-                let (x, y) = (NOSE_NUMBER_X - v, u);
-                Vec3::new(x, y, loft_top(&NOSE, x, y))
+                let (nose, _) = loft_sections(body, Finish::Nose).expect("a nose");
+                let (x, y) = (places.nose_number_x - v, u);
+                Vec3::new(x, y, loft_top(&nose, x, y))
             }
             Self::Side(side) => {
-                let (x, z) = (SIDE_NUMBER.0 - side * u, SIDE_NUMBER.1 + v);
-                Vec3::new(x, side * (SIDEPOD_Y + loft_side(&SIDEPOD, x, z)), z)
+                let (pod, pod_y) = loft_sections(body, Finish::Sidepod).expect("a sidepod");
+                let (x, z) = (places.side_number.0 - side * u, places.side_number.1 + v);
+                Vec3::new(x, side * (pod_y + loft_side(&pod, x, z)), z)
             }
         }
     }
 
     #[cfg(test)]
-    pub fn place(self, u: f64, v: f64, lift: f64) -> (Vec3, Vec3) {
+    pub fn place(self, body: &Body, u: f64, v: f64, lift: f64) -> (Vec3, Vec3) {
         let e = 1e-3;
-        let du = self.surface(u + e, v) - self.surface(u - e, v);
-        let dv = self.surface(u, v + e) - self.surface(u, v - e);
+        let du = self.surface(body, u + e, v) - self.surface(body, u - e, v);
+        let dv = self.surface(body, u, v + e) - self.surface(body, u, v - e);
         let n = du.cross(dv).try_normalize().unwrap_or(Vec3::Z);
-        (self.surface(u, v) + n * lift, n)
+        (self.surface(body, u, v) + n * lift, n)
     }
 
     pub fn on(self, panel: Panel) -> bool {
         matches!((self, panel), (Self::Nose, Panel::Nose) | (Self::Side(_), Panel::Sidepod))
     }
 
-    pub fn project(self, p: [f64; 3], n: [f64; 3]) -> Option<[f64; 2]> {
+    pub fn project(self, places: &LiveryPlaces, p: [f64; 3], n: [f64; 3]) -> Option<[f64; 2]> {
+        let (sx, sz) = places.side_number;
         match self {
-            Self::Nose => (n[2] > 0.5).then(|| [p[1], NOSE_NUMBER_X - p[0]]),
-            Self::Side(side) => (n[1] * side > 0.5).then(|| [-side * (p[0] - SIDE_NUMBER.0), p[2] - SIDE_NUMBER.1]),
+            Self::Nose => (n[2] > 0.5).then(|| [p[1], places.nose_number_x - p[0]]),
+            Self::Side(side) => (n[1] * side > 0.5).then(|| [-side * (p[0] - sx), p[2] - sz]),
         }
     }
 }
@@ -568,6 +564,122 @@ impl Panel {
             _ => 1.0,
         }
     }
+
+    pub fn of(finish: Finish) -> Option<Panel> {
+        match finish {
+            Finish::Nose => Some(Panel::Nose),
+            Finish::Tub => Some(Panel::Tub),
+            Finish::EngineCover => Some(Panel::EngineCover),
+            Finish::Cowl => Some(Panel::Cowl),
+            Finish::CockpitSide => Some(Panel::CockpitSide),
+            Finish::Sidepod => Some(Panel::Sidepod),
+            Finish::Plain => Some(Panel::Plain),
+            _ => None,
+        }
+    }
+}
+
+fn in_order(body: &Body) -> impl Iterator<Item = (&BodyPart, f64)> {
+    let once = body.part.iter().filter(|p| !p.mirrored()).map(|p| (p, 1.0));
+    let sides = [-1.0, 1.0].into_iter().flat_map(|side| body.part.iter().filter(|p| p.mirrored()).map(move |p| (p, side)));
+    once.chain(sides)
+}
+
+fn finished(body: &Body, finish: Finish) -> impl Iterator<Item = (&BodyPart, f64)> {
+    in_order(body).filter(move |(p, _)| p.finish() == finish)
+}
+
+const AEROFOIL_POINTS: usize = 32;
+
+fn aerofoil(w: &Wing, points: usize) -> Vec<[f64; 2]> {
+    let half = points / 2;
+    let (s, c) = w.angle_deg.to_radians().psin_cos();
+    let surface = |t: f64, upper: bool| {
+        let thick = 5.0 * w.thickness * (0.2969 * t.sqrt() - 0.1260 * t - 0.3516 * t * t + 0.2843 * t * t * t - 0.1015 * t * t * t * t);
+        let mean = -4.0 * w.camber * t * (1.0 - t);
+        let along = t * w.chord;
+        let up = (mean + if upper { thick } else { -thick }) * w.chord;
+        [up * s - along * c, along * s + up * c]
+    };
+    let mut ring = Vec::with_capacity(2 * half + 1);
+    for k in 0..half {
+        let t = 0.5 * (1.0 - (PI * k as f64 / half as f64).pcos());
+        ring.push(surface(1.0 - t, true));
+    }
+    for k in 0..=half {
+        let t = 0.5 * (1.0 - (PI * k as f64 / half as f64).pcos());
+        ring.push(surface(t, false));
+    }
+    ring
+}
+
+fn across(outline: &[[f64; 2]], x: f64, z: f64, ys: [f64; 2]) -> Mesh {
+    let n = outline.len() as f64;
+    let (cx, cz) = outline.iter().fold((0.0, 0.0), |(a, b), p| (a + p[0] / n, b + p[1] / n));
+    let ring: Vec<[f64; 2]> = outline.iter().map(|p| [-(p[0] - cx), p[1] - cz]).collect();
+    let at = |y: f64| LoftSection { center: Vec3::new(x + cx, y, z + cz), outline: ring.clone() };
+    loft_uv(&[at(ys[0]), at(ys[1])], true)
+}
+
+fn wing_mesh(w: &Wing, side: f64) -> Mesh {
+    let y = side * w.y;
+    let ys = [y - 0.5 * w.span, y + 0.5 * w.span];
+    let ring = aerofoil(w, AEROFOIL_POINTS);
+    let ends = LoftSection { center: Vec3::new(w.x, 0.0, w.z), outline: ring.iter().map(|p| [-p[0], p[1]]).collect() };
+    let mut m = loft_uv(&[LoftSection { center: Vec3::new(w.x, ys[0], w.z), ..ends.clone() }, LoftSection { center: Vec3::new(w.x, ys[1], w.z), ..ends }], false);
+    let half = AEROFOIL_POINTS / 2;
+    let mut rungs: Vec<[usize; 3]> = Vec::with_capacity(2 * half);
+    for k in 0..half - 1 {
+        let (a, b, c, d) = (k, k + 1, 2 * half - k - 1, 2 * half - k);
+        rungs.extend([[a, b, c], [a, c, d]]);
+    }
+    rungs.push([half - 1, half, half + 1]);
+    for (end, y) in ys.into_iter().enumerate() {
+        let out = if end == 0 { -Vec3::Y } else { Vec3::Y };
+        let u = if end == 0 { 0.0 } else { (ys[1] - ys[0]) as f32 };
+        let base = m.vertices.len() as u32;
+        for p in &ring {
+            let q = Vec3::new(w.x + p[0], y, w.z + p[1]);
+            m.vertices.push(MeshVertex { position: [q.x as f32, q.y as f32, q.z as f32], normal: [out.x as f32, out.y as f32, out.z as f32], color: [1.0; 3], uv: [u, 0.0] });
+        }
+        let at = |i: usize| Vec3::new(w.x + ring[i][0], y, w.z + ring[i][1]);
+        for [a, b, c] in &rungs {
+            let face = (at(*b) - at(*a)).cross(at(*c) - at(*a));
+            let (b, c) = if face.dot(out) >= 0.0 { (b, c) } else { (c, b) };
+            m.indices.extend([base + *a as u32, base + *b as u32, base + *c as u32]);
+        }
+    }
+    m
+}
+
+fn plate_mesh(p: &Plate, side: f64) -> Mesh {
+    let y = side * p.y;
+    across(&p.outline, 0.0, 0.0, [y - 0.5 * p.thickness, y + 0.5 * p.thickness])
+}
+
+fn tubes_mesh(t: &Tubes, side: f64, segments: usize) -> Mesh {
+    let points: Vec<Vec3> = t.points.iter().map(|p| Vec3::new(p[0], side * p[1], p[2])).collect();
+    tube_path(&points, t.radius, t.segments.map_or(segments, |s| segments.min(s)))
+}
+
+fn part_mesh(part: &BodyPart, side: f64, seg: Segments) -> Mesh {
+    match part {
+        BodyPart::Loft(l) => body_loft(&sections(&l.sections), side * l.y, seg.outline),
+        BodyPart::Wing(w) => wing_mesh(w, side),
+        BodyPart::Plate(p) => plate_mesh(p, side),
+        BodyPart::Tubes(t) => tubes_mesh(t, side, seg.tube),
+    }
+}
+
+fn bare(body: &Body, finish: Finish, seg: Segments, mut into: Mesh) -> Mesh {
+    for (part, side) in finished(body, finish) {
+        into.append(&part_mesh(part, side, seg));
+    }
+    into
+}
+
+fn moved(rows: &[Section], at: Vec3) -> Vec<Section> {
+    rows.iter().map(|s| sec(s.x + at.x, s.half_width, s.bottom + at.z, s.top + at.z, s.exponent)).collect()
 }
 
 const TIRE_TEXEL_SCALE: f64 = 1.5;
@@ -575,38 +687,12 @@ pub const SKIN_SIZE: usize = 2048;
 const SKIN_DENSITY: f64 = 512.0;
 const PLAIN_PATCH: f64 = 0.02;
 
-const ENGINE_COVER: [Section; 6] = [
-    sec(-1.25, 0.15, 0.17, 0.42, 2.6),
-    sec(-1.10, 0.20, 0.12, 0.52, 2.8),
-    sec(-0.90, 0.24, 0.08, 0.64, 3.0),
-    sec(-0.72, 0.27, 0.06, 0.70, 3.2),
-    sec(-0.62, 0.29, 0.05, 0.68, 3.4),
-    sec(-0.55, 0.30, 0.05, 0.64, 3.4),
-];
-
-const TUB: [Section; 2] = [sec(-0.60, 0.31, 0.035, 0.33, 4.0), sec(0.25, 0.31, 0.035, 0.33, 4.0)];
-
-const COWL: [Section; 3] = [sec(0.405, 0.15, 0.45, 0.745, 3.0), sec(0.55, 0.145, 0.45, 0.70, 3.0), sec(0.78, 0.11, 0.42, 0.53, 2.8)];
-
 const DRIVER: [Section; 4] = [
     sec(-0.56, 0.17, 0.36, 0.66, 2.6),
     sec(-0.48, 0.21, 0.36, 0.72, 3.0),
     sec(-0.38, 0.20, 0.36, 0.70, 3.0),
     sec(-0.28, 0.16, 0.36, 0.60, 2.6),
 ];
-
-const COCKPIT_SIDE: [Section; 4] =
-    [sec(-0.60, 0.04, 0.28, 0.55, 3.0), sec(-0.40, 0.04, 0.28, 0.56, 3.0), sec(0.0, 0.04, 0.28, 0.57, 3.0), sec(0.25, 0.04, 0.28, 0.58, 3.0)];
-const COCKPIT_SIDE_Y: f64 = 0.275;
-
-const SIDEPOD: [Section; 5] = [
-    sec(-0.85, 0.07, 0.08, 0.26, 2.6),
-    sec(-0.60, 0.11, 0.05, 0.34, 3.0),
-    sec(-0.20, 0.12, 0.04, 0.37, 3.2),
-    sec(0.00, 0.115, 0.045, 0.35, 3.2),
-    sec(0.06, 0.10, 0.06, 0.31, 3.0),
-];
-const SIDEPOD_Y: f64 = 0.41;
 
 pub struct Parts {
     pub paint: Mesh,
@@ -693,8 +779,9 @@ pub fn in_visor_opening(n: [f64; 3]) -> bool {
     n[0] > 0.0 && (n[1] / a).powi(4) + ((n[2] - z0) / b).powi(4) < 1.0
 }
 
-fn helmet_shell(seg: Segments) -> Mesh {
+fn helmet_shell(seg: Segments, at: Vec3) -> Mesh {
     let (hc, hr) = HELMET;
+    let hc = hc + at;
     let rings = (seg.helmet / 2).max(2);
     let profile: Vec<[f64; 2]> = (0..=rings)
         .map(|i| {
@@ -712,8 +799,9 @@ fn helmet_shell(seg: Segments) -> Mesh {
     m.transformed(Quat::IDENTITY, hc)
 }
 
-fn visor_edge(from: f64, to: f64, lift: f64, out: f64) -> Vec<Vec3> {
+fn visor_edge(from: f64, to: f64, lift: f64, out: f64, at: Vec3) -> Vec<Vec3> {
     let (hc, hr) = HELMET;
+    let hc = hc + at;
     let [a, z0, b] = VISOR_OPENING;
     (0..=48)
         .map(|k| {
@@ -726,15 +814,15 @@ fn visor_edge(from: f64, to: f64, lift: f64, out: f64) -> Vec<Vec3> {
         .collect()
 }
 
-fn driver_kit(seg: Segments) -> Mesh {
+fn driver_kit(seg: Segments, at: Vec3) -> Mesh {
     let mut kit = Mesh::new();
     for y in [-1.0, 1.0] {
         let yoke = [Vec3::new(-0.37, y * 0.095, 0.712), Vec3::new(-0.45, y * 0.115, 0.735), Vec3::new(-0.515, y * 0.075, 0.748), Vec3::new(-0.535, 0.0, 0.752)];
-        kit.append(&tube_path(&yoke, 0.016, seg.tube));
+        kit.append(&tube_path(&yoke.map(|p| p + at), 0.016, seg.tube));
     }
-    kit.append(&cuboid(Vec3::new(0.016, 0.10, 0.04)).transformed(Quat::from_axis_angle(Vec3::Y, 0.3), Vec3::new(-0.54, 0.0, 0.765)));
-    kit.append(&tube_path(&visor_edge(0.0, TAU, 0.0, 0.001), VISOR_SEAL_RADIUS, seg.tube.min(8)));
-    kit.append(&tube_path(&visor_edge(0.2 * PI, 0.8 * PI, PEAK_LIFT, PEAK_RADIUS), PEAK_RADIUS, seg.tube.min(8)));
+    kit.append(&cuboid(Vec3::new(0.016, 0.10, 0.04)).transformed(Quat::from_axis_angle(Vec3::Y, 0.3), Vec3::new(-0.54, 0.0, 0.765) + at));
+    kit.append(&tube_path(&visor_edge(0.0, TAU, 0.0, 0.001, at), VISOR_SEAL_RADIUS, seg.tube.min(8)));
+    kit.append(&tube_path(&visor_edge(0.2 * PI, 0.8 * PI, PEAK_LIFT, PEAK_RADIUS, at), PEAK_RADIUS, seg.tube.min(8)));
     kit
 }
 
@@ -774,22 +862,22 @@ fn hub_profile(face: f64, segments: usize) -> Vec<[f64; 2]> {
     p
 }
 
-fn spokes(tire: &TireShape) -> Mesh {
+fn spokes(tire: &TireShape, rims: &Rims) -> Mesh {
     let (rb, face) = rim_size(tire);
-    let (r0, r1) = (SPOKE_FROM, rb - 0.008);
+    let (r0, r1) = (rims.spoke_from, rb - 0.008);
     let mut m = Mesh::new();
-    for k in 0..SPOKES {
-        let turn = Quat::from_axis_angle(Vec3::Y, TAU * f64::from(k) / f64::from(SPOKES));
-        let spoke = cuboid(Vec3::new(2.0 * SPOKE_HALF_WIDTH, 0.018, r1 - r0));
+    for k in 0..rims.spokes {
+        let turn = Quat::from_axis_angle(Vec3::Y, TAU * f64::from(k) / f64::from(rims.spokes));
+        let spoke = cuboid(Vec3::new(2.0 * rims.spoke_half_width, 0.018, r1 - r0));
         m.append(&spoke.transformed(turn, turn.rotate(Vec3::new(0.0, face, 0.5 * (r0 + r1)))));
     }
     m
 }
 
-fn spoke_disc(tire: &TireShape) -> Mesh {
+fn spoke_disc(tire: &TireShape, rims: &Rims) -> Mesh {
     const SEGMENTS: u32 = 48;
     let (rb, face) = rim_size(tire);
-    let (r0, r1, y) = (SPOKE_FROM, rb - 0.008, face + 0.0095);
+    let (r0, r1, y) = (rims.spoke_from, rb - 0.008, face + 0.0095);
     let mut m = Mesh::new();
     for k in 0..SEGMENTS {
         let a = TAU * f64::from(k) / f64::from(SEGMENTS);
@@ -807,25 +895,26 @@ pub fn spokes_blurred(omega: f64, shutter: f64) -> bool {
     (omega * shutter).abs() > BLUR_FROM
 }
 
-pub fn mirror_frame(side: f64) -> (Vec3, Vec3, Vec3) {
-    let face = Vec3::new(MIRROR_FACE.x, side * MIRROR_FACE.y, MIRROR_FACE.z);
-    let aim = Vec3::new(MIRROR_AIM.x, side * MIRROR_AIM.y, MIRROR_AIM.z).try_normalize().unwrap_or(-Vec3::X);
-    let to_eye = (crate::cockpit::EYE - face).try_normalize().unwrap_or(-Vec3::X);
+pub fn mirror_frame(body: &Body, side: f64) -> (Vec3, Vec3, Vec3) {
+    let (f, a) = (body.mirrors.face(), body.mirrors.aim());
+    let face = Vec3::new(f.x, side * f.y, f.z);
+    let aim = Vec3::new(a.x, side * a.y, a.z).try_normalize().unwrap_or(-Vec3::X);
+    let to_eye = (body.eye() - face).try_normalize().unwrap_or(-Vec3::X);
     let n = (to_eye + aim).try_normalize().unwrap_or(-Vec3::X);
     let right = Vec3::Z.cross(n).try_normalize().unwrap_or(Vec3::Y);
     (face, right, n.cross(right))
 }
 
-fn mirror_rotation(side: f64) -> Quat {
-    let (_, right, up) = mirror_frame(side);
+fn mirror_rotation(body: &Body, side: f64) -> Quat {
+    let (_, right, up) = mirror_frame(body, side);
     let n = right.cross(up);
     Quat::from_mat3(&Mat3::from_rows(-n, n.cross(up), up).transpose())
 }
 
-fn mirror_face(side: f64) -> Mesh {
-    let (face, right, up) = mirror_frame(side);
+fn mirror_face(body: &Body, side: f64) -> Mesh {
+    let (face, right, up) = mirror_frame(body, side);
     let n = right.cross(up);
-    let (hw, hh) = MIRROR_HALF;
+    let (hw, hh) = body.mirrors.half;
     let mut m = Mesh::new();
     for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
         let p = face + n * 0.0005 + right * ((2.0 * u - 1.0) * hw) + up * ((2.0 * v - 1.0) * hh);
@@ -864,29 +953,28 @@ pub fn parts(model: &CarModel) -> Parts {
 
 fn panel_meshes(model: &CarModel, seg: Segments) -> Vec<(Panel, Mesh)> {
     let o = seg.outline;
-    let mut panels = vec![
-        (Panel::Nose, body_loft(&NOSE, 0.0, o)),
-        (Panel::Tub, body_loft(&TUB, 0.0, o)),
-        (Panel::EngineCover, body_loft(&ENGINE_COVER, 0.0, o)),
-        (Panel::Cowl, body_loft(&COWL, 0.0, o)),
-    ];
+    let body = &model.body;
+    let at = body.driver.at();
+    let mut panels: Vec<(Panel, Mesh)> = in_order(body)
+        .filter_map(|(part, side)| Panel::of(part.finish()).filter(|p| *p != Panel::Plain).map(|panel| (panel, part_mesh(part, side, seg))))
+        .collect();
     let mut plain = Mesh::new();
     for y in [-1.0, 1.0] {
-        panels.push((Panel::CockpitSide, body_loft(&COCKPIT_SIDE, y * COCKPIT_SIDE_Y, o)));
-        panels.push((Panel::Sidepod, body_loft(&SIDEPOD, y * SIDEPOD_Y, o)));
-        let (face, ..) = mirror_frame(y);
-        let turn = mirror_rotation(y);
-        plain.append(&tube(Vec3::new(0.20, y * 0.30, 0.55), face + turn.rotate(Vec3::new(0.03, -0.02 * y, 0.0)), 0.008, seg.tube.min(10)));
+        let (face, ..) = mirror_frame(body, y);
+        let turn = mirror_rotation(body, y);
+        let stalk = body.mirrors.stalk_from();
+        plain.append(&tube(Vec3::new(stalk.x, y * stalk.y, stalk.z), face + turn.rotate(Vec3::new(0.03, -0.02 * y, 0.0)), 0.008, seg.tube.min(10)));
         let pod = [sec(0.003, 0.045, -0.026, 0.026, 3.5), sec(0.038, 0.05, -0.03, 0.03, 3.5), sec(0.063, 0.03, -0.018, 0.018, 3.0)];
         plain.append(&body_loft(&pod, 0.0, o).transformed(turn, face));
     }
+    let mut plain = bare(body, Finish::Plain, seg, plain);
     for v in &mut plain.vertices {
         v.uv = [(0.5 * PLAIN_PATCH) as f32; 2];
     }
     plain.vertices.push(MeshVertex { uv: [0.0; 2], ..plain.vertices[0] });
     plain.vertices.push(MeshVertex { uv: [PLAIN_PATCH as f32; 2], ..plain.vertices[0] });
-    panels.push((Panel::Helmet, helmet_shell(seg)));
-    panels.push((Panel::Suit, body_loft(&DRIVER, 0.0, o)));
+    panels.push((Panel::Helmet, helmet_shell(seg, at)));
+    panels.push((Panel::Suit, body_loft(&moved(&DRIVER, at), at.y, o)));
     panels.push((Panel::Plain, plain));
     for (axle, tire) in model.tires.iter().enumerate() {
         let mut m = tire_shape(tire, seg);
@@ -911,7 +999,7 @@ pub fn skin_textures(model: &CarModel, numbers: &[u32]) -> MeshTextures {
     let parts: Vec<(usize, &Mesh)> = mapped.iter().enumerate().collect();
     let bake = skin::bake(&layout, &parts);
     let kinds: Vec<Panel> = panels.iter().map(|p| p.0).collect();
-    crate::livery::car_textures(&layout, &kinds, &bake, &model.tires, numbers)
+    crate::livery::car_textures(&model.body, &layout, &kinds, &bake, &model.tires, numbers)
 }
 
 fn painted(model: &CarModel, seg: Segments) -> (Mesh, [Mesh; 2], Mesh) {
@@ -936,31 +1024,15 @@ fn painted(model: &CarModel, seg: Segments) -> (Mesh, [Mesh; 2], Mesh) {
 }
 
 fn parts_at(model: &CarModel, seg: Segments) -> Parts {
-    let o = seg.outline;
+    let body = &model.body;
+    let at = body.driver.at();
     let (paint, textured_tires, suit) = painted(model, seg);
-    let mut dark = Mesh::new();
-    for y in [-1.0, 1.0] {
-        let inlet = [sec(0.055, 0.085, 0.075, 0.295, 3.0), sec(0.07, 0.085, 0.075, 0.295, 3.0)];
-        dark.append(&body_loft(&inlet, y * SIDEPOD_Y, o));
-    }
+    let dark = bare(body, Finish::Dark, seg, Mesh::new());
 
-    let mut seat = crate::cockpit::box_uv(cuboid(Vec3::new(0.40, 0.44, 0.04))).transformed(Quat::IDENTITY, Vec3::new(-0.33, 0.0, 0.345));
-    seat.append(&crate::cockpit::box_uv(cuboid(Vec3::new(0.04, 0.44, 0.30))).transformed(Quat::from_axis_angle(Vec3::Y, -0.25), Vec3::new(-0.50, 0.0, 0.50)));
+    let mut seat = crate::cockpit::box_uv(cuboid(Vec3::new(0.40, 0.44, 0.04))).transformed(Quat::IDENTITY, Vec3::new(-0.33, 0.0, 0.345) + at);
+    seat.append(&crate::cockpit::box_uv(cuboid(Vec3::new(0.04, 0.44, 0.30))).transformed(Quat::from_axis_angle(Vec3::Y, -0.25), Vec3::new(-0.50, 0.0, 0.50) + at));
 
-    let mut frame = Mesh::new();
-    let (xh, r) = (-0.63, 0.018);
-    let hoop = [
-        Vec3::new(xh + 0.01, -0.24, 0.50),
-        Vec3::new(xh, -0.20, HOOP_TOP - 0.07),
-        Vec3::new(xh - 0.005, -0.12, HOOP_TOP),
-        Vec3::new(xh - 0.005, 0.12, HOOP_TOP),
-        Vec3::new(xh, 0.20, HOOP_TOP - 0.07),
-        Vec3::new(xh + 0.01, 0.24, 0.50),
-    ];
-    frame.append(&tube_path(&hoop, r, seg.tube));
-    for y in [-1.0, 1.0] {
-        frame.append(&tube(Vec3::new(xh - 0.005, y * 0.12, HOOP_TOP), Vec3::new(-0.98, y * 0.15, 0.55), 0.014, seg.tube.min(12)));
-    }
+    let frame = bare(body, Finish::Frame, seg, Mesh::new());
 
     let rear_x = model.axle_x[1];
     let zg = model.radius[1] - 0.02;
@@ -968,26 +1040,20 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     casting.append(&x_cylinder(rear_x, rear_x - 0.47, 0.115, 0.10, 0.0, zg, seg.cylinder));
     casting.append(&cuboid(Vec3::new(0.25, 0.12, 0.08)).transformed(Quat::IDENTITY, Vec3::new(rear_x - 0.27, 0.0, zg + 0.11)));
     casting.append(&tube(Vec3::new(rear_x - 0.44, 0.0, zg + 0.07), Vec3::new(rear_x - 0.51, 0.0, zg + 0.16), 0.008, seg.tube.min(8)));
+    let casting = bare(body, Finish::Casting, seg, casting);
     let lamp = cuboid(Vec3::new(0.03, 0.08, 0.05)).transformed(Quat::IDENTITY, Vec3::new(rear_x - 0.525, 0.0, zg + 0.17));
 
-    let mut exhaust = tube_path(
-        &[
-            Vec3::new(-0.70, -0.20, 0.33),
-            Vec3::new(-0.86, -0.255, 0.30),
-            Vec3::new(-1.10, -0.235, 0.28),
-            Vec3::new(rear_x - 0.45, -0.17, 0.30),
-        ],
-        0.03,
-        seg.tube,
-    );
-    exhaust.append(&tube(Vec3::new(rear_x - 0.45, -0.17, 0.30), Vec3::new(rear_x - 0.56, -0.165, 0.31), 0.036, seg.cylinder.min(16)));
+    let path = body.exhaust.path(rear_x);
+    let mut exhaust = tube_path(&path, body.exhaust.radius, seg.tube);
+    exhaust.append(&tube(path[path.len() - 1], body.exhaust.tip(rear_x), body.exhaust.tip_radius, seg.cylinder.min(16)));
+    let exhaust = bare(body, Finish::Exhaust, seg, exhaust);
 
-    let kit = driver_kit(seg);
-    let visor = sphere(1.0, seg.helmet).scaled(VISOR_HALF).transformed(Quat::IDENTITY, VISOR_CENTRE);
+    let kit = bare(body, Finish::Kit, seg, driver_kit(seg, at));
+    let visor = sphere(1.0, seg.helmet).scaled(VISOR_HALF).transformed(Quat::IDENTITY, VISOR_CENTRE + at);
     let mut glass = Mesh::new();
     for y in [-1.0, 1.0] {
-        let (face, ..) = mirror_frame(y);
-        let turn = mirror_rotation(y);
+        let (face, ..) = mirror_frame(body, y);
+        let turn = mirror_rotation(body, y);
         glass.append(&cuboid(Vec3::new(0.004, 0.084, 0.044)).transformed(turn, face + turn.rotate(Vec3::new(0.002, 0.0, 0.0))));
     }
 
@@ -1005,9 +1071,9 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
         seat,
         tires: textured_tires,
         rims: [rim(&model.tires[0], seg), rim(&model.tires[1], seg)],
-        spokes: [spokes(&model.tires[0]), spokes(&model.tires[1])],
-        spoke_discs: [spoke_disc(&model.tires[0]), spoke_disc(&model.tires[1])],
-        mirrors: [mirror_face(1.0), mirror_face(-1.0)],
+        spokes: [spokes(&model.tires[0], &body.rims), spokes(&model.tires[1], &body.rims)],
+        spoke_discs: [spoke_disc(&model.tires[0], &body.rims), spoke_disc(&model.tires[1], &body.rims)],
+        mirrors: [mirror_face(body, 1.0), mirror_face(body, -1.0)],
         tube: tube(Vec3::ZERO, Vec3::Z, 1.0, seg.tube),
         ball: sphere(1.0, seg.ball),
         springs: [spring(model.spring_length(0)), spring(model.spring_length(1))],
@@ -1154,7 +1220,7 @@ impl CarMeshes {
         let look = look.with_layers(model_layers);
         let textures = textures.pack()?;
         let textures = packer.upload_mesh_textures(&textures)?;
-        let eye = visual.as_ref().and_then(|v| v.eye).unwrap_or(crate::cockpit::EYE);
+        let eye = visual.as_ref().and_then(|v| v.eye).unwrap_or_else(|| model.body.eye());
         Ok(PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye })
     }
 
@@ -1216,7 +1282,7 @@ impl CarMeshes {
     pub fn mirror_face(&self) -> Vec3 {
         match &self.look.mirrors {
             Some(m) => m[0].0.centre,
-            None => mirror_frame(1.0).0,
+            None => mirror_frame(&self.model.body, 1.0).0,
         }
     }
 
@@ -1230,8 +1296,8 @@ impl CarMeshes {
         let faces = match &self.look.mirrors {
             Some(m) => m.map(|(f, _)| f),
             None => [1.0, -1.0].map(|side| {
-                let (centre, right, up) = mirror_frame(side);
-                MirrorFace { centre, right, up, half: MIRROR_HALF }
+                let (centre, right, up) = mirror_frame(&self.model.body, side);
+                MirrorFace { centre, right, up, half: self.model.body.mirrors.half }
             }),
         };
         faces.map(|f| Mirror {
@@ -1329,9 +1395,10 @@ impl CarMeshes {
         for (k, &id) in ids.mirrors.iter().enumerate() {
             out.push(MeshInstance::new(id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
         }
+        let at = m.body.driver.at();
         for (arm, forearm) in crate::arms::pose(s.steering_wheel_angle).into_iter().zip(ids.forearms) {
-            out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder), q * arm.upper_arm(), SUIT));
-            out.push(MeshInstance::new(forearm, world(arm.elbow), q * arm.forearm, SLEEVE_AND_GLOVE));
+            out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder + at), q * arm.upper_arm(), SUIT));
+            out.push(MeshInstance::new(forearm, world(arm.elbow + at), q * arm.forearm, SLEEVE_AND_GLOVE));
         }
         for i in 0..4 {
             let parts = m.corner_parts(i, &s.wheels);
@@ -1376,7 +1443,7 @@ impl CarMeshes {
             out.push(MeshInstance::new(ids.tires[i / 2], pos, rot, tire_material(layer)));
             out.push(MeshInstance::new(ids.rims[i / 2], pos, rot, dusty(RIM, s.wear.dust())));
             if spokes_blurred(w.omega, shutter) {
-                let blur = ALLOY.spokes((w.omega * shutter) as f32, SPOKES, SPOKE_HALF_WIDTH as f32);
+                let blur = ALLOY.spokes((w.omega * shutter) as f32, m.body.rims.spokes, m.body.rims.spoke_half_width as f32);
                 out.push(MeshInstance::new(ids.spoke_discs[i / 2], pos, rot, blur));
             } else {
                 out.push(MeshInstance::new(ids.spokes[i / 2], pos, rot, ALLOY));
@@ -1419,7 +1486,7 @@ mod tests {
     }
 
     fn model() -> CarModel {
-        CarModel::new(&def())
+        CarModel::new(&def()).unwrap()
     }
 
     fn wheel(travel: f64, camber: f64, steer: f64, spin: f64) -> WheelState {
@@ -1444,6 +1511,58 @@ mod tests {
         }
     }
 
+    fn closed(name: &str, m: &Mesh) {
+        assert!(m.triangle_count() > 0, "{name}: empty");
+        assert!(m.signed_volume() > 0.0, "{name} inside out");
+        assert!(m.min_normal_agreement() > 0.0, "{name}: a normal points inwards");
+        assert_eq!(m.open_edges(), 0, "{name}: not closed");
+    }
+
+    #[test]
+    fn wings_plates_and_tubes_are_closed_where_the_data_puts_them() {
+        let wing = Wing { finish: Finish::Kit, mirror: true, y: 0.5, x: 2.0, z: 0.1, chord: 0.3, span: 0.4, angle_deg: 8.0, thickness: 0.1, camber: 0.05 };
+        for side in [1.0, -1.0] {
+            let m = wing_mesh(&wing, side);
+            closed("wing", &m);
+            let (lo, hi) = m.bounds();
+            assert!((lo.y - (side * 0.5 - 0.2)).abs() < 1e-6 && (hi.y - (side * 0.5 + 0.2)).abs() < 1e-6, "span {lo:?} .. {hi:?}");
+            assert!(hi.x <= 2.0 + 0.01 && lo.x > 2.0 - 0.3 - 0.01, "chord back from the leading edge: {lo:?} .. {hi:?}");
+        }
+        let te = wing_mesh(&wing, 1.0).vertices.iter().min_by(|a, b| a.position[0].total_cmp(&b.position[0])).unwrap().position;
+        assert!(f64::from(te[2]) > 0.1 + 0.3 * 8f64.to_radians().psin() - 0.01, "the trailing edge up: {te:?}");
+        let mid = |m: &Mesh| m.vertices.iter().filter(|v| (f64::from(v.position[0]) - 1.85).abs() < 0.02).map(|v| f64::from(v.position[2])).fold(f64::MIN, f64::max);
+        let flat = Wing { camber: 0.0, angle_deg: 0.0, ..wing };
+        let cambered = Wing { angle_deg: 0.0, ..wing };
+        assert!(mid(&wing_mesh(&cambered, 1.0)) < mid(&wing_mesh(&flat, 1.0)), "camber bows the wing down");
+        let plate = Plate { finish: Finish::Plain, mirror: true, y: 0.6, thickness: 0.01, outline: vec![[2.0, 0.05], [2.3, 0.05], [2.3, 0.3], [2.05, 0.25]] };
+        let m = plate_mesh(&plate, -1.0);
+        closed("plate", &m);
+        let (lo, hi) = m.bounds();
+        assert!((lo.y + 0.605).abs() < 1e-6 && (hi.y + 0.595).abs() < 1e-6 && (lo.x - 2.0).abs() < 1e-6 && (hi.z - 0.3).abs() < 1e-6, "{lo:?} .. {hi:?}");
+        let tubes = Tubes { finish: Finish::Dark, mirror: true, radius: 0.02, segments: Some(10), points: vec![[0.0, 0.3, 0.5], [0.2, 0.2, 0.9], [0.5, 0.0, 0.8]] };
+        let m = tubes_mesh(&tubes, -1.0, 14);
+        closed("tubes", &m);
+        assert!(m.bounds().1.y < 0.0 + 0.021 && m.bounds().0.y < -0.3, "mirrored");
+    }
+
+    #[test]
+    fn the_rollover_points_sit_on_the_drawn_body() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        for entry in std::fs::read_dir(data.join("cars")).unwrap() {
+            let file = format!("cars/{}", entry.unwrap().file_name().to_string_lossy());
+            let Ok(def) = CarDefinition::load(&data, &file) else { continue };
+            let Some(rollover) = &def.params.rollover else { continue };
+            let m = CarModel::new(&def).unwrap();
+            let p = parts(&m);
+            let body: Vec<Vec3> = p.body().iter().flat_map(|mesh| mesh.vertices.iter()).map(|v| Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]))).collect();
+            for &[behind, y, z] in &rollover.points {
+                let point = Vec3::new(m.axle_x[0] - behind, y, z);
+                let gap = body.iter().map(|&q| (q - point).length()).fold(f64::MAX, f64::min);
+                assert!(gap < 0.05, "{file}: rollover point {:?} is {gap:.3} m from the drawn body", [behind, y, z]);
+            }
+        }
+    }
+
     #[test]
     fn wheels_match_the_car_file() {
         let (d, m) = (def(), model());
@@ -1454,7 +1573,8 @@ mod tests {
             let width = hi.y - lo.y;
             assert!(width > tire.structure.tread_width && width < 1.2 * tire.structure.tread_width, "section width {width}");
             let rim_r = p.rims[a].vertices.iter().map(|v| f64::from(v.position[0]).phypot(f64::from(v.position[2]))).fold(0.0, f64::max);
-            assert!(rim_r < RIM_RADIUS && rim_r > RIM_RADIUS - 0.01);
+            let rim_radius = m.body.rims.radius();
+            assert!(rim_r < rim_radius && rim_r > rim_radius - 0.01);
             let mean_y = |m: &Mesh| m.vertices.iter().map(|v| f64::from(v.position[1])).sum::<f64>() / m.vertices.len() as f64;
             assert!(mean_y(&p.rims[a]) > 0.01, "rim face at {}", mean_y(&p.rims[a]));
             let spoke_out = p.spokes[a].vertices.iter().map(|v| f64::from(v.position[1])).fold(f64::MIN, f64::max);
@@ -1508,10 +1628,11 @@ mod tests {
         let m = model();
         let p = parts(&m);
         let (rb, _) = rim_size(&m.tires[0]);
-        for k in 0..SPOKES {
-            let a = TAU * f64::from(k) / f64::from(SPOKES);
-            let r = 0.5 * (SPOKE_FROM + rb);
-            assert_eq!(apex_render::effects::spoke_coverage(a, r, SPOKES, SPOKE_HALF_WIDTH, 0.0), 1.0);
+        let rims = m.body.rims;
+        for k in 0..rims.spokes {
+            let a = TAU * f64::from(k) / f64::from(rims.spokes);
+            let r = 0.5 * (rims.spoke_from + rb);
+            assert_eq!(apex_render::effects::spoke_coverage(a, r, rims.spokes, rims.spoke_half_width, 0.0), 1.0);
             let near = p.spokes[0].vertices.iter().any(|v| {
                 let (x, z) = (f64::from(v.position[0]), f64::from(v.position[2]));
                 (x.patan2(z).rem_euclid(TAU) - a).abs() < 0.3 && x.phypot(z) > r
@@ -1524,9 +1645,10 @@ mod tests {
 
     #[test]
     fn the_mirrors_look_back_along_the_car() {
-        let eye = crate::cockpit::EYE;
+        let body = Body::standard();
+        let eye = body.eye();
         for side in [1.0, -1.0] {
-            let (face, right, up) = mirror_frame(side);
+            let (face, right, up) = mirror_frame(&body, side);
             let n = right.cross(up);
             assert!((n.length() - 1.0).abs() < 1e-12 && right.dot(up).abs() < 1e-12);
             assert!(up.z > 0.95 && right.z.abs() < 1e-12, "upright, level");
@@ -1534,10 +1656,10 @@ mod tests {
             let seen = d - n * (2.0 * d.dot(n));
             assert!(seen.x < -0.99 && seen.y * side > 0.0 && seen.z.abs() < 0.05, "side {side}: sees along {seen:?}");
             assert!((eye - face).dot(n) > 0.0, "faces the eye");
-            let rot = mirror_rotation(side);
+            let rot = mirror_rotation(&body, side);
             assert!((rot.rotate(Vec3::X) + n).length() < 1e-9 && (rot.rotate(Vec3::Z) - up).length() < 1e-9);
         }
-        let ((l, ..), (r, ..)) = (mirror_frame(1.0), mirror_frame(-1.0));
+        let ((l, ..), (r, ..)) = (mirror_frame(&body, 1.0), mirror_frame(&body, -1.0));
         assert!((l.y + r.y).abs() < 1e-12 && l.x == r.x && l.z == r.z);
     }
 
@@ -1803,17 +1925,18 @@ mod tests {
         let livery = crate::livery::Livery::of(7);
         let srgb = |c: [f32; 3]| c.map(|v| (255.0 * v.ppowf(1.0 / 2.2)) as i32);
         let near = |got: [u8; 4], want: [f32; 3]| (0..3).all(|i| (i32::from(got[i]) - srgb(want)[i]).abs() < 25);
-        let nose_top = Vec3::new(1.6, 0.0, loft_top(&NOSE, 1.6, 0.0));
+        let (nose, _) = loft_sections(&m.body, Finish::Nose).unwrap();
+        let nose_top = Vec3::new(1.6, 0.0, loft_top(&nose, 1.6, 0.0));
         assert!(near(texel(0, nose_top), livery.stripe), "nose top {:?}", texel(0, nose_top));
-        let s = section_at(&NOSE, 1.8);
+        let s = section_at(&nose, 1.8);
         let nose_side = Vec3::new(1.8, s.half_width, 0.5 * (s.top + s.bottom));
         assert!(near(texel(0, nose_side), livery.body), "nose side {:?}", texel(0, nose_side));
         let left_pod = panels.iter().position(|(panel, mesh)| *panel == Panel::Sidepod && mesh.vertices[0].position[1] > 0.0).unwrap();
-        let (pod, ..) = NumberPanel::Side(1.0).place(0.0, 0.085, 0.0);
+        let (pod, ..) = NumberPanel::Side(1.0).place(&m.body, 0.0, 0.085, 0.0);
         let rim = texel(left_pod, pod);
         assert!(rim.iter().take(3).all(|&c| c > 200), "roundel {rim:?}");
         let ink = (0..60)
-            .map(|k| NumberPanel::Side(1.0).place(-0.05 + 0.1 * f64::from(k) / 60.0, 0.0, 0.0).0)
+            .map(|k| NumberPanel::Side(1.0).place(&m.body, -0.05 + 0.1 * f64::from(k) / 60.0, 0.0, 0.0).0)
             .filter(|&q| texel(left_pod, q).iter().take(3).all(|&c| c < 40))
             .count();
         assert!(ink > 2, "no digit across the roundel's middle");

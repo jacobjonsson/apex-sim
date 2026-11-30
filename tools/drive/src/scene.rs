@@ -224,12 +224,8 @@ pub struct CarShape {
 }
 
 impl CarShape {
-    pub fn new(def: &CarDefinition) -> Self {
-        Self { cg_height: def.params.mass.cg_height, eye: crate::cockpit::EYE, mirror: crate::car_model::mirror_frame(1.0).0 }
-    }
-
-    pub fn with_view(self, eye: Vec3, mirror: Vec3) -> Self {
-        Self { eye, mirror, ..self }
+    pub fn new(def: &CarDefinition, eye: Vec3, mirror: Vec3) -> Self {
+        Self { cg_height: def.params.mass.cg_height, eye, mirror }
     }
 
     pub fn mirror(&self) -> Vec3 {

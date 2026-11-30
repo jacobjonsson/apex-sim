@@ -1,4 +1,5 @@
 use apex_core::fmath::PortableMath;
+use crate::body::{Body, Decal, Weight};
 use crate::car_model::{NumberPanel, Panel};
 use crate::skin::{Bake, EMPTY, Layout, Strokes, coverage};
 use apex_render::mesh::TireShape;
@@ -92,8 +93,6 @@ const DIGIT_HEIGHT: f64 = 0.115;
 const DIGIT_WEIGHT: f64 = font::BOLD as f64;
 const DIGITS_ACROSS: f64 = 0.80;
 
-const NOSE_SEAM_X: f64 = 1.32;
-const ENGINE_COVER_SEAM_X: f64 = -0.62;
 const SEAM_HALF: f64 = 0.0015;
 const SEAM_DEPTH: f64 = 0.0008;
 const FASTENER_OFFSET: f64 = 0.022;
@@ -102,19 +101,12 @@ const FASTENER_RADIUS: f64 = 0.0065;
 const FASTENER_HEIGHT: f64 = 0.0006;
 const FASTENER_ROUGHNESS: f64 = 0.4;
 
-#[derive(Debug, Clone, Copy)]
-struct SideDecal {
-    centre: (f64, f64),
-    height: f64,
-    panel: Panel,
-    weight: f32,
+fn decal_weight(d: &Decal) -> f32 {
+    match d.weight {
+        Weight::Regular => font::REGULAR,
+        Weight::Bold => font::BOLD,
+    }
 }
-
-const SPONSOR_DECALS: [SideDecal; 3] = [
-    SideDecal { centre: (1.56, 0.215), height: 0.055, panel: Panel::Nose, weight: font::BOLD },
-    SideDecal { centre: (-0.20, 0.465), height: 0.04, panel: Panel::CockpitSide, weight: font::BOLD },
-    SideDecal { centre: (-0.66, 0.195), height: 0.028, panel: Panel::Sidepod, weight: font::REGULAR },
-];
 
 const MAIN_SPONSORS: [&str; 8] = ["NORVANE", "HALCYTE", "VESKOR", "DUVANT", "TREMLIN", "OKARRA", "BELLWICK", "ZANDRO"];
 const SECOND_SPONSORS: [&str; 6] = ["MORLAX", "PELVORE", "SANDREY", "ULVENT", "CORBISH", "IVRALE"];
@@ -169,7 +161,7 @@ struct Spots {
     backs: Vec<(usize, [f32; 2])>,
 }
 
-pub fn car_textures(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireShape; 2], numbers: &[u32]) -> MeshTextures {
+pub fn car_textures(body: &Body, layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireShape; 2], numbers: &[u32]) -> MeshTextures {
     let n = layout.size;
     let tires = &tires.map(|tire| TireLettering::new(&tire));
     let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).max(1);
@@ -183,7 +175,7 @@ pub fn car_textures(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[Tir
                 s.spawn(move || {
                     let mut found = Spots::default();
                     for (i, t) in chunk.iter_mut().enumerate() {
-                        *t = design(layout, panels, bake, tires, b * band + i, &mut found);
+                        *t = design(body, layout, panels, bake, tires, b * band + i, &mut found);
                     }
                     found
                 })
@@ -204,7 +196,8 @@ pub fn car_textures(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[Tir
             .map(|&number| {
                 let prints = Prints { roundels: &roundels, decals: &decals, backs: &backs };
                 let texels = &texels;
-                s.spawn(move || colour_layer(number, texels, prints))
+                let places = &body.livery.decals;
+                s.spawn(move || colour_layer(number, texels, places, prints))
             })
             .collect();
         jobs.into_iter().map(|j| j.join().expect("livery colouring panicked")).collect()
@@ -216,7 +209,7 @@ fn unorm(v: f64) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn design(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering; 2], k: usize, found: &mut Spots) -> Texel {
+fn design(body: &Body, layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering; 2], k: usize, found: &mut Spots) -> Texel {
     let mut t = Texel { roughness: PAINT_ROUGHNESS as f32, ..Texel::default() };
     let part = bake.part[k];
     if part == EMPTY {
@@ -229,8 +222,11 @@ fn design(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering
     let aa = 1.0 / (layout.density * panel.texel_scale());
     match panel {
         Panel::Tire(axle) => return tire_texel(&tires[axle], p, nrm, aa),
-        Panel::Helmet => return helmet_texel(p, nrm, aa),
-        Panel::Suit => return suit_texel(p, nrm, aa, k, found),
+        Panel::Helmet => return helmet_texel(body.helmet().0, p, nrm, aa),
+        Panel::Suit => {
+            let at = body.driver.at();
+            return suit_texel([p[0] - at.x, p[1] - at.y, p[2] - at.z], nrm, aa, k, found);
+        }
         _ => {}
     }
     let [_, v] = layout.part_uv(region, k % n, k / n);
@@ -239,8 +235,8 @@ fn design(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering
         t.stripe = coverage(STRIPE_HALF - v.abs(), aa) as f32;
     }
     let seam = match panel {
-        Panel::Nose => Some((NOSE_SEAM_X, 1.0)),
-        Panel::EngineCover => Some((ENGINE_COVER_SEAM_X, -1.0)),
+        Panel::Nose => Some((body.livery.nose_seam_x, 1.0)),
+        Panel::EngineCover => Some((body.livery.engine_cover_seam_x, -1.0)),
         _ => None,
     };
     if let Some((x, ahead)) = seam {
@@ -263,15 +259,15 @@ fn design(layout: &Layout, panels: &[Panel], bake: &Bake, tires: &[TireLettering
         if !number_panel.on(panel) {
             continue;
         }
-        if let Some(q) = number_panel.project(p, nrm) {
+        if let Some(q) = number_panel.project(&body.livery, p, nrm) {
             let r = q[0].phypot(q[1]);
             if r < ROUNDEL_RADIUS + aa {
                 found.roundels.push((k, coverage(ROUNDEL_RADIUS - r, aa) as f32, [q[0] as f32, q[1] as f32]));
             }
         }
     }
-    for (d, decal) in SPONSOR_DECALS.iter().enumerate() {
-        if decal.panel != panel || nrm[1].abs() < 0.5 || nrm[1] * p[1] <= 0.0 {
+    for (d, decal) in body.livery.decals.iter().enumerate() {
+        if Panel::of(decal.panel) != Some(panel) || nrm[1].abs() < 0.5 || nrm[1] * p[1] <= 0.0 {
             continue;
         }
         let side = nrm[1].signum();
@@ -335,8 +331,7 @@ const VISOR_OPENING_COLOR: [f32; 3] = [0.012, 0.012, 0.014];
 const HELMET_BAND: (f64, f64) = (0.026, 0.05);
 const HELMET_PIN: (f64, f64) = (0.058, 0.0025);
 
-fn helmet_texel(p: [f64; 3], nrm: [f64; 3], aa: f64) -> Texel {
-    let (hc, _) = crate::car_model::HELMET;
+fn helmet_texel(hc: apex_core::math::Vec3, p: [f64; 3], nrm: [f64; 3], aa: f64) -> Texel {
     if crate::car_model::in_visor_opening(nrm) {
         return Texel { role: Role::Helmet, roughness: HELMET_ROUGHNESS, fixed: Some(VISOR_OPENING_COLOR), ..Texel::default() };
     }
@@ -448,7 +443,7 @@ fn digit_strokes(number: u32) -> Strokes {
     if fit < 1.0 { Strokes::text(&number.to_string(), DIGIT_HEIGHT * fit, DIGIT_WEIGHT) } else { s }
 }
 
-fn colour_layer(number: u32, texels: &[Texel], prints: Prints<'_>) -> Vec<[u8; 4]> {
+fn colour_layer(number: u32, texels: &[Texel], places: &[Decal], prints: Prints<'_>) -> Vec<[u8; 4]> {
     let Prints { roundels, decals, backs } = prints;
     let l = Livery::of(number);
     let mix = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t) };
@@ -468,7 +463,7 @@ fn colour_layer(number: u32, texels: &[Texel], prints: Prints<'_>) -> Vec<[u8; 4
         linear[k] = mix(mix(linear[k], ROUNDEL_COLOR, cover), DIGIT_COLOR, ink * cover);
     }
     let names = sponsors(number);
-    let strokes: Vec<Strokes> = SPONSOR_DECALS.iter().enumerate().map(|(d, decal)| Strokes::text(names[usize::from(d > 0)], decal.height, f64::from(decal.weight))).collect();
+    let strokes: Vec<Strokes> = places.iter().enumerate().map(|(d, decal)| Strokes::text(names[usize::from(d > 0)], decal.height, f64::from(decal_weight(decal)))).collect();
     for &(k, d, q) in decals {
         let ink = coverage(strokes[d].inside([f64::from(q[0]), f64::from(q[1])]), aa) as f32;
         if ink > 0.0 {
@@ -540,7 +535,7 @@ mod tests {
     #[test]
     fn the_helmet_and_suit_carry_their_design() {
         let (hc, hr) = crate::car_model::HELMET;
-        let on_helmet = |n: [f64; 3]| helmet_texel([hc.x + hr * n[0], hc.y + hr * n[1], hc.z + hr * n[2]], n, 1e-4);
+        let on_helmet = |n: [f64; 3]| helmet_texel(hc, [hc.x + hr * n[0], hc.y + hr * n[1], hc.z + hr * n[2]], n, 1e-4);
         assert_eq!(on_helmet([1.0, 0.0, 0.1]).fixed, Some(VISOR_OPENING_COLOR), "the visor opening is black");
         let band_y = 0.5 * (HELMET_BAND.0 + HELMET_BAND.1) / hr;
         let crown = |y: f64| on_helmet([-0.3, y, (1.0 - 0.09 - y * y).sqrt()]);
@@ -571,9 +566,9 @@ mod tests {
     fn sponsor_names_fit_their_panels_and_vary_by_car() {
         for number in 1..=24 {
             let names = sponsors(number);
-            for (d, decal) in SPONSOR_DECALS.iter().enumerate() {
+            for (d, decal) in crate::body::Body::standard().livery.decals.iter().enumerate() {
                 let name = names[usize::from(d > 0)];
-                let w = Strokes::text(name, decal.height, f64::from(decal.weight)).width();
+                let w = Strokes::text(name, decal.height, f64::from(decal_weight(decal))).width();
                 assert!(w < 0.58, "#{number}: {name} is {w:.2} m wide");
             }
         }
