@@ -11,6 +11,7 @@ pub struct Body {
     pub driver: Driver,
     pub cockpit: Cockpit,
     pub mirrors: Mirrors,
+    pub suspension: Suspension,
     pub exhaust: Exhaust,
     pub livery: LiveryPlaces,
     #[serde(default)]
@@ -36,12 +37,21 @@ pub struct Driver {
 #[serde(rename_all = "snake_case")]
 pub enum Kit {
     Dash,
+    Display,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cockpit {
     pub kit: Kit,
+    #[serde(default)]
+    wheel: [f64; 2],
+}
+
+impl Cockpit {
+    pub fn wheel_shift(&self) -> Vec3 {
+        Vec3::new(self.wheel[0], 0.0, self.wheel[1])
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -51,6 +61,13 @@ pub struct Mirrors {
     pub half: (f64, f64),
     aim: [f64; 3],
     stalk_from: [f64; 3],
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suspension {
+    pub front_rocker: (f64, f64),
+    pub rear_spring_top: (f64, f64),
 }
 
 #[derive(Debug, Clone, Deserialize)]

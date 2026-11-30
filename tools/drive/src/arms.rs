@@ -62,20 +62,20 @@ pub fn regrips(side: f64, lock: f64) -> Vec<f64> {
     (-n..=n).map(|k| side * (f64::from(k) * REGRIP_STEP - REACH_UP)).filter(|a| a.abs() <= lock).collect()
 }
 
-fn grip(side: f64, steering_wheel_angle: f64) -> (Vec3, Vec3) {
+fn grip(side: f64, steering_wheel_angle: f64, wheel_shift: Vec3) -> (Vec3, Vec3) {
     let mount = wheel_pose(0.0).rotation;
     let (s, c) = hand(side, steering_wheel_angle).0.psin_cos();
-    let at = WHEEL_CENTRE + mount.rotate(Vec3::new(0.0, RIM_RADIUS * s, RIM_RADIUS * c));
+    let at = WHEEL_CENTRE + wheel_shift + mount.rotate(Vec3::new(0.0, RIM_RADIUS * s, RIM_RADIUS * c));
     let along = mount.rotate(Vec3::new(0.0, -c, s) * side);
     (at, along)
 }
 
-pub fn pose(steering_wheel_angle: f64) -> [ArmPose; 2] {
-    [1.0, -1.0].map(|side| arm(side, steering_wheel_angle))
+pub fn pose(steering_wheel_angle: f64, wheel_shift: Vec3) -> [ArmPose; 2] {
+    [1.0, -1.0].map(|side| arm(side, steering_wheel_angle, wheel_shift))
 }
 
-fn arm(side: f64, steering_wheel_angle: f64) -> ArmPose {
-    let (grip, along) = grip(side, steering_wheel_angle);
+fn arm(side: f64, steering_wheel_angle: f64, wheel_shift: Vec3) -> ArmPose {
+    let (grip, along) = grip(side, steering_wheel_angle, wheel_shift);
     let mut shoulder = Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
     let reach = MAX_REACH * (UPPER_ARM + FOREARM);
     let to_grip = grip - shoulder;
@@ -232,7 +232,7 @@ mod tests {
 
     fn merged(steering_wheel_angle: f64, detail: Detail) -> Mesh {
         let mut m = Mesh::new();
-        for (a, side) in pose(steering_wheel_angle).into_iter().zip([1.0, -1.0]) {
+        for (a, side) in pose(steering_wheel_angle, Vec3::ZERO).into_iter().zip([1.0, -1.0]) {
             m.append(&upper_arm(detail).transformed(a.upper_arm(), a.shoulder));
             let forearm = if side > 0.0 { forearm(detail) } else { forearm_right(detail) };
             m.append(&forearm.transformed(a.forearm, a.elbow));
@@ -293,17 +293,17 @@ mod tests {
                 assert!((arm.upper_arm().rotate(Vec3::Z) * UPPER_ARM + arm.shoulder - arm.elbow).length() < 1e-9);
             }
         }
-        let [l, r] = pose(0.0);
+        let [l, r] = pose(0.0, Vec3::ZERO);
         assert!((l.grip - (WHEEL_CENTRE + Vec3::new(0.0, RIM_RADIUS, 0.0))).length() < 1e-12);
         assert!((r.grip - (WHEEL_CENTRE - Vec3::new(0.0, RIM_RADIUS, 0.0))).length() < 1e-12);
         assert!((l.shoulder - SHOULDER).length() < 1e-12);
         assert!(l.forearm.rotate(Vec3::X).z > 0.9 && r.forearm.rotate(Vec3::X).z > 0.9, "fists up the rim");
-        let [l, r] = pose(0.6);
+        let [l, r] = pose(0.6, Vec3::ZERO);
         assert!(l.grip.z < WHEEL_CENTRE.z - 0.05 && r.grip.z > WHEEL_CENTRE.z + 0.05);
     }
 
     fn pose_of(a: f64) -> [(ArmPose, f64); 2] {
-        let [l, r] = pose(a);
+        let [l, r] = pose(a, Vec3::ZERO);
         [(l, 1.0), (r, -1.0)]
     }
 

@@ -34,6 +34,13 @@ half = [0.039, 0.019]
 aim = [-1.0, 0.06, -0.02]
 stalk_from = [0.20, 0.30, 0.55]
 
+# Where the suspension's springs meet the body (y, height; m, the left
+# side): the front rocker's pivot under the scuttle, the rear coil-overs'
+# tops on the gearbox's frame.
+[suspension]
+front_rocker = [0.17, 0.36]
+rear_spring_top = [0.42, 0.47]
+
 # The exhaust: down the right of the engine (path, m), then the last bend
 # and the tailpipe placed from the rear axle (x behind it, m).
 [exhaust]

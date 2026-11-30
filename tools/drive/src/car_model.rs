@@ -195,7 +195,8 @@ impl CarModel {
 
         let mount = lbj + (lower_in - lbj) * 0.12 + Vec3::new(0.0, 0.0, 0.015);
         let spring = if front {
-            let k = (s * 0.17, 0.36);
+            let (ky, kz) = self.body.suspension.front_rocker;
+            let k = (s * ky, kz);
             let (ra, rb) = (0.07, 0.06);
             let rest = self.linkage(corner, 0.0);
             let rest_mount = Vec3::new(ax, d.y + rest.lower_ball_joint.0, rest.lower_ball_joint.1);
@@ -229,10 +230,11 @@ impl CarModel {
             }
             (b3, top)
         } else {
-            let top = Vec3::new(ax, s * 0.42, 0.47);
+            let (ty, tz) = self.body.suspension.rear_spring_top;
+            let top = Vec3::new(ax, s * ty, tz);
             link(mount, top, 0.007, Part::Rod);
             link(mount + (top - mount) * 0.45, top, 0.022, Part::Damper);
-            link(top, Vec3::new(ax, s * 0.12, 0.47), 0.016, Part::Frame);
+            link(top, Vec3::new(ax, s * 0.12, tz), 0.016, Part::Frame);
             joints.push((top, 0.02));
             let inboard = Vec3::new(ax, s * 0.11, self.radius[a]);
             link(inboard, centre, 0.016, Part::Shaft);
@@ -1396,7 +1398,7 @@ impl CarMeshes {
             out.push(MeshInstance::new(id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
         }
         let at = m.body.driver.at();
-        for (arm, forearm) in crate::arms::pose(s.steering_wheel_angle).into_iter().zip(ids.forearms) {
+        for (arm, forearm) in crate::arms::pose(s.steering_wheel_angle, m.body.cockpit.wheel_shift()).into_iter().zip(ids.forearms) {
             out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder + at), q * arm.upper_arm(), SUIT));
             out.push(MeshInstance::new(forearm, world(arm.elbow + at), q * arm.forearm, SLEEVE_AND_GLOVE));
         }
@@ -1489,6 +1491,37 @@ mod tests {
         CarModel::new(&def()).unwrap()
     }
 
+    fn f4_standin() -> CarDefinition {
+        let mut d = def();
+        let p = &mut d.params;
+        (p.geometry.wheelbase, p.geometry.track_front, p.geometry.track_rear) = (2.75, 1.50, 1.45);
+        (p.mass.weight_front, p.mass.cg_height) = (0.42, 0.29);
+        for (tire, radius, tread) in [(&mut d.front_tire, 0.272, 0.188), (&mut d.rear_tire, 0.287, 0.225)] {
+            let t = std::sync::Arc::make_mut(tire);
+            (t.mf.unloaded_radius, t.structure.tread_width) = (radius, tread);
+        }
+        if let Some(r) = &mut p.rollover {
+            r.points = F4_ROLLOVER.to_vec();
+        }
+        d.visual_body = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/visual/bodies/f4.toml"));
+        d
+    }
+
+    const F4_ROLLOVER: [[f64; 3]; 6] = [[1.90, 0.0, 1.03], [1.115, 0.0, 0.944], [1.815, 0.27, 0.62], [1.815, -0.27, 0.62], [-0.865, 0.0, 0.25], [3.345, 0.0, 0.40]];
+
+    fn every_car() -> Vec<(String, CarDefinition)> {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let mut cars: Vec<(String, CarDefinition)> = std::fs::read_dir(data.join("cars"))
+            .unwrap()
+            .filter_map(|e| {
+                let file = format!("cars/{}", e.unwrap().file_name().to_string_lossy());
+                CarDefinition::load(&data, &file).ok().map(|d| (file, d))
+            })
+            .collect();
+        cars.push(("the F4 stand-in".into(), f4_standin()));
+        cars
+    }
+
     fn wheel(travel: f64, camber: f64, steer: f64, spin: f64) -> WheelState {
         WheelState { travel, camber, steer, spin, ..WheelState::default() }
     }
@@ -1547,10 +1580,7 @@ mod tests {
 
     #[test]
     fn the_rollover_points_sit_on_the_drawn_body() {
-        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        for entry in std::fs::read_dir(data.join("cars")).unwrap() {
-            let file = format!("cars/{}", entry.unwrap().file_name().to_string_lossy());
-            let Ok(def) = CarDefinition::load(&data, &file) else { continue };
+        for (file, def) in every_car() {
             let Some(rollover) = &def.params.rollover else { continue };
             let m = CarModel::new(&def).unwrap();
             let p = parts(&m);
@@ -1589,7 +1619,13 @@ mod tests {
 
     #[test]
     fn body_fits_between_the_wheels() {
-        let (d, m) = (def(), model());
+        for (file, d) in every_car() {
+            body_fits(&file, &d);
+        }
+    }
+
+    fn body_fits(file: &str, d: &CarDefinition) {
+        let m = CarModel::new(d).unwrap();
         let p = parts(&m);
         let lock = d.params.steering.max_wheel_angle_deg.to_radians();
         let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(f64::MIN, f64::MIN, f64::MIN));
@@ -1608,19 +1644,51 @@ mod tests {
                             let local = t.inverse_transform_point(q);
                             let (r, hw) = (m.tires[a].outer_radius + 0.01, 0.5 * m.tires[a].width + 0.01);
                             let inside = local.x.phypot(local.z) < r && local.y.abs() < hw;
-                            assert!(!inside, "bodywork at {q:?} inside wheel {i} (steer {steer:.2}, travel {travel})");
+                            assert!(!inside, "{file}: bodywork at {q:?} inside wheel {i} (steer {steer:.2}, travel {travel})");
                         }
                     }
                 }
             }
         }
         let [xf, xr] = m.axle_x;
-        assert!(hi.x > xf + m.tires[0].outer_radius && hi.x < xf + 0.8, "nose at {}", hi.x);
-        assert!(lo.x < xr - m.tires[1].outer_radius && lo.x > xr - 0.8, "tail at {}", lo.x);
+        assert!(hi.x > xf + m.tires[0].outer_radius && hi.x < xf + 1.0, "{file}: nose at {}", hi.x);
+        assert!(lo.x < xr - m.tires[1].outer_radius && lo.x > xr - 1.0, "{file}: tail at {}", lo.x);
+        let outer = (0.5 * m.track[1] + 0.5 * m.tires[1].width).max(0.5 * m.track[0] + 0.5 * m.tires[0].width);
+        assert!(hi.y < outer + 0.02 && (hi.y + lo.y).abs() < 1e-3, "{file}: body half width {}", hi.y);
+        let (hc, hr) = m.body.helmet();
+        assert!(hi.z > hc.z + hr + 0.05, "{file}: the roll structure clears the helmet");
+    }
+
+    #[test]
+    fn the_formula_ford_keeps_its_body_between_the_wheels() {
+        let m = model();
         let inner = (0.5 * m.track[1] - 0.5 * m.tires[1].width).min(0.5 * m.track[0] - 0.5 * m.tires[0].width);
-        assert!(hi.y < inner && (hi.y + lo.y).abs() < 1e-3, "body half width {}", hi.y);
-        let (hc, hr) = HELMET;
-        assert!(hi.z > hc.z + hr + 0.05);
+        let hi = parts(&m).body().iter().flat_map(|mesh| mesh.vertices.iter()).map(|v| f64::from(v.position[1])).fold(f64::MIN, f64::max);
+        assert!(hi < inner, "body half width {hi}");
+    }
+
+    #[test]
+    fn the_f4_body_has_its_class_proportions() {
+        let m = CarModel::new(&f4_standin()).unwrap();
+        let p = parts(&m);
+        let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(f64::MIN, f64::MIN, f64::MIN));
+        for v in p.body().iter().flat_map(|mesh| mesh.vertices.iter()) {
+            let q = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
+            lo = Vec3::new(lo.x.min(q.x), lo.y.min(q.y), lo.z.min(q.z));
+            hi = Vec3::new(hi.x.max(q.x), hi.y.max(q.y), hi.z.max(q.z));
+        }
+        let length = hi.x - lo.x;
+        let width = (2.0 * hi.y).max(m.track[0] + m.tires[0].width);
+        assert!((4.5..4.75).contains(&length), "{length:.3} m long");
+        assert!((1.68..1.80).contains(&width), "{width:.3} m wide");
+        assert!(hi.z < 1.10, "{:.3} m tall", hi.z);
+        let (hc, hr) = m.body.helmet();
+        let (eye, helmet) = (m.body.eye(), hc);
+        assert!((eye - helmet).length() < hr - 0.03, "the eye in the helmet");
+        let halo = m.body.part.iter().filter(|part| part.finish() == Finish::Dark && matches!(part, BodyPart::Tubes(_))).count();
+        assert_eq!(halo, 2, "a halo: hoop and pillar");
+        let wings = m.body.part.iter().filter(|part| matches!(part, BodyPart::Wing(_))).count();
+        assert!(wings >= 3, "front and rear wings, multi-element");
     }
 
     #[test]
