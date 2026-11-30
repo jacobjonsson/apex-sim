@@ -1273,7 +1273,7 @@ pub struct CarMeshes {
     model: CarModel,
     ids: Ids,
     look: ModelParts<MeshId>,
-    gloves: [Shaded<MeshId>; 2],
+    gloves: [[Shaded<MeshId>; 2]; 2],
     numbers: Vec<u32>,
     cockpit_layers: TextureLayers,
     eye: Vec3,
@@ -1346,7 +1346,7 @@ pub struct PreparedCar {
     look: ModelParts<usize>,
     cockpit_layers: TextureLayers,
     eye: Vec3,
-    gloves: [Shaded<usize>; 2],
+    gloves: [[Shaded<usize>; 2]; 2],
 }
 
 impl CarMeshes {
@@ -1408,11 +1408,13 @@ impl CarMeshes {
                 meshes.extend(q.iter());
             }
         }
-        let mut glove_ids = [Vec::new(), Vec::new()];
-        for (ids, pieces) in glove_ids.iter_mut().zip(&gloves.pieces) {
-            for p in pieces {
-                ids.push((meshes.len(), p.shading));
-                meshes.push(&p.mesh);
+        let mut glove_ids: [[Shaded<usize>; 2]; 2] = Default::default();
+        for (ids, parts) in glove_ids.iter_mut().zip([&gloves.hands, &gloves.sleeves]) {
+            for (side, pieces) in ids.iter_mut().zip(parts) {
+                for p in pieces {
+                    side.push((meshes.len(), p.shading));
+                    meshes.push(&p.mesh);
+                }
             }
         }
         let packed = packer.pack_meshes(&meshes)?;
@@ -1436,7 +1438,7 @@ impl CarMeshes {
         textures.color.extend(gloves.textures.color.iter().cloned());
         textures.orm.extend(gloves.textures.orm.iter().cloned());
         textures.normal.extend(gloves.textures.normal.iter().cloned());
-        let glove_ids = glove_ids.map(|l| l.into_iter().map(|(k, sh)| (k, sh.offset(glove_layers))).collect::<Vec<_>>());
+        let glove_ids = glove_ids.map(|part| part.map(|l| l.into_iter().map(|(k, sh)| (k, sh.offset(glove_layers))).collect::<Vec<_>>()));
         let textures = textures.pack()?;
         let textures = packer.upload_mesh_textures(&textures)?;
         let eye = visual.as_ref().filter(|v| v.driver).and_then(|v| v.eye).unwrap_or_else(|| model.body.eye());
@@ -1469,7 +1471,7 @@ impl CarMeshes {
             segment: next(),
         };
         let look = look.map(&|k: usize| given[k]);
-        let gloves = gloves.map(|l| l.into_iter().map(|(k, sh)| (given[k], sh)).collect());
+        let gloves = gloves.map(|part| part.map(|l| l.into_iter().map(|(k, sh)| (given[k], sh)).collect()));
         let spring_length = [model.spring_length(0), model.spring_length(1)];
         Self { model, ids, look, gloves, numbers, cockpit_layers, eye, spring_length, rain_light: false }
     }
@@ -1487,7 +1489,7 @@ impl CarMeshes {
             ids.extend(list.iter().map(|p| p.0));
         }
         ids.extend(m.mirrors.iter().flatten().map(|f| f.1));
-        ids.extend(self.gloves.iter().flatten().map(|g| g.0));
+        ids.extend(self.gloves.iter().flatten().flatten().map(|g| g.0));
         ids
     }
 
@@ -1652,10 +1654,14 @@ impl CarMeshes {
         }
         let at = m.body.driver.at();
         let c = &m.body.cockpit;
-        for (arm, glove) in crate::arms::pose(s.steering_wheel_angle, c.hold(), c.wheel_shift(), c.grip()).into_iter().zip(&self.gloves) {
+        let [hands, sleeves] = &self.gloves;
+        for ((arm, hand), sleeve) in crate::arms::pose(s.steering_wheel_angle, c.hold(), c.wheel_shift(), c.grip()).into_iter().zip(hands).zip(sleeves) {
             out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder + at), q * arm.upper_arm(), SUIT));
-            for &(id, sh) in glove {
-                out.push(MeshInstance::new(id, world(arm.elbow + at), q * arm.forearm, self.shade(sh)));
+            for &(id, sh) in sleeve {
+                out.push(MeshInstance::new(id, world(arm.wrist + at), q * arm.forearm, self.shade(sh)));
+            }
+            for &(id, sh) in hand {
+                out.push(MeshInstance::new(id, world(arm.grip + at), q * arm.hand, self.shade(sh)));
             }
         }
     }

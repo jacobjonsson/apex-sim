@@ -4,7 +4,7 @@ import sys
 
 import bmesh
 import bpy
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import game_model
@@ -25,7 +25,9 @@ FINGERS = (
     (-0.0250, 0.80, 0.0078, -9.0),
 )
 THUMB = (((0.018, -0.018, -0.062), 0.0145), ((0.025, -0.010, -0.038), 0.0112), ((0.030, 0.005, -0.0245), 0.0096), ((0.033, 0.017, -0.016), 0.0086))
-WRIST = (((0.0, -0.006, -0.088), 0.029), ((0.0, 0.0, -0.125), 0.034), ((0.0, 0.0, -0.165), 0.037))
+WRIST = (((0.0, -0.006, -0.088), 0.029), ((0.0, -0.003, -0.104), 0.027))
+CUFF_CHAIN = (((0.0, 0.0, -0.098), 0.031), ((0.0, 0.0, -0.125), 0.034), ((0.0, 0.0, -0.165), 0.037))
+HAND = 0.085
 PALM_Y = -0.029
 STRAP_Z = (-0.128, -0.108)
 SUEDE_REACH = 0.024
@@ -75,10 +77,19 @@ def skeleton():
 
 
 def skinned():
-    verts, edges, radii = skeleton()
-    me = bpy.data.meshes.new("glove_bones")
+    return skin_object("glove_skin", *skeleton(), remesh=True)
+
+
+def cuff():
+    verts = [Vector(p) for p, _ in CUFF_CHAIN]
+    edges = [(k, k + 1) for k in range(len(verts) - 1)]
+    return skin_object("cuff", verts, edges, [r for _, r in CUFF_CHAIN], remesh=False)
+
+
+def skin_object(name, verts, edges, radii, remesh):
+    me = bpy.data.meshes.new(name + "_bones")
     me.from_pydata([tuple(v) for v in verts], edges, [])
-    ob = kit.link(bpy.data.objects.new("glove_skin", me))
+    ob = kit.link(bpy.data.objects.new(name, me))
     ob.modifiers.new("skin", "SKIN")
     for sv, r in zip(me.skin_vertices[0].data, radii):
         sv.radius = (r, r)
@@ -86,6 +97,10 @@ def skinned():
     sub = ob.modifiers.new("subsurf", "SUBSURF")
     sub.levels = 2
     kit.bake(ob)
+    if not remesh:
+        for p in ob.data.polygons:
+            p.use_smooth = True
+        return ob
     rm = ob.modifiers.new("remesh", "REMESH")
     rm.mode = "VOXEL"
     rm.voxel_size = VOXEL
@@ -226,7 +241,7 @@ def sleeve():
     me = bpy.data.meshes.new("sleeve")
     bm.to_mesh(me)
     bm.free()
-    ob = kit.link(bpy.data.objects.new("sleeve", me))
+    ob = kit.link(bpy.data.objects.new("sleeve_raw", me))
     for p in me.polygons:
         p.use_smooth = True
     m = kit.material("suit", (0.10, 0.10, 0.12), rough=0.8)
@@ -276,17 +291,24 @@ def main():
     band.data.materials.append(strap_material())
     if clearance(glove) < GRIP_TUBE:
         raise SystemExit("the glove's fingers go into the grip")
-    objs = [glove, band, sleeve()]
+    wear = [cuff(), band, sleeve()]
+    textile = kit.material("cuff", CUFF, rough=0.75)
+    kit.noise_bump(textile, 400.0, 0.3, distance=0.0004)
+    wear[0].data.materials.append(textile)
+    objs = [glove, *wear]
     game_model._unwrap(objs)
     images = game_model._bake_atlas("gloves", objs, ATLAS // 2 if QUICK else ATLAS, [], QUICK)
     game_model._rematerial(objs, "gloves", images, set(), {})
-    out = game_model._join("glove", objs)
+    hand = game_model._join("hand", [glove])
+    sleeve_part = game_model._join("sleeve", wear)
+    sleeve_part.data.transform(Matrix.Translation((0.0, 0.0, HAND)))
     for o in list(scene.objects):
-        if o is not out:
+        if o not in (hand, sleeve_part):
             bpy.data.objects.remove(o)
-    out.data.calc_loop_triangles()
-    print(f"glove: {len(out.data.loop_triangles)} triangles")
-    game_model._select([out])
+    for out in (hand, sleeve_part):
+        out.data.calc_loop_triangles()
+        print(f"{out.name}: {len(out.data.loop_triangles)} triangles")
+    game_model._select([hand, sleeve_part])
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     want = dict(
         filepath=OUT, export_format="GLB", use_selection=True, export_yup=True, export_apply=False,
