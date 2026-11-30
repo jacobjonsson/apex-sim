@@ -16,7 +16,8 @@ OUT = ARGS[0] if ARGS and not ARGS[0].startswith("--") else os.path.join(REPO, "
 QUICK = "--quick" in ARGS
 
 GRIP_TUBE = 0.0125
-JOINT_CIRCLE = 0.0315
+JOINT_CIRCLE = 0.033
+CONTACT = 0.0006
 PHALANGES = (0.044, 0.027, 0.021)
 FINGERS = (
     (0.0265, 0.95, 0.0088, -18.0),
@@ -24,11 +25,12 @@ FINGERS = (
     (-0.0090, 0.95, 0.0088, -13.0),
     (-0.0250, 0.80, 0.0078, -9.0),
 )
-THUMB = (((0.018, -0.018, -0.062), 0.0145), ((0.025, -0.010, -0.038), 0.0112), ((0.030, 0.005, -0.0245), 0.0096), ((0.033, 0.017, -0.016), 0.0086))
+THUMB = (((0.018, -0.018, -0.062), 0.0145), ((0.025, -0.010, -0.038), 0.0112), ((0.030, 0.0045, -0.0222), 0.0096), ((0.033, 0.0158, -0.0149), 0.0086))
 WRIST = (((0.0, -0.006, -0.088), 0.029), ((0.0, -0.003, -0.104), 0.027))
 CUFF_CHAIN = (((0.0, 0.0, -0.098), 0.031), ((0.0, 0.0, -0.125), 0.034), ((0.0, 0.0, -0.165), 0.037))
 HAND = 0.085
 PALM_Y = -0.029
+PALM_ON_GRIP = (-0.020, -0.025)
 STRAP_Z = (-0.128, -0.108)
 SUEDE_REACH = 0.024
 STRAP_R = (0.0322, 0.0342)
@@ -42,6 +44,17 @@ ATLAS = 1024
 
 def around(x, b):
     return Vector((x, -JOINT_CIRCLE * math.cos(b), JOINT_CIRCLE * math.sin(b)))
+
+
+def wrapped(x, scale, r, start):
+    u, v = JOINT_CIRCLE * math.cos(start), JOINT_CIRCLE * math.sin(start)
+    joints = []
+    for k, length in enumerate(PHALANGES):
+        touch = GRIP_TUBE + r * (0.96 - 0.1 * k) + CONTACT
+        on = math.atan2(v, u) + math.acos(min(touch / math.hypot(u, v), 1.0))
+        u, v = u - math.sin(on) * length * scale, v + math.cos(on) * length * scale
+        joints.append(Vector((x, -u, v)))
+    return joints
 
 
 def skeleton():
@@ -62,14 +75,12 @@ def skeleton():
     for x, scale, r, start in FINGERS:
         b = math.radians(start)
         base = add((0.82 * x, PALM_Y, -0.05), 0.0135, hand_root)
-        base = add((0.92 * x, PALM_Y, -0.024), 0.0135, base)
+        base = add((0.92 * x, *PALM_ON_GRIP), 0.0135, base)
         knuckle = add(around(x, b), 1.12 * r, base)
         add(around(x, b) + Vector((0.0, -0.007, -0.002)), 0.0085, knuckle)
         joint = knuckle
-        for k, length in enumerate(PHALANGES):
-            length *= scale
-            b += 2.0 * math.asin(length / (2.0 * JOINT_CIRCLE))
-            joint = add(around(x, b), r * (0.96 - 0.1 * k), joint)
+        for k, at in enumerate(wrapped(x, scale, r, b)):
+            joint = add(at, r * (0.96 - 0.1 * k), joint)
     thumb = 0
     for p, r in THUMB:
         thumb = add(p, r, thumb)
@@ -274,8 +285,14 @@ def reduce(ob):
 
 
 def clearance(ob):
-    worst = min(math.hypot(v.co.y, v.co.z) for v in ob.data.vertices if abs(v.co.x) < 0.045)
-    print(f"closest to the grip's axis: {worst * 1e3:.1f} mm (grip {GRIP_TUBE * 1e3:.1f} mm)")
+    near = [v.co for v in ob.data.vertices if abs(v.co.x) < 0.045]
+    worst = min(math.hypot(c.y, c.z) for c in near)
+    print(f"closest to the grip's axis: {worst * 1e3:.2f} mm (grip {GRIP_TUBE * 1e3:.1f} mm)")
+    for k in range(-9, 12):
+        b = math.radians(15.0 * k)
+        arc = [math.hypot(c.y, c.z) for c in near if abs(math.remainder(math.atan2(c.z, -c.y) - b, math.tau)) < math.radians(7.5)]
+        if arc:
+            print(f"  {15 * k:4d} deg round the grip: {min(arc) * 1e3:.2f} mm")
     return worst
 
 
