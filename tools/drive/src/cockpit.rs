@@ -21,7 +21,7 @@ pub const GRIP_RADIUS: f64 = 0.0135;
 const DISH: f64 = 0.03;
 const SPOKES: [f64; 3] = [100.0 * PI / 180.0, -100.0 * PI / 180.0, PI];
 
-fn wheel_mount() -> Quat {
+pub fn wheel_mount() -> Quat {
     Quat::from_axis_angle(Vec3::Y, COLUMN_TILT)
 }
 
@@ -78,6 +78,12 @@ pub fn light_lit(rpm: f64, rev_limit: f64, i: u32) -> bool {
     rpm >= shift_light_rpm(rev_limit, i) || rpm >= rev_limit - 50.0
 }
 
+pub fn strip_light(rpm: f64, rev_limit: f64, i: u32, count: u32) -> Option<[f32; 3]> {
+    let share = if count > 1 { f64::from(i) / f64::from(count - 1) } else { 1.0 };
+    let on = rpm >= rev_limit - 2200.0 + 2000.0 * share || rpm >= rev_limit - 50.0;
+    on.then(|| light_color((9.0 * share).round() as u32))
+}
+
 fn light_color(i: u32) -> [f32; 3] {
     match i {
         0..=3 => [0.06, 1.0, 0.12],
@@ -105,7 +111,7 @@ const SEGMENTS: [[bool; 7]; 12] = [
     [false, false, false, false, true, false, true],
 ];
 
-fn gear_pattern(gear: i32) -> [bool; 7] {
+pub fn gear_pattern(gear: i32) -> [bool; 7] {
     SEGMENTS[match gear {
         0 => 10,
         g if g < 0 => 11,
@@ -141,9 +147,9 @@ const TRIM: Material = Material::metal([0.60, 0.61, 0.63], 0.25);
 const COLUMN: Material = Material::brushed([0.58, 0.59, 0.61], 0.3);
 pub const BOSS: Material = Material::turned([0.86, 0.86, 0.87], 0.22);
 const NEEDLE: Material = Material::emissive([1.0, 0.32, 0.04]);
-const LENS_OFF: Material = Material::glossy([0.035, 0.035, 0.04], 0.15);
-const SEGMENT_ON: Material = Material::emissive([1.0, 0.92, 0.75]);
-const SEGMENT_OFF: Material = Material::glossy([0.03, 0.03, 0.03], 0.8);
+pub const LENS_OFF: Material = Material::glossy([0.035, 0.035, 0.04], 0.15);
+pub const SEGMENT_ON: Material = Material::emissive([1.0, 0.92, 0.75]);
+pub const SEGMENT_OFF: Material = Material::glossy([0.03, 0.03, 0.03], 0.8);
 const WARNING_COLORS: [[f32; 3]; 2] = [[1.0, 0.05, 0.03], [1.0, 0.45, 0.0]];
 
 pub struct Parts {
@@ -313,8 +319,7 @@ pub fn parts(body: &Body, rev_limit: f64) -> Parts {
     needle.append(&disc(0.005, 0.004, 16));
     let needle = needle.transformed(Quat::IDENTITY, Vec3::new(-face_t - 0.0015, 0.0, 0.0));
 
-    let lens = lathe(&[[0.0, 0.0], [LENS_RADIUS, 0.0], [LENS_RADIUS, 0.003], [0.6 * LENS_RADIUS, 0.0055], [0.0, 0.006]], 20, false)
-        .transformed(z_to(-Vec3::X), Vec3::ZERO);
+    let lens = lens();
 
     Parts {
         rim,
@@ -765,6 +770,17 @@ pub struct DashCockpit {
     label: Material,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CockpitDraw {
+    pub harness: bool,
+    pub wheel: bool,
+}
+
+impl CockpitDraw {
+    #[cfg(test)]
+    pub const ALL: CockpitDraw = CockpitDraw { harness: true, wheel: true };
+}
+
 pub enum CockpitMeshes {
     Dash(Box<DashCockpit>),
     Display(DisplayCockpit),
@@ -779,10 +795,10 @@ impl CockpitMeshes {
         }
     }
 
-    pub fn instances(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
+    pub fn instances(&self, s: &Snapshot, draw: CockpitDraw, out: &mut Vec<MeshInstance>) {
         match self {
-            Self::Dash(c) => c.instances(s, out),
-            Self::Display(c) => c.instances(s, out),
+            Self::Dash(c) => c.instances(s, draw, out),
+            Self::Display(c) => c.instances(s, draw, out),
         }
     }
 }
@@ -856,13 +872,20 @@ impl DashCockpit {
         })
     }
 
-    pub fn instances(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
+    pub fn instances(&self, s: &Snapshot, draw: CockpitDraw, out: &mut Vec<MeshInstance>) {
         let q = s.orientation;
         let pose = s.pose();
         let lift = Vec3::new(0.0, 0.0, -self.cg_height);
         let at = self.at;
         let world = |p: Vec3| pose.transform_point(p + at + lift);
         let fixed = |id, mat| MeshInstance::new(id, world(Vec3::ZERO), q, mat);
+        if !draw.wheel {
+            if draw.harness {
+                out.push(fixed(self.straps, self.webbing));
+                out.push(fixed(self.buckle, SWITCH_METAL));
+            }
+            return;
+        }
         out.push(fixed(self.panel, PANEL));
         out.push(fixed(self.dial, DIAL));
         out.push(fixed(self.trim, TRIM));
@@ -870,8 +893,10 @@ impl DashCockpit {
         out.push(fixed(self.caps, STARTER_CAP));
         out.push(fixed(self.labels, self.label));
         out.push(fixed(self.deflector_trim, DEFLECTOR_TRIM));
-        out.push(fixed(self.straps, self.webbing));
-        out.push(fixed(self.buckle, SWITCH_METAL));
+        if draw.harness {
+            out.push(fixed(self.straps, self.webbing));
+            out.push(fixed(self.buckle, SWITCH_METAL));
+        }
         let wheel = wheel_pose(s.steering_wheel_angle);
         let (at, rot) = (world(wheel.translation + self.wheel_shift), q * wheel.rotation);
         match self.shift_controls {
@@ -969,15 +994,29 @@ const READOUT: Material = Material::emissive([0.05, 0.065, 0.07]);
 const BUTTON: Material = Material::glossy([0.03, 0.03, 0.033], 0.45);
 const ACCENT: Material = Material::glossy([0.55, 0.03, 0.02], 0.35);
 
+pub fn lens() -> Mesh {
+    lathe(&[[0.0, 0.0], [LENS_RADIUS, 0.0], [LENS_RADIUS, 0.003], [0.6 * LENS_RADIUS, 0.0055], [0.0, 0.006]], 20, false).transformed(z_to(-Vec3::X), Vec3::ZERO)
+}
+
+pub const WHEEL_LENS_SCALE: f64 = WHEEL_LIGHTS.2;
+
 pub fn wheel_light_position(i: u32) -> Vec3 {
     let (z, pitch, _) = WHEEL_LIGHTS;
     Vec3::new(PLATE_FACE, 4.5 * pitch - pitch * f64::from(i), z)
 }
 
 fn wheel_segment_boxes() -> [(Vec3, Vec3); 7] {
-    let (y, z, w, h) = WHEEL_DIGIT;
+    let (y, z, _, _) = WHEEL_DIGIT;
+    digit_boxes(SCREEN_FACE - 0.001, y, z)
+}
+
+pub fn digit_segments() -> [(Vec3, Vec3); 7] {
+    digit_boxes(-0.001, 0.0, 0.0)
+}
+
+fn digit_boxes(x: f64, y: f64, z: f64) -> [(Vec3, Vec3); 7] {
+    let (_, _, w, h) = WHEEL_DIGIT;
     let t = 0.0028;
-    let x = SCREEN_FACE - 0.001;
     let horizontal = Vec3::new(0.002, 2.0 * w, t);
     let vertical = Vec3::new(0.002, t, h);
     let at = |dy: f64, dz: f64, size| (Vec3::new(x, y + dy, z + dz), size);
@@ -1055,7 +1094,7 @@ pub fn display_parts(grip_arc: (f64, f64)) -> DisplayParts {
     let column_start = DISH + 0.05;
     let column_end = (DASH_FACE + 0.006 - WHEEL_CENTRE.x) / axis.x;
     let column = lathe(&[[0.0, column_start], [0.016, column_start], [0.016, column_end], [0.0, column_end]], 24, false);
-    let lens = lathe(&[[0.0, 0.0], [LENS_RADIUS, 0.0], [LENS_RADIUS, 0.003], [0.6 * LENS_RADIUS, 0.0055], [0.0, 0.006]], 20, false).transformed(z_to(-Vec3::X), Vec3::ZERO);
+    let lens = lens();
     let layout = print_layout();
     let straps = print_meshes().into_iter().enumerate().find(|(_, (p, _))| *p == Print::Webbing).map(|(k, (_, m))| layout.map(k, &m)).expect("the webbing");
     DisplayParts {
@@ -1097,15 +1136,20 @@ impl DisplayCockpit {
         Ok(Self { ids, cg_height, at: body.driver.at(), wheel_shift: body.cockpit.wheel_shift(), webbing })
     }
 
-    pub fn instances(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
+    pub fn instances(&self, s: &Snapshot, draw: CockpitDraw, out: &mut Vec<MeshInstance>) {
         let [plate, grips, screen, readouts, buttons, accents, rotaries, paddles, boss, column, lens, segment, straps, buckle] = self.ids;
         let q = s.orientation;
         let pose = s.pose();
         let lift = Vec3::new(0.0, 0.0, -self.cg_height);
         let at = self.at;
         let world = |p: Vec3| pose.transform_point(p + at + lift);
-        out.push(MeshInstance::new(straps, world(Vec3::ZERO), q, self.webbing));
-        out.push(MeshInstance::new(buckle, world(Vec3::ZERO), q, SWITCH_METAL));
+        if draw.harness {
+            out.push(MeshInstance::new(straps, world(Vec3::ZERO), q, self.webbing));
+            out.push(MeshInstance::new(buckle, world(Vec3::ZERO), q, SWITCH_METAL));
+        }
+        if !draw.wheel {
+            return;
+        }
         let wheel = wheel_pose(s.steering_wheel_angle);
         let shift = self.wheel_shift;
         let (centre, rot) = (world(wheel.translation + shift), q * wheel.rotation);
@@ -1317,6 +1361,23 @@ mod tests {
     }
 
     #[test]
+    fn a_strip_of_any_length_lights_as_the_ten_do() {
+        let limit = 6800.0;
+        for rpm in (4000..6900).step_by(37) {
+            let rpm = f64::from(rpm);
+            for i in 0..10 {
+                assert_eq!(strip_light(rpm, limit, i, 10).is_some(), light_lit(rpm, limit, i), "{rpm} rpm, light {i}");
+                assert_eq!(strip_light(rpm, limit, i, 10).unwrap_or([0.0; 3]), if light_lit(rpm, limit, i) { light_color(i) } else { [0.0; 3] });
+            }
+            let lit = |n: u32| (0..n).filter(|&i| strip_light(rpm, limit, i, n).is_some()).count() as f64 / f64::from(n);
+            assert!((lit(15) - lit(10)).abs() <= 0.1 + 1e-9, "{rpm} rpm: 15 lights {} lit, 10 lights {}", lit(15), lit(10));
+        }
+        assert_eq!(strip_light(limit, limit, 0, 15), Some(light_color(0)), "the first green");
+        assert_eq!(strip_light(limit, limit, 14, 15), Some(light_color(9)), "the last red");
+        assert_eq!(strip_light(limit, limit, 0, 1), Some(light_color(9)), "a single light is the shift light");
+    }
+
+    #[test]
     fn gear_digit_reads_the_gear() {
         let on = |g: i32| gear_pattern(g).iter().filter(|&&s| s).count();
         assert_eq!(on(0), 1, "neutral: a dash");
@@ -1439,7 +1500,7 @@ mod tests {
         for angle in [QUARTER, -QUARTER, 0.0] {
             let snap = Snapshot { position: origin, steering_wheel_angle: angle, rpm: 3000.0, rev_limit: 6800.0, ..Default::default() };
             let mut meshes = Vec::new();
-            cockpit.instances(&snap, &mut meshes);
+            cockpit.instances(&snap, CockpitDraw::ALL, &mut meshes);
             let overlay = Overlay::new();
             renderer.request_screenshot();
             renderer

@@ -85,7 +85,8 @@ This is `drive`'s manual (APE-443: it was the header of `tools/drive/src/main.rs
                              out/fixtures/twice/ and says, per file,
                              whether the two are identical bit for bit
                              (or by how much they differ); `--out DIR`,
-                             `--file SPEC`. A window and the GPU (it
+                             `--file SPEC`, `--model FILE` (a car model,
+                             as `--model` below, for every scene). A window and the GPU (it
                              queues on the GPU lock), no devices
                              (app/fixtures.rs, fixtures.rs)
   drive textures            lists the photo-scanned texture sets
@@ -235,6 +236,13 @@ Options: --car FILE    relative to data/, default cars/ff1600_placeholder.toml
                        puts them; out/textures/standin for the
                        stand-ins); `none`: the procedural textures.
                        Layers without a set stay procedural
+         --model FILE  draw the car from a glTF model (.glb) in place
+                       of the car file's `[visual] model`, without
+                       editing the car file (a frozen envelope input);
+                       `none`: the procedural car. The model's nodes
+                       and what the sim still draws: docs/adr/drive/
+                       visual-gltf-model.md. A file that is not there
+                       is warned of and the procedural car drawn
          --skies S     bench: the skies to run each preset under, a
                        list of june (06-20 14:00), january (01-15
                        14:00) and evening (06-20 20:00), or all;

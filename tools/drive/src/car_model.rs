@@ -2,9 +2,10 @@ use apex_core::fmath::PortableMath;
 use crate::body::{Body, Finish, LiveryPlaces, Part as BodyPart, Plate, RearSpring, Rims, Tubes, Wing};
 use crate::livery::{WEAR_LAYER, paint_material, suit_material, tire_material};
 use crate::skin::{self, Layout};
-use crate::visual::{MirrorFace, Shading};
+use crate::cockpit::CockpitDraw;
+use crate::visual::{Mark, MirrorFace, Shading, VisualModel, WheelDisplay};
 #[cfg(windows)]
-use crate::visual::{Piece, VisualModel};
+use crate::visual::Piece;
 use crate::scene::{Snapshot, WheelState};
 use apex_core::math::{Mat3, Quat, Transform, Vec3};
 use apex_render::mesh::{LoftSection, TireShape, cuboid, lathe, lathe_uv, loft, loft_uv, sphere, superellipse, tube, z_to};
@@ -812,6 +813,8 @@ pub struct Parts {
     pub glass: Mesh,
     pub seat: Mesh,
     pub trim: Mesh,
+    pub helmet: Mesh,
+    pub hans: Mesh,
     pub tires: [Mesh; 2],
     pub rims: [Mesh; 2],
     pub spokes: [Mesh; 2],
@@ -837,6 +840,8 @@ impl Parts {
             ("lamp", &self.lamp),
             ("glass", &self.glass),
             ("seat", &self.seat),
+            ("helmet", &self.helmet),
+            ("hans", &self.hans),
             ("front tire", &self.tires[0]),
             ("rear tire", &self.tires[1]),
             ("front rim", &self.rims[0]),
@@ -850,25 +855,22 @@ impl Parts {
         ]
     }
 
-    pub fn body(&self) -> [&Mesh; 12] {
-        [
-            &self.paint,
-            &self.dark,
-            &self.frame,
-            &self.casting,
-            &self.exhaust,
-            &self.kit,
-            &self.visor,
-            &self.suit,
-            &self.lamp,
-            &self.glass,
-            &self.seat,
-            &self.trim,
-        ]
+    pub fn body(&self) -> [&Mesh; 9] {
+        [&self.paint, &self.dark, &self.frame, &self.casting, &self.exhaust, &self.kit, &self.lamp, &self.glass, &self.seat]
+    }
+
+    pub fn driver(&self) -> [&Mesh; 5] {
+        [&self.helmet, &self.visor, &self.suit, &self.trim, &self.hans]
+    }
+
+    #[cfg(test)]
+    pub fn drawn(&self) -> Vec<&Mesh> {
+        self.body().into_iter().chain(self.driver()).collect()
     }
 }
 
-const BODY_MATERIALS: [Material; 12] = [PAINT, DARK, FRAME, CASTING, EXHAUST, KIT, VISOR, SUIT, LAMP, GLASS, SEAT, KIT];
+const BODY_MATERIALS: [Material; 9] = [PAINT, DARK, FRAME, CASTING, EXHAUST, KIT, LAMP, GLASS, SEAT];
+const DRIVER_MATERIALS: [Material; 5] = [PAINT, VISOR, SUIT, KIT, KIT];
 
 const CHIN_BAR: f64 = 0.022;
 const VISOR_OPENING: [f64; 3] = [0.86, 0.13, 0.25];
@@ -1130,16 +1132,25 @@ pub fn skin_textures(model: &CarModel, numbers: &[u32]) -> MeshTextures {
     crate::livery::car_textures(&model.body, &layout, &kinds, &bake, &model.tires, numbers)
 }
 
-fn painted(model: &CarModel, seg: Segments) -> (Mesh, [Mesh; 2], Mesh) {
+struct Painted {
+    paint: Mesh,
+    tires: [Mesh; 2],
+    suit: Mesh,
+    helmet: Mesh,
+}
+
+fn painted(model: &CarModel, seg: Segments) -> Painted {
     let layout = skin_layout(model);
     let mut paint = Mesh::new();
     let mut tires = [Mesh::new(), Mesh::new()];
     let mut suit = Mesh::new();
+    let mut helmet = Mesh::new();
     for (k, (panel, m)) in panel_meshes(model, seg).iter().enumerate() {
         let m = layout.map(k, m);
         match panel {
             Panel::Tire(axle) => tires[*axle] = m,
             Panel::Suit => suit = m,
+            Panel::Helmet => helmet = m,
             Panel::Plain => {
                 let mut m = m;
                 m.vertices.truncate(m.vertices.len() - 2);
@@ -1148,13 +1159,13 @@ fn painted(model: &CarModel, seg: Segments) -> (Mesh, [Mesh; 2], Mesh) {
             _ => paint.append(&m),
         }
     }
-    (paint, tires, suit)
+    Painted { paint, tires, suit, helmet }
 }
 
 fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     let body = &model.body;
     let at = body.driver.at();
-    let (paint, textured_tires, suit) = painted(model, seg);
+    let Painted { paint, tires: textured_tires, suit, helmet } = painted(model, seg);
     let dark = bare(body, Finish::Dark, seg, Mesh::new());
 
     let mut seat = crate::cockpit::box_uv(cuboid(Vec3::new(0.40, 0.44, 0.04))).transformed(Quat::IDENTITY, Vec3::new(-0.33, 0.0, 0.345) + at);
@@ -1176,7 +1187,8 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
     exhaust.append(&tube(path[path.len() - 1], body.exhaust.tip(rear_x), body.exhaust.tip_radius, seg.cylinder.min(16)));
     let exhaust = bare(body, Finish::Exhaust, seg, exhaust);
 
-    let kit = bare(body, Finish::Kit, seg, driver_kit(seg, at));
+    let kit = bare(body, Finish::Kit, seg, Mesh::new());
+    let hans = driver_kit(seg, at);
     let trim = helmet_trim(seg, at);
     let visor = sphere(1.0, seg.helmet).scaled(VISOR_HALF).transformed(Quat::IDENTITY, VISOR_CENTRE + at);
     let mut glass = Mesh::new();
@@ -1199,6 +1211,8 @@ fn parts_at(model: &CarModel, seg: Segments) -> Parts {
         glass,
         seat,
         trim,
+        helmet,
+        hans,
         tires: textured_tires,
         rims: [rim(&model.tires[0], seg), rim(&model.tires[1], seg)],
         spokes: [spokes(&model.tires[0], &body.rims), spokes(&model.tires[1], &body.rims)],
@@ -1222,6 +1236,46 @@ fn dusty(m: Material, dust: f32) -> Material {
 
 const MIRROR_GLASS: Material = Material::metal([0.9; 3], 0.08);
 
+const MODEL_FIT: f64 = 0.03;
+
+#[cfg(windows)]
+fn load_visual(path: Option<&std::path::Path>) -> Result<Option<VisualModel>, String> {
+    match path {
+        None => Ok(None),
+        Some(p) if !p.exists() => {
+            eprintln!("car model: {} not found: drawing the procedural car", p.display());
+            Ok(None)
+        }
+        Some(p) => VisualModel::load(p).map(Some),
+    }
+}
+
+pub fn fit_warnings(body: &Body, v: &VisualModel) -> Vec<String> {
+    let mut out = Vec::new();
+    if !v.driver
+        && let Some((pivot, _)) = &v.steering_wheel
+    {
+        let held = crate::cockpit::WHEEL_CENTRE + body.driver.at() + body.cockpit.wheel_shift();
+        let off = (pivot.translation - held).length();
+        if off > MODEL_FIT {
+            out.push(format!("the steering_wheel is {:.0} mm from where the driver's hands hold it ({:.3}, {:.3}, {:.3}): move it or the body file's [cockpit] wheel", off * 1e3, held.x, held.y, held.z));
+        }
+        let axis = pivot.rotation.rotate(Vec3::X);
+        let column = crate::cockpit::wheel_mount().rotate(Vec3::X);
+        let angle = axis.dot(column).clamp(-1.0, 1.0).pacos().to_degrees();
+        if angle > 5.0 {
+            out.push(format!("the steering_wheel turns about an axis {angle:.0} deg off the column the arms hold it on"));
+        }
+    }
+    if !v.driver
+        && let Some(eye) = v.eye
+        && (eye - body.eye()).length() > MODEL_FIT
+    {
+        out.push("the eye node is not used: the sim's driver sits where the body file's [driver] puts him".into());
+    }
+    out
+}
+
 pub struct CarMeshes {
     model: CarModel,
     ids: Ids,
@@ -1235,6 +1289,9 @@ pub struct CarMeshes {
 
 struct Ids {
     body: Vec<(MeshId, Material)>,
+    driver: Vec<(MeshId, Material)>,
+    lens: MeshId,
+    segment: MeshId,
     upper_arm: MeshId,
     forearms: [MeshId; 2],
     tires: [MeshId; 2],
@@ -1256,6 +1313,19 @@ struct ModelParts<T> {
     steering_wheel: Option<(Transform, Shaded<T>)>,
     glass: Shaded<T>,
     mirrors: Option<[(MirrorFace, T); 2]>,
+    driver: bool,
+    suspension: bool,
+    display: WheelDisplay,
+}
+
+impl<T> ModelParts<T> {
+    fn procedural() -> Self {
+        ModelParts { body: None, wheels: None, steering_wheel: None, glass: Vec::new(), mirrors: None, driver: false, suspension: false, display: WheelDisplay::default() }
+    }
+
+    fn cockpit(&self) -> CockpitDraw {
+        CockpitDraw { harness: !self.driver, wheel: self.steering_wheel.is_none() }
+    }
 }
 
 impl<T: Copy> ModelParts<T> {
@@ -1267,6 +1337,9 @@ impl<T: Copy> ModelParts<T> {
             steering_wheel: self.steering_wheel.as_ref().map(|(pivot, l)| (*pivot, list(l))),
             glass: list(&self.glass),
             mirrors: self.mirrors.map(|m| m.map(|(face, t)| (face, f(t)))),
+            driver: self.driver,
+            suspension: self.suspension,
+            display: self.display.clone(),
         }
     }
 }
@@ -1291,25 +1364,30 @@ impl CarMeshes {
 
     #[cfg(windows)]
     pub fn prepare(packer: &MeshPacker, model: CarModel, numbers: u32) -> Result<PreparedCar, Box<dyn std::error::Error + Send + Sync>> {
-        let visual = model.visual.as_deref().map(VisualModel::load).transpose()?;
+        let visual = load_visual(model.visual.as_deref())?;
         if let (Some(v), Some(path)) = (&visual, &model.visual) {
             println!("car model: {} ({} triangles)", path.display(), v.triangles());
-            for w in &v.warnings {
+            for w in v.warnings.iter().chain(&fit_warnings(&model.body, v)) {
                 eprintln!("car model: {w}");
             }
         }
         let p = parts(&model);
         let arms = [crate::arms::upper_arm(crate::arms::FULL), crate::arms::forearm(crate::arms::FULL), crate::arms::forearm_right(crate::arms::FULL)];
         let mut meshes: Vec<&Mesh> = p.body().to_vec();
+        meshes.extend(p.driver());
         meshes.extend([&arms[0], &arms[1], &arms[2]]);
         for pair in [&p.tires, &p.rims, &p.spokes, &p.spoke_discs, &p.mirrors] {
             meshes.extend(pair);
         }
         let disc = disc_mesh(FULL.disc);
-        meshes.extend([&p.tube, &disc, &p.ball, &p.springs[0], &p.springs[1]]);
+        let (lens, segment) = (crate::cockpit::lens(), cuboid(Vec3::new(1.0, 1.0, 1.0)));
+        meshes.extend([&p.tube, &disc, &p.ball, &p.springs[0], &p.springs[1], &lens, &segment]);
         let quads = visual.as_ref().and_then(|v| v.mirrors).map(|m| m.map(|f| f.quad()));
-        let mut look = ModelParts { body: None, wheels: None, steering_wheel: None, glass: Vec::new(), mirrors: None };
+        let mut look = ModelParts::procedural();
         if let Some(v) = &visual {
+            look.driver = v.driver;
+            look.suspension = v.suspension;
+            look.display = v.display.clone();
             let mut next = meshes.len();
             let mut take = |pieces: &[Piece]| {
                 let l: Vec<(usize, Shading)> = pieces.iter().enumerate().map(|(k, p)| (next + k, p.shading)).collect();
@@ -1333,7 +1411,7 @@ impl CarMeshes {
         }
         let packed = packer.pack_meshes(&meshes)?;
         let numbers: Vec<u32> = (1..=numbers.max(1)).collect();
-        let procedural_skin = visual.as_ref().is_none_or(|v| v.body.is_none() || v.wheels.is_none());
+        let procedural_skin = visual.as_ref().is_none_or(|v| v.body.is_none() || v.wheels.is_none() || !v.driver);
         let mut textures = if procedural_skin { skin_textures(&model, &numbers) } else { MeshTextures { size: SKIN_SIZE, ..MeshTextures::default() } };
         let next_layers = |t: &MeshTextures| TextureLayers { color: Some(t.color.len() as u16), orm: Some(t.orm.len() as u16), normal: Some(t.normal.len() as u16), glow: None };
         let cockpit_layers = next_layers(&textures);
@@ -1350,7 +1428,7 @@ impl CarMeshes {
         let look = look.with_layers(model_layers);
         let textures = textures.pack()?;
         let textures = packer.upload_mesh_textures(&textures)?;
-        let eye = visual.as_ref().and_then(|v| v.eye).unwrap_or_else(|| model.body.eye());
+        let eye = visual.as_ref().filter(|v| v.driver).and_then(|v| v.eye).unwrap_or_else(|| model.body.eye());
         Ok(PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye })
     }
 
@@ -1362,8 +1440,10 @@ impl CarMeshes {
         let mut it = given.iter().copied();
         let mut next = || it.next().expect("as many ids as meshes prepared");
         let body = BODY_MATERIALS.iter().map(|&mat| (next(), mat)).collect();
+        let driver = DRIVER_MATERIALS.iter().map(|&mat| (next(), mat)).collect();
         let ids = Ids {
             body,
+            driver,
             upper_arm: next(),
             forearms: [next(), next()],
             tires: [next(), next()],
@@ -1375,6 +1455,8 @@ impl CarMeshes {
             disc: next(),
             ball: next(),
             springs: [next(), next()],
+            lens: next(),
+            segment: next(),
         };
         let look = look.map(&|k: usize| given[k]);
         let spring_length = [model.spring_length(0), model.spring_length(1)];
@@ -1383,8 +1465,8 @@ impl CarMeshes {
 
     pub fn mesh_ids(&self) -> Vec<MeshId> {
         let i = &self.ids;
-        let mut ids: Vec<MeshId> = i.body.iter().map(|b| b.0).collect();
-        ids.extend([i.upper_arm, i.tube, i.disc, i.ball]);
+        let mut ids: Vec<MeshId> = i.body.iter().chain(&i.driver).map(|b| b.0).collect();
+        ids.extend([i.upper_arm, i.tube, i.disc, i.ball, i.lens, i.segment]);
         for pair in [i.forearms, i.tires, i.rims, i.spokes, i.spoke_discs, i.mirrors, i.springs] {
             ids.extend(pair);
         }
@@ -1421,8 +1503,8 @@ impl CarMeshes {
         }
     }
 
-    pub fn draws_cockpit(&self) -> bool {
-        self.look.body.is_none()
+    pub fn cockpit(&self) -> CockpitDraw {
+        self.look.cockpit()
     }
 
     pub fn mirrors(&self, s: &Snapshot) -> [Mirror; 2] {
@@ -1482,6 +1564,7 @@ impl CarMeshes {
                     for &(id, sh) in pieces {
                         out.push(MeshInstance::new(id, world(pivot.translation), q * pivot.rotation * turn, self.shade(sh)));
                     }
+                    self.wheel_display(s, Transform::new(pivot.translation, pivot.rotation * turn), out);
                 }
                 for &(id, sh) in &self.look.glass {
                     out.push(MeshInstance::new(id, world(Vec3::ZERO), q, self.shade(sh)));
@@ -1493,6 +1576,12 @@ impl CarMeshes {
                 }
             }
             None => self.procedural_body(s, out),
+        }
+        if !self.look.driver {
+            self.procedural_driver(s, out);
+        }
+        if !self.look.suspension {
+            self.procedural_suspension(s, out);
         }
         match &self.look.wheels {
             Some(wheels) => {
@@ -1507,34 +1596,79 @@ impl CarMeshes {
         }
     }
 
+    fn livery(&self, mat: Material, s: &Snapshot) -> Material {
+        let layer = self.layer(s.number);
+        if mat == LAMP {
+            self.lamp()
+        } else if mat == PAINT {
+            paint_material(layer).worn(apex_render::Wear { layer: WEAR_LAYER, amount: s.wear.amounts() })
+        } else if mat == SUIT {
+            suit_material(layer)
+        } else {
+            mat
+        }
+    }
+
+    fn world(&self, s: &Snapshot) -> impl Fn(Vec3) -> Vec3 {
+        let pose = s.pose();
+        let lift = Vec3::new(0.0, 0.0, -self.model.cg_height);
+        move |p: Vec3| pose.transform_point(p + lift)
+    }
+
     fn procedural_body(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
+        let q = s.orientation;
+        let world = self.world(s);
+        for &(id, mat) in &self.ids.body {
+            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, self.livery(mat, s)));
+        }
+        for (k, &id) in self.ids.mirrors.iter().enumerate() {
+            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
+        }
+    }
+
+    fn procedural_driver(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
         let m = &self.model;
         let ids = &self.ids;
         let q = s.orientation;
-        let pose = s.pose();
-        let lift = Vec3::new(0.0, 0.0, -m.cg_height);
-        let world = |p: Vec3| pose.transform_point(p + lift);
-        let layer = self.layer(s.number);
-        for &(id, mat) in &ids.body {
-            let mat = if mat == LAMP {
-                self.lamp()
-            } else if mat == PAINT {
-                paint_material(layer).worn(apex_render::Wear { layer: WEAR_LAYER, amount: s.wear.amounts() })
-            } else if mat == SUIT {
-                suit_material(layer)
-            } else {
-                mat
-            };
-            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, mat));
-        }
-        for (k, &id) in ids.mirrors.iter().enumerate() {
-            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, Material::mirror(k as u32)));
+        let world = self.world(s);
+        for &(id, mat) in &ids.driver {
+            out.push(MeshInstance::new(id, world(Vec3::ZERO), q, self.livery(mat, s)));
         }
         let at = m.body.driver.at();
         for (arm, forearm) in crate::arms::pose(s.steering_wheel_angle, m.body.cockpit.hold(), m.body.cockpit.wheel_shift()).into_iter().zip(ids.forearms) {
             out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder + at), q * arm.upper_arm(), SUIT));
             out.push(MeshInstance::new(forearm, world(arm.elbow + at), q * arm.forearm, SLEEVE_AND_GLOVE));
         }
+    }
+
+    fn wheel_display(&self, s: &Snapshot, wheel: Transform, out: &mut Vec<MeshInstance>) {
+        let d = &self.look.display;
+        let q = s.orientation;
+        let world = self.world(s);
+        let place = |mark: &Mark, p: Vec3| world(wheel.transform_point(mark.frame.transform_point(p * mark.scale)));
+        let count = d.shift_lights.len() as u32;
+        for (i, mark) in d.shift_lights.iter().enumerate() {
+            let mat = crate::cockpit::strip_light(s.rpm, s.rev_limit, i as u32, count).map_or(crate::cockpit::LENS_OFF, Material::emissive);
+            let mut inst = MeshInstance::new(self.ids.lens, place(mark, Vec3::ZERO), q * wheel.rotation * mark.frame.rotation, mat);
+            let k = crate::cockpit::WHEEL_LENS_SCALE * mark.scale;
+            inst.scale = Vec3::new(k, k, k);
+            out.push(inst);
+        }
+        if let Some(mark) = &d.gear_digit {
+            for (on, (centre, size)) in crate::cockpit::gear_pattern(s.gear).iter().zip(crate::cockpit::digit_segments()) {
+                let lit = if *on { crate::cockpit::SEGMENT_ON } else { crate::cockpit::SEGMENT_OFF };
+                let mut inst = MeshInstance::new(self.ids.segment, place(mark, centre), q * wheel.rotation * mark.frame.rotation, lit);
+                inst.scale = size * mark.scale;
+                out.push(inst);
+            }
+        }
+    }
+
+    fn procedural_suspension(&self, s: &Snapshot, out: &mut Vec<MeshInstance>) {
+        let m = &self.model;
+        let ids = &self.ids;
+        let q = s.orientation;
+        let world = self.world(s);
         for i in 0..4 {
             let parts = m.corner_parts(i, &s.wheels);
             for l in &parts.links {
@@ -1596,6 +1730,9 @@ impl ModelParts<usize> {
             steering_wheel: self.steering_wheel.map(|(p, l)| (p, shift(l))),
             glass: shift(self.glass),
             mirrors: self.mirrors,
+            driver: self.driver,
+            suspension: self.suspension,
+            display: self.display,
         }
     }
 }
@@ -1665,8 +1802,14 @@ mod tests {
 
     #[test]
     fn every_part_is_closed_with_unit_outward_normals() {
-        let p = parts(&model());
+        let m = model();
+        let p = parts(&m);
+        let kit_in_the_body = m.body.part.iter().any(|part| part.finish() == Finish::Kit);
         for (name, m) in p.all() {
+            if name == "kit" && !kit_in_the_body {
+                assert_eq!(m.triangle_count(), 0, "kit: drawn from the body file's kit parts alone");
+                continue;
+            }
             assert!(m.triangle_count() > 0, "{name}: empty");
             assert!(m.signed_volume() > 0.0, "{name} inside out");
             assert!(m.min_normal_agreement() > 0.0, "{name}: a normal points inwards");
@@ -1726,7 +1869,7 @@ mod tests {
             let Some(rollover) = &def.params.rollover else { continue };
             let m = CarModel::new(&def).unwrap();
             let p = parts(&m);
-            let body: Vec<Vec3> = p.body().iter().flat_map(|mesh| mesh.vertices.iter()).map(|v| Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]))).collect();
+            let body: Vec<Vec3> = p.drawn().iter().flat_map(|mesh| mesh.vertices.iter()).map(|v| Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]))).collect();
             for &[behind, y, z] in &rollover.points {
                 let point = Vec3::new(m.axle_x[0] - behind, y, z);
                 let gap = body.iter().map(|&q| (q - point).length()).fold(f64::MAX, f64::min);
@@ -1771,7 +1914,7 @@ mod tests {
         let p = parts(&m);
         let lock = d.params.steering.max_wheel_angle_deg.to_radians();
         let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(f64::MIN, f64::MIN, f64::MIN));
-        for mesh in p.body() {
+        for mesh in p.drawn() {
             for v in &mesh.vertices {
                 let q = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
                 lo = Vec3::new(lo.x.min(q.x), lo.y.min(q.y), lo.z.min(q.z));
@@ -1805,7 +1948,7 @@ mod tests {
     fn the_formula_ford_keeps_its_body_between_the_wheels() {
         let m = model();
         let inner = (0.5 * m.track[1] - 0.5 * m.tires[1].width).min(0.5 * m.track[0] - 0.5 * m.tires[0].width);
-        let hi = parts(&m).body().iter().flat_map(|mesh| mesh.vertices.iter()).map(|v| f64::from(v.position[1])).fold(f64::MIN, f64::max);
+        let hi = parts(&m).drawn().iter().flat_map(|mesh| mesh.vertices.iter()).map(|v| f64::from(v.position[1])).fold(f64::MIN, f64::max);
         assert!(hi < inner, "body half width {hi}");
     }
 
@@ -1814,7 +1957,7 @@ mod tests {
         let m = CarModel::new(&f4_standin()).unwrap();
         let p = parts(&m);
         let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(f64::MIN, f64::MIN, f64::MIN));
-        for v in p.body().iter().flat_map(|mesh| mesh.vertices.iter()) {
+        for v in p.drawn().iter().flat_map(|mesh| mesh.vertices.iter()) {
             let q = Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2]));
             lo = Vec3::new(lo.x.min(q.x), lo.y.min(q.y), lo.z.min(q.z));
             hi = Vec3::new(hi.x.max(q.x), hi.y.max(q.y), hi.z.max(q.z));
@@ -2090,6 +2233,46 @@ mod tests {
         let e = crate::cockpit::EYE - VISOR_CENTRE;
         assert!((e.x / VISOR_HALF.x).powi(2) + (e.y / VISOR_HALF.y).powi(2) + (e.z / VISOR_HALF.z).powi(2) < 0.8, "eye outside the visor");
         assert!(p.tires[0].vertices.iter().all(|v| v.color == [1.0; 3]));
+    }
+
+    #[test]
+    fn a_model_leaves_the_sim_what_it_does_not_bring() {
+        let mut look = ModelParts::<usize>::procedural();
+        assert_eq!(look.cockpit(), CockpitDraw::ALL, "no model: the sim's driver, harness and wheel kit");
+        look.body = Some(Vec::new());
+        assert_eq!(look.cockpit(), CockpitDraw::ALL, "a body alone: the sim's wheel kit in it");
+        look.steering_wheel = Some((Transform::IDENTITY, Vec::new()));
+        assert_eq!(look.cockpit(), CockpitDraw { harness: true, wheel: false }, "the model's wheel, the sim's driver in his harness");
+        look.driver = true;
+        assert_eq!(look.cockpit(), CockpitDraw { harness: false, wheel: false }, "the model's own driver");
+    }
+
+    #[test]
+    fn the_driver_is_drawn_apart_from_the_bodywork() {
+        let m = CarModel::new(&f4_standin()).unwrap();
+        let p = parts(&m);
+        let (hc, hr) = m.body.helmet();
+        let within = |mesh: &Mesh, r: f64| mesh.vertices.iter().any(|v| (Vec3::new(f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2])) - hc).length() < r);
+        assert!(within(&p.helmet, hr + 0.001) && !within(&p.paint, hr + 0.003), "the helmet shell is the driver's, not the paint's");
+        let back = p.hans.bounds();
+        assert!(back.1.z < hc.z && back.0.x < hc.x - hr, "the HANS below the helmet, its back behind it: {back:?}");
+        assert_eq!(p.driver().len(), DRIVER_MATERIALS.len());
+        assert_eq!(p.body().len(), BODY_MATERIALS.len());
+    }
+
+    #[test]
+    fn a_models_steering_wheel_is_checked_against_the_drivers_hands() {
+        let m = CarModel::new(&f4_standin()).unwrap();
+        let body = &m.body;
+        let held = crate::cockpit::WHEEL_CENTRE + body.driver.at() + body.cockpit.wheel_shift();
+        let model = |at: Vec3, turn: Quat, driver: bool| VisualModel { steering_wheel: Some((Transform::new(at, turn), Vec::new())), driver, ..VisualModel::default() };
+        let mount = crate::cockpit::wheel_mount();
+        assert!(fit_warnings(body, &model(held, mount, false)).is_empty());
+        let off = fit_warnings(body, &model(held + Vec3::new(0.05, 0.0, 0.0), mount, false));
+        assert!(off.len() == 1 && off[0].contains("50 mm"), "{off:?}");
+        let tilted = fit_warnings(body, &model(held, mount * Quat::from_axis_angle(Vec3::Y, 0.35), false));
+        assert!(tilted.len() == 1 && tilted[0].contains("20 deg"), "{tilted:?}");
+        assert!(fit_warnings(body, &model(held + Vec3::new(0.2, 0.0, 0.0), mount, true)).is_empty(), "the model's own driver holds its own wheel");
     }
 
     #[test]

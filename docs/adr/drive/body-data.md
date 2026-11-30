@@ -6,7 +6,7 @@
 
 ## Context
 
-The procedural car (`car_model-ground-frame-and-detail.md`) was the FF1600's loft tables and constants in code: nose, tub, engine cover, cowl, sidepods, roll hoop, mirrors, exhaust, the race numbers' and sponsors' places. A second car (the F4, APE-506) needs a different body with wings, endplates, a halo, a high nose, a floor and an airbox. The glTF route (`visual-gltf-model.md`) loses the cockpit, the arms, the livery, the spoke blur and the moving suspension, so the procedural route has to take a second body. Bodies are drawn, never felt: nothing here reaches physics.
+The procedural car (`car_model-ground-frame-and-detail.md`) was the FF1600's loft tables and constants in code: nose, tub, engine cover, cowl, sidepods, roll hoop, mirrors, exhaust, the race numbers' and sponsors' places. A second car (the F4, APE-506) needs a different body with wings, endplates, a halo, a high nose, a floor and an airbox. The glTF route (`visual-gltf-model.md`) then lost the cockpit, the arms, the livery, the spoke blur and the moving suspension (it keeps the driver, his harness and the suspension since the mixed mode, but a model is a bought or made file outside the repo), so the procedural route has to take a second body. Bodies are drawn, never felt: nothing here reaches physics.
 
 ## Decision
 

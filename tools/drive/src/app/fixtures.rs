@@ -52,7 +52,7 @@ fn run(batch: &Batch) -> AnyResult<()> {
             std::fs::create_dir_all(&shot_dir)?;
             println!("fixtures: {} ({pass} pass) -> {}", scene.name, shot_dir.display());
             let started = std::time::Instant::now();
-            let (report, plan) = shoot(scene, &shot_dir)?;
+            let (report, plan) = shoot(scene, &shot_dir, batch.model.as_deref())?;
             println!("fixtures: {} shot in {:.1} s ({} stills, {} sequence frames)", scene.name, started.elapsed().as_secs_f64(), plan.shots.len() - plan.frames.len(), plan.frames.len());
             if adapter.is_null() {
                 adapter = adapter_json(&report);
@@ -323,13 +323,13 @@ pub(crate) fn plan(scene: &Scene, track: &Track, dir: &Path) -> AnyResult<Plan> 
     Ok(Plan { shots, hold: Hold { from_frame: from, views }, seconds, frames, every, roll })
 }
 
-fn shoot(scene: &Scene, dir: &Path) -> AnyResult<(RenderReport, Plan)> {
+fn shoot(scene: &Scene, dir: &Path, model: Option<&str>) -> AnyResult<(RenderReport, Plan)> {
     let _gpu = apex_platform::gpu_lock::acquire("drive fixtures")?;
     let wet = (scene.weather.wetness > 0.0).then_some(scene.weather.wetness);
     let venue = Venue::open(Path::new("data"), &scene.car, Some(Some(&scene.track)), TireStart::default(), false, wet)?.refuel()?;
     let track = venue.track.clone().ok_or("a fixture needs a track")?;
     let mut plan = plan(scene, &track, dir)?;
-    let display = DisplayArgs { hold: std::mem::take(&mut plan.hold), ..display_args(scene, dir)? };
+    let display = DisplayArgs { hold: std::mem::take(&mut plan.hold), model: model.map(str::to_string), ..display_args(scene, dir)? };
     let (spot, yaw) = place(&track, scene.at.s, scene.at.offset);
     let steer = scene.at.steer_deg.to_radians();
     let (seconds, roll) = (plan.seconds, plan.roll);

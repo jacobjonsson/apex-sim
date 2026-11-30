@@ -18,7 +18,7 @@ use apex_render::{DrawStats, Effects, GpuTimes, Overlay, RenderOptions, Renderer
 use apex_render::PresentTiming;
 use apex_render::sun::DateTime;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
@@ -403,7 +403,12 @@ pub(crate) fn render_loop(
         None
     };
     let car_started = Instant::now();
-    let model = CarModel::new(&venue.def)?;
+    let mut model = CarModel::new(&venue.def)?;
+    match args.model.as_deref() {
+        Some("none") => model.visual = None,
+        Some(file) => model.visual = Some(PathBuf::from(file)),
+        None => {}
+    }
     let mut wheel_effects = WheelEffects::new([model.radius[0], model.radius[0], model.radius[1], model.radius[1]], display.quality, cfg.vertical_fov_deg.to_radians());
     let body = model.body.clone();
     let mut car = CarMeshes::new(&mut renderer, model, 1)?;
@@ -579,9 +584,7 @@ pub(crate) fn render_loop(
         let car_from = meshes.len();
         car.instances(&snap, shutter, &mut meshes);
         let mirrors = car.mirrors(&snap);
-        if car.draws_cockpit() {
-            cockpit.instances(&snap, &mut meshes);
-        }
+        cockpit.instances(&snap, car.cockpit(), &mut meshes);
         let (w, h) = renderer.size();
         overlay.clear();
         if display.hud {
@@ -627,9 +630,7 @@ pub(crate) fn render_loop(
             meshes.truncate(car_from);
             let posed = Snapshot { steering_wheel_angle: angle, ..snap };
             car.instances(&posed, shutter, &mut meshes);
-            if car.draws_cockpit() {
-                cockpit.instances(&posed, &mut meshes);
-            }
+            cockpit.instances(&posed, car.cockpit(), &mut meshes);
         }
         wheel_effects.update(venue.track.as_deref(), wetness, &snap, &camera);
 

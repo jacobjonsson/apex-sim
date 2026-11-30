@@ -356,6 +356,7 @@ mod app {
                 "--lap" => display.lap = true,
                 "--test-library" => display.test_library = true,
                 "--textures" => display.textures = Some(value(&mut it, flag, "a directory or none")?.to_string()),
+                "--model" => display.model = Some(value(&mut it, flag, "a .glb file or none")?.to_string()),
                 "--size" => {
                     let v = value(&mut it, flag, "WxH")?;
                     match v.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))) {

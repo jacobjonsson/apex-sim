@@ -36,6 +36,7 @@ pub(crate) struct DisplayArgs {
     pub(crate) skies: Option<String>,
     pub(crate) lap: bool,
     pub(crate) textures: Option<String>,
+    pub(crate) model: Option<String>,
     pub(crate) repeatable: bool,
     pub(crate) record: super::record::Record,
     pub(crate) hold: Hold,

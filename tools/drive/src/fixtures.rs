@@ -313,6 +313,7 @@ pub(crate) struct Batch {
     pub(crate) scenes: Vec<Scene>,
     pub(crate) out: PathBuf,
     pub(crate) twice: bool,
+    pub(crate) model: Option<String>,
 }
 
 pub(crate) fn parse_args(args: &[String]) -> Result<Action, String> {
@@ -320,6 +321,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Action, String> {
     let mut file = PathBuf::from(DEFAULT_FILE);
     let mut out = PathBuf::from(DEFAULT_OUT);
     let mut twice = false;
+    let mut model = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().filter(|v| !v.starts_with("--")).cloned().ok_or(format!("{a} needs {what}"));
@@ -327,6 +329,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Action, String> {
             "--file" => file = PathBuf::from(value("a fixtures file (.toml)")?),
             "--out" => out = PathBuf::from(value("a directory")?),
             "--twice" => twice = true,
+            "--model" => model = Some(value("a .glb file or none")?),
             other if other.starts_with('-') => return Err(format!("unknown option {other:?} for drive fixtures")),
             other if names.is_none() => names = Some(other),
             other => return Err(format!("unexpected argument {other:?}: give fixtures as one list, NAME,NAME")),
@@ -344,7 +347,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Action, String> {
             .map(|n| all.iter().find(|s| s.name == n.trim()).cloned().ok_or(format!("no fixture {:?} in {} (drive fixtures list)", n.trim(), file.display())))
             .collect::<Result<Vec<_>, _>>()?,
     };
-    Ok(Action::Run(Batch { scenes, out, twice }))
+    Ok(Action::Run(Batch { scenes, out, twice, model }))
 }
 
 pub(crate) fn list_text(scenes: &[Scene]) -> String {
@@ -454,7 +457,9 @@ sequence = {sequence}
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let file = data_file().display().to_string();
         let Action::Run(b) = parse_args(&args(&["all", "--file", &file, "--out", "x", "--twice"])).unwrap() else { panic!() };
-        assert!(b.twice && b.out == Path::new("x") && b.scenes.len() >= 5);
+        assert!(b.twice && b.out == Path::new("x") && b.scenes.len() >= 5 && b.model.is_none());
+        let Action::Run(m) = parse_args(&args(&["all", "--file", &file, "--model", "raw/models/f4.glb"])).unwrap() else { panic!() };
+        assert_eq!(m.model.as_deref(), Some("raw/models/f4.glb"));
         let first = b.scenes[0].name.clone();
         let Action::Run(one) = parse_args(&args(&[&first, "--file", &file])).unwrap() else { panic!() };
         assert_eq!(one.scenes.len(), 1);
