@@ -209,6 +209,7 @@ pub struct Params {
     values: Vec<(String, f64)>,
     pub set: Vec<String>,
     pub inject: Option<apex_vehicle::invariants::Inject>,
+    pub car: Option<String>,
 }
 
 pub const COMMON: [(&str, &str); 4] = [
@@ -233,7 +234,15 @@ impl Params {
             }
             changed.push(k.clone());
         }
-        Self { values, set: changed, inject: None }
+        Self { values, set: changed, inject: None, car: None }
+    }
+
+    pub fn with_car(self, car: Option<&str>) -> Self {
+        Self { car: car.map(str::to_string), ..self }
+    }
+
+    pub fn car_or<'a>(&'a self, file: &'a str) -> &'a str {
+        self.car.as_deref().unwrap_or(file)
     }
 
     pub fn get(&self, key: &str) -> f64 {
@@ -350,7 +359,7 @@ pub fn run(scenario: &'static Scenario, seed: u64, params: Params, data: &Path) 
     }
     let wall = Instant::now();
     let mut run = Run::new(scenario, seed, params);
-    let setup = Site::get(data, scenario.track, CAR).and_then(|site| (scenario.setup)(&site, &run.params, seed));
+    let setup = Site::get(data, scenario.track, run.params.car_or(CAR)).and_then(|site| (scenario.setup)(&site, &run.params, seed));
     let setup = match setup {
         Ok(s) => s,
         Err(e) => {

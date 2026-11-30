@@ -192,6 +192,8 @@ struct LapTargets {
     #[serde(rename = "car")]
     _car: String,
     lap: Vec<LapBand>,
+    #[serde(default, rename = "robot_lap")]
+    _robot_lap: Vec<toml::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

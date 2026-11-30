@@ -925,10 +925,13 @@ fn lap_metrics(n: &Value, approved: &refs::Approved) -> (Vec<Metric>, Vec<String
     let mut review = Vec::new();
     let laps = n["laps"].as_array().cloned().unwrap_or_default();
     let track = n["track"].as_str().unwrap_or("?");
-    let window = approved.text(LIBRARY).and_then(|t| refs::robot_lap_windows(&t)).and_then(|w| w.get(track).copied());
+    let car = n["car"].as_str().unwrap_or("?");
+    let found = refs::approved_robot_lap(approved, car, track);
+    let window = found.as_ref().map(|f| f.1);
+    let file = found.map_or_else(|| refs::TARGETS.to_string(), |f| f.0);
     if window.is_none() && laps.len() >= 2 {
         review.push(match &approved.commit {
-            Some(_) => format!("no approved robot_lap window for {track} in {LIBRARY} at {} (main): lap 2 not judged", approved.short()),
+            Some(_) => format!("no approved robot lap window for {car} at {track} in {} at {} (main): lap 2 not judged", refs::TARGETS, approved.short()),
             None => "no approved references (not a git checkout, or no `main`): lap 2 not judged".into(),
         });
     }
@@ -936,7 +939,7 @@ fn lap_metrics(n: &Value, approved: &refs::Approved) -> (Vec<Metric>, Vec<String
         let k = l["lap"].as_u64().unwrap_or(0);
         let t = l["time_s"].as_f64();
         match window {
-            Some([lo, hi]) if k == 2 => m.push(Metric::judged("lap_2_time", t, "s", Threshold::between(lo, hi, Source::new(SourceKind::Baseline, format!("{LIBRARY}#{track}.robot_lap")).at(approved.commit.clone()).note("the robot's measured lap +- 0.5 s")))),
+            Some([lo, hi]) if k == 2 => m.push(Metric::judged("lap_2_time", t, "s", Threshold::between(lo, hi, Source::new(SourceKind::Baseline, format!("{file}#robot_lap.{track}")).at(approved.commit.clone()).note("the robot's measured lap +- 0.5 s")))),
             _ => m.push(Metric::info(format!("lap_{k}_time"), t, "s")),
         }
     }
@@ -944,8 +947,6 @@ fn lap_metrics(n: &Value, approved: &refs::Approved) -> (Vec<Metric>, Vec<String
     m.push(Metric::info("real_time_factor", n["real_time_factor"].as_f64(), "x"));
     (m, review)
 }
-
-const LIBRARY: &str = "data/tracks/library.toml";
 
 fn render_metrics(r: &Value) -> Vec<Metric> {
     let mut m = vec![Metric::info("fps", r["fps"].as_f64(), "fps")];
@@ -1034,6 +1035,7 @@ fn lap_numbers(d: &Value) -> Value {
     let laps: Vec<Value> = session["laps"].as_array().map_or_else(Vec::new, |l| l.iter().map(|l| json!({ "lap": l["lap"], "time_s": l["time_s"].as_f64().map(|x| round(x, 3)), "valid": l["valid"] })).collect());
     json!({
         "track": d["track"],
+        "car": d["car"],
         "laps": laps,
         "valid": session["valid"],
         "best_s": session["best_s"].as_f64().map(|x| round(x, 3)),

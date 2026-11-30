@@ -251,7 +251,7 @@ relative to `data/` (`--track tracks/zandvoort.toml`) still works.
 an entry there to be picked by id: an import (`track-editor build --apply`) writes the
 track's entry itself (from the recipe's `[library]` table: venue, layout,
 country, a note), with the built length and credits and licence for the
-data it used, replacing only that entry and keeping its `robot_lap`.
+data it used, replacing only that entry.
 Replays record the track's id and
 a digest of its data (track file and heightmap), and `drive replay` warns
 when the track has changed since.
@@ -260,13 +260,15 @@ when the track has changed since.
 it loads, its asphalt never meets another part of the lap, its centreline
 is asphalt all the way round (`every_library_track_is_sound` in
 `crates/track`), and the robot drives `drive lap 3`'s three laps on it, all
-valid, with lap 2 inside the entry's `robot_lap` window and lap 3 no
-slower (the robot learns its speeds lap to lap)
-([fastest, slowest] s; `every_library_track_has_a_valid_robot_lap` in
-`tools/drive`, a few seconds per track). A new track needs a `robot_lap`
-window: run `drive lap 3 --track ID` and put about +-0.5 s around lap 2.
-A change that is meant to alter the robot's laps updates the windows.
-The windows are the FF1600's.
+valid, with lap 2 inside the car's robot lap window for that track and
+lap 3 no slower (the robot learns its speeds lap to lap)
+(`every_library_track_has_a_valid_robot_lap` in `tools/drive`, a few
+seconds per track and car). The windows are per car: `[[robot_lap]]`
+(`track`, `lap_s = [fastest, slowest]` s) in the car's targets file,
+`data/targets/<car>.toml`, and the test drives every car whose targets
+file has any. A new track needs a window for each such car: run `drive
+lap 3 --car FILE --track ID` and put about +-0.5 s around lap 2. A change
+that is meant to alter the robot's laps updates the windows.
 
 ## Cars
 

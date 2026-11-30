@@ -763,8 +763,8 @@ stands.png: 0.5 m a pixel, its top-left corner at x {x0:.0}, y {y1:.0} in the tr
                 std::fs::write(&path, new_text)?;
             }
             let what = match change {
-                library::Change::Added => "added (no robot_lap yet: run `drive lap 3 --track ID` and add one)",
-                library::Change::Updated => "updated (re-run `drive lap 3` if the lap changed: its robot_lap window is kept)",
+                library::Change::Added => "added (no robot lap window yet: run `drive lap 3 --car FILE --track ID` and add a [[robot_lap]] to each car's data/targets file)",
+                library::Change::Updated => "updated (re-run `drive lap 3` if the lap changed: the cars' robot lap windows in data/targets are kept)",
                 library::Change::Unchanged => "unchanged",
             };
             println!("library: {stem} {what}");

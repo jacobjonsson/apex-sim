@@ -559,7 +559,7 @@ mod app {
                 let mut log = Vec::new();
                 let result = headless_laps(&venue, laps, o.robot, &record_to("lap.replay"), &mut log);
                 if let Some(s) = &summary {
-                    let as_tested = o.car_file == DEFAULT_CAR && o.robot == Robot::default() && !o.tires.warm && !o.tires.warm_brakes && !o.tires.cold_engine && o.pads.is_none() && o.fluid_age.is_none() && o.tires.thermal_grip && o.tires.model == TireStart::default().model && o.tires.ambient == Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C) && o.wet.is_none();
+                    let as_tested = o.robot == Robot::default() && !o.tires.warm && !o.tires.warm_brakes && !o.tires.cold_engine && o.pads.is_none() && o.fluid_age.is_none() && o.tires.thermal_grip && o.tires.model == TireStart::default().model && o.tires.ambient == Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C) && o.wet.is_none();
                     s.lap(&venue, laps, as_tested, &log, &record_to("lap.replay"), &result)?;
                 }
                 result

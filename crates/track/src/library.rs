@@ -19,8 +19,6 @@ pub struct TrackEntry {
     pub time_zone: Option<String>,
     pub credits: String,
     pub licence: String,
-    #[serde(default)]
-    pub robot_lap: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,11 +61,6 @@ impl TrackLibrary {
             }
             if !(t.length_m > 0.0 && t.length_m.is_finite()) {
                 return invalid(format!("{}: length_m {} must be > 0", t.id, t.length_m));
-            }
-            if let Some([lo, hi]) = t.robot_lap
-                && !(lo > 0.0 && hi > lo && hi.is_finite())
-            {
-                return invalid(format!("{}: robot_lap [{lo}, {hi}] must be [fastest, slowest] s, fastest > 0", t.id));
             }
             if let Some(dup) = file.track[..i].iter().find(|o| o.id == t.id || o.file == t.file) {
                 return invalid(format!("{} and {} share an id or a file", dup.id, t.id));
@@ -214,11 +207,6 @@ mod tests {
         assert!(TrackLibrary::from_toml_str(&dup).is_err());
         let dup_file = format!("{}{}", entry("a", "tracks/a.toml"), entry("b", "tracks/a.toml"));
         assert!(TrackLibrary::from_toml_str(&dup_file).is_err());
-        let window = |w: &str| TrackLibrary::from_toml_str(&format!("{}robot_lap = {w}\n", entry("a", "tracks/a.toml")));
-        assert_eq!(window("[57.5, 58.5]").unwrap().tracks[0].robot_lap, Some([57.5, 58.5]));
-        assert!(window("[58.5, 57.5]").is_err());
-        assert!(window("[0, 57.5]").is_err());
-        assert!(window("[57.5]").is_err());
     }
 
     #[test]
@@ -236,7 +224,6 @@ mod tests {
             let paint = Material::Line.properties();
             let lines = track.stations().iter().filter(|st| track.contact(st.centre + Vec3::Z * 0.3).properties == paint).count();
             assert!(lines * 10 < track.stations().len(), "{}: {lines} centreline stations on paint", t.id);
-            assert!(t.robot_lap.is_some(), "{}: add robot_lap = [fastest, slowest] to library.toml", t.id);
             if let (Some(pit), Some((x, y, _))) = (track.pit_lane(), track.pit_start()) {
                 let near = pit.stations().iter().min_by(|a, b| (a.centre.x - x).phypot(a.centre.y - y).total_cmp(&(b.centre.x - x).phypot(b.centre.y - y))).expect("a lane");
                 let s = track.locate(Vec3::new(x, y, 0.0), None).s;

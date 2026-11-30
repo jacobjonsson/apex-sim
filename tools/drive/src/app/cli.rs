@@ -16,10 +16,10 @@ pub(crate) const USAGE: &str = "usage: drive [COMMAND] [OPTIONS]
                              no window; --trajectory OUT: every step to OUT)
   tracks                     lists the track library
   scenario NAME|all|list     headless scenarios, checked, traced [--seeds N]
-                             [--jobs N] [--trace PATH] [--set K=V]
+                             [--jobs N] [--trace PATH] [--set K=V] [--car FILE]
   campaign NAME|all|list     seeded sweeps of a scenario (data/campaigns/): the
                              behaviour per cell, the limit, a repro per incident
-                             [--seeds N] [--jobs N] [--out DIR]
+                             [--seeds N] [--jobs N] [--out DIR] [--car FILE]
   campaign compare BASE NOW  two campaign runs' cells, what moved
   textures [standin [DIR] | fetch [--dry-run] [--force] [--optional] [SET...]]
   fixtures NAME|all|list     visual regression fixtures: named scenes at a fixed

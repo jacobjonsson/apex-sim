@@ -1,8 +1,8 @@
 # The racing robot steers by feedforward curvature with damped path feedback, and drives its pedals from the plan with traction and lock control
 
 - Status: accepted
-- Code: `tools/drive/src/autopilot.rs` (`Autopilot::racing_controls`, `feather`, `traction`, `lift_past`, `spin_allowed`, `drive_curve`, `shift`, `TRACTION_SLIP`, `TRACTION_SQUEEZE`, `KICK_TIME`, `KICK_SLIP`, `LOCK_SLIP`, `LOCK_SQUEEZE`, `BRAKE_FEEL_*`, `PUSH_LIFT`, `SPEED_LEAD`, `FEED_LEAD`, `cornering_drag`, `LEAD`, `HAND`, `Join`, `JOIN_SLOPE`, `ease_to_line`)
-- Issues: APE-20, APE-35, APE-176, APE-188, APE-215, APE-376, APE-409, APE-459, APE-461
+- Code: `tools/drive/src/autopilot.rs` (`Autopilot::racing_controls`, `feather`, `traction`, `lift_past`, `spin_allowed`, `drive_curve`, `shift`, `ShiftPoints`, `TRACTION_SLIP`, `TRACTION_SQUEEZE`, `KICK_TIME`, `KICK_SLIP`, `LOCK_SLIP`, `LOCK_SQUEEZE`, `BRAKE_FEEL_*`, `PUSH_LIFT`, `SPEED_LEAD`, `FEED_LEAD`, `cornering_drag`, `LEAD`, `HAND`, `Join`, `JOIN_SLOPE`, `ease_to_line`)
+- Issues: APE-20, APE-35, APE-176, APE-188, APE-215, APE-376, APE-409, APE-459, APE-461, APE-502
 
 ## Context
 
@@ -28,7 +28,8 @@ The racing robot follows its plan's line and speed profile near the car's limit,
 - **The drive curve** (`drive_curve`) is measured with the plain lift past `TRACTION_SLIP`, not the kick's allowance. The curve is drive force by speed and the throttle's feedforward divides by it, but a kick is a transient at the shift's speed, not drive the car has there: measured with the allowance, the 1 -> 2 kick's flywheel energy put 100 kW at the wheels into the 20 m/s bin (61 before; the engine makes 80), the robot under-throttled there, and the lap was 0.18 s slower at the full grip (1:55.537); the curve smoothed over 3 m/s, 0.32 s slower (1:55.677).
 - **Understeer**: past the front tires' peak slip angle the front has no more to give, and power only takes load off it; lifting puts load back and slows the car into what grip there is. The throttle is all off `PUSH_LIFT` (0.5 of the peak) past it.
 - **Shifts** go by the ECU's rpm, its mean over a firing interval: on the crank's own speed the firing pulses would pick the shift.
+- **Shift points** (`ShiftPoints`, APE-502) come from the car's engine, not one car's numbers: up at the rev limit less `LIMITER_HEADROOM_RPM` (500), so the limiter does not cut while the shift is under way; down off the brakes only to a gear whose revs stay under the upshift less `DOWNSHIFT_HYSTERESIS_RPM` (800), so a downshift never lands close enough to the upshift to hunt; down under braking once the revs fall below `LUG_FLOOR_IDLES` (3) times idle, before the engine lugs. For the FF1600 (6800 rpm limit, 1000 idle) these are the 6300 / 5500 / 3000 rpm it was tuned on before, exactly, so its laps did not move; the F4 of the spec sheet (6750 rpm limit) shifts up at 6250, its peak power. They are derived rather than car-file keys because nothing yet needs a car to differ from the rule; a car that does would get `[robot]` keys with this as their default.
 
 ## Consequences
 
-The robot's lap depends on these controllers as much as on the car; any change here moves the `robot_lap` windows and the FF1600 envelope's lap.
+The robot's lap depends on these controllers as much as on the car; any change here moves the robot lap windows (`[[robot_lap]]` in each car's targets file) and the FF1600 envelope's lap.

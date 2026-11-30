@@ -46,7 +46,8 @@ cargo run --release -p apex-drive -- scenario barrier_hit_25 --inject nan@1500
 
 ## Properties
 
-`tools/props` (`apex-props`, bin `props`): a case is the FF1600 on the
+`tools/props` (`apex-props`, bin `props`): a case is the FF1600 (or the
+car `--car FILE` names, relative to `data/`) on the
 flat proving ground (level asphalt everywhere), set going at a speed and
 yaw rate and driven by a few segments of constant throttle, brake and
 steering. Each property draws cases within its assumptions from a seed
@@ -75,6 +76,7 @@ cargo run --release -p apex-props -- run mirror --seed 57 --cases 1   # case 57 
 cargo run --release -p apex-props -- run invariants --inject nan@1234 --cases 3
 cargo run --release -p apex-props -- run --case out/props/invariants/1.toml
 cargo run --release -p apex-props -- kept                  # data/props/cases
+cargo run --release -p apex-props -- run all --car cars/f4.toml   # another car (default: the FF1600)
 ```
 
 A failing case is **shrunk** (segments dropped, durations halved,

@@ -192,14 +192,15 @@ impl Behaviour {
             metrics: r.metrics.iter().filter_map(|m| m.value.map(|v| (format!("{} [{}]", m.name, m.unit), v))).collect(),
             failed,
             trace: apex_evidence::slash(trace),
-            repro: repro(r.scenario.name, r.seed, &cell.set),
+            repro: repro(r.scenario.name, r.seed, &cell.set, r.params.car.as_deref()),
         }
     }
 }
 
-pub fn repro(scenario: &str, seed: u64, set: &[(String, f64)]) -> String {
+pub fn repro(scenario: &str, seed: u64, set: &[(String, f64)], car: Option<&str>) -> String {
     let mut args = vec![scenario.to_string(), "--seed".into(), seed.to_string()];
     args.extend(runner::set_args(set));
+    args.extend(runner::car_args(car));
     runner::command(&args)
 }
 
@@ -209,6 +210,7 @@ pub struct Options {
     pub jobs: usize,
     pub out: PathBuf,
     pub data: PathBuf,
+    pub car: Option<String>,
 }
 
 pub fn default_out() -> PathBuf {
@@ -227,8 +229,9 @@ pub fn run_campaign(campaign: &Campaign, o: &Options) -> Result<Outcome, String>
     runner::check_set(&[scenario], &keys).map_err(|e| format!("campaign {}: {e}", campaign.name))?;
     let seeds = o.seeds.unwrap_or(campaign.seeds);
     let cells = campaign.cells();
-    let jobs: Vec<(usize, Job)> = cells.iter().enumerate().flat_map(|(i, c)| (1..=seeds).map(move |seed| (i, Job { scenario, seed, params: Params::of(scenario, &c.set) }))).collect();
-    println!("campaign {}: {} cells x {seeds} seeds of {} on {} threads", campaign.name, cells.len(), scenario.name, o.jobs.min(jobs.len()).max(1));
+    let jobs: Vec<(usize, Job)> = cells.iter().enumerate().flat_map(|(i, c)| (1..=seeds).map(move |seed| (i, Job { scenario, seed, params: Params::of(scenario, &c.set).with_car(o.car.as_deref()) }))).collect();
+    let car = o.car.as_deref().map_or(String::new(), |c| format!(" with {c}"));
+    println!("campaign {}: {} cells x {seeds} seeds of {}{car} on {} threads", campaign.name, cells.len(), scenario.name, o.jobs.min(jobs.len()).max(1));
     let wall = Instant::now();
     let which: Vec<usize> = jobs.iter().map(|j| j.0).collect();
     let runs = runner::run_jobs(jobs.into_iter().map(|j| j.1).collect(), o.jobs, &o.data)?;

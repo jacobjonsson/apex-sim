@@ -142,7 +142,7 @@ What verification judges against is listed in
 |---|---|---|
 | `perf_baseline` | `data/perf/baseline.toml` | baseline |
 | `perf_tolerances` | `tools/xtask/src/perf.rs` (`spec`) | policy |
-| `robot_lap_windows` | `data/tracks/library.toml` (`robot_lap`) | baseline |
+| `robot_lap_windows` | `data/targets/` (each car's `[[robot_lap]]` per track, APE-502) | baseline |
 | `gpu_budget` | `tools/drive/src/quality.rs` (`TARGET_HZ`, `GPU_SHARE`, `PASS_SHARES`) | policy |
 | `latency_targets` | `crates/core/src/latency.rs` | policy |
 | `ff1600_targets` | `crates/vehicle/src/validation.rs` (`FF1600_TARGETS`) | mixed ([reg], [pub], [est]) |
@@ -160,7 +160,7 @@ The rules:
 
 - **Approved means on `main`.** References are read at the merge base of
   HEAD and `main` (`provenance.reference_commit`). The perf gate takes
-  its baseline, and the lap step its `robot_lap` window, from there,
+  its baseline, and the lap step the car's robot lap window, from there,
   never from the branch. Each threshold's `source.revision` names the
   commit. On `main` itself (a merge being landed), that is HEAD.
 - **A branch's changes need review.** The `refs` check (always run, last;
@@ -173,8 +173,8 @@ The rules:
   A scenario spec's bands are classified one by one. `out/verify/refs.log`
   has each change and the `git diff`.
 - **Missing references need review.** No approved baseline for this
-  machine and track, a metric without one, no approved `robot_lap`
-  window, no `main` to read from: not judged, so `needs_review`, never
+  machine and track, a metric without one, no approved robot lap
+  window for the car and track, no `main` to read from: not judged, so `needs_review`, never
   `pass`.
 - **Saving is not approving.** `--save-baseline` writes the working
   tree's file; the run needs review, and the numbers judge later runs

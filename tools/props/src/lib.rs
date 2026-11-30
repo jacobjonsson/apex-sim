@@ -106,8 +106,8 @@ pub struct Lab {
 }
 
 impl Lab {
-    pub fn load(data: &Path) -> Result<Self, String> {
-        let def = CarDefinition::load(data, CAR).map_err(|e| format!("{CAR}: {e}"))?;
+    pub fn load(data: &Path, car: &str) -> Result<Self, String> {
+        let def = CarDefinition::load(data, car).map_err(|e| format!("{car}: {e}"))?;
         let (_, lock_pedal) = apex_vehicle::validation::threshold_braking(&def, 100.0);
         Ok(Self { def, lock_pedal, limits: Limits::default() })
     }
@@ -694,7 +694,7 @@ mod tests {
 
     fn lab() -> &'static Lab {
         static LAB: OnceLock<Lab> = OnceLock::new();
-        LAB.get_or_init(|| Lab::load(&data()).expect("the FF1600"))
+        LAB.get_or_init(|| Lab::load(&data(), CAR).expect("the FF1600"))
     }
 
     #[test]

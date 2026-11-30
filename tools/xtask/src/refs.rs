@@ -106,6 +106,8 @@ pub(crate) fn check(approved: &Approved) -> Outcome {
         for e in entries.values() {
             let c = if e.format == "scenario_specs" {
                 scenario_dir(e, approved)
+            } else if e.format == "robot_lap" {
+                robot_lap_dir(e, approved)
             } else {
                 let now = fs::read_to_string(&e.path).ok().map(|t| t.replace("\r\n", "\n"));
                 let base = approved.text(&e.path);
@@ -169,7 +171,6 @@ fn compare(e: &Entry, base: Option<&str>, now: Option<&str>) -> Vec<Change> {
         (Some(b), Some(n)) if b == n => Vec::new(),
         (Some(b), Some(n)) => match e.format.as_str() {
             "perf_baseline" => perf_baseline(b, n),
-            "robot_lap" => robot_lap(b, n),
             "rust_items" => rust_items(&e.items, &super::comments::strip_unexempt(&e.path, b), &super::comments::strip_unexempt(&e.path, n)),
             _ => lines_changed(b, n),
         },
@@ -321,6 +322,52 @@ fn perf_baseline(b: &str, n: &str) -> Vec<Change> {
     out
 }
 
+pub(crate) fn targets_files(dir: &str, approved: Option<&Approved>) -> Vec<(String, String)> {
+    let dir = dir.trim_end_matches('/');
+    let names: Vec<String> = match approved {
+        Some(a) => a.commit.as_deref().and_then(|c| git(&["ls-tree", "--name-only", c, "--", &format!("{dir}/")])).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default(),
+        None => fs::read_dir(dir).map(|rd| rd.flatten().map(|e| format!("{dir}/{}", e.file_name().to_string_lossy())).collect()).unwrap_or_default(),
+    };
+    let mut out: Vec<(String, String)> = names
+        .into_iter()
+        .filter(|f| f.ends_with(".toml"))
+        .filter_map(|f| {
+            let text = match approved {
+                Some(a) => a.text(&f),
+                None => fs::read_to_string(&f).ok().map(|t| t.replace("\r\n", "\n")),
+            }?;
+            Some((f, text))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+pub(crate) fn approved_robot_lap(approved: &Approved, car: &str, track: &str) -> Option<(String, [f64; 2])> {
+    targets_files(TARGETS, Some(approved)).into_iter().find(|(_, t)| targets_car(t).as_deref() == Some(car)).and_then(|(f, t)| Some((f, *robot_lap_windows(&t)?.get(track)?)))
+}
+
+pub(crate) const TARGETS: &str = "data/targets";
+
+fn targets_car(text: &str) -> Option<String> {
+    toml::from_str::<toml::Value>(text).ok()?.get("car")?.as_str().map(str::to_string)
+}
+
+fn robot_lap_dir(e: &Entry, approved: &Approved) -> Vec<Change> {
+    let base: BTreeMap<String, String> = targets_files(&e.path, Some(approved)).into_iter().collect();
+    let now: BTreeMap<String, String> = targets_files(&e.path, None).into_iter().collect();
+    let mut out = Vec::new();
+    for f in base.keys().chain(now.keys().filter(|f| !base.contains_key(*f))) {
+        let (b, n) = (base.get(f).map_or("", String::as_str), now.get(f).map_or("", String::as_str));
+        if b == n {
+            continue;
+        }
+        let name = f.rsplit('/').next().unwrap_or(f);
+        out.extend(robot_lap(b, n).into_iter().map(|c| change(c.class, format!("{name}: {}", c.what))));
+    }
+    out
+}
+
 fn robot_lap(b: &str, n: &str) -> Vec<Change> {
     let (Some(b), Some(n)) = (robot_lap_windows(b), robot_lap_windows(n)) else { return lines_changed(b, n) };
     let mut out = Vec::new();
@@ -350,8 +397,8 @@ fn robot_lap(b: &str, n: &str) -> Vec<Change> {
 pub(crate) fn robot_lap_windows(text: &str) -> Option<BTreeMap<String, [f64; 2]>> {
     let v: toml::Value = toml::from_str(text).ok()?;
     let mut out = BTreeMap::new();
-    for t in v.get("track")?.as_array()? {
-        let (Some(id), Some(w)) = (t.get("id").and_then(toml::Value::as_str), t.get("robot_lap").and_then(toml::Value::as_array)) else { continue };
+    for t in v.get("robot_lap").and_then(toml::Value::as_array).into_iter().flatten() {
+        let (Some(id), Some(w)) = (t.get("track").and_then(toml::Value::as_str), t.get("lap_s").and_then(toml::Value::as_array)) else { continue };
         let w: Vec<f64> = w.iter().filter_map(|x| x.as_float().or_else(|| x.as_integer().map(|i| i as f64))).collect();
         if let [a, b] = w[..] {
             out.insert(id.to_string(), [a, b]);
@@ -422,12 +469,15 @@ mod tests {
 
     #[test]
     fn windows_and_baselines_are_classified() {
-        let lib = |w: &str| format!("[[track]]\nid = \"zandvoort\"\nrobot_lap = {w}\n[[track]]\nid = \"x\"\n");
+        let lib = |w: &str| format!("car = \"cars/a.toml\"\n[[robot_lap]]\ntrack = \"zandvoort\"\nlap_s = {w}\n[[robot_lap]]\ntrack = \"x\"\n");
         let c = robot_lap(&lib("[120.94, 121.94]"), &lib("[120.5, 122.5]"));
         assert_eq!((c.len(), c[0].class), (1, Class::Loosened));
         assert_eq!(robot_lap(&lib("[120.94, 121.94]"), &lib("[121.0, 121.5]"))[0].class, Class::Tightened);
         assert_eq!(robot_lap(&lib("[120.94, 121.94]"), &lib("[121.94, 122.94]"))[0].class, Class::Shifted);
         assert_eq!(robot_lap(&lib("[120.94, 121.94]"), &lib("[120.94, 121.94]")).len(), 0);
+        let added = robot_lap("", &lib("[120.94, 121.94]"));
+        assert_eq!((added.len(), added[0].class), (1, Class::Added));
+        assert_eq!(robot_lap(&lib("[120.94, 121.94]"), "car = \"cars/a.toml\"\n")[0].class, Class::Removed);
         let base = "[[baseline]]\nmachine = \"m\"\ntrack = \"t\"\nsaved = \"d\"\ncommit = \"c\"\n[baseline.metrics]\n\"perf.fps\" = 240.0\n\"perf.physics_busy_p50_us\" = 50.0\n";
         let c = perf_baseline(base, &base.replace("240.0", "200.0").replace("50.0", "40.0"));
         let class = |m: &str| c.iter().find(|x| x.what.contains(m)).map(|x| x.class);

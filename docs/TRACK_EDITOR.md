@@ -83,7 +83,7 @@ track-editor fetch TRACK [--dry-run] [--force] [--far] [--yes]
   its companions, the far land (`.far`, `.far.toml`) when the recipe has a
   `[far]` and its inputs are fetched, and the track's entry in
   `data/tracks/library.toml` (from the recipe's `[library]`; a new entry
-  needs a `robot_lap` window from `drive lap 3`). Diagnostics go to
+  needs a robot lap window per car from `drive lap 3`). Diagnostics go to
   `out/track-import/<stem>/`. Only with Jacob's OK.
 - The edits are read from `data/tracks/edits/<stem>.edits.toml` (none if
   the file is missing); `--edits FILE` reads that file instead (it must
@@ -830,9 +830,10 @@ kept in the browser (`localStorage`) until **Start over**.
 
 A new track's apply writes only its own files (`data/tracks/<id>.toml`,
 `.height`, `.scenery.toml`, `.ground`, the far land) and adds its library entry; other
-tracks' files are not touched. The new library entry has no `robot_lap`
-window: until `drive lap 3` measures one and it is added, `cargo test`'s
-per-track checks fail for it. A recipe the wizard writes has no `[[stand]]`
+tracks' files are not touched. The new track has no robot lap window:
+until `drive lap 3 --car FILE` measures one for each car with windows and
+it is added to that car's `data/targets/<car>.toml` (`[[robot_lap]]`),
+`cargo test`'s per-track checks fail for it. A recipe the wizard writes has no `[[stand]]`
 or `[[runoff]]`: add them by hand (a rewrite keeps them).
 
 OpenStreetMap's services are asked only when someone searches or opens a
@@ -1047,7 +1048,8 @@ track-editor validate TRACK [--build current|preview] [--out FILE.json]
   wizard wrote, `--overwrite` keeps what the form does not edit). Then
   `fetch ID --dry-run` (the downloads: only with Jacob's OK), `fetch ID`,
   `build ID` (a preview: read its overlays), `build ID --apply` (with his
-  OK) and `drive lap 3 --track ID` for the library's `robot_lap` window.
+  OK) and `drive lap 3 --track ID` for the cars' robot lap windows
+  (`[[robot_lap]]` in `data/targets/<car>.toml`).
 - `at`: lap distance S (`--offset D` metres to the left, or `S:OFFSET`)
   to the grid: E, N and the track frame's x, y (between stations,
   straight), the corner, the station's asphalt width, each side's kerb

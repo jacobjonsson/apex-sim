@@ -865,22 +865,37 @@ const SLOW_IN_BRAKING: f64 = 5.0;
 fn shift(inputs: &mut impl CarInputs, last: &CarOutput, throttle: f64, brake: f64) {
     let dt = &last.drivetrain;
     inputs.set_starter(dt.stalled && !last.fuel_tank.dry);
-    if dt.gear > 0 && dt.mean_rpm > SHIFT_UP_RPM && throttle > 0.5 {
+    let points = ShiftPoints::of(&inputs.car().definition().params.engine);
+    if dt.gear > 0 && dt.mean_rpm > points.up && throttle > 0.5 {
         inputs.shift_up();
-    } else if dt.gear > 1 && wants_lower_gear(inputs.car(), dt.gear, dt.mean_rpm, brake) {
+    } else if dt.gear > 1 && points.wants_lower_gear(inputs.car(), dt.gear, dt.mean_rpm, brake) {
         inputs.shift_down();
     }
 }
 
-const SHIFT_UP_RPM: f64 = 6300.0;
-const SHIFT_DOWN_RPM: f64 = 5500.0;
-const BRAKING_SHIFT_DOWN_RPM: f64 = 3000.0;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShiftPoints {
+    pub up: f64,
+    pub down_ceiling: f64,
+    pub braking_floor: f64,
+}
 
-fn wants_lower_gear(car: &Car, gear: i32, rpm: f64, brake: f64) -> bool {
-    if brake > 0.0 {
-        rpm < BRAKING_SHIFT_DOWN_RPM
-    } else {
-        revs_one_down(car, gear, rpm) < SHIFT_DOWN_RPM
+const LIMITER_HEADROOM_RPM: f64 = 500.0;
+const DOWNSHIFT_HYSTERESIS_RPM: f64 = 800.0;
+const LUG_FLOOR_IDLES: f64 = 3.0;
+
+impl ShiftPoints {
+    pub fn of(engine: &apex_vehicle::drivetrain::EngineParams) -> Self {
+        let up = engine.rev_limit_rpm - LIMITER_HEADROOM_RPM;
+        Self { up, down_ceiling: up - DOWNSHIFT_HYSTERESIS_RPM, braking_floor: LUG_FLOOR_IDLES * engine.idle_rpm }
+    }
+
+    fn wants_lower_gear(self, car: &Car, gear: i32, rpm: f64, brake: f64) -> bool {
+        if brake > 0.0 {
+            rpm < self.braking_floor
+        } else {
+            revs_one_down(car, gear, rpm) < self.down_ceiling
+        }
     }
 }
 
@@ -1088,6 +1103,8 @@ mod tests {
         let car = Car::new(CarDefinition::load(&data, "cars/ff1600_placeholder.toml").unwrap());
         let ratios = car.definition().params.gearbox.ratios.clone();
         let step = ratios[1] / ratios[2];
+        let p = ShiftPoints::of(&car.definition().params.engine);
+        let other = apex_vehicle::drivetrain::EngineParams { rev_limit_rpm: 6750.0, idle_rpm: 1200.0, ..car.definition().params.engine.clone() };
         let mut inputs = Shifts(car, 0);
         let mut at = |rpm: f64, throttle: f64, brake: f64| {
             let mut last = CarOutput::default();
@@ -1097,12 +1114,14 @@ mod tests {
             shift(&mut inputs, &last, throttle, brake);
             inputs.1
         };
-        assert_eq!(at(0.98 * SHIFT_DOWN_RPM / step, 0.0, 0.0), -1, "2nd fits under the ceiling");
-        assert_eq!(at(1.02 * SHIFT_DOWN_RPM / step, 0.0, 0.0), 0, "2nd would rev past the ceiling");
-        assert_eq!(at(SHIFT_UP_RPM / step, 1.0, 0.0), 0, "just after an upshift: no hunting back down");
-        assert_eq!(at(1.01 * SHIFT_UP_RPM, 1.0, 0.0), 1);
-        assert_eq!(at(0.98 * SHIFT_DOWN_RPM / step, 0.0, 0.5), 0, "on the brakes: no early downshift");
-        assert_eq!(at(0.99 * BRAKING_SHIFT_DOWN_RPM, 0.0, 0.5), -1, "on the brakes: down before it lugs");
+        assert_eq!(p, ShiftPoints { up: 6300.0, down_ceiling: 5500.0, braking_floor: 3000.0 }, "the FF1600's shift points");
+        assert_eq!(ShiftPoints::of(&other), ShiftPoints { up: 6250.0, down_ceiling: 5450.0, braking_floor: 3600.0 }, "another engine's");
+        assert_eq!(at(0.98 * p.down_ceiling / step, 0.0, 0.0), -1, "2nd fits under the ceiling");
+        assert_eq!(at(1.02 * p.down_ceiling / step, 0.0, 0.0), 0, "2nd would rev past the ceiling");
+        assert_eq!(at(p.up / step, 1.0, 0.0), 0, "just after an upshift: no hunting back down");
+        assert_eq!(at(1.01 * p.up, 1.0, 0.0), 1);
+        assert_eq!(at(0.98 * p.down_ceiling / step, 0.0, 0.5), 0, "on the brakes: no early downshift");
+        assert_eq!(at(0.99 * p.braking_floor, 0.0, 0.5), -1, "on the brakes: down before it lugs");
     }
 
     #[test]

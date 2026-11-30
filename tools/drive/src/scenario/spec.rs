@@ -1021,7 +1021,7 @@ pub fn run(scenario: &'static Scenario, loaded: &'static Loaded, seed: u64, para
             return run;
         }
     };
-    let site = match Site::get(data, &spec.track, &spec.car) {
+    let site = match Site::get(data, &spec.track, run.params.car_or(&spec.car)) {
         Ok(s) => s,
         Err(e) => {
             run.error = Some(format!("set-up: {e}"));

@@ -111,17 +111,17 @@ fn every_library_track_has_a_valid_robot_lap() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let library = TrackLibrary::load(&data).expect("library");
     let tires = TireStart { ambient: Ambient::from_celsius(DEFAULT_AIR_C, DEFAULT_AIR_C + ROAD_ABOVE_AIR_C), ..TireStart::default() };
-    let targets = CarTargets::for_car(&data, DEFAULT_CAR).expect("target files").expect("the default car's target bands");
+    let cars = CarTargets::all(&data).expect("target files");
+    assert!(cars.iter().any(|t| t.car == DEFAULT_CAR && !t.robot_lap.is_empty()), "the default car {DEFAULT_CAR} has no robot lap windows");
     const LEARNED_SLOWER: f64 = 0.05;
     let wall = Instant::now();
     let results: Vec<_> = thread::scope(|s| {
-        let band_runs = library.tracks.iter().filter(|e| targets.lap_band(&e.id).is_some()).map(|entry| (DEFAULT_CAR, Some(Pace::Grip(BAND_PACE_SHARE)), entry));
-        let runs: Vec<_> = library
-            .tracks
-            .iter()
-            .map(|entry| (DEFAULT_CAR, None::<Pace>, entry))
+        let window_runs = cars.iter().filter(|t| !t.robot_lap.is_empty()).flat_map(|t| library.tracks.iter().map(move |entry| (t, None::<Pace>, entry)));
+        let band_runs = cars.iter().flat_map(|t| library.tracks.iter().filter(|e| t.lap_band(&e.id).is_some()).map(move |entry| (t, Some(Pace::Grip(BAND_PACE_SHARE)), entry)));
+        let runs: Vec<_> = window_runs
             .chain(band_runs)
-            .map(|(car_file, pace, entry)| {
+            .map(|(targets, pace, entry)| {
+                let car_file = targets.car.as_str();
                 let data = &data;
                 let robot = Robot { centreline: false, pace, kerbs: None };
                 s.spawn(move || {
@@ -139,21 +139,24 @@ fn every_library_track_has_a_valid_robot_lap() {
                         t += dt;
                         timer.update(&track, car.state.position, Some(&wheel_contacts(&car, &out)), t);
                     }
-                    (car_file, pace, entry, timer.laps)
+                    (targets, pace, entry, timer.laps)
                 })
             })
             .collect();
         runs.into_iter().map(|r| r.join().expect("robot thread")).collect()
     });
     let mut failures = Vec::new();
-    for (car_file, pace, entry, laps) in &results {
-        let id = format!("{} in {car_file}{}", entry.id, pace.map_or(String::new(), |p| format!(" at {p:?}")));
+    for (targets, pace, entry, laps) in &results {
+        let id = format!("{} in {}{}", entry.id, targets.car, pace.map_or(String::new(), |p| format!(" at {p:?}")));
         let times: Vec<String> = laps.iter().map(|l| format!("{} {}", format_lap(l.time), laps::validity_text(l))).collect();
         println!("{id}: {}", times.join(", "));
-        let Some([fastest, slowest]) = entry.robot_lap else {
-            failures.push(format!("{}: no robot_lap window in library.toml", entry.id));
-            continue;
-        };
+        let window = targets.robot_lap(&entry.id);
+        if pace.is_none() && window.is_none() {
+            failures.push(format!(
+                "{id}: no robot lap window for {} in {}: a car with robot lap windows needs one for every library track; measure lap 2 with `drive lap 3 --car {} --track {}` and add [[robot_lap]] track = \"{}\", lap_s = [lap - 0.5, lap + 0.5]",
+                entry.id, targets.file, targets.car, entry.id, entry.id
+            ));
+        }
         if laps.len() < LAPS {
             failures.push(format!("{id}: only {} of {LAPS} laps finished", laps.len()));
             continue;
@@ -172,8 +175,10 @@ fn every_library_track_has_a_valid_robot_lap() {
             if k == 0 || pace.is_some() {
                 continue;
             }
-            if k == 1 && *car_file == DEFAULT_CAR && !(fastest..=slowest).contains(&lap.time) {
-                failures.push(format!("{id}: lap {} {} outside the window {fastest:.3} .. {slowest:.3} s", k + 1, format_lap(lap.time)));
+            if let (1, Some([fastest, slowest])) = (k, window)
+                && !(fastest..=slowest).contains(&lap.time)
+            {
+                failures.push(format!("{id}: lap {} {} outside the window {fastest:.3} .. {slowest:.3} s ({})", k + 1, format_lap(lap.time), targets.file));
             }
             if k > 1 && lap.time > laps[k - 1].time + LEARNED_SLOWER {
                 failures.push(format!("{id}: lap {} {} slower than lap {} {} (learning)", k + 1, format_lap(lap.time), k, format_lap(laps[k - 1].time)));

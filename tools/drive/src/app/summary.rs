@@ -1,4 +1,4 @@
-use apex_track::{Lap, LapTimer, TrackLibrary};
+use apex_track::{Lap, LapTimer};
 use crate::laps;
 use serde::Serialize;
 use std::fs;
@@ -141,7 +141,8 @@ impl Context {
     pub(crate) fn lap(&self, venue: &Venue, laps_asked: usize, as_tested: bool, sessions: &[LapSession], record: &Path, result: &AnyResult<()>) -> AnyResult<()> {
         let mut checks = Vec::new();
         let mut failure = result.as_ref().err().map(ToString::to_string);
-        let window = venue.track_id.as_deref().and_then(|id| TrackLibrary::load(Path::new("data")).ok()?.get(id)?.robot_lap);
+        let targets = CarTargets::for_car(Path::new("data"), &venue.car_file).ok().flatten();
+        let window = venue.track_id.as_deref().and_then(|id| targets.as_ref()?.robot_lap(id));
         if let Some(s) = sessions.last() {
             let n = s.laps.len();
             checks.push(LapCheck { name: "laps_driven", pass: n >= laps_asked, detail: format!("{n} of {laps_asked}") });
@@ -149,7 +150,7 @@ impl Context {
             checks.push(LapCheck { name: "laps_valid", pass: invalid.is_empty(), detail: if invalid.is_empty() { format!("{}/{n} valid", s.valid) } else { invalid.join("; ") } });
             if let (true, Some([fastest, slowest]), Some(lap)) = (as_tested, window, s.laps.get(1)) {
                 let inside = (fastest..=slowest).contains(&lap.time_s);
-                checks.push(LapCheck { name: "robot_lap_window", pass: inside, detail: format!("lap 2 {:.3} s, window {fastest:.3} .. {slowest:.3} s", lap.time_s) });
+                checks.push(LapCheck { name: "robot_lap_window", pass: inside, detail: format!("lap 2 {:.3} s, window {fastest:.3} .. {slowest:.3} s ({})", lap.time_s, targets.as_ref().map_or("", |t| t.file.as_str())) });
             }
         }
         if failure.is_none() {
@@ -158,7 +159,7 @@ impl Context {
                 failure = Some(failed.join("; "));
             }
         }
-        let band = venue.track_id.as_deref().and_then(|id| Some(CarTargets::for_car(Path::new("data"), &venue.car_file).ok()??.lap_band(id)?.lap_s));
+        let band = venue.track_id.as_deref().and_then(|id| Some(targets.as_ref()?.lap_band(id)?.lap_s));
         let body = serde_json::json!({ "laps_asked": laps_asked, "robot_lap_window_s": window, "lap_band_s": band, "checks": checks, "sessions": sessions });
         self.write("lap", Some(venue), failure, body, &[("replay", record)])
     }

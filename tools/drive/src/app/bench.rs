@@ -20,9 +20,8 @@ const LAP_START: f64 = 10.0;
 const BENCH_LAP_PATH: &str = "out/drive/bench_lap.csv";
 
 fn lap_seconds(venue: &Venue) -> AnyResult<f64> {
-    let id = venue.track_id.as_deref().ok_or("bench --lap needs a track from the library (its robot_lap)")?;
-    let lib = apex_track::TrackLibrary::load(Path::new("data"))?;
-    let [_, slowest] = lib.get(id).and_then(|e| e.robot_lap).ok_or_else(|| format!("bench --lap: {id} has no robot_lap in the library"))?;
+    let id = venue.track_id.as_deref().ok_or("bench --lap needs a track from the library (the car's robot lap window there)")?;
+    let [_, slowest] = super::targets::CarTargets::robot_lap_of(Path::new("data"), &venue.car_file, id).ok_or_else(|| format!("bench --lap: {} has no robot lap window for {id} in its targets file (data/targets/, [[robot_lap]])", venue.car_file))?;
     Ok(slowest + LAP_START)
 }
 
