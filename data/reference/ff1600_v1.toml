@@ -14,7 +14,7 @@ version = "ff1600 v1"
 car = "cars/ff1600_placeholder.toml"
 track = "zandvoort"
 saved = "2026-11-30"
-commit = "71d5776"
+commit = "1de7548"
 
 [conditions]
 air_c = 20.0
@@ -43,15 +43,15 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 # SHA-256 of each frozen input, CRLF read as LF.
 [inputs]
 "data/cars/ff1600_placeholder.toml" = "5d289a8dcffe6bba32a6ddb159c1190dbd7863fdfa5963ffd98e0efc0ed4b282"
-"data/provenance/ff1600_placeholder.toml" = "c7aaf1ac6cb753679bb7e8717899029e3c2066c2d3a9dce5058c4952a00290aa"
+"data/provenance/ff1600_placeholder.toml" = "e8ca02c70d3f9fec0b7609f3f0ce1a782f966d1f04e95cb7836b5b5b5c426593"
 "data/scenarios/ff1600_braking.toml" = "0555ed201cb7f06a9190fd44e3adcfc2b7183bd941c17750ff991a5491ba4a1b"
 "data/scenarios/ff1600_kerb.toml" = "b2b76f3c8ba6799f33a28ce12d284f19e5fab374a202b3ecec327c3025be7b25"
 "data/scenarios/ff1600_launch.toml" = "b64c0b718f0a1a4aca080431dd762a3e2537a2356bc344f18d0c16019c9ceafd"
 "data/scenarios/ff1600_skidpad.toml" = "27d83540131bf2ee6b2aa71b27be908e50501910dc3d9267896aece7b1c44671"
 "data/scenarios/tracks/skidpad.toml" = "a4b68f8a424e33cc17cd9a7f51577ad869aed48228d3cad241b8c6e77ed00c5c"
 "data/targets/manoeuvres/ff1600.toml" = "b52258cffbdbe156afcddb9ede51920e5b5a0f4ccd9c279434837da79f269f3c"
-"data/tires/ff1600_front_placeholder.toml" = "0ebff9fcfa64dd9f744c1b170b46ee3568d2fd94f60f510ff724713f26008434"
-"data/tires/ff1600_rear_placeholder.toml" = "558e4fa3e3b8eb1b3697d1e625975c87913babb19b27c34d4a5e49c99f113003"
+"data/tires/ff1600_front_placeholder.toml" = "789d8d5872e142b0a5eccceeae6bc77cd4596d5f84ae8f388465fd3dbcf8536c"
+"data/tires/ff1600_rear_placeholder.toml" = "5d2630cfecb724f7d086e2efe252b7cb3d48e4ed22bb3ff3eec7fedd277612e6"
 "data/tracks/zandvoort.ground" = "ef28668870a6feea55a89919623c007f2643c3a5260e5e5f97be8cbbdc1854cf"
 "data/tracks/zandvoort.height" = "ab7d592e6027eceb69bc9f10c055740be1f0837ba1b71a9ba61bba41fd294691"
 "data/tracks/zandvoort.scenery.toml" = "a5227d2e6abe272d24aa702c477215a21565dd1025c5858ef47e159c1c13d67e"
@@ -93,7 +93,7 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/ff1600_rear_plac
 "chassis.kinematics.toe_at_rest_rear" = { value = 0.15396289827571535, unit = "deg", case = "chassis" }
 "chassis.kinematics.wheel_hop_front" = { value = 19.72310758761273, unit = "Hz", case = "chassis" }
 "chassis.kinematics.wheel_hop_rear" = { value = 18.662571333300676, unit = "Hz", case = "chassis" }
-"chassis.provenance.est" = { value = 442.0, unit = "count", case = "chassis" }
+"chassis.provenance.est" = { value = 444.0, unit = "count", case = "chassis" }
 "chassis.provenance.feel" = { value = 2.0, unit = "count", case = "chassis" }
 "chassis.provenance.inf" = { value = 19.0, unit = "count", case = "chassis" }
 "chassis.provenance.model" = { value = 24.0, unit = "count", case = "chassis" }
