@@ -38,16 +38,16 @@ source = "FIA F4 cars at the Zandvoort GP circuit (4259 m), best laps from the f
 
 [[robot_lap]]
 track = "zandvoort"
-lap_s = [110.44, 111.44] # measured 1:50.945 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 1:51.000 before)
+lap_s = [110.34, 111.34] # measured 1:50.845 (APE-523: the robot brakes at the plan's point on a straight, level road and the plan's grip at speed follows the car's at its full grip; 1:50.945 before)
 
 [[robot_lap]]
 track = "magny_cours"
-lap_s = [117.25, 118.25] # measured 1:57.751 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 1:57.789 before)
+lap_s = [117.15, 118.15] # measured 1:57.657 (APE-523: the robot brakes at the plan's point on a straight, level road and the plan's grip at speed follows the car's at its full grip; 1:57.751 before)
 
 [[robot_lap]]
 track = "nurburgring_gp"
-lap_s = [134.10, 135.10] # measured 2:14.603 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 2:14.619 before)
+lap_s = [134.00, 135.00] # measured 2:14.508 (APE-523: the robot brakes at the plan's point on a straight, level road and the plan's grip at speed follows the car's at its full grip; 2:14.603 before)
 
 [[robot_lap]]
 track = "paul_ricard"
-lap_s = [141.02, 142.02] # measured 2:21.522 (APE-520: the plan takes the tires' slip and rolling loss in a corner as they grow towards the limit; 2:21.436 before)
+lap_s = [140.88, 141.88] # measured 2:21.383 (APE-523: the robot brakes at the plan's point on a straight, level road and the plan's grip at speed follows the car's at its full grip; 2:21.522 before)
