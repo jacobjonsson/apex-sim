@@ -14,7 +14,7 @@ version = "f4 v1"
 car = "cars/f4.toml"
 track = "zandvoort"
 saved = "2026-11-30"
-commit = "f2fcdd9"
+commit = "1f6b832"
 
 [conditions]
 air_c = 20.0
@@ -42,7 +42,7 @@ tire_rear = "cargo run --release -p apex-tire-rig -- data/tires/f4_rear.toml dat
 
 # SHA-256 of each frozen input, CRLF read as LF.
 [inputs]
-"data/cars/f4.toml" = "d58feeb8112ccd6318aaf3be3b8d78f00a651a8378dfc0c30f83821274b5ec14"
+"data/cars/f4.toml" = "072440eaf5b630a2cedc8b78883b46d9fa2b9390de6fdb2289f1cf1c2c8db820"
 "data/provenance/f4.toml" = "d38de9d3840ad7d88f9ef8c766bf07fa6c3363a8952a9a41d6ea9e46d5f669f6"
 "data/scenarios/f4_braking.toml" = "4e1cf3a630f9e1b26e9d940b4afd472caf16e478e1578f1329bd236a74c57129"
 "data/scenarios/f4_kerb.toml" = "593422ab96489984f42abc08fd690e8df040e2bf32dfa24712dca4fc44bab9bd"
