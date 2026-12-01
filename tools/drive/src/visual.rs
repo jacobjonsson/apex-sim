@@ -2,6 +2,7 @@ use apex_core::fmath::PortableMath;
 use crate::car_model::SKIN_SIZE;
 use apex_core::math::{Transform, Vec3};
 use apex_render::gltf::{Affine, AlphaMode, Gltf, GltfMaterial, resample};
+use apex_render::skin::Influence;
 use apex_render::{Alpha, Detail, Material, Mesh, MeshTextures, MeshVertex, TextureLayers};
 use std::collections::HashMap;
 use std::path::Path;
@@ -263,6 +264,27 @@ impl<'a> Reader<'a> {
     }
 }
 
+impl Reader<'_> {
+    pub fn skinned(&mut self, node: usize) -> Vec<(Mesh, Vec<Influence>, Shading)> {
+        let g = self.g;
+        g.nodes[node]
+            .primitives
+            .iter()
+            .filter_map(|p| {
+                let influences = p.influences.clone()?;
+                let shading = match p.material {
+                    Some(m) => {
+                        let (layers, textures) = (&mut self.layers, &mut self.textures);
+                        *self.shadings[m].get_or_insert_with(|| shading(&g.materials[m], layers.of(g, &g.materials[m], textures)))
+                    }
+                    None => *self.default_shading.get_or_insert_with(|| shading(&GltfMaterial::default(), TextureLayers::default())),
+                };
+                Some((p.mesh.clone(), influences, shading))
+            })
+            .collect()
+    }
+}
+
 fn under(g: &Gltf, k: usize, name: &str) -> bool {
     let mut p = g.nodes[k].parent;
     while let Some(i) = p {
@@ -417,8 +439,8 @@ mod tests {
 
     fn node(name: &str, parent: Option<usize>, at: Vec3, scale: f64, solid: bool) -> Node {
         let linear = Mat3::from_rows(Vec3::new(scale, 0.0, 0.0), Vec3::new(0.0, scale, 0.0), Vec3::new(0.0, 0.0, scale));
-        let primitives = if solid { vec![Primitive { mesh: cuboid(Vec3::new(0.1, 0.1, 0.1)), material: None }] } else { Vec::new() };
-        Node { name: name.into(), parent, local: Affine { linear, translation: at }, primitives }
+        let primitives = if solid { vec![Primitive { mesh: cuboid(Vec3::new(0.1, 0.1, 0.1)), material: None, influences: None }] } else { Vec::new() };
+        Node { name: name.into(), parent, local: Affine { linear, translation: at }, primitives, skin: None }
     }
 
     fn cockpit_model(lights: usize) -> Gltf {

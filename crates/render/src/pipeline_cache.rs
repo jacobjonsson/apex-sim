@@ -93,6 +93,42 @@ impl Pipelines {
         Ok(pso)
     }
 
+    pub(crate) fn compute(&self, label: &str, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Result<ID3D12PipelineState> {
+        let code: &[u8] = if desc.CS.pShaderBytecode.is_null() {
+            &[]
+        } else {
+            // SAFETY: the caller's bytecode, alive for the call.
+            unsafe { std::slice::from_raw_parts(desc.CS.pShaderBytecode.cast(), desc.CS.BytecodeLength) }
+        };
+        let mut h = Fnv64::new();
+        h.bytes(code);
+        let name = format!("{label} {:016x}", h.finish());
+        let cached = self.blobs.get(&name).and_then(|blob| {
+            // SAFETY: as for graphics: `desc` and the blob outlive the call,
+            // and the driver refuses a blob that does not match.
+            unsafe {
+                let mut with_blob: D3D12_COMPUTE_PIPELINE_STATE_DESC = std::ptr::read(desc);
+                with_blob.CachedPSO = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: blob.as_ptr().cast(), CachedBlobSizeInBytes: blob.len() };
+                self.device.CreateComputePipelineState::<ID3D12PipelineState>(&with_blob).ok()
+            }
+        });
+        let pso = match cached {
+            Some(pso) => {
+                self.loaded.fetch_add(1, Ordering::Relaxed);
+                pso
+            }
+            None => {
+                self.created.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: `desc` and all it points at outlive the call.
+                unsafe { self.device.CreateComputePipelineState(desc)? }
+            }
+        };
+        if self.store.is_some() {
+            self.made.lock().unwrap_or_else(|e| e.into_inner()).push((name, pso.clone()));
+        }
+        Ok(pso)
+    }
+
     pub(crate) fn finish(self) -> String {
         let (loaded, created) = (self.loaded.load(Ordering::Relaxed), self.created.load(Ordering::Relaxed));
         let Some((dir, key)) = &self.store else { return "pipelines".to_string() };

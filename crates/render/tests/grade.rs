@@ -19,6 +19,7 @@ fn shoot(renderer: &mut Renderer) -> Screenshot {
         camera: Camera { position: Vec3::new(0.0, 0.0, 1.2), orientation: Quat::from_axis_angle(Vec3::Y, 0.05), vertical_fov: 0.8 },
         boxes: &boxes,
         meshes: &[],
+        skins: &[],
         paved_ground: false,
         screens: &[],
         overlay: &overlay,

@@ -566,10 +566,12 @@ pub fn run(mut fe: FrontEnd) -> AnyResult<Option<Selection>> {
         if pending_shot.is_some() {
             renderer.request_screenshot();
         }
+        let driver = b.car.pose_driver(&b.snap);
         renderer.render(&Scene {
             camera: c,
             boxes: &[],
             meshes: &meshes,
+            skins: driver.as_slice(),
             paved_ground: false,
             screens: screens.as_ref().map_or(&[], |s| s.as_slice()),
             overlay: &overlay,

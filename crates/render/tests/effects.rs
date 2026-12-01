@@ -68,7 +68,7 @@ fn square() -> StaticMesh {
 
 fn shoot(renderer: &mut Renderer, camera: Camera, boxes: &[BoxInstance], meshes: &[MeshInstance], effects: Effects) -> Screenshot {
     let overlay = Overlay::new();
-    let scene = Scene { camera, boxes, meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects };
+    let scene = Scene { camera, boxes, meshes, skins: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects };
     renderer.request_screenshot();
     renderer.render(&scene).unwrap();
     renderer.take_screenshot().unwrap().expect("no screenshot")

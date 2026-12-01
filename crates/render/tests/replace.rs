@@ -48,6 +48,7 @@ fn frame(renderer: &mut Renderer) -> Screenshot {
         camera: Camera { position: Vec3::new(0.0, 0.0, 1.0), orientation: Quat::IDENTITY, vertical_fov: 1.0 },
         boxes: &[],
         meshes: &[],
+        skins: &[],
         paved_ground: true,
         screens: &[],
         overlay: &overlay,

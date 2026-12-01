@@ -1506,7 +1506,7 @@ mod tests {
             let overlay = Overlay::new();
             renderer.request_screenshot();
             renderer
-                .render(&Scene { camera, boxes: &[], meshes: &meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })
+                .render(&Scene { camera, boxes: &[], meshes: &meshes, skins: &[], paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })
                 .unwrap();
             let shot = renderer.take_screenshot().unwrap().expect("no screenshot");
             let at = |u: f64, v: f64| {

@@ -13,6 +13,15 @@ pub const UPPER_ARM: f64 = 0.30;
 pub const FOREARM: f64 = 0.245;
 pub const HAND: f64 = 0.085;
 const MAX_REACH: f64 = 0.99;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArmSize {
+    pub upper: f64,
+    pub forearm: f64,
+    pub hand: f64,
+}
+
+pub const STANDARD: ArmSize = ArmSize { upper: UPPER_ARM, forearm: FOREARM, hand: HAND };
 const ELBOW_DOWN: f64 = 0.6;
 const WALL_BLEND: f64 = 0.03;
 const ELBOW_TUCK: f64 = 2.0;
@@ -46,7 +55,7 @@ pub struct ArmPose {
 
 impl ArmPose {
     pub fn upper_arm(&self) -> Quat {
-        z_to((self.elbow - self.shoulder) * (1.0 / UPPER_ARM))
+        z_to((self.elbow - self.shoulder).try_normalize().unwrap_or(Vec3::Z))
     }
 }
 
@@ -86,11 +95,15 @@ fn grip(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit, mount: Quat)
 }
 
 pub fn pose(steering_wheel_angle: f64, hold: Hold, wheel_shift: Vec3, fit: GripFit, column: Quat) -> [ArmPose; 2] {
+    pose_sized(steering_wheel_angle, hold, wheel_shift, fit, column, STANDARD)
+}
+
+pub fn pose_sized(steering_wheel_angle: f64, hold: Hold, wheel_shift: Vec3, fit: GripFit, column: Quat, size: ArmSize) -> [ArmPose; 2] {
     let wall = match hold {
         Hold::Shuffle => Wall::Raise,
         Hold::Grips { .. } => Wall::Tuck,
     };
-    [1.0, -1.0].map(|side| arm(side, on_rim(side, steering_wheel_angle, hold), wheel_shift, fit, column, wall))
+    [1.0, -1.0].map(|side| arm(side, on_rim(side, steering_wheel_angle, hold), wheel_shift, fit, column, wall, size))
 }
 
 fn frame(x: Vec3, z: Vec3) -> Quat {
@@ -102,7 +115,7 @@ const REST_OUT: f64 = 10.0 * PI / 180.0;
 const WRIST_EASY: f64 = 45.0 * PI / 180.0;
 const WRIST_TURNS: f64 = 40.0 * PI / 180.0;
 
-fn arm(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit, column: Quat, wall: Wall) -> ArmPose {
+fn arm(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit, column: Quat, wall: Wall, size: ArmSize) -> ArmPose {
     let (grip, along, out) = grip(side, rim_angle, wheel_shift, fit, column);
     let rest = column.rotate(Vec3::X) * REST_OUT.pcos() - out * REST_OUT.psin();
     let turned = along.cross(rest);
@@ -113,15 +126,15 @@ fn arm(side: f64, rim_angle: f64, wheel_shift: Vec3, fit: GripFit, column: Quat,
     let home = Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
     let mut facing = across(home, rest);
     for _ in 0..WRIST_PASSES {
-        facing = across(reach(side, grip - facing * HAND, Wall::Ignore).1, facing);
+        facing = across(reach(side, grip - facing * size.hand, Wall::Ignore, size).1, facing);
     }
     let facing = facing.dot(turned).patan2(facing.dot(rest));
     let t = ((facing.abs() - WRIST_EASY) / WRIST_TURNS + 0.5).clamp(0.0, 1.0);
     let (s, c) = (facing * t * t * (3.0 - 2.0 * t)).psin_cos();
     let hz = rest * c + turned * s;
-    let wrist = grip - hz * HAND;
-    let (shoulder, elbow) = reach(side, wrist, wall);
-    let z = (wrist - elbow) * (1.0 / FOREARM);
+    let wrist = grip - hz * size.hand;
+    let (shoulder, elbow) = reach(side, wrist, wall, size);
+    let z = (wrist - elbow) * (1.0 / size.forearm);
     let x = (along - z * along.dot(z)).try_normalize().unwrap_or_else(|| z.cross(Vec3::Y).try_normalize().unwrap_or(Vec3::X));
     ArmPose { shoulder, elbow, wrist, grip, forearm: frame(x, z), hand: frame(along, hz) }
 }
@@ -133,9 +146,10 @@ enum Wall {
     Tuck,
 }
 
-fn reach(side: f64, wrist: Vec3, wall: Wall) -> (Vec3, Vec3) {
+fn reach(side: f64, wrist: Vec3, wall: Wall, size: ArmSize) -> (Vec3, Vec3) {
+    let ArmSize { upper, forearm, .. } = size;
     let mut shoulder = Vec3::new(SHOULDER.x, side * SHOULDER.y, SHOULDER.z);
-    let most = MAX_REACH * (UPPER_ARM + FOREARM);
+    let most = MAX_REACH * (upper + forearm);
     let to_wrist = wrist - shoulder;
     let d = to_wrist.length();
     if d > most {
@@ -143,11 +157,11 @@ fn reach(side: f64, wrist: Vec3, wall: Wall) -> (Vec3, Vec3) {
     }
     let d = (wrist - shoulder).length();
     let u = (wrist - shoulder) * (1.0 / d);
-    let cos_a = ((UPPER_ARM * UPPER_ARM + d * d - FOREARM * FOREARM) / (2.0 * UPPER_ARM * d)).clamp(-1.0, 1.0);
+    let cos_a = ((upper * upper + d * d - forearm * forearm) / (2.0 * upper * d)).clamp(-1.0, 1.0);
     let elbow_at = |down: f64| {
         let pole = Vec3::new(0.0, side * down.pcos(), -down.psin());
         let v = (pole - u * pole.dot(u)).try_normalize().unwrap_or(Vec3::new(0.0, side, 0.0));
-        shoulder + u * (UPPER_ARM * cos_a) + v * (UPPER_ARM * (1.0 - cos_a * cos_a).sqrt())
+        shoulder + u * (upper * cos_a) + v * (upper * (1.0 - cos_a * cos_a).sqrt())
     };
     let free = elbow_at(ELBOW_DOWN);
     if wall == Wall::Ignore || inside_cockpit(shoulder, free, wrist, wall) {
@@ -169,16 +183,16 @@ fn reach(side: f64, wrist: Vec3, wall: Wall) -> (Vec3, Vec3) {
         let step = |k: u32| ELBOW_DOWN + (ELBOW_TUCK - ELBOW_DOWN) * f64::from(k) / f64::from(TUCK_STEPS);
         return match (1..=TUCK_STEPS).find(|&k| fits(step(k))) {
             Some(k) => (shoulder, elbow_at(edge(step(k), step(k - 1)))),
-            None => reach(side, wrist, Wall::Raise),
+            None => reach(side, wrist, Wall::Raise, size),
         };
     }
     let raised = elbow_at(edge(-FRAC_PI_2, ELBOW_DOWN));
     let t = (1.0 + within_the_sides(shoulder, free, wrist) / WALL_BLEND).clamp(0.0, 1.0);
     let w = t * t * (3.0 - 2.0 * t);
-    let centre = shoulder + u * (UPPER_ARM * cos_a);
+    let centre = shoulder + u * (upper * cos_a);
     let off = raised + (free - raised) * w - centre;
     let v = (off - u * off.dot(u)).try_normalize().unwrap_or(raised - centre);
-    (shoulder, centre + v * (UPPER_ARM * (1.0 - cos_a * cos_a).sqrt()))
+    (shoulder, centre + v * (upper * (1.0 - cos_a * cos_a).sqrt()))
 }
 
 fn within_the_sides(shoulder: Vec3, elbow: Vec3, wrist: Vec3) -> f64 {

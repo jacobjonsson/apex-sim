@@ -57,6 +57,7 @@ fn one_mesh_draws_many_times_with_its_own_pose_and_material() {
         camera: Camera { position: origin, orientation: Quat::IDENTITY, vertical_fov: 1.0 },
         boxes: &boxes,
         meshes: &meshes,
+        skins: &[],
         paved_ground: true,
         screens: &[],
         overlay: &overlay,

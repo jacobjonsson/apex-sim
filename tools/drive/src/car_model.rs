@@ -11,7 +11,9 @@ use apex_core::math::{Mat3, Quat, Transform, Vec3};
 use apex_render::mesh::{LoftSection, TireShape, cuboid, lathe, lathe_uv, loft, loft_uv, sphere, superellipse, tube, z_to};
 use apex_render::{GrainAxis, Material, Mesh, MeshId, MeshInstance, MeshTextures, MeshVertex, Mirror, TextureLayers};
 #[cfg(windows)]
-use apex_render::{MeshPacker, PackedMeshes, Renderer, UploadedMeshTextures};
+use apex_render::{MeshPacker, PackedMeshes, PackedSkin, Renderer, UploadedMeshTextures};
+use crate::rig::{Rig, RigWork};
+use apex_render::skin::SkinPose;
 use apex_vehicle::CarDefinition;
 use apex_vehicle::suspension::{CornerKinematics, LinkagePoints, SolvedLinkage};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -1268,11 +1270,19 @@ pub struct CarMeshes {
     ids: Ids,
     look: ModelParts<MeshId>,
     gloves: [[Shaded<MeshId>; 2]; 2],
+    rig: Option<DriverRig>,
     numbers: Vec<u32>,
     cockpit_layers: TextureLayers,
     eye: Vec3,
     spring_length: [f64; 2],
     rain_light: bool,
+}
+
+struct DriverRig {
+    rig: Rig,
+    pieces: Shaded<MeshId>,
+    meshes: Vec<MeshId>,
+    work: RigWork,
 }
 
 struct Ids {
@@ -1341,6 +1351,7 @@ pub struct PreparedCar {
     cockpit_layers: TextureLayers,
     eye: Vec3,
     gloves: [[Shaded<usize>; 2]; 2],
+    rig: Option<(Rig, Vec<(PackedSkin, Shading)>)>,
 }
 
 impl CarMeshes {
@@ -1433,15 +1444,32 @@ impl CarMeshes {
         textures.orm.extend(gloves.textures.orm.iter().cloned());
         textures.normal.extend(gloves.textures.normal.iter().cloned());
         let glove_ids = glove_ids.map(|part| part.map(|l| l.into_iter().map(|(k, sh)| (k, sh.offset(glove_layers))).collect::<Vec<_>>()));
+        let rig = match visual.as_ref().is_none_or(|v| !v.driver) {
+            true => {
+                let rig = Rig::load(crate::rig::DRIVER_ARMS, model.body.cockpit.grip().tube)?;
+                let rig_layers = next_layers(&textures);
+                textures.color.extend(rig.textures.color.iter().cloned());
+                textures.orm.extend(rig.textures.orm.iter().cloned());
+                textures.normal.extend(rig.textures.normal.iter().cloned());
+                let bounds = (crate::rig::BOUNDS.0 + model.body.driver.at(), crate::rig::BOUNDS.1);
+                let packed = rig
+                    .meshes
+                    .iter()
+                    .map(|(m, sh)| Ok((packer.pack_skinned(&apex_render::skin::SkinnedMesh { bounds, ..m.clone() })?, sh.offset(rig_layers))))
+                    .collect::<Result<Vec<_>, Box<dyn std::error::Error + Send + Sync>>>()?;
+                Some((rig, packed))
+            }
+            false => None,
+        };
         let textures = textures.pack()?;
         let textures = packer.upload_mesh_textures(&textures)?;
         let eye = visual.as_ref().filter(|v| v.driver).and_then(|v| v.eye).unwrap_or_else(|| model.body.eye());
-        Ok(PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye, gloves: glove_ids })
+        Ok(PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye, gloves: glove_ids, rig })
     }
 
     #[cfg(windows)]
     pub fn upload(renderer: &mut Renderer, prepared: PreparedCar) -> Self {
-        let PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye, gloves } = prepared;
+        let PreparedCar { model, packed, textures, numbers, look, cockpit_layers, eye, gloves, rig } = prepared;
         renderer.set_uploaded_mesh_textures(textures);
         let given = renderer.add_packed_meshes(packed);
         let mut it = given.iter().copied();
@@ -1467,7 +1495,25 @@ impl CarMeshes {
         let look = look.map(&|k: usize| given[k]);
         let gloves = gloves.map(|part| part.map(|l| l.into_iter().map(|(k, sh)| (given[k], sh)).collect()));
         let spring_length = [model.spring_length(0), model.spring_length(1)];
-        Self { model, ids, look, gloves, numbers, cockpit_layers, eye, spring_length, rain_light: false }
+        let rig = rig.map(|(rig, packed)| {
+            let pieces: Shaded<MeshId> = packed.into_iter().map(|(p, sh)| (renderer.add_packed_skin(p), sh)).collect();
+            let meshes = pieces.iter().map(|p| p.0).collect();
+            let work = rig.work();
+            DriverRig { rig, pieces, meshes, work }
+        });
+        Self { model, ids, look, gloves, rig, numbers, cockpit_layers, eye, spring_length, rain_light: false }
+    }
+
+    pub fn pose_driver(&mut self, s: &Snapshot) -> Option<SkinPose<'_>> {
+        if self.look.driver {
+            return None;
+        }
+        let r = self.rig.as_mut()?;
+        let body = &self.model.body;
+        let c = &body.cockpit;
+        let arms = crate::arms::pose_sized(s.steering_wheel_angle, c.hold(), c.wheel_shift(), c.grip(), c.column(), r.rig.size);
+        r.rig.pose(&arms, body.driver.at(), &mut r.work);
+        Some(SkinPose { meshes: &r.meshes, joints: &r.work.skin })
     }
 
     pub fn mesh_ids(&self) -> Vec<MeshId> {
@@ -1484,6 +1530,7 @@ impl CarMeshes {
         }
         ids.extend(m.mirrors.iter().flatten().map(|f| f.1));
         ids.extend(self.gloves.iter().flatten().flatten().map(|g| g.0));
+        ids.extend(self.rig.iter().flat_map(|r| r.meshes.iter().copied()));
         ids
     }
 
@@ -1648,6 +1695,12 @@ impl CarMeshes {
         }
         let at = m.body.driver.at();
         let c = &m.body.cockpit;
+        if let Some(r) = &self.rig {
+            for &(id, sh) in &r.pieces {
+                out.push(MeshInstance::new(id, world(Vec3::ZERO), q, self.shade(sh)));
+            }
+            return;
+        }
         let [hands, sleeves] = &self.gloves;
         for ((arm, hand), sleeve) in crate::arms::pose(s.steering_wheel_angle, c.hold(), c.wheel_shift(), c.grip(), c.column()).into_iter().zip(hands).zip(sleeves) {
             out.push(MeshInstance::new(ids.upper_arm, world(arm.shoulder + at), q * arm.upper_arm(), SUIT));
@@ -2418,7 +2471,7 @@ mod tests {
         assert_eq!(held.meshes, ids.len(), "mesh_ids lists every mesh the car uploaded");
         renderer.remove_meshes(&ids).unwrap();
         assert_eq!((renderer.resources().meshes, renderer.resources().mesh_bytes), (0, 0));
-        let car = CarMeshes::new(&mut renderer, model.clone(), 1).unwrap();
+        let mut car = CarMeshes::new(&mut renderer, model.clone(), 1).unwrap();
         assert_eq!(renderer.resources(), held, "the same slots reused");
         let mut snap = Snapshot { position: Vec3::new(2500.0, -1800.0, 30.0 + model.cg_height), ..Default::default() };
         snap.wheels[0].steer = 0.3;
@@ -2433,8 +2486,9 @@ mod tests {
         };
         let overlay = Overlay::new();
         renderer.request_screenshot();
+        let driver = car.pose_driver(&snap);
         renderer
-            .render(&Scene { camera, boxes: &[], meshes: &meshes, paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })
+            .render(&Scene { camera, boxes: &[], meshes: &meshes, skins: driver.as_slice(), paved_ground: true, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() })
             .unwrap();
         let shot = renderer.take_screenshot().unwrap().expect("no screenshot");
         let px = |x: f64, y: f64, z: f64| {

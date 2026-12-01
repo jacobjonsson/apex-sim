@@ -65,6 +65,7 @@ fn the_sky_shows_between_the_leaves() {
         camera,
         boxes: &[],
         meshes: &[],
+        skins: &[],
         paved_ground: true,
         screens: &[],
         overlay: &overlay,

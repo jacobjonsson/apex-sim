@@ -816,6 +816,7 @@ mod tests {
             camera: Camera { position: Vec3::new(0.0, 0.0, 1.5), orientation: Quat::IDENTITY, vertical_fov: 0.9 },
             boxes: &[],
             meshes: &[],
+            skins: &[],
             paved_ground: true,
             screens: &[],
             overlay: &overlay,

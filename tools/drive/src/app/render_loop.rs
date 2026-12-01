@@ -638,10 +638,16 @@ pub(crate) fn render_loop(
         let moving = view.is_none_or(|v| v.moves_with_the_car());
         profile_scope!("render submit");
         renderer.set_diagnostic(pending_shot.map_or(apex_render::Diagnostic::Beauty, |s| s.diagnostic));
+        let driver_snap = match pending_shot.and_then(|s| s.view.posed()) {
+            Some(angle) => Snapshot { steering_wheel_angle: angle, ..snap },
+            None => snap,
+        };
+        let driver = car.pose_driver(&driver_snap);
         renderer.render(&Scene {
             camera,
             boxes: &boxes,
             meshes: &meshes,
+            skins: driver.as_slice(),
             paved_ground: venue.track.is_none(),
             screens: screens.as_ref().map_or(&[], |s| s.as_slice()),
             overlay: &overlay,

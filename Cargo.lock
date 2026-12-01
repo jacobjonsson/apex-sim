@@ -12,6 +12,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "apex-anim"
+version = "0.1.0"
+dependencies = [
+ "apex-core",
+]
+
+[[package]]
 name = "apex-audio"
 version = "0.1.0"
 dependencies = [
@@ -42,6 +49,7 @@ dependencies = [
 name = "apex-drive"
 version = "0.1.0"
 dependencies = [
+ "apex-anim",
  "apex-audio",
  "apex-core",
  "apex-evidence",

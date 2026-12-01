@@ -26,6 +26,8 @@ mod replay;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod arms;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod rig;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod body;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod car_model;

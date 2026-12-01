@@ -17,7 +17,7 @@ fn settle(renderer: &mut Renderer, window: &mut Window, seconds: f64) -> (f64, f
         orientation: Quat::from_axis_angle(Vec3::Y, 0.15),
         vertical_fov: 0.9,
     };
-    let scene = Scene { camera, boxes: &[], meshes: &[], paved_ground: false, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() };
+    let scene = Scene { camera, boxes: &[], meshes: &[], skins: &[], paved_ground: false, screens: &[], overlay: &overlay, shadow_focus: None, effects: Default::default() };
     for _ in 0..(seconds / FRAME).round() as usize {
         window.pump();
         renderer.render(&scene).unwrap();
@@ -59,6 +59,7 @@ fn an_evening_scene_settles_on_more_exposure_than_midday() {
         camera: Camera { position: Vec3::new(0.0, 0.0, 1.5), orientation: Quat::IDENTITY, vertical_fov: 0.9 },
         boxes: &[],
         meshes: &[],
+        skins: &[],
         paved_ground: false,
         screens: &[],
         overlay: &overlay,

@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const ENTRY_POINTS: [&str; 41] = [
+const ENTRY_POINTS: [&str; 42] = [
     "vs_main",
     "vs_colored",
     "vs_shadow",
@@ -46,6 +46,7 @@ const ENTRY_POINTS: [&str; 41] = [
     "ps_composite",
     "ps_overlay",
     "ps_visor_drop",
+    "cs_skin",
 ];
 
 const SAMPLE_COUNTS: [u32; 4] = [1, 2, 4, 8];
