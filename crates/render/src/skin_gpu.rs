@@ -1,9 +1,9 @@
 use crate::MeshVertex;
 use crate::dxil;
 use crate::pipeline_cache::Pipelines;
-use crate::skin::{SkinBlend, SkinPose, joint_record};
+use crate::skin::{SkinBlend, SkinPose, joint_record, posed_bounds};
 use crate::upload::PackedSkin;
-use apex_core::math::Transform;
+use apex_core::math::{Transform, Vec3};
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of, transmute_copy};
 use windows::Win32::Foundation::HANDLE;
@@ -26,6 +26,8 @@ pub(crate) struct GpuSkin {
     joint_count: u32,
     dual: bool,
     skinned: bool,
+    spheres: Vec<Option<(Vec3, f64)>>,
+    bounds: Option<(Vec3, f64)>,
 }
 
 pub(crate) struct SkinPass {
@@ -145,6 +147,8 @@ impl SkinPass {
             joint_count: packed.joint_count,
             dual: packed.blend == SkinBlend::DualQuaternion,
             skinned: false,
+            spheres: packed.spheres.clone(),
+            bounds: None,
         });
         self.work.reserve(self.skins.len());
         self.barriers.reserve(self.skins.len());
@@ -187,13 +191,25 @@ impl SkinPass {
                 Some(base)
             };
             for pose in poses {
-                let Some(k) = self.skins.iter().position(|s| s.mesh == pose.mesh.0) else { continue };
-                let n = self.skins[k].joint_count as usize;
-                if pose.joints.len() < n || self.work.iter().any(|w| w.0 == k) {
-                    continue;
-                }
-                if let Some(base) = write(&mut pose.joints.iter().copied(), n) {
-                    self.work.push((k, base));
+                let mut shared: Option<(u32, usize)> = None;
+                for mesh in pose.meshes {
+                    let Some(k) = self.skins.iter().position(|s| s.mesh == mesh.0) else { continue };
+                    let n = self.skins[k].joint_count as usize;
+                    if pose.joints.len() < n || self.work.iter().any(|w| w.0 == k) {
+                        continue;
+                    }
+                    let base = match shared {
+                        Some((base, written)) if written >= n => Some(base),
+                        _ => write(&mut pose.joints.iter().copied(), n),
+                    };
+                    if base.is_some() {
+                        let s = &mut self.skins[k];
+                        s.bounds = posed_bounds(&s.spheres, &pose.joints[..n]);
+                    }
+                    if let Some(base) = base {
+                        shared = Some((base, n.max(shared.map_or(0, |s| s.1))));
+                        self.work.push((k, base));
+                    }
                 }
             }
             for (k, s) in self.skins.iter().enumerate() {
@@ -231,6 +247,10 @@ impl SkinPass {
             self.skins[k].skinned = true;
         }
         Ok((used * JOINT_BYTES) as u64)
+    }
+
+    pub(crate) fn bounds(&self) -> impl Iterator<Item = (u32, (Vec3, f64))> + '_ {
+        self.work.iter().filter_map(|&(k, _)| self.skins[k].bounds.map(|b| (self.skins[k].mesh, b)))
     }
 
     pub(crate) fn dispatched(&self) -> bool {

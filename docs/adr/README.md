@@ -117,6 +117,7 @@ decision, change its record in the same commit.
 - [The GPU may take half a 240 Hz frame at the 99th percentile, split into per-pass shares](drive/quality-gpu-budget.md)
 - [The render loop takes the newest physics state after the swapchain wait, times shots on its own clock, and measures input to photon with DXGI's frame statistics](drive/render_loop-latency-and-clock.md)
 - [A replay stores only the setup and the per-step inputs, XOR-coded, and ends with the car's digest](drive/replay-format.md)
+- [The sim's driver has skinned arms and gloves on a skeleton the arms' IK drives, built from Blender's CC0 human base meshes](drive/rig-skinned-driver.md)
 - [Scenarios step their car as drive lap does, and a run gives the same trace to the byte](drive/scenario-determinism.md)
 - [The render snapshot smooths the driver's specific force and measures skids in energy per metre](drive/scene-render-snapshot.md)
 - [Static scenery is batched in 120 m patches, and trees switch level of detail a patch at a time](drive/scenery-batching-and-trees.md)

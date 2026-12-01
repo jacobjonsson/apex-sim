@@ -34,7 +34,7 @@ pub struct SkinnedMesh {
 
 #[derive(Debug, Clone, Copy)]
 pub struct SkinPose<'a> {
-    pub mesh: MeshId,
+    pub meshes: &'a [MeshId],
     pub joints: &'a [Transform],
 }
 
@@ -147,6 +147,49 @@ pub fn skin_vertices(mesh: &SkinnedMesh, joints: &[Transform], out: &mut Vec<Mes
         let normal = normal.try_normalize().unwrap_or(n);
         out.push(MeshVertex { position: f32x3(position), normal: f32x3(normal), ..*v });
     }
+}
+
+pub fn joint_spheres(mesh: &SkinnedMesh) -> Vec<Option<(Vec3, f64)>> {
+    let mut sums = vec![(Vec3::ZERO, 0usize); mesh.joint_count];
+    for (v, inf) in mesh.mesh.vertices.iter().zip(&mesh.influences) {
+        for (&j, &w) in inf.joints.iter().zip(&inf.weights) {
+            if w > 0.0 && usize::from(j) < mesh.joint_count {
+                let s = &mut sums[usize::from(j)];
+                s.0 += f64x3(v.position);
+                s.1 += 1;
+            }
+        }
+    }
+    let centres: Vec<Option<Vec3>> = sums.iter().map(|&(sum, n)| (n > 0).then(|| sum / n as f64)).collect();
+    let mut radii = vec![0.0f64; mesh.joint_count];
+    for (v, inf) in mesh.mesh.vertices.iter().zip(&mesh.influences) {
+        for (&j, &w) in inf.joints.iter().zip(&inf.weights) {
+            if let Some(Some(c)) = (w > 0.0).then(|| centres.get(usize::from(j)).copied().flatten()) {
+                let r = &mut radii[usize::from(j)];
+                *r = r.max((f64x3(v.position) - c).length());
+            }
+        }
+    }
+    centres.into_iter().zip(radii).map(|(c, r)| c.map(|c| (c, r))).collect()
+}
+
+pub fn posed_bounds(spheres: &[Option<(Vec3, f64)>], joints: &[Transform]) -> Option<(Vec3, f64)> {
+    let (mut lo, mut hi) = (Vec3::new(f64::MAX, f64::MAX, f64::MAX), Vec3::new(f64::MIN, f64::MIN, f64::MIN));
+    let posed = |k: usize, s: &Option<(Vec3, f64)>| s.map(|(c, r)| (joints.get(k).copied().unwrap_or(Transform::IDENTITY).transform_point(c), r));
+    let mut any = false;
+    for (k, s) in spheres.iter().enumerate() {
+        if let Some((c, r)) = posed(k, s) {
+            lo = Vec3::new(lo.x.min(c.x - r), lo.y.min(c.y - r), lo.z.min(c.z - r));
+            hi = Vec3::new(hi.x.max(c.x + r), hi.y.max(c.y + r), hi.z.max(c.z + r));
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let centre = (lo + hi) * 0.5;
+    let radius = spheres.iter().enumerate().filter_map(|(k, s)| posed(k, s)).map(|(c, r)| (c - centre).length() + r).fold(0.0, f64::max);
+    Some((centre, radius))
 }
 
 pub(crate) fn joint_record(t: &Transform) -> [f32; 8] {
@@ -270,6 +313,20 @@ mod tests {
             let step = (f64x3(ring[0][0].position) - f64x3(ring[1][0].position)).length();
             assert!(step < 0.06, "neighbouring rings {step} apart");
         }
+    }
+
+    #[test]
+    fn the_posed_bounds_hold_every_skinned_vertex() {
+        let m = bar(SkinBlend::DualQuaternion);
+        let spheres = joint_spheres(&m);
+        for pose in [[Transform::IDENTITY; 2], [Transform::IDENTITY, about(Vec3::new(0.5, 0.0, 0.0), Quat::from_axis_angle(Vec3::Z, 1.5))]] {
+            let (c, r) = posed_bounds(&spheres, &pose).unwrap();
+            let mut out = Vec::new();
+            skin_vertices(&m, &pose, &mut out);
+            assert!(out.iter().all(|v| (f64x3(v.position) - c).length() <= r + 1e-9), "a vertex outside the bounds");
+            assert!(r < 0.75, "the bounds are tight enough to cull by: {r}");
+        }
+        assert_eq!(posed_bounds(&[None, None], &[Transform::IDENTITY; 2]), None);
     }
 
     #[test]

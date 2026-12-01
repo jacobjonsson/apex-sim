@@ -103,7 +103,7 @@ fn a_steady_frame_allocates_nothing() {
     let camera = Camera { position: eye, orientation: Quat::IDENTITY, vertical_fov: 1.0 };
     let frame = |r: &mut Renderer, k: u32| {
         let pose = [Transform::IDENTITY, Transform { translation: Vec3::ZERO, rotation: Quat::from_axis_angle(Vec3::X, 0.05 * f64::from(k)) }];
-        let skins = [SkinPose { mesh: bent, joints: &pose }];
+        let skins = [SkinPose { meshes: &[bent], joints: &pose }];
         let scene = Scene {
             camera: Camera { position: eye + Vec3::new(0.01 * f64::from(k), 0.0, 0.0), ..camera },
             boxes: &boxes,

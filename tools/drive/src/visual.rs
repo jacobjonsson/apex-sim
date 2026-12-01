@@ -2,6 +2,7 @@ use apex_core::fmath::PortableMath;
 use crate::car_model::SKIN_SIZE;
 use apex_core::math::{Transform, Vec3};
 use apex_render::gltf::{Affine, AlphaMode, Gltf, GltfMaterial, resample};
+use apex_render::skin::Influence;
 use apex_render::{Alpha, Detail, Material, Mesh, MeshTextures, MeshVertex, TextureLayers};
 use std::collections::HashMap;
 use std::path::Path;
@@ -260,6 +261,27 @@ impl<'a> Reader<'a> {
             pieces.push(Piece { mesh, shading });
         }
         Ok(Some(pieces))
+    }
+}
+
+impl Reader<'_> {
+    pub fn skinned(&mut self, node: usize) -> Vec<(Mesh, Vec<Influence>, Shading)> {
+        let g = self.g;
+        g.nodes[node]
+            .primitives
+            .iter()
+            .filter_map(|p| {
+                let influences = p.influences.clone()?;
+                let shading = match p.material {
+                    Some(m) => {
+                        let (layers, textures) = (&mut self.layers, &mut self.textures);
+                        *self.shadings[m].get_or_insert_with(|| shading(&g.materials[m], layers.of(g, &g.materials[m], textures)))
+                    }
+                    None => *self.default_shading.get_or_insert_with(|| shading(&GltfMaterial::default(), TextureLayers::default())),
+                };
+                Some((p.mesh.clone(), influences, shading))
+            })
+            .collect()
     }
 }
 

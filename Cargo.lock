@@ -49,6 +49,7 @@ dependencies = [
 name = "apex-drive"
 version = "0.1.0"
 dependencies = [
+ "apex-anim",
  "apex-audio",
  "apex-core",
  "apex-evidence",

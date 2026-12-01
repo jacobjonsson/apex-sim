@@ -2887,6 +2887,12 @@ impl Renderer {
             let skinned = self.skin.record(list, idx, scene.skins)?;
             if self.skin.dispatched() {
                 list.SetPipelineState(&self.view_psos.boxes);
+                for (mesh, (centre, radius)) in self.skin.bounds() {
+                    if let Some(Some(gpu)) = self.meshes.get_mut(mesh as usize) {
+                        gpu.center = centre;
+                        gpu.radius = radius;
+                    }
+                }
             }
             list.SetGraphicsRootSignature(&self.root_signature);
             list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);

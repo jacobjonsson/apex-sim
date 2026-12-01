@@ -90,6 +90,7 @@ pub struct PackedSkin {
     pub(crate) joint_count: u32,
     pub(crate) blend: SkinBlend,
     pub(crate) bounds: (Vec3, f64),
+    pub(crate) spheres: Vec<Option<(Vec3, f64)>>,
 }
 
 impl PackedSkin {
@@ -155,6 +156,7 @@ impl MeshPacker {
             joint_count: mesh.joint_count as u32,
             blend: mesh.blend,
             bounds: mesh.bounds,
+            spheres: skin::joint_spheres(mesh),
         })
     }
 

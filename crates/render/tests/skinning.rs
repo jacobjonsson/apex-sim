@@ -88,7 +88,7 @@ fn the_gpu_skins_as_the_cpu_reference_does_and_holds_its_pose() {
         assert!(close(&rest, &skinned.mesh.vertices) < 1e-6, "{blend:?}: the first frame skins the rest pose");
 
         let pose = bent_and_twisted();
-        r.render(&scene(&meshes, &[SkinPose { mesh: id, joints: &pose }], &overlay, camera)).unwrap();
+        r.render(&scene(&meshes, &[SkinPose { meshes: &[id], joints: &pose }], &overlay, camera)).unwrap();
         let gpu = r.read_skinned_vertices(id).unwrap().unwrap();
         let mut cpu = Vec::new();
         skin_vertices(&skinned, &pose, &mut cpu);
@@ -99,11 +99,11 @@ fn the_gpu_skins_as_the_cpu_reference_does_and_holds_its_pose() {
         r.render(&scene(&meshes, &[], &overlay, camera)).unwrap();
         assert!(close(&r.read_skinned_vertices(id).unwrap().unwrap(), &gpu) < 1e-7, "{blend:?}: a frame without a pose keeps the last");
         let short = [Transform::IDENTITY];
-        r.render(&scene(&meshes, &[SkinPose { mesh: id, joints: &short }], &overlay, camera)).unwrap();
+        r.render(&scene(&meshes, &[SkinPose { meshes: &[id], joints: &short }], &overlay, camera)).unwrap();
         assert!(close(&r.read_skinned_vertices(id).unwrap().unwrap(), &gpu) < 1e-7, "{blend:?}: too few joints is ignored");
         r.remove_meshes(&[id]).unwrap();
         assert_eq!(r.read_skinned_vertices(id).unwrap(), None);
-        r.render(&scene(&[], &[SkinPose { mesh: id, joints: &pose }], &overlay, camera)).unwrap();
+        r.render(&scene(&[], &[SkinPose { meshes: &[id], joints: &pose }], &overlay, camera)).unwrap();
     }
     assert_eq!(r.skinned_meshes(), 0);
     let mut bad = bar(SkinBlend::Linear);
@@ -134,7 +134,7 @@ fn every_pass_draws_the_skinned_pose() {
     let pivot = Vec3::new(1.0, 0.0, 0.0);
     let pose = [Transform::IDENTITY, Transform { translation: pivot - up.rotate(pivot), rotation: up }];
     let red = |c: [u8; 3]| c[0] > 200 && c[1] < 140 && c[2] < 140;
-    let shots: Vec<Screenshot> = [&[][..], &[SkinPose { mesh: id, joints: &pose }][..]]
+    let shots: Vec<Screenshot> = [&[][..], &[SkinPose { meshes: &[id], joints: &pose }][..]]
         .iter()
         .map(|skins| {
             r.request_screenshot();
